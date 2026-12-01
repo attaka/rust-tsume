@@ -1,3 +1,12 @@
+# z206 stage-separated benchmark — raw output (see docs/research/muse/Z206_BENCH.md)
+# base_commit=85bed7c (main; production code unmodified, harness = examples/z206_stages.rs on this branch)
+# machine=Muse VM, AMD EPYC 9D25, 1.5 shared vCPU / 6 GiB
+# dfpn stages: RT_STAGE_DEADLINE_MS=300000 RT_STAGE_VISIT_BUDGET=100000000, default estimation (depth 3)
+# solver stages (re-measured 2026-12-01 after PR #9 review P1): Solver::new(u64::MAX), set_exclude_mudaai(false),
+#   internal timeout RT_STAGE_SOLVER_TIMEOUT_MS=300000 (a timeout emits its own row; review P3)
+# dag stage re-run 2026-12-01 with root-DAG fields (review P3); discover/full rows are the original 2026-12-01 runs.
 Z206STAGE	stage=discover	verdict=mate	pvlen=53	pv_minimal=0	proven_bound=53	proof_ms=109010	total_ms=109015	visits=75682	nodes=50527	est_nodes=6229990	max_depth=57	proof_dag_nodes=15925	proof_dag_bytes=510156	harvest_verify_ms=0.00	root_verify_ms=0.00	refine_andor_ms=0.00	mudaai_filter_ms=0.00	peak_rss_kb=19984
-Z206STAGE	stage=dag	verdict=mate	pvlen=53	pv_minimal=0	proven_bound=53	proof_ms=162645	total_ms=162891	visits=75682	nodes=50527	est_nodes=6229990	max_depth=57	proof_dag_nodes=18370	proof_dag_bytes=631188	harvest_verify_ms=106.59	root_verify_ms=129.56	refine_andor_ms=0.00	mudaai_filter_ms=0.00	peak_rss_kb=23220
+Z206STAGE	stage=dag	verdict=mate	pvlen=53	pv_minimal=0	proven_bound=53	proof_ms=152106	total_ms=152467	visits=75682	nodes=50527	est_nodes=6229990	max_depth=57	proof_dag_nodes=18370	proof_dag_bytes=631188	root_dag_nodes=2445	root_dag_bytes=121032	covering_dag_nodes=2445	covering_dag_bytes=121032	harvest_verify_ms=149.30	root_verify_ms=190.71	refine_andor_ms=0.00	mudaai_filter_ms=0.00	peak_rss_kb=23124
 Z206STAGE	stage=full	verdict=unknown	pvlen=-1	pv_minimal=0	proven_bound=53	proof_ms=108946	total_ms=300049	visits=75682	nodes=50527	est_nodes=6229990	max_depth=57	proof_dag_nodes=18370	proof_dag_bytes=631188	harvest_verify_ms=95.53	root_verify_ms=120.45	refine_andor_ms=190858.50	mudaai_filter_ms=0.00	peak_rss_kb=283280
+Z206STAGE	stage=disproof41	bound=41	verdict=timeout	total_ms=300026	peak_rss_kb=263848
+Z206STAGE	stage=strict43	bound=43	verdict=timeout	total_ms=300016	peak_rss_kb=264024
