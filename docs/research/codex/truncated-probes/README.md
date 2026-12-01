@@ -5,3 +5,5 @@ Hypothesis: retaining completed children at the root of a locally node-budget-tr
 A successful result requires no worse control outcomes and either a new independently certified matching proof, or at least 20% fewer outer visits to the same completed proof, with no new false verdict on the holdout. Fewer internal probe nodes alone are insufficient. Record root local cutoffs and useful prefix refinements alongside search results.
 
 Pilot two repetitions at 200 outer visits and equal real-time deadlines on z027, z147, z206, okamura, z076, and the survey holdout. No pilot tuning or broad sweep. Stop extended trials if the pilot shows no signal; investigate any discrepancy before claiming success.
+
+Add z010 as a second completed-proof control before running the pilot. Use full solve for all: two repetitions per mode at fixed 200 visits and at equal clock limits; use a 6 s outer timeout (4 s internal deadline), except z010 at 14 s outer (12 s internal). Do not run tests concurrently with timed experiments. A controlled extended z206 test is permitted only if the preregistered success criteria show a signal; otherwise stop.
