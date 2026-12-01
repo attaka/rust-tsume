@@ -210,3 +210,19 @@ aggregation before its revisit branch can be selected,
 and the one directly flagged node in the counterexample
 (node 9) has no later-expanding parent. Stopgap itself:
 zero false verdicts in >100,000 runs.
+
+## E6 — Cycle 6: incremental SCC conditioning (2026-12-02)
+
+Reproduce: `cargo run --release --example incremental_hunt`
+(budget 50,000, corpora as in E3/E5).
+
+- Random sweep (1,500): SccIncremental false 0, unknown 0.
+- Biased GHI family (800): FalseNoMate 400 — the full
+  unsafe count. Full-graph SccConditioned: 0.
+- Mutations (196): FalseNoMate 100 (unsafe: 104 — near-
+  total collapse, not instance-identical to unsafe).
+- Mechanism: empty-signature collision across an SCC
+  merge (see HYPOTHESES Cycle 6). The complete-graph
+  soundness of Cycle 3 does NOT transfer to partially
+  expanded graphs under the naive policy; invalidation
+  design is Cycle 7's subject.

@@ -609,6 +609,16 @@ pub enum GMode {
     /// child became history-dependent keeps the values (and
     /// the clean flag) it had.
     StaleStopgap,
+    /// Incremental variant of [`GMode::SccConditioned`] for
+    /// partially expanded graphs (Cycle 6): SCCs are computed
+    /// over the *discovered* subgraph only (a node's outgoing
+    /// edges become visible when it is first expanded) and
+    /// recomputed at every expansion. Cache entries keep the
+    /// key computed at their materialization time — entries
+    /// are NOT invalidated when a newly discovered edge
+    /// merges SCCs. Whether that naive policy is sound is
+    /// exactly the question under test (C6-H1 predicts not).
+    SccIncremental,
     /// Sharing keyed by (node, path history restricted to
     /// the node's own SCC). Path dependence can only arise
     /// inside an SCC (a repetition closes a cycle, and a
@@ -781,8 +791,13 @@ pub struct GraphDfpn<'a> {
     graph: &'a Graph,
     cfg: DfpnConfig,
     mode: GMode,
-    /// SCC id per graph node (SccConditioned mode only).
+    /// SCC id per graph node (SccConditioned: full graph,
+    /// static; SccIncremental: discovered subgraph, refreshed
+    /// at every expansion).
     scc: Vec<usize>,
+    /// Graph nodes whose outgoing edges have been discovered
+    /// (expanded at least once). SccIncremental mode only.
+    discovered: Vec<bool>,
     arena: Vec<GNode>,
     shared: HashMap<(usize, Vec<usize>), usize>,
     visits: u64,
@@ -807,16 +822,22 @@ impl<'a> GraphDfpn<'a> {
     }
 
     pub fn with_mode(graph: &'a Graph, cfg: DfpnConfig, mode: GMode) -> Self {
-        let scc = if mode == GMode::SccConditioned {
-            tarjan_scc(graph)
-        } else {
-            Vec::new()
+        let scc = match mode {
+            GMode::SccConditioned => tarjan_scc(graph),
+            GMode::SccIncremental => {
+                // Nothing expanded yet: the discovered
+                // subgraph has no edges, every node is its
+                // own component.
+                (0..graph.kinds.len()).collect()
+            }
+            _ => Vec::new(),
         };
         Self {
             graph,
             cfg,
             mode,
             scc,
+            discovered: vec![false; graph.kinds.len()],
             arena: Vec::new(),
             shared: HashMap::new(),
             visits: 0,
@@ -830,7 +851,7 @@ impl<'a> GraphDfpn<'a> {
     /// node plus, in SccConditioned mode, the sorted set of
     /// path nodes belonging to gid's own SCC.
     fn share_key(&self, gid: usize, path: &[usize]) -> (usize, Vec<usize>) {
-        if self.mode == GMode::SccConditioned {
+        if matches!(self.mode, GMode::SccConditioned | GMode::SccIncremental) {
             let c = self.scc[gid];
             let mut sig: Vec<usize> = path
                 .iter()
@@ -885,8 +906,36 @@ impl<'a> GraphDfpn<'a> {
         self.fresh_node(gid)
     }
 
+    /// Recompute SCCs over the discovered subgraph
+    /// (SccIncremental): only expanded nodes contribute
+    /// their outgoing edges.
+    fn refresh_scc(&mut self) {
+        let sub = Graph {
+            kinds: self.graph.kinds.clone(),
+            children: self
+                .graph
+                .children
+                .iter()
+                .enumerate()
+                .map(|(v, ch)| {
+                    if self.discovered[v] {
+                        ch.clone()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect(),
+            mate_leaf: self.graph.mate_leaf.clone(),
+        };
+        self.scc = tarjan_scc(&sub);
+    }
+
     fn expand(&mut self, idx: usize, path: &[usize]) {
         let gid = self.arena[idx].gid;
+        if self.mode == GMode::SccIncremental && !self.discovered[gid] {
+            self.discovered[gid] = true;
+            self.refresh_scc();
+        }
         let mut full_path: Vec<usize> = path.to_vec();
         full_path.push(gid);
         let gchildren = self.graph.children[gid].clone();

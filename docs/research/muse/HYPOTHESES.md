@@ -151,7 +151,23 @@ plays no role in sharing keys or in the root verdict, so
 staleness of the flag cannot affect outcomes. (Stated as a
 construction argument, not a separate experiment.)
 
-## Cycle 6 — SCC safety on partially expanded graphs (second phase)
+## Cycle 6 — SCC safety on partially expanded graphs (done, pending adversarial review)
+
+Status (2026-12-02): C6-H1 CONFIRMED decisively. The naive
+incremental variant (`GMode::SccIncremental`: SCCs over the
+discovered subgraph, refreshed at each expansion, entries
+never invalidated) reproduces the unsafe failure profile
+on structured corpora: GHI family 400 FalseNoMate (=
+unsafe), mutations 100 (unsafe: 104), random sweep clean.
+Mechanism (empty-signature collision across a merge): the
+polluted node is first cached under an empty signature
+because its SCC has not formed yet — the cycle-closing
+edge is discovered only during the polluting descent
+itself. After the merge, a genuinely disjoint path to the
+same node also computes the empty signature, the stale
+entry is hit, and the path-dependent disproof is believed
+as history-free. C6-H2 (merge must hit an already-cached
+node on a mate path) is the adversarial review's target.
 
 Setting: production search never sees the full graph. A
 node's children become visible only at expansion, so SCCs

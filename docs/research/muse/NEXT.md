@@ -51,7 +51,7 @@ search, where the full graph is never known upfront.
 Complete-graph soundness (Cycles 1-5) must not be confused
 with partially-expanded-graph soundness.
 
-6. **Cycle 6**: SCC safety on partially expanded graphs —
+6. **Cycle 6**: DONE (pending adversarial review) — naive incremental conditioning collapses on structured corpora (E6); mechanism = empty-signature collision across a merge. Former plan: SCC safety on partially expanded graphs —
    when a newly discovered edge merges SCCs, do cache keys
    computed under the old partition become invalid?
    (C6-H1: naive incremental conditioning is unsound;

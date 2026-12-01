@@ -1033,3 +1033,49 @@ fn malformed_graph_shapes_are_rejected_not_panicked() {
     assert!(graph_shape_ok(&g));
     assert!(check_distances(&g, &[Some(1), Some(0)]));
 }
+
+// ---------------------------------------------------------------------------
+// Cycle 6: incremental SCC conditioning on partial graphs.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn incremental_scc_conditioning_is_unsound_on_partial_graphs() {
+    // C6-H1: with SCCs computed over the discovered subgraph
+    // only and no invalidation on merges, the biased GHI
+    // family collapses to the unsafe failure profile: every
+    // terminal-decoy variant (even seeds) is falsely
+    // disproved, because the polluted node is cached under
+    // an empty signature before its SCC forms, and the same
+    // empty signature is computed again later from a
+    // genuinely disjoint path (empty-signature collision
+    // across a merge).
+    let cfg = DfpnConfig {
+        budget: 50_000,
+        stopgap: false,
+        share: true,
+    };
+    let mut fn_count = 0u32;
+    for pad in 0..=3usize {
+        for seed in 0..200u64 {
+            let g = gen_ghi_biased(seed, pad);
+            let v = GraphDfpn::with_mode(&g, cfg, GMode::SccIncremental)
+                .solve_root()
+                .0;
+            if v == GVerdict::NoMate {
+                fn_count += 1;
+            }
+            // The complete-graph variant must stay correct.
+            assert_eq!(
+                GraphDfpn::with_mode(&g, cfg, GMode::SccConditioned)
+                    .solve_root()
+                    .0,
+                GVerdict::Mate,
+                "pad {pad} seed {seed}: full-graph SCC must stay correct"
+            );
+        }
+    }
+    assert_eq!(
+        fn_count, 400,
+        "incremental variant must reproduce the unsafe count"
+    );
+}
