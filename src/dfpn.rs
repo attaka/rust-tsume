@@ -66,8 +66,8 @@ use crate::proof::{
 };
 use crate::proofpieces::ProofPieces;
 use crate::shortest::{
-    minimize_strict_mate_with_bounds, MinimizationPolicy, SharedBounds, ShortestOutcome,
-    ShortestStats,
+    minimize_strict_mate_with_bounds, DisproofSeedPolicy, MinimizationPolicy, SharedBounds,
+    ShortestOutcome, ShortestStats,
 };
 use crate::solver::{verify_pv, verify_pv_for};
 use std::collections::HashMap;
@@ -287,6 +287,8 @@ pub struct DfpnSolver {
     last_covering_proof_dag: Option<Arc<ProofDag>>,
     /// Strategy for post-proof shortest-mate confirmation (Phase S).
     minimization_policy: MinimizationPolicy,
+    /// Policy for seeding certified acyclic disproofs into Phase S (Item 1).
+    disproof_seed_policy: DisproofSeedPolicy,
     /// Statistics from the most recent Phase S minimization call (if run).
     last_shortest_stats: Option<ShortestStats>,
     /// Proof-pieces cache (証明駒): persists across `solve` calls
@@ -641,6 +643,7 @@ impl DfpnSolver {
             last_proof_dag: None,
             last_covering_proof_dag: None,
             minimization_policy: MinimizationPolicy::ProofDagGuided,
+            disproof_seed_policy: DisproofSeedPolicy::Off,
             last_shortest_stats: None,
             ppt: ProofPieces::new(),
         }
@@ -767,6 +770,14 @@ impl DfpnSolver {
 
     pub fn minimization_policy(&self) -> MinimizationPolicy {
         self.minimization_policy
+    }
+
+    pub fn set_disproof_seed_policy(&mut self, policy: DisproofSeedPolicy) {
+        self.disproof_seed_policy = policy;
+    }
+
+    pub fn disproof_seed_policy(&self) -> DisproofSeedPolicy {
+        self.disproof_seed_policy
     }
 
     pub fn last_shortest_stats(&self) -> Option<&ShortestStats> {
@@ -1210,14 +1221,14 @@ impl DfpnSolver {
                     }
                 }
                 MinimizationPolicy::KhBoundedDfpn | MinimizationPolicy::ProofDagGuided => {
-                    let mut bounds = SharedBounds::new(self.use_dominance);
-                    for n in &self.nodes {
-                        if n.dn == 0 && !n.history_dependent {
-                            bounds.record_unbounded_disproof(&n.board, self.attacker_color);
+                    let mut bounds = SharedBounds::new(self.attacker_color, self.use_dominance);
+                    let mut seeded_count = 0usize;
+                    if self.disproof_seed_policy == DisproofSeedPolicy::CertifiedAcyclic {
+                        let certified = self.certify_acyclic_unbounded_disproofs();
+                        seeded_count = certified.len();
+                        for idx in certified {
+                            bounds.record_certified_unbounded_disproof(&self.nodes[idx].board);
                         }
-                    }
-                    for e in self.dom.values().flatten() {
-                        bounds.seed_dom_unbounded(e.squares, e.turn, e.attacker, e.atk, e.def);
                     }
                     let mut min_ctl =
                         Control::new(stop_arc.as_deref(), self.deadline, Some(self.visit_budget));
@@ -1238,8 +1249,9 @@ impl DfpnSolver {
                             strict_plies,
                             pv: pv2,
                             proof_dag,
-                            stats,
+                            mut stats,
                         } => {
+                            stats.seeded_disproofs = seeded_count;
                             self.last_shortest_stats = Some(stats);
                             // Preserve cache-hit strict vs covering separation &
                             // proof-phase bound on warm PPT hits (visits == 0).
@@ -1273,8 +1285,9 @@ impl DfpnSolver {
                             best_pv,
                             best_proof,
                             stop_reason,
-                            stats,
+                            mut stats,
                         } => {
+                            stats.seeded_disproofs = seeded_count;
                             self.last_shortest_stats = Some(stats);
                             if matches!(
                                 stop_reason,
@@ -1310,6 +1323,78 @@ impl DfpnSolver {
         // line with futile-interposition pairs filtered out, and never
         // claim `pv_minimal: true`.
         self.finish_with_mudaai(board, fallback_pv, false, visits, nodes, &mut post_ctl)
+    }
+
+    /// Least-fixed-point acyclic disproof certifier over `self.nodes` (Item 1).
+    /// Base `C_0` consists solely of attacker-to-move nodes with zero legal
+    /// checking moves; inductive steps require ALL moves of an OR node or ANY
+    /// move of an expanded AND node to be in `C`. Zero reliance on
+    /// `history_dependent`, `self.tt`, `self.dom`, or `estimate()`.
+    fn certify_acyclic_unbounded_disproofs(&self) -> Vec<usize> {
+        use std::collections::VecDeque;
+
+        let n = self.nodes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut certified = vec![false; n];
+        let mut remaining_or = vec![usize::MAX; n];
+        let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut queue = VecDeque::new();
+
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if node.attacker
+                && node.dn == 0
+                && (matches!(&node.state, NodeState::Terminal)
+                    || matches!(&node.state, NodeState::Expanded { moves, .. } if moves.is_empty()))
+                && crate::movegen::checking_moves(&node.board).is_empty()
+            {
+                certified[idx] = true;
+                queue.push_back(idx);
+                continue;
+            }
+            if let NodeState::Expanded { moves, children } = &node.state {
+                if node.attacker {
+                    if !moves.is_empty() && children.len() == moves.len() {
+                        let mut uniq: Vec<usize> = children.iter().map(|&(_, c)| c).collect();
+                        uniq.sort_unstable();
+                        uniq.dedup();
+                        remaining_or[idx] = uniq.len();
+                        for c in uniq {
+                            rev[c].push(idx);
+                        }
+                    }
+                } else {
+                    for &(_, c) in children {
+                        rev[c].push(idx);
+                    }
+                }
+            }
+        }
+
+        while let Some(c) = queue.pop_front() {
+            for &parent in &rev[c] {
+                if certified[parent] {
+                    continue;
+                }
+                if !self.nodes[parent].attacker {
+                    certified[parent] = true;
+                    queue.push_back(parent);
+                } else if remaining_or[parent] != usize::MAX {
+                    remaining_or[parent] -= 1;
+                    if remaining_or[parent] == 0 {
+                        certified[parent] = true;
+                        queue.push_back(parent);
+                    }
+                }
+            }
+        }
+
+        certified
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, ok)| ok.then_some(idx))
+            .collect()
     }
 
     fn dfpn(&mut self, idx: usize, thpn: u32, thdn: u32) {

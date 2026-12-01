@@ -8,9 +8,17 @@ use rust_tsume::oracle::{oracle_solve, OracleVerdict};
 use rust_tsume::piece::Color;
 use rust_tsume::proof::{check_proof_dag_for, ProofDag, ProofId};
 use rust_tsume::shortest::{
-    minimize_strict_mate_controlled, MateLen, MinimizationPolicy, SharedBounds, ShortestOutcome,
+    graph_model::{
+        minimize_graph_mate, solve_graph_within, GraphOutcome, GraphSharedBounds, GraphVerdict,
+    },
+    minimize_strict_mate_controlled, minimize_strict_mate_with_bounds, DisproofSeedPolicy, MateLen,
+    MinimizationPolicy, SharedBounds, ShortestOutcome,
 };
 use rust_tsume::solver::{verify_pv_excl, verify_pv_for};
+use rust_tsume::soundness::{
+    add_edge_mutations, decode, gen_ghi_biased, gen_graph, mate_within, reference_solve,
+    remove_edge_mutations, DfpnConfig, GMode, GVerdict, GenConfig, GraphDfpn, GHI_COUNTEREXAMPLE,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -196,22 +204,29 @@ fn differential_parity_against_oracle_solve() {
 
 #[test]
 fn ghi_finite_vs_unbounded_disproof_and_cycle_soundness() {
-    let mate1 = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
-    let mut bounds = SharedBounds::new(true);
+    let probe_board = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let checkless_board = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b - 1").unwrap();
+    let mut bounds = SharedBounds::new(Color::Black, true);
+    let mut ctl = ctl_budget(200_000);
 
-    // Recording a finite 3-ply disproof on a board disproves rem <= 3,
-    // NEVER disproves rem = 5 or UNBOUNDED.
-    let probe_board = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b G 1").unwrap();
-    bounds.record_disproof(&probe_board, Color::Black, MateLen::from_plies(3));
+    // Verified finite 1-ply disproof on a 3-ply mate board disproves rem <= 1,
+    // NEVER disproves rem = 3 or UNBOUNDED.
+    assert_eq!(
+        bounds.record_verified_disproof(&probe_board, MateLen::from_plies(1), &mut ctl),
+        Ok(true)
+    );
     let (dlen, plen) = bounds.final_range(&probe_board, Color::Black);
-    assert_eq!(dlen, MateLen::from_plies(3));
-    assert!(MateLen::from_plies(3) <= dlen);
-    assert!(!(MateLen::from_plies(5) <= dlen));
+    assert_eq!(dlen, MateLen::from_plies(1));
+    assert!(MateLen::from_plies(1) <= dlen);
+    assert!(!(MateLen::from_plies(3) <= dlen));
     assert!(dlen < plen);
 
-    // Infinite / unbounded disproof dominates all finite horizons.
-    bounds.record_unbounded_disproof(&mate1, Color::Black);
-    let (d_inf, _) = bounds.final_range(&mate1, Color::Black);
+    // Verified unbounded disproof (trivially checkless position) dominates all finite horizons.
+    assert_eq!(
+        bounds.record_verified_disproof(&checkless_board, MateLen::UNBOUNDED, &mut ctl),
+        Ok(true)
+    );
+    let (d_inf, _) = bounds.final_range(&checkless_board, Color::Black);
     assert_eq!(d_inf, MateLen::UNBOUNDED);
     assert!(MateLen::from_plies(99) <= d_inf);
 
@@ -475,4 +490,273 @@ fn mode_transitions_and_kh_vs_guided_parity_on_z076_and_z010() {
             "KH vs Guided minimal length differed on {name}"
         );
     }
+}
+
+#[test]
+fn adversarial_c5_stale_stopgap_and_disproof_seed_policy_soundness() {
+    // 1. Reproduce Cycle 5's stale history_dependent collapse: GraphDfpn(StaleStopgap)
+    //    falsely returns NoMate on GHI_COUNTEREXAMPLE, while `graph_model` solves it
+    //    accurately via rep_deps path-verification & unsharing.
+    let g = decode(GHI_COUNTEREXAMPLE);
+    let cfg = DfpnConfig {
+        budget: 50_000,
+        stopgap: true,
+        share: true,
+    };
+    assert_eq!(
+        GraphDfpn::with_mode(&g, cfg, GMode::StaleStopgap)
+            .solve_root()
+            .0,
+        GVerdict::NoMate
+    );
+    let ref_dist = reference_solve(&g)[0].expect("GHI_COUNTEREXAMPLE root must be Mate");
+    let (got_min, _ghi_repairs, root_reps_empty) =
+        minimize_graph_mate(&g, 0, ref_dist + 4, 100_000);
+    assert_eq!(got_min, Some(ref_dist));
+    assert!(root_reps_empty);
+
+    // 2. Compare DisproofSeedPolicy::{Off, CertifiedAcyclic} on Shogi positions.
+    let z076 = Board::from_sfen(Z076_SFEN).unwrap();
+    let z010 = Board::from_sfen(Z010_SFEN).unwrap();
+    for (name, board, expected_len) in [("z076", z076, 3usize), ("z010", z010, 19usize)] {
+        for seed_policy in [
+            DisproofSeedPolicy::Off,
+            DisproofSeedPolicy::CertifiedAcyclic,
+        ] {
+            let mut solver = DfpnSolver::new(5_000_000);
+            solver.set_disproof_seed_policy(seed_policy);
+            match solver.solve(&board) {
+                DfpnResult::Mate { pv, pv_minimal, .. } => {
+                    assert!(pv_minimal, "{name} {seed_policy:?}");
+                    assert_eq!(pv.len(), expected_len, "{name} {seed_policy:?}");
+                    assert!(verify_pv_excl(&board, &pv));
+                    let stats = solver.last_shortest_stats().unwrap();
+                    if seed_policy == DisproofSeedPolicy::Off {
+                        assert_eq!(stats.seeded_disproofs, 0);
+                    }
+                }
+                other => panic!("expected Mate on {name} ({seed_policy:?}), got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_bounds_is_bound_to_single_attacker_color() {
+    let black_3 = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let white_1 = Board::from_sfen("1r7/9/9/9/9/9/p8/9/K8 w g 1").unwrap();
+
+    let mut bounds = SharedBounds::new(Color::Black, true);
+    assert_eq!(bounds.attacker(), Color::Black);
+
+    let mut ctl = ctl_budget(200_000);
+    assert_eq!(
+        bounds.record_verified_disproof(&black_3, MateLen::from_plies(1), &mut ctl),
+        Ok(true)
+    );
+    assert_eq!(
+        bounds.final_range(&black_3, Color::Black).0,
+        MateLen::from_plies(1)
+    );
+    // Mismatched attacker query must never read Black's bounds.
+    assert_eq!(
+        bounds.final_range(&black_3, Color::White),
+        (MateLen::MINUS_1, MateLen::UNBOUNDED_PLUS_1)
+    );
+    // Running minimization as Color::White against a Black SharedBounds must refuse safely
+    // without mutating Black entries.
+    let before_d = bounds.disproof_entries();
+    let before_p = bounds.proof_entries();
+    let mismatch_out = minimize_strict_mate_with_bounds(
+        &white_1,
+        Color::White,
+        1,
+        None,
+        &mut bounds,
+        MinimizationPolicy::ProofDagGuided,
+        &mut ctl,
+    );
+    assert!(matches!(
+        mismatch_out,
+        ShortestOutcome::Incomplete {
+            best_proof: None,
+            ..
+        }
+    ));
+    assert_eq!(bounds.disproof_entries(), before_d);
+    assert_eq!(bounds.proof_entries(), before_p);
+}
+
+#[test]
+fn rejects_fake_finite_and_unbounded_disproof_injection() {
+    // Injecting false disproofs via the only public API (`record_verified_disproof`)
+    // must be rejected cleanly and must never corrupt subsequent minimization.
+    let with_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let extra_atk_g = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b Gp 1").unwrap();
+    let checkless = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b - 1").unwrap();
+
+    let mut bounds = SharedBounds::new(Color::Black, true);
+    let mut ctl = ctl_budget(200_000);
+
+    // Fake finite disproofs (board actually mates at 1 or 3 plies) must be rejected.
+    assert_eq!(
+        bounds.record_verified_disproof(&extra_atk_g, MateLen::from_plies(3), &mut ctl),
+        Ok(false)
+    );
+    assert_eq!(
+        bounds.record_verified_disproof(&with_def_p, MateLen::from_plies(3), &mut ctl),
+        Ok(false)
+    );
+    // Fake unbounded disproof on a board that has legal checking moves must be rejected.
+    assert_eq!(
+        bounds.record_verified_disproof(&with_def_p, MateLen::UNBOUNDED, &mut ctl),
+        Ok(false)
+    );
+    assert_eq!(bounds.disproof_entries(), 0);
+
+    // Subsequent minimization remains completely accurate.
+    let out = minimize_strict_mate_with_bounds(
+        &extra_atk_g,
+        Color::Black,
+        3,
+        None,
+        &mut bounds,
+        MinimizationPolicy::ProofDagGuided,
+        &mut ctl,
+    );
+    assert!(matches!(
+        out,
+        ShortestOutcome::ExactMinimal {
+            strict_plies: 1,
+            ..
+        }
+    ));
+
+    // Genuine checkless board accepts UNBOUNDED.
+    assert_eq!(
+        bounds.record_verified_disproof(&checkless, MateLen::UNBOUNDED, &mut ctl),
+        Ok(true)
+    );
+}
+
+#[test]
+fn massive_abstract_graph_differential_and_ghi_repair_verification() {
+    let mut tested_graphs = 0usize;
+    let mut tested_queries = 0usize;
+    let mut total_ghi_repairs = 0u64;
+
+    let mut verify_graph = |g: &rust_tsume::oracle::Graph, tag: &str| {
+        tested_graphs += 1;
+        let expected = reference_solve(g);
+        let mut bounds = GraphSharedBounds::new();
+        // Check a ladder of depth bounds reusing `GraphSharedBounds`.
+        for max_d in [1u32, 3, 5, 8, 12] {
+            tested_queries += 1;
+            let exact_within = mate_within(g, 0, max_d);
+            let GraphOutcome {
+                verdict,
+                ghi_repairs,
+                ghi_aborts,
+                ..
+            } = solve_graph_within(g, 0, max_d, &mut bounds, 200_000);
+            total_ghi_repairs += ghi_repairs;
+            assert_eq!(
+                ghi_aborts, 0,
+                "unexpected root ghi_abort on {tag} max_d={max_d}"
+            );
+            match verdict {
+                GraphVerdict::Proven(p) => {
+                    assert!(
+                        exact_within && p <= max_d,
+                        "FALSE MATE on {tag} max_d={max_d}: reported {p}, ref={:?}",
+                        expected[0]
+                    );
+                    if let Some(opt) = expected[0] {
+                        assert!(p >= opt, "sub-optimal impossible distance {p} < {opt}");
+                    }
+                }
+                GraphVerdict::DisprovenWithin { root_reps_empty } => {
+                    assert!(
+                        root_reps_empty,
+                        "root rep_deps non-empty at depth 0 on {tag}"
+                    );
+                    assert!(
+                        !exact_within,
+                        "FALSE NO-MATE on {tag} max_d={max_d}: ref={:?}",
+                        expected[0]
+                    );
+                }
+                GraphVerdict::Unknown => panic!("budget hit on small graph {tag} max_d={max_d}"),
+            }
+        }
+        // Full iterative minimization whenever root is mate within 12.
+        if let Some(opt) = expected[0] {
+            if opt <= 12 {
+                let (got_min, rep_cnt, root_empty) = minimize_graph_mate(g, 0, opt + 3, 200_000);
+                total_ghi_repairs += rep_cnt;
+                assert!(root_empty);
+                assert_eq!(
+                    got_min,
+                    Some(opt),
+                    "minimization mismatch on {tag}: expected {opt}, got {got_min:?}"
+                );
+            }
+        }
+    };
+
+    // 1. GHI counterexample + single-edge add/remove mutations.
+    let base = decode(GHI_COUNTEREXAMPLE);
+    verify_graph(&base, "ghi_base");
+    for (i, g) in add_edge_mutations(&base).into_iter().enumerate() {
+        verify_graph(&g, &format!("ghi_add_{i}"));
+    }
+    for (i, g) in remove_edge_mutations(&base).into_iter().enumerate() {
+        verify_graph(&g, &format!("ghi_rem_{i}"));
+    }
+
+    // 2. Biased GHI family across pads 0..=8 (450 graphs).
+    for pad in 0..=8usize {
+        for seed in 0..50u64 {
+            let g = gen_ghi_biased(seed, pad);
+            verify_graph(&g, &format!("ghi_biased_p{pad}_s{seed}"));
+        }
+    }
+
+    // 3. Random cyclic, confluent, duplicate-edge, alternating and general graphs (3,200 graphs).
+    let cfgs = [
+        GenConfig::shogi_like(10),
+        GenConfig::shogi_like(16),
+        GenConfig {
+            nodes: 12,
+            alternating: false,
+            forward_edge_permille: 280,
+            back_edge_permille: 180,
+            mate_leaf_permille: 140,
+            duplicate_edges: true,
+        },
+        GenConfig {
+            nodes: 16,
+            alternating: true,
+            forward_edge_permille: 250,
+            back_edge_permille: 220,
+            mate_leaf_permille: 120,
+            duplicate_edges: true,
+        },
+    ];
+    for (cidx, cfg) in cfgs.iter().enumerate() {
+        for seed in 0..800u64 {
+            let g = gen_graph(seed + (cidx as u64) * 100_000, cfg);
+            verify_graph(&g, &format!("rand_c{cidx}_s{seed}"));
+        }
+    }
+
+    assert!(tested_graphs >= 3_600);
+    assert!(tested_queries >= 18_000);
+    assert!(
+        total_ghi_repairs > 0,
+        "expected rep_deps cross-path repairs to actively trigger across corpus"
+    );
+    eprintln!(
+        "graph_differential_summary: graphs={tested_graphs} queries={tested_queries} ghi_repairs={total_ghi_repairs}"
+    );
 }

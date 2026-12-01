@@ -117,6 +117,19 @@ pub enum MinimizationPolicy {
     LegacyAndOr,
 }
 
+/// Policy controlling whether certified acyclic disproofs from the initial
+/// df-pn arena may be seeded into `SharedBounds` before shortening (Item 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisproofSeedPolicy {
+    /// Default: start minimization with an empty disproof table (completely immune
+    /// to C5 stale/history-dependent flag leakage from initial df-pn).
+    #[default]
+    Off,
+    /// Seed only strictly acyclic checkless-terminal fixpoint disproofs from the
+    /// initial df-pn arena (never trusting `history_dependent`, `dom`, or `tt`).
+    CertifiedAcyclic,
+}
+
 /// Statistics collected across bounded shortening iterations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShortestStats {
@@ -129,6 +142,8 @@ pub struct ShortestStats {
     pub disproof_entries: usize,
     pub proof_entries: usize,
     pub ghi_aborts: u64,
+    pub ghi_repairs: u64,
+    pub seeded_disproofs: usize,
 }
 
 /// Outcome of `minimize_strict_mate_*`.
@@ -173,7 +188,6 @@ impl Default for BoundEntry {
 struct BoundedDomEntry {
     squares: [Option<Piece>; 81],
     turn: Color,
-    attacker: Color,
     atk: [u8; 7],
     def: [u8; 7],
     disproven_len: MateLen,
@@ -188,19 +202,22 @@ struct IndexedProof {
 }
 
 /// Persistent `(disproven_len, proven_len)` transposition table plus finite/unbounded
-/// dominance disproof cache shared across shortening iterations (and optionally
-/// seeded with unconditional path-independent disproofs from an initial df-pn run).
-#[derive(Default)]
+/// dominance disproof cache bound to a single `attacker: Color`.
+///
+/// Unverified external disproof insertion is intentionally disallowed: external callers
+/// must use [`SharedBounds::record_verified_disproof`].
 pub struct SharedBounds {
+    attacker: Color,
     entries: HashMap<ExactBoardKey, BoundEntry>,
-    dom: HashMap<(u64, Color), Vec<BoundedDomEntry>>,
+    dom: HashMap<u64, Vec<BoundedDomEntry>>,
     proofs: HashMap<ExactBoardKey, IndexedProof>,
     use_dominance: bool,
 }
 
 impl SharedBounds {
-    pub fn new(use_dominance: bool) -> Self {
+    pub fn new(attacker: Color, use_dominance: bool) -> Self {
         Self {
+            attacker,
             entries: HashMap::new(),
             dom: HashMap::new(),
             proofs: HashMap::new(),
@@ -208,11 +225,59 @@ impl SharedBounds {
         }
     }
 
-    pub fn record_unbounded_disproof(&mut self, board: &Board, attacker: Color) {
-        self.record_disproof(board, attacker, MateLen::UNBOUNDED);
+    pub fn attacker(&self) -> Color {
+        self.attacker
     }
 
-    pub fn record_disproof(&mut self, board: &Board, attacker: Color, dlen: MateLen) {
+    /// Verify `board` cannot force mate for `self.attacker` within `dlen` plies
+    /// (for finite `dlen`: via an isolated path-independent bounded search; for
+    /// `MateLen::UNBOUNDED`: only when `board.turn == self.attacker` has zero legal
+    /// checking moves), and record it only if verified.
+    pub fn record_verified_disproof(
+        &mut self,
+        board: &Board,
+        dlen: MateLen,
+        ctl: &mut Control,
+    ) -> Result<bool, StopReason> {
+        ctl.check_now()?;
+        if dlen == MateLen::MINUS_1 {
+            return Ok(false);
+        }
+        if dlen.is_unbounded() {
+            if board.turn == self.attacker && checking_moves(board).is_empty() {
+                self.record_disproof(board, MateLen::UNBOUNDED);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        let root_is_attacker = board.turn == self.attacker;
+        let mut isolated = SharedBounds::new(self.attacker, self.use_dominance);
+        let mut checker =
+            BoundedDfpn::new(board, root_is_attacker, dlen, &mut isolated, false, ctl);
+        if checker.nodes[0].state != NodeState::Terminal && !checker.aborted {
+            checker.search(0, INF, INF);
+        }
+        if let Some(reason) = checker.stop_reason {
+            return Err(reason);
+        }
+        let verified = checker.nodes[0].dn == 0 && checker.nodes[0].rep_deps.is_empty();
+        if verified {
+            let final_dlen = checker.nodes[0].disproven_len.max(dlen);
+            self.record_disproof(board, final_dlen);
+        }
+        Ok(verified)
+    }
+
+    pub(crate) fn record_certified_unbounded_disproof(&mut self, board: &Board) {
+        self.record_disproof(board, MateLen::UNBOUNDED);
+    }
+
+    fn record_unbounded_disproof(&mut self, board: &Board) {
+        self.record_disproof(board, MateLen::UNBOUNDED);
+    }
+
+    fn record_disproof(&mut self, board: &Board, dlen: MateLen) {
         if dlen == MateLen::MINUS_1 {
             return;
         }
@@ -226,14 +291,13 @@ impl SharedBounds {
             entry.disproven_len = dlen;
         }
         if self.use_dominance {
-            let bkey = (board_only_key(board), attacker);
-            let atk = *board.hand(attacker);
-            let def = *board.hand(attacker.opp());
+            let bkey = board_only_key(board);
+            let atk = *board.hand(self.attacker);
+            let def = *board.hand(self.attacker.opp());
             let list = self.dom.entry(bkey).or_default();
             if list.len() < 16 {
                 for existing in list.iter_mut() {
                     if existing.turn == board.turn
-                        && existing.attacker == attacker
                         && existing.squares == board.squares
                         && existing.atk == atk
                         && existing.def == def
@@ -247,7 +311,6 @@ impl SharedBounds {
                 list.push(BoundedDomEntry {
                     squares: board.squares,
                     turn: board.turn,
-                    attacker,
                     atk,
                     def,
                     disproven_len: dlen,
@@ -294,46 +357,12 @@ impl SharedBounds {
         }
     }
 
-    pub fn seed_dom_unbounded(
-        &mut self,
-        squares: [Option<Piece>; 81],
-        turn: Color,
-        attacker: Color,
-        atk: [u8; 7],
-        def: [u8; 7],
-    ) {
-        if !self.use_dominance {
-            return;
-        }
-        let tmp = Board {
-            squares,
-            hand_black: match attacker {
-                Color::Black => atk,
-                Color::White => def,
-            },
-            hand_white: match attacker {
-                Color::Black => def,
-                Color::White => atk,
-            },
-            turn,
-            hash: 0,
-        };
-        let bkey = (board_only_key(&tmp), attacker);
-        let list = self.dom.entry(bkey).or_default();
-        if list.len() < 16 {
-            list.push(BoundedDomEntry {
-                squares,
-                turn,
-                attacker,
-                atk,
-                def,
-                disproven_len: MateLen::UNBOUNDED,
-            });
-        }
-    }
-
     /// Current known `(disproven_len, proven_len)` interval at `board` (`FinalRange`).
+    /// Returns unknown interval if `attacker != self.attacker`.
     pub fn final_range(&self, board: &Board, attacker: Color) -> (MateLen, MateLen) {
+        if attacker != self.attacker {
+            return (MateLen::MINUS_1, MateLen::UNBOUNDED_PLUS_1);
+        }
         let key = ExactBoardKey::from_board(board);
         let (mut dlen, plen) = self
             .entries
@@ -342,13 +371,12 @@ impl SharedBounds {
                 (e.disproven_len, e.proven_len)
             });
         if self.use_dominance {
-            let bkey = (board_only_key(board), attacker);
+            let bkey = board_only_key(board);
             if let Some(list) = self.dom.get(&bkey) {
-                let atk = board.hand(attacker);
-                let def = board.hand(attacker.opp());
+                let atk = board.hand(self.attacker);
+                let def = board.hand(self.attacker.opp());
                 for e in list {
                     if e.turn == board.turn
-                        && e.attacker == attacker
                         && e.squares == board.squares
                         && hand_leq(atk, &e.atk)
                         && hand_leq(&e.def, def)
@@ -362,19 +390,18 @@ impl SharedBounds {
         (dlen, plen)
     }
 
-    fn disproven_bound(&self, board: &Board, key: &ExactBoardKey, attacker: Color) -> MateLen {
+    fn disproven_bound(&self, board: &Board, key: &ExactBoardKey) -> MateLen {
         let mut best = self
             .entries
             .get(key)
             .map_or(MateLen::MINUS_1, |e| e.disproven_len);
         if self.use_dominance {
-            let bkey = (board_only_key(board), attacker);
+            let bkey = board_only_key(board);
             if let Some(list) = self.dom.get(&bkey) {
-                let atk = board.hand(attacker);
-                let def = board.hand(attacker.opp());
+                let atk = board.hand(self.attacker);
+                let def = board.hand(self.attacker.opp());
                 for e in list {
                     if e.turn == board.turn
-                        && e.attacker == attacker
                         && e.squares == board.squares
                         && hand_leq(atk, &e.atk)
                         && hand_leq(&e.def, def)
@@ -452,7 +479,6 @@ fn bounded_estimate(
     ctl: &mut Control,
     path_keys: &mut Vec<ExactBoardKey>,
     bounds: &SharedBounds,
-    attacker_color: Color,
     hints: &mut FrontierHints,
 ) -> EstOut {
     if ctl.step().is_err() {
@@ -488,7 +514,7 @@ fn bounded_estimate(
             rep_deps: Vec::new(),
         };
     }
-    if rem <= bounds.disproven_bound(board, &bkey, attacker_color) {
+    if rem <= bounds.disproven_bound(board, &bkey) {
         return EstOut {
             pn: INF,
             dn: 0,
@@ -569,17 +595,7 @@ fn bounded_estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let c = bounded_estimate(
-                &cb,
-                false,
-                rem_c,
-                depth - 1,
-                ctl,
-                path_keys,
-                bounds,
-                attacker_color,
-                hints,
-            );
+            let c = bounded_estimate(&cb, false, rem_c, depth - 1, ctl, path_keys, bounds, hints);
             for dep in c.rep_deps {
                 if dep.0 < cur_depth && !all_reps.contains(&dep) {
                     all_reps.push(dep);
@@ -646,17 +662,7 @@ fn bounded_estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let c = bounded_estimate(
-                &cb,
-                true,
-                rem_c,
-                depth - 1,
-                ctl,
-                path_keys,
-                bounds,
-                attacker_color,
-                hints,
-            );
+            let c = bounded_estimate(&cb, true, rem_c, depth - 1, ctl, path_keys, bounds, hints);
             if ctl.stop_reason().is_some() {
                 all_proven = false;
                 break;
@@ -725,7 +731,6 @@ struct BoundedDfpn<'a, 'c> {
     arena_index: HashMap<(ExactBoardKey, MateLen), usize>,
     on_path: HashSet<usize>,
     path_keys: Vec<ExactBoardKey>,
-    attacker_color: Color,
     bounds: &'a mut SharedBounds,
     use_proof_guidance: bool,
     hints: FrontierHints,
@@ -735,6 +740,7 @@ struct BoundedDfpn<'a, 'c> {
     proof_reuse_hits: u64,
     disproof_reuse_hits: u64,
     ghi_aborts: u64,
+    ghi_repairs: u64,
     aborted: bool,
     stop_reason: Option<StopReason>,
 }
@@ -742,8 +748,8 @@ struct BoundedDfpn<'a, 'c> {
 impl<'a, 'c> BoundedDfpn<'a, 'c> {
     fn new(
         board: &Board,
+        root_is_attacker: bool,
         rem: MateLen,
-        attacker_color: Color,
         bounds: &'a mut SharedBounds,
         use_proof_guidance: bool,
         ctl: &'a mut Control<'c>,
@@ -753,7 +759,6 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
             arena_index: HashMap::new(),
             on_path: HashSet::new(),
             path_keys: Vec::new(),
-            attacker_color,
             bounds,
             use_proof_guidance,
             hints: FrontierHints::default(),
@@ -763,10 +768,11 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
             proof_reuse_hits: 0,
             disproof_reuse_hits: 0,
             ghi_aborts: 0,
+            ghi_repairs: 0,
             aborted: false,
             stop_reason: None,
         };
-        let root_idx = s.create_node(board.clone(), true, rem, true);
+        let root_idx = s.create_node(board.clone(), root_is_attacker, rem, true);
         debug_assert_eq!(root_idx, 0);
         s
     }
@@ -831,6 +837,7 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
                     return existing;
                 }
                 // Cross-path repetition mismatch: create unshared node on this path.
+                self.ghi_repairs += 1;
                 return self.create_node(child_board, attacker, rem, false);
             }
         }
@@ -901,9 +908,7 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
         }
 
         if state == NodeState::Unexpanded {
-            let dbound = self
-                .bounds
-                .disproven_bound(&board, &key, self.attacker_color);
+            let dbound = self.bounds.disproven_bound(&board, &key);
             if rem <= dbound {
                 pn = INF;
                 dn = 0;
@@ -933,14 +938,12 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
                     if has_checks {
                         disproven_len = MateLen::from_plies(1);
                         if register {
-                            self.bounds
-                                .record_disproof(&board, self.attacker_color, disproven_len);
+                            self.bounds.record_disproof(&board, disproven_len);
                         }
                     } else {
                         disproven_len = MateLen::UNBOUNDED;
                         if register {
-                            self.bounds
-                                .record_unbounded_disproof(&board, self.attacker_color);
+                            self.bounds.record_unbounded_disproof(&board);
                         }
                     }
                 }
@@ -955,7 +958,6 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
                     &mut est_ctl,
                     &mut self.path_keys,
                     self.bounds,
-                    self.attacker_color,
                     &mut self.hints,
                 );
                 self.est_nodes += est_ctl.nodes_used();
@@ -992,8 +994,7 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
                     state = NodeState::Terminal;
                     disproven_len = rem;
                     if rep_deps.is_empty() && register {
-                        self.bounds
-                            .record_disproof(&board, self.attacker_color, disproven_len);
+                        self.bounds.record_disproof(&board, disproven_len);
                     }
                 }
             }
@@ -1034,8 +1035,7 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
                 self.nodes[idx].pn = INF;
                 self.nodes[idx].dn = 0;
                 self.nodes[idx].disproven_len = MateLen::UNBOUNDED;
-                self.bounds
-                    .record_unbounded_disproof(&board, self.attacker_color);
+                self.bounds.record_unbounded_disproof(&board);
             }
             self.nodes[idx].state = NodeState::Terminal;
             return;
@@ -1057,8 +1057,7 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
             self.nodes[idx].dn = 0;
             self.nodes[idx].disproven_len = rem;
             self.nodes[idx].state = NodeState::Terminal;
-            self.bounds
-                .record_disproof(&board, self.attacker_color, rem);
+            self.bounds.record_disproof(&board, rem);
             return;
         }
 
@@ -1144,6 +1143,7 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
                     {
                         let child_board = self.nodes[idx].board.apply(mv);
                         let rem_c = rem.sub_plies(1);
+                        self.ghi_repairs += 1;
                         let fresh = self.create_node(child_board, !attacker, rem_c, false);
                         if let NodeState::Expanded { children, .. } = &mut self.nodes[idx].state {
                             children[slot].1 = fresh;
@@ -1317,8 +1317,7 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
                 self.nodes[idx].rep_deps = deps;
                 if self.nodes[idx].rep_deps.is_empty() {
                     let b = self.nodes[idx].board.clone();
-                    self.bounds
-                        .record_disproof(&b, self.attacker_color, final_dlen);
+                    self.bounds.record_disproof(&b, final_dlen);
                 }
                 return;
             }
@@ -1560,7 +1559,7 @@ pub fn minimize_strict_mate_controlled(
     policy: MinimizationPolicy,
     ctl: &mut Control,
 ) -> ShortestOutcome {
-    let mut bounds = SharedBounds::new(true);
+    let mut bounds = SharedBounds::new(attacker, true);
     minimize_strict_mate_with_bounds(
         board,
         attacker,
@@ -1584,7 +1583,7 @@ pub fn minimize_strict_mate_with_bounds(
     ctl: &mut Control,
 ) -> ShortestOutcome {
     let mut stats = ShortestStats::default();
-    if board.turn != attacker || initial_upper_bound == 0 {
+    if board.turn != attacker || initial_upper_bound == 0 || bounds.attacker() != attacker {
         return ShortestOutcome::Incomplete {
             best_plies: initial_upper_bound,
             best_pv: None,
@@ -1727,10 +1726,22 @@ pub fn minimize_strict_mate_with_bounds(
         let rem = MateLen::from_plies(target_plies);
         stats.iterations += 1;
 
-        let mut solver = BoundedDfpn::new(board, rem, attacker, bounds, use_guidance, ctl);
+        let mut solver = BoundedDfpn::new(board, true, rem, bounds, use_guidance, ctl);
         // Re-allow learned proof reuse inside `KhBoundedDfpn` for subproofs
         // produced during shortening (only initial_proof indexing was skipped in KH).
-        let (pn, dn, stop_reason, root_reps, visits, nodes_len, est_n, p_hits, d_hits, g_aborts) = {
+        let (
+            pn,
+            dn,
+            stop_reason,
+            root_reps,
+            visits,
+            nodes_len,
+            est_n,
+            p_hits,
+            d_hits,
+            g_aborts,
+            g_repairs,
+        ) = {
             if solver.nodes[0].state != NodeState::Terminal && !solver.aborted {
                 solver.search(0, INF, INF);
             }
@@ -1745,6 +1756,7 @@ pub fn minimize_strict_mate_with_bounds(
                 solver.proof_reuse_hits,
                 solver.disproof_reuse_hits,
                 solver.ghi_aborts,
+                solver.ghi_repairs,
             )
         };
         stats.bounded_visits += visits;
@@ -1753,6 +1765,7 @@ pub fn minimize_strict_mate_with_bounds(
         stats.proof_reuse_hits += p_hits;
         stats.disproof_reuse_hits += d_hits;
         stats.ghi_aborts += g_aborts;
+        stats.ghi_repairs += g_repairs;
 
         if let Some(reason) = stop_reason {
             stats.disproof_entries = solver.bounds.disproof_entries();
@@ -1879,6 +1892,16 @@ pub fn minimize_strict_mate_with_bounds(
                 }
             }
         } else if dn == 0 {
+            // Item 4 invariant: internal cycles anchored at `my_depth == 0` are
+            // eliminated (`d.0 < 0` is always false) because a cycle back to the
+            // root on attacker-escapes-to-cycle means all root-reachable repetitions
+            // genuinely belong to the subproblem rooted at 0 (no external ancestor).
+            // Cross-path pollution between sibling subtrees is prevented dynamically by
+            // `rep_deps_match_path` unsharing/repair (`ghi_repairs`).
+            debug_assert!(
+                root_reps.is_empty(),
+                "root rep_deps must be empty at my_depth == 0"
+            );
             if !root_reps.is_empty() {
                 stats.ghi_aborts += 1;
                 stats.disproof_entries = solver.bounds.disproof_entries();
@@ -2008,6 +2031,625 @@ fn run_legacy_andor_ablation(
                 best_proof: initial_proof.cloned(),
                 stop_reason: None,
                 stats,
+            }
+        }
+    }
+}
+
+/// Abstract AND/OR graph mirror of `BoundedDfpn` + `SharedBounds` + `rep_deps`
+/// for massive differential verification against `crate::soundness` (Item 4).
+pub mod graph_model {
+    use super::{sat_add, MateLen, INF};
+    use crate::oracle::{Graph, NodeKind};
+    use std::collections::{HashMap, HashSet};
+
+    /// Outcome of a depth-bounded search on a `Graph` under `graph_model`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum GraphVerdict {
+        Proven(u32),
+        DisprovenWithin { root_reps_empty: bool },
+        Unknown,
+    }
+
+    /// Detailed result from `solve_graph_within`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct GraphOutcome {
+        pub verdict: GraphVerdict,
+        pub visits: u64,
+        pub ghi_repairs: u64,
+        pub ghi_aborts: u64,
+    }
+
+    /// Persistent `(disproven_len, proven_len)` interval table keyed by `gid`.
+    #[derive(Debug, Clone, Default)]
+    pub struct GraphSharedBounds {
+        entries: HashMap<usize, (MateLen, MateLen)>,
+    }
+
+    impl GraphSharedBounds {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn clear(&mut self) {
+            self.entries.clear();
+        }
+
+        fn range(&self, gid: usize) -> (MateLen, MateLen) {
+            self.entries
+                .get(&gid)
+                .copied()
+                .unwrap_or((MateLen::MINUS_1, MateLen::UNBOUNDED_PLUS_1))
+        }
+
+        fn record_disproof(&mut self, gid: usize, dlen: MateLen) {
+            if dlen == MateLen::MINUS_1 {
+                return;
+            }
+            let e = self
+                .entries
+                .entry(gid)
+                .or_insert((MateLen::MINUS_1, MateLen::UNBOUNDED_PLUS_1));
+            if e.1 <= dlen {
+                return;
+            }
+            if dlen > e.0 {
+                e.0 = dlen;
+            }
+        }
+
+        fn record_proven(&mut self, gid: usize, plen: MateLen) {
+            if plen.is_unbounded() {
+                return;
+            }
+            let e = self
+                .entries
+                .entry(gid)
+                .or_insert((MateLen::MINUS_1, MateLen::UNBOUNDED_PLUS_1));
+            if plen <= e.0 {
+                return;
+            }
+            if plen < e.1 {
+                e.1 = plen;
+            }
+        }
+    }
+
+    struct GNode {
+        gid: usize,
+        rem: MateLen,
+        pn: u32,
+        dn: u32,
+        expanded: bool,
+        terminal: bool,
+        children: Vec<usize>,
+        proven_len: MateLen,
+        disproven_len: MateLen,
+        rep_deps: Vec<(usize, usize)>,
+    }
+
+    struct GraphBoundedDfpn<'a> {
+        graph: &'a Graph,
+        bounds: &'a mut GraphSharedBounds,
+        nodes: Vec<GNode>,
+        arena_index: HashMap<(usize, MateLen), usize>,
+        on_path: HashSet<usize>,
+        path_nodes: Vec<usize>,
+        visits: u64,
+        budget: u64,
+        ghi_repairs: u64,
+        aborted: bool,
+    }
+
+    impl<'a> GraphBoundedDfpn<'a> {
+        fn new(
+            graph: &'a Graph,
+            root: usize,
+            rem: MateLen,
+            bounds: &'a mut GraphSharedBounds,
+            budget: u64,
+        ) -> Self {
+            let mut s = Self {
+                graph,
+                bounds,
+                nodes: Vec::new(),
+                arena_index: HashMap::new(),
+                on_path: HashSet::new(),
+                path_nodes: Vec::new(),
+                visits: 0,
+                budget,
+                ghi_repairs: 0,
+                aborted: false,
+            };
+            let r = s.create_node(root, rem, true);
+            debug_assert_eq!(r, 0);
+            s
+        }
+
+        fn rep_deps_match_path(&self, deps: &[(usize, usize)]) -> bool {
+            deps.iter()
+                .all(|(rd, gid)| self.path_nodes.get(*rd) == Some(gid))
+        }
+
+        fn get_or_make_child(&mut self, parent_idx: usize, target_gid: usize) -> usize {
+            let rem = self.nodes[parent_idx].rem.sub_plies(1);
+            if let Some(rd) = self.path_nodes.iter().position(|&g| g == target_gid) {
+                let idx = self.nodes.len();
+                self.nodes.push(GNode {
+                    gid: target_gid,
+                    rem,
+                    pn: INF,
+                    dn: 0,
+                    expanded: true,
+                    terminal: true,
+                    children: Vec::new(),
+                    proven_len: MateLen::UNBOUNDED_PLUS_1,
+                    disproven_len: rem,
+                    rep_deps: vec![(rd, target_gid)],
+                });
+                return idx;
+            }
+            if let Some(&existing) = self.arena_index.get(&(target_gid, rem)) {
+                let valid =
+                    if self.nodes[existing].dn == 0 && !self.nodes[existing].rep_deps.is_empty() {
+                        self.rep_deps_match_path(&self.nodes[existing].rep_deps)
+                    } else {
+                        true
+                    };
+                if valid {
+                    return existing;
+                }
+                self.ghi_repairs += 1;
+                return self.create_node(target_gid, rem, false);
+            }
+            self.create_node(target_gid, rem, true)
+        }
+
+        fn create_node(&mut self, gid: usize, rem: MateLen, register: bool) -> usize {
+            let idx = self.nodes.len();
+            let (mut pn, mut dn, mut terminal, mut proven_len, mut disproven_len) = (
+                1u32,
+                1u32,
+                false,
+                MateLen::UNBOUNDED_PLUS_1,
+                MateLen::MINUS_1,
+            );
+            if self.graph.mate_leaf[gid] {
+                pn = 0;
+                dn = INF;
+                terminal = true;
+                proven_len = MateLen::ZERO;
+            } else if rem <= MateLen::ZERO {
+                pn = INF;
+                dn = 0;
+                terminal = true;
+                disproven_len = MateLen::ZERO;
+            } else {
+                let (dbound, pbound) = self.bounds.range(gid);
+                if pbound <= rem {
+                    pn = 0;
+                    dn = INF;
+                    terminal = true;
+                    proven_len = pbound;
+                } else if rem <= dbound {
+                    pn = INF;
+                    dn = 0;
+                    terminal = true;
+                    disproven_len = dbound;
+                }
+            }
+            self.nodes.push(GNode {
+                gid,
+                rem,
+                pn,
+                dn,
+                expanded: terminal,
+                terminal,
+                children: Vec::new(),
+                proven_len,
+                disproven_len,
+                rep_deps: Vec::new(),
+            });
+            if register {
+                self.arena_index.insert((gid, rem), idx);
+            }
+            idx
+        }
+
+        fn expand(&mut self, idx: usize) {
+            let gid = self.nodes[idx].gid;
+            let raw_children = self.graph.children[gid].clone();
+            if raw_children.is_empty() {
+                // Both an empty OR node and a non-mate_leaf empty AND node have no
+                // path to `mate_leaf` at any horizon -> unbounded disproof.
+                self.nodes[idx].pn = INF;
+                self.nodes[idx].dn = 0;
+                self.nodes[idx].disproven_len = MateLen::UNBOUNDED;
+                self.nodes[idx].expanded = true;
+                self.nodes[idx].terminal = true;
+                self.bounds.record_disproof(gid, MateLen::UNBOUNDED);
+                return;
+            }
+            let mut cs = Vec::with_capacity(raw_children.len());
+            for child_gid in raw_children {
+                cs.push(self.get_or_make_child(idx, child_gid));
+            }
+            self.nodes[idx].children = cs;
+            self.nodes[idx].expanded = true;
+        }
+
+        fn search(&mut self, idx: usize, thpn: u32, thdn: u32) {
+            self.visits += 1;
+            if self.visits > self.budget {
+                self.aborted = true;
+                return;
+            }
+            if self.nodes[idx].terminal
+                || self.nodes[idx].pn == 0
+                || (self.nodes[idx].dn == 0 && self.rep_deps_match_path(&self.nodes[idx].rep_deps))
+            {
+                return;
+            }
+            let gid = self.nodes[idx].gid;
+            self.path_nodes.push(gid);
+            self.on_path.insert(idx);
+            self.search_inner(idx, thpn, thdn);
+            self.on_path.remove(&idx);
+            self.path_nodes.pop();
+        }
+
+        fn search_inner(&mut self, idx: usize, thpn: u32, thdn: u32) {
+            let gid = self.nodes[idx].gid;
+            let is_or = self.graph.kinds[gid] == NodeKind::Or;
+            let rem = self.nodes[idx].rem;
+            let my_depth = self.path_nodes.len() - 1;
+
+            loop {
+                if self.aborted {
+                    return;
+                }
+                if !self.nodes[idx].expanded {
+                    self.expand(idx);
+                    if self.nodes[idx].terminal {
+                        return;
+                    }
+                }
+
+                // Repair any cached/shared dn == 0 children whose repetition
+                // ancestors no longer match the active stack.
+                let mut repaired = false;
+                let snapshot = self.nodes[idx].children.clone();
+                for (slot, c) in snapshot.into_iter().enumerate() {
+                    if self.nodes[c].dn == 0
+                        && !self.nodes[c].rep_deps.is_empty()
+                        && !self.rep_deps_match_path(&self.nodes[c].rep_deps)
+                    {
+                        let cg = self.nodes[c].gid;
+                        let rem_c = rem.sub_plies(1);
+                        self.ghi_repairs += 1;
+                        let fresh = self.create_node(cg, rem_c, false);
+                        self.nodes[idx].children[slot] = fresh;
+                        repaired = true;
+                        break;
+                    }
+                }
+                if repaired {
+                    continue;
+                }
+
+                let children = self.nodes[idx].children.clone();
+                let (pn_n, dn_n) = if is_or {
+                    let mut min_pn = INF;
+                    let mut sum_dn = 0u32;
+                    for &c in &children {
+                        if self.path_nodes.contains(&self.nodes[c].gid) {
+                            sum_dn = sat_add(sum_dn, 0);
+                        } else {
+                            min_pn = min_pn.min(self.nodes[c].pn);
+                            sum_dn = sat_add(sum_dn, self.nodes[c].dn);
+                        }
+                    }
+                    (min_pn, sum_dn)
+                } else {
+                    let mut sum_pn = 0u32;
+                    let mut min_dn = INF;
+                    for &c in &children {
+                        if self.path_nodes.contains(&self.nodes[c].gid) {
+                            sum_pn = INF;
+                            min_dn = 0;
+                        } else {
+                            sum_pn = sat_add(sum_pn, self.nodes[c].pn);
+                            min_dn = min_dn.min(self.nodes[c].dn);
+                        }
+                    }
+                    (sum_pn, min_dn)
+                };
+
+                if pn_n == 0 {
+                    let plen = if is_or {
+                        children
+                            .iter()
+                            .filter(|&&c| {
+                                self.nodes[c].pn == 0
+                                    && !self.path_nodes.contains(&self.nodes[c].gid)
+                            })
+                            .map(|&c| self.nodes[c].proven_len.add_plies(1))
+                            .min()
+                            .unwrap_or(rem)
+                    } else {
+                        children
+                            .iter()
+                            .map(|&c| self.nodes[c].proven_len.add_plies(1))
+                            .max()
+                            .unwrap_or(rem)
+                    };
+                    self.nodes[idx].pn = 0;
+                    self.nodes[idx].dn = INF;
+                    self.nodes[idx].proven_len = plen;
+                    self.nodes[idx].rep_deps.clear();
+                    self.bounds.record_proven(gid, plen);
+                    return;
+                }
+
+                if dn_n == 0 {
+                    let mut deps: Vec<(usize, usize)> = Vec::new();
+                    let mut all_unbounded = true;
+                    let mut best_dlen = if is_or {
+                        MateLen::UNBOUNDED
+                    } else {
+                        MateLen::MINUS_1
+                    };
+                    if is_or {
+                        for &c in &children {
+                            if let Some(rd) =
+                                self.path_nodes.iter().position(|&g| g == self.nodes[c].gid)
+                            {
+                                all_unbounded = false;
+                                if rem < best_dlen {
+                                    best_dlen = rem;
+                                }
+                                if rd < my_depth {
+                                    let d = (rd, self.nodes[c].gid);
+                                    if !deps.contains(&d) {
+                                        deps.push(d);
+                                    }
+                                }
+                                continue;
+                            }
+                            for &d in &self.nodes[c].rep_deps {
+                                if d.0 < my_depth && !deps.contains(&d) {
+                                    deps.push(d);
+                                }
+                            }
+                            if !self.nodes[c].disproven_len.is_unbounded() {
+                                all_unbounded = false;
+                                let cand = self.nodes[c].disproven_len.add_plies(1);
+                                if cand < best_dlen {
+                                    best_dlen = cand;
+                                }
+                            }
+                        }
+                    } else {
+                        let chosen = children
+                            .iter()
+                            .filter_map(|&c| {
+                                let cyc =
+                                    self.path_nodes.iter().position(|&g| g == self.nodes[c].gid);
+                                if cyc.is_none() && self.nodes[c].dn != 0 {
+                                    return None;
+                                }
+                                let has_deps = if let Some(rd) = cyc {
+                                    rd < my_depth
+                                } else {
+                                    !self.nodes[c].rep_deps.is_empty()
+                                };
+                                let unbounded =
+                                    cyc.is_none() && self.nodes[c].disproven_len.is_unbounded();
+                                Some((has_deps, !unbounded, c, cyc))
+                            })
+                            .min_by_key(|&(has_deps, not_unbounded, _, _)| {
+                                (has_deps, not_unbounded)
+                            });
+                        if let Some((_, _, c, cyc)) = chosen {
+                            if let Some(rd) = cyc {
+                                all_unbounded = false;
+                                best_dlen = rem;
+                                if rd < my_depth {
+                                    deps.push((rd, self.nodes[c].gid));
+                                }
+                            } else {
+                                for &d in &self.nodes[c].rep_deps {
+                                    if d.0 < my_depth && !deps.contains(&d) {
+                                        deps.push(d);
+                                    }
+                                }
+                                if !self.nodes[c].disproven_len.is_unbounded() {
+                                    all_unbounded = false;
+                                    best_dlen = self.nodes[c].disproven_len.add_plies(1);
+                                }
+                            }
+                        }
+                    }
+                    let final_dlen = if all_unbounded {
+                        MateLen::UNBOUNDED
+                    } else {
+                        best_dlen.max(rem)
+                    };
+                    self.nodes[idx].pn = INF;
+                    self.nodes[idx].dn = 0;
+                    self.nodes[idx].disproven_len = final_dlen;
+                    self.nodes[idx].rep_deps = deps;
+                    if self.nodes[idx].rep_deps.is_empty() {
+                        self.bounds.record_disproof(gid, final_dlen);
+                    }
+                    return;
+                }
+
+                self.nodes[idx].pn = pn_n;
+                self.nodes[idx].dn = dn_n;
+
+                if pn_n >= thpn || dn_n >= thdn {
+                    return;
+                }
+
+                let key_val = |s: &Self, c: usize| {
+                    if s.path_nodes.contains(&s.nodes[c].gid) {
+                        if is_or {
+                            INF
+                        } else {
+                            0
+                        }
+                    } else if is_or {
+                        s.nodes[c].pn
+                    } else {
+                        s.nodes[c].dn
+                    }
+                };
+                let mut best = usize::MAX;
+                let mut best_key = INF;
+                for &c in &children {
+                    if self.nodes[c].terminal
+                        || self.nodes[c].pn == 0
+                        || self.nodes[c].dn == 0
+                        || self.on_path.contains(&c)
+                        || self.path_nodes.contains(&self.nodes[c].gid)
+                    {
+                        continue;
+                    }
+                    let k = key_val(self, c);
+                    if k < best_key {
+                        best_key = k;
+                        best = c;
+                    }
+                }
+                if best == usize::MAX {
+                    return;
+                }
+                let mut second_val = INF;
+                for &c in &children {
+                    if c == best {
+                        continue;
+                    }
+                    let k = key_val(self, c);
+                    if k < second_val {
+                        second_val = k;
+                    }
+                }
+                let (bpn, bdn) = (self.nodes[best].pn, self.nodes[best].dn);
+                let (thpn_c, thdn_c) = if is_or {
+                    (
+                        thpn.min(second_val.saturating_add(1).min(INF)),
+                        thdn.saturating_sub(dn_n).saturating_add(bdn).min(INF),
+                    )
+                } else {
+                    (
+                        thpn.saturating_sub(pn_n).saturating_add(bpn).min(INF),
+                        thdn.min(second_val.saturating_add(1).min(INF)),
+                    )
+                };
+                if bpn >= thpn_c || bdn >= thdn_c {
+                    return;
+                }
+                self.search(best, thpn_c, thdn_c);
+                if self.aborted {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Solve whether `root` can force a leaf within `max_depth` steps on `graph`.
+    pub fn solve_graph_within(
+        graph: &Graph,
+        root: usize,
+        max_depth: u32,
+        bounds: &mut GraphSharedBounds,
+        budget: u64,
+    ) -> GraphOutcome {
+        let rem = MateLen::from_plies(max_depth as usize);
+        let mut solver = GraphBoundedDfpn::new(graph, root, rem, bounds, budget);
+        if !solver.nodes[0].terminal && !solver.aborted {
+            solver.search(0, INF, INF);
+        }
+        if solver.aborted {
+            return GraphOutcome {
+                verdict: GraphVerdict::Unknown,
+                visits: solver.visits,
+                ghi_repairs: solver.ghi_repairs,
+                ghi_aborts: 0,
+            };
+        }
+        let pn = solver.nodes[0].pn;
+        let dn = solver.nodes[0].dn;
+        let root_reps_empty = solver.nodes[0].rep_deps.is_empty();
+        debug_assert!(
+            !(dn == 0 && !root_reps_empty),
+            "root rep_deps must be empty at my_depth == 0"
+        );
+        if pn == 0 {
+            let plen = solver.nodes[0]
+                .proven_len
+                .plies()
+                .map(|p| p as u32)
+                .unwrap_or(max_depth);
+            GraphOutcome {
+                verdict: GraphVerdict::Proven(plen),
+                visits: solver.visits,
+                ghi_repairs: solver.ghi_repairs,
+                ghi_aborts: 0,
+            }
+        } else if dn == 0 {
+            GraphOutcome {
+                verdict: GraphVerdict::DisprovenWithin { root_reps_empty },
+                visits: solver.visits,
+                ghi_repairs: solver.ghi_repairs,
+                ghi_aborts: u64::from(!root_reps_empty),
+            }
+        } else {
+            GraphOutcome {
+                verdict: GraphVerdict::Unknown,
+                visits: solver.visits,
+                ghi_repairs: solver.ghi_repairs,
+                ghi_aborts: 0,
+            }
+        }
+    }
+
+    /// Iterative bounded shortening on general `Graph` (`d -> d - 1`), sharing
+    /// `GraphSharedBounds` across iterations just like KH minimization.
+    /// Returns `(exact_min_depth, total_ghi_repairs, all_root_reps_empty)`.
+    pub fn minimize_graph_mate(
+        graph: &Graph,
+        root: usize,
+        upper_bound: u32,
+        budget: u64,
+    ) -> (Option<u32>, u64, bool) {
+        let mut bounds = GraphSharedBounds::new();
+        let mut best: Option<u32> = None;
+        let mut total_repairs = 0u64;
+        let mut all_empty = true;
+        let mut target = upper_bound;
+        loop {
+            let out = solve_graph_within(graph, root, target, &mut bounds, budget);
+            total_repairs += out.ghi_repairs;
+            match out.verdict {
+                GraphVerdict::Proven(p) => {
+                    best = Some(p);
+                    if p == 0 {
+                        return (Some(0), total_repairs, all_empty);
+                    }
+                    target = p - 1;
+                }
+                GraphVerdict::DisprovenWithin { root_reps_empty } => {
+                    all_empty &= root_reps_empty;
+                    if !root_reps_empty {
+                        return (None, total_repairs, false);
+                    }
+                    return (best, total_repairs, all_empty);
+                }
+                GraphVerdict::Unknown => {
+                    return (None, total_repairs, all_empty);
+                }
             }
         }
     }
