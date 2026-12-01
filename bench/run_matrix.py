@@ -455,6 +455,8 @@ def main() -> int:
                                     "proof-pieces reuse: proof_ms=0/visits=0 is not zero cost "
                                     "(verification+refinement in total_ms/post_ms)"
                                 )
+                            if "est_generated" in r:
+                                note += f" est_generated={r['est_generated']} frontier_hits={r['frontier_hits']}"
                             row.update({
                                 "verdict": r["verdict"],
                                 "pvlen": r["pvlen"],
