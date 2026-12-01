@@ -165,3 +165,130 @@ PR作成でサイクルを止めない。節目ではローカルコミットで
   未完の将来候補は NEXT.md 末尾（SFEN化、推定・遅延展開の
   モデル拡張、TCA、C3完全性天井の解消）。
 - PR #8／#9 とも未マージで本人の判断待ち。
+
+## Night run 2026-12-02 (owner instruction via relay)
+
+Autonomous loop continues overnight: Cycle 7 review ->
+Cycle 8 (signature compression) -> Cycle 9 (shogi layer)
+-> Cycle 10 (production integration, feature-flagged PR).
+Night protocol: local commit at each cycle end; pushes
+attempted but never blocking; unpushed items listed here.
+mate_within guard: DONE this evening (see PR #8 comment
+7315587321). Morning summary due in this file and in the
+chat's final report: cycles run, results, rejected
+hypotheses, remaining items.
+
+### Unpushed (night run)
+- (none as of 2026-12-02 ~01:00 JST: night-plan and
+  Cycle 8 partial commits pushed, remote 833ed9e.)
+
+## PR #8 MERGED (2026-12-02, owner approval at HEAD c3cb110)
+
+Merge commit 5cb8e4eecca1ed02144f46a2e887673459c94876;
+main now contains the Cycles 1-7 research foundation.
+Approval scope: research foundation only, NOT production
+adoption. Cycle 7's results remain provisional until its
+adversarial review returns. Owner's Cycle 8 additions:
+remove the scc_exact_solve dependence in certification,
+localize SCC recomputation, validate only affected
+certificates, DAG-ify disproof certificates (ProofDag
+commonality), and measure wall time / validation counts /
+SCC update time / peak memory, not just visits.
+
+## 2026-12-02 Cycle 8 status
+- Local commit ade2ebb, pushed (remote 117e707). Tests: 154 passed.
+- F15 fixed (canonical member-set diff); regression suite tests/cycle8_regression.rs includes the F15 case explicitly.
+- Re-baseline done post-F15 (examples/rebaseline.rs); E7 generation verdict was partly an F15 artifact (see EXPERIMENTS E8 part 3).
+- Profiling: certification walks are 88% of Certified time on dense graphs (43M calls); SCC recompute 0.009%, exact solves ~0. Memoization tried and REVERTED (F16).
+- Adopted: two-phase validation, hd-gate. Flag-only: cone differential (tail benefit only), no-exact. 2x target NOT met (~7-8x remains); the identified route is DAG certification (design in NEXT.md).
+- Adversarial review of Cycle 8 changes: spawned 2026-12-02, verdict pending. Unpushed: none.
+
+## 2026-12-02 Cycle 8 formally complete
+- Adversarial review: all 6 claims survive (27,120 Certified solves, controls 1,928 FN). Recorded in EXPERIMENTS.md E8 review addendum. Reviewer harness: examples/rev8_hunt.rs.
+- Cycle 9 in progress: 9-1 ProofDag comparison done (PROOFDAG_COMPARISON.md), 9-2 pre-measurement done (share potential 99.6% on dense), 9-3 DAG prototype (dag_certify, Req-set fixpoint, cert_dag flag, walk fallback) implemented; three-way comparison + performance evaluation next.
+
+## Autonomous night run 2026-12-02 (coordinator: subagent, branch research/autonomous-c9plus-20261202)
+- Worktree: ~/workspace/shogi/rust-tsume-autonomous, base 442c46e
+  (canonical tree untouched; its untracked examples/dag_eval.rs
+  belongs to the parallel chat and was NOT touched).
+- Commits so far: 2bf0344 (C9 hypotheses pre-registered).
+- Baseline: release test suite at 442c46e = 154 passed / 0
+  failed / 1 ignored (known z010 slow test).
+- C9 structured corpora DONE: GHI 800 / mutations 196 /
+  random14 500 — zero false verdicts in all modes, zero
+  walk-vs-DAG verdict divergences, Unknown unchanged.
+  DAG cuts walk calls -75% on random14 but does not improve
+  wall time on small graphs (fixpoint overhead dominates),
+  as E9 pre-measurement predicted. Dense + hold-out running.
+- prod_audit (C9-H5) running.
+- Unpushed: all commits on this branch (push not yet tried).
+
+## Autonomous night run — status update (2026-12-02, later)
+- PUSH: attempted `git push -u origin research/autonomous-c9plus-20261202`
+  -> FAILED (fatal: could not read Username for https://github.com;
+  no credentials in VM, as before). All work is preserved as
+  local commits on the branch; PR creation needs the usual
+  connector snapshot route or a credentialed push by the owner.
+- Unpushed commits (442c46e..HEAD): 2bf0344 (C9 hypotheses),
+  6ff30c3 (dag_compare + C9 results), C10 pre-registration,
+  202c746 (worklist), ecf9779 (term_open), clippy fix,
+  2f1fc47 (holdout completions), 901b4b0 (fresh-band +
+  tests). See `git log --oneline 442c46e..HEAD` for the
+  authoritative list.
+- Results summary: DAG certification verdict-equivalent to
+  walk on ~2,900 graphs incl. hold-out and fresh bands;
+  walk_calls -99.999% on dense; worklist cuts dag_us -59%;
+  term_open closes the Theorem-A gap (cert share up on all
+  corpora); dense p95 vs oracle improved 8.1x -> ~4.0x
+  (sweep DAG, uncontended run) with worklist expected to
+  narrow it further (contention-free re-measurement is the
+  main leftover). 2x target: NOT yet certified as met.
+- prod_audit: still running at last check (no FALSE-SAFE /
+  FALSE-UNSAFE lines emitted; it prints those immediately
+  when found). Log: /tmp/prod_audit.log (ephemeral) — the
+  final summary must be re-run or recovered from the
+  process output if the session ends first.
+- Adversarial review of C9/C10 claims: dispatched to an
+  independent subagent (own worktree
+  ~/workspace/shogi/rust-tsume-review-c9); verdicts pending
+  at the time of this note.
+- Incident: a service restart killed the first prod_audit
+  run (~44 min elapsed, ~16 min CPU) before it printed its
+  summary; its tee'd log was lost and NO FALSE lines had
+  been observed in the log while it ran (weak signal only —
+  the run is NOT evidence of completion). prod_audit was
+  re-run with direct file output (/tmp/prod_audit2.log).
+- Note: the parallel chat committed its own Cycle 9 to the
+  canonical tree meanwhile (15ae8fd: Req-set DAG verifier,
+  worklist fixpoint, adaptive threshold, 157 tests) —
+  independent convergence on the worklist design; the two
+  branches will need reconciliation by the owner (this
+  branch additionally has term_open, THEOREMS.md,
+  LITERATURE.md, hold-out/fresh-band protocol).
+- In-flight at coordinator wrap-up (2026-12-02 night):
+  (1) prod_audit re-run still executing (log
+  /tmp/prod_audit2.log, empty until the final summary —
+  the harness prints FALSE-* lines immediately if any
+  occur; none seen so far in either run). Recovery:
+  `cat /tmp/prod_audit2.log` after completion, or re-run
+  `./target/release/examples/prod_audit` uncontended
+  (~15-45 min depending on contention).
+  (2) Adversarial review (worktree
+  ~/workspace/shogi/rust-tsume-review-c9, harness
+  examples/adversarial_c9.rs + probe_c9.rs, branched from
+  202c746 — i.e. review coverage predates cert_dag_term_open
+  ecf9779) still executing its budget-ladder corpora.
+  Recovery: read the reviewer's report / its worktree log;
+  term_open still needs independent review coverage.
+- Adversarial review COMPLETE (see EXPERIMENTS.md E9/E10
+  review section): all 4 claims survive, ~22,800 runs, all
+  coordinator measurements reproduced exactly. Findings
+  c1-c5 recorded; c1's minimal repro is closed by
+  term_open (verified via examples/term_open_probe.rs);
+  doc comment "iff" fixed; Theorem B capped case
+  downgraded to empirical. Unverified corner: fwd900/
+  back900 n=26 performance cliff (not a counterexample).
+- prod_audit: the re-run was also lost (service restart
+  cleared /tmp and the process). Status remains NOT
+  COMPLETED. Re-run uncontended:
+  ./target/release/examples/prod_audit

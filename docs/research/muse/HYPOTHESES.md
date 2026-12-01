@@ -242,3 +242,203 @@ failure (see EXPERIMENTS E7):
    on its derivation path. Also, the entry under
    certification is read raw; only other entries are read
    through the mask.
+
+## Cycle 8 — history-signature compression
+
+The SCC signature (path ∩ SCC(v)) is the cache key's
+variable part. In a large SCC it can grow to O(|SCC|)
+entries per key — a real memory cost at production scale
+(long tsume problems induce huge SCCs in the position
+graph), and the owner's Cycle 7 directive puts memory
+efficiency on equal footing with soundness.
+
+### C8-H1: Entry-point-only signatures are unsound
+Keeping only the first SCC member on the path (the entry
+point) discards *which* SCC members are blocked as
+repetition targets. Prediction: FalseNoMate returns on
+structured corpora, because two paths entering through
+the same node can block different internal nodes.
+### C8-H2: Bounded signatures with full-history fallback are sound but costly where SCCs are large
+If |signature| > k, keying by the full path instead is
+sound by construction (the fallback key is exact). The
+open question is quantitative: fallback frequency and
+arena growth on large-SCC corpora vs. unbounded SCC keys.
+### C8-H3: Signature length is a first-order cost on large-SCC corpora
+Measured mean/max signature length under SccConditioned
+will be a substantial fraction of SCC size on giant-SCC
+corpora (vs. ~0-2 on the GHI family, whose SCC has 4
+nodes) — i.e., compression matters exactly where the
+complete-graph scheme is otherwise strongest.
+
+### C8-H4: The exact-solve backstop in certification may be redundant
+validate_decided currently requires BOTH agreement with
+scc_exact_solve on the discovered graph AND a certifiable
+derivation. Hypothesis: the derivation check (closure +
+key faithfulness) alone is sufficient, and the exact
+solve — the most expensive part — can be dropped.
+Falsifiable: a CertifiedNoExact FalseNoMate anywhere.
+### C8-H5: Repetition-free entries never need revalidation
+An entry whose derivation contains no repetition leaf
+(history_dependent == false) rests only on terminal facts
+and fully materialized children; adding edges elsewhere
+cannot change its decided value. Hypothesis: skipping
+such entries in validate_decided is sound and removes
+most of the validation work.
+### C8-H6: Most expansions cannot change the SCC partition
+The partition changes only when a newly revealed edge
+closes a cycle. A reachability pre-check (does any new
+child reach back to the expanded node in the discovered
+graph?) can skip the full Tarjan rebuild with zero
+behavior change. Hypothesis: the large majority of
+expansions are skippable.
+
+### C8-H7: Differential validation (owner-directed)
+Validate only decided entries whose gid lies in a
+changed component or whose derivation intersects one.
+Safety precondition to document and test: the dependency
+relation (entry -> entries its derivation references)
+must be complete; a missed dependency is a stale
+certificate. Adversarial probe: merges engineered to
+touch a derivation indirectly (through a shared child)
+must still trigger revalidation of the parent.
+### C8-H8: Validation-result reuse (owner-directed)
+Memoize certification outcomes and reuse them while
+nothing in the entry's derivation cone changed.
+Safety precondition: reuse is valid only if every entry
+in the cone is unchanged since certification (values,
+mask state, component membership). Adversarial probe:
+certify, then merge a component inside the cone, then
+confirm the stale result is NOT reused.
+### Owner's Cycle 8 pass criteria (2026-12-02, provisional)
+Zero false verdicts; all Cycles 1-7 counterexamples in
+regression tests; per-graph wall time median/P95/P99/max;
+memory and cache hit rate measured; time gap vs the
+complete-graph oracle within 2x (was ~9x); Unknown rate
+not worsened; deliberate key collisions, invalid
+certificates, and stale validation reuse induced and
+shown to be rejected. Note (owner): ~40k graphs with
+zero false verdicts is strong experimental evidence,
+not a mathematical soundness proof — keep the two
+distinct in all reporting.
+
+## Soundness preconditions per adopted optimization (Cycle 8; stated for future formal verification)
+
+Notation: a "decided" entry claims pn=0 (proof) or dn=0 (disproof). eff(i) is the entry's value as read by others: stored value if valid, else (1,1). A certificate for entry i is a finite derivation tree whose internal nodes are arena entries read via eff (the root read raw), whose leaves are genuine terminals or repetition leaves faithful to (walk, sig(i)).
+
+1. Two-phase validation. PRECONDITION: within one validation pass, mask changes may lag the state they were computed from by one round, PROVIDED (a) every read of another entry goes through eff(), so a not-yet-unmasked stale entry can only be read at its stored (possibly wrong) value by a certification that ALSO re-verifies it structurally in the same pass... precise form: a verdict is only returned by solve_root after a validation pass in which NO mask changed (fixpoint). Under that rule, the final pass's decisions were all computed against exactly the mask state that produces the returned verdict, so the sequential and two-phase outcomes coincide at the fixpoint. Empirically verified; the fixpoint argument is the formal core.
+2. hd-gate. PRECONDITION: entry i has hd(i)=false, defined as: the aggregate computation of i's (pn,dn) never consumed a repetition leaf and no deciding child has hd=true. Claim: i's stored value is then independent of the search path, hence of any SCC merge; re-walking its derivation can only re-derive the same value from path-independent parts. (Aggregate sets hd conservatively: any repetition-leaf child, or any hd child, sets it.)
+3. Differential validation (flag, not default). PRECONDITION: the dirty set is a SUPERSET of entries whose certification inputs changed since their last validation, and revalidation covers the ancestor closure of dirty (via parents lists, which are append-only and therefore over-approximate). If dirty-tracking misses a mutation path, stale reuse is unsound — this is the claim the Cycle 8 adversarial review attacks directly. Parents lists must never shrink while the arena entry lives.
+4. no-exact (flag). PRECONDITION: the derivation walk (finite tree, complete discovery, key faithfulness) alone is a complete certificate checker — i.e., the exact-solve agreement was redundant defense-in-depth. Status: empirically indistinguishable on all corpora; flagged as the least-proven precondition, hence not the default.
+5. Canonical merge diff. PRECONDITION: discovered edges only grow, so SCCs only merge; comparing member sets detects exactly the merges. If edges could be REMOVED (production TT eviction), splits become possible and this precondition fails — production integration must re-examine it.
+
+## Cycle 9 (autonomous night run, 2026-12-02) — Req-set DAG certification: full evaluation
+
+Pre-registered BEFORE any dag_certify measurement in this
+worktree (branch research/autonomous-c9plus-20261202, base
+442c46e). The prototype `dag_certify` landed at HEAD
+unmeasured; this cycle subjects it to the three-way
+comparison NEXT.md requires. Hold-out discipline: seeds
+100000+ (dense, altered parameters) and 200000+ (random
+n=20) are validation-only; no cap/constant may be tuned
+against them.
+
+### C9-H1: DAG certification is verdict-equivalent to the walk
+Claim: with cert_dag on (walk fallback retained for
+DAG-negative targets), final verdicts are identical to
+walk-only Certified on every corpus graph, and with
+no_exact ALSO on (DAG-positive accepted without the exact
+gate), zero false verdicts (FN=0, FM=0) vs reference_solve.
+Falsification: one verdict divergence walk-vs-DAG (with
+exact gate) refutes equivalence; one false verdict in the
+no_exact+DAG configuration refutes the stronger claim.
+### C9-H2: DAG certification closes the dense wall-clock gap to <=2x of oracle
+Claim: on dense n=30 (dev seeds 0..30 and hold-out seeds
+100000..100030), cert-best+DAG total wall time is within
+2x of the SccConditioned oracle at p95, and validation
+walk calls (cert_rec_calls) drop by >=90% vs cert-best.
+Falsification: p95 ratio >2x on either seed band, or
+cert_rec_calls drop <90%.
+### C9-H3: DAG does not worsen completeness
+Claim: Unknown count under cert-best+DAG <= Unknown under
+cert-best (walk) on every corpus, dev and hold-out.
+Falsification: any corpus where DAG adds an Unknown.
+### C9-H4 (risk hypothesis): antichain overflow is the binding constraint on dense graphs
+Claim: on dense n=30, dag_overflows > 0 and dag_fallback
+is a substantial fraction (>25%) of checked entries,
+i.e. CAP=16/CROSS_CAP=64 bind before the fixpoint does.
+Measured either way; if refuted, the binding constraint
+is elsewhere (report what the counters say).
+### C9-H5: production-layer audit (carried from NEXT.md)
+Claim: production DfpnSolver with the stopgap ON produces
+zero false verdicts vs the position oracle on the
+prod_audit corpus; the unsafe mode's false verdicts, if
+any appear at the shogi layer, are all covered by the
+stopgap. Any FALSE-SAFE is report-first (no production
+fix in this branch; minimal SFEN recorded).
+
+## Cycle 10 candidates (to be fixed after C9 evidence)
+- If H4 holds: raise/restructure caps (set representation:
+  bitsets over SCC members; or per-SCC factoring of Req
+  sets) and re-measure — tuning on dev corpora only,
+  hold-out reported separately.
+- If H2 fails for a different reason: extraction-type
+  certificates (verify-once DisproofDag) or SCC-amortized
+  validation, per the owner's direction change rule.
+
+## Cycle 10 (autonomous, 2026-12-02) — fixpoint recomputation cost
+
+Evidence base (E9 autonomous part 2): with DAG certification
+the walk is gone (1,535 calls), but dag_us = 23.0s on dense
+dev is the new bottleneck: dag_certify recomputes the full
+cone fixpoint from scratch at every validation round, using
+full sweeps (up to cone-size+2 passes over all entries).
+
+### C10-H1: Worklist propagation computes the identical least fixpoint at a fraction of the cost
+Replace full sweeps with chaotic worklist iteration
+(recompute an entry only when a child's Req changed;
+parents links inside the cone). Claim: certification
+outcomes are IDENTICAL to the sweep version (same
+dag_certified / dag_fallback totals per corpus, same
+verdicts, zero divergences vs walk), and dag_us on dense
+dev falls by >=50%. Falsification: any outcome difference,
+or dag_us reduction <50%.
+### C10-H2 (conditional): Persistent Req with boundary freezing
+Only if C10-H1 leaves dag_us dominant: cache Req per arena
+entry across validation rounds; recompute only the dirty
+ancestor-closure, freezing cached Req at the boundary.
+Soundness precondition (to state as a theorem): an entry
+outside the ancestor closure of all changes has its entire
+descendant cone unchanged, hence its least-fixpoint Req is
+unchanged. Falsification: any verdict/outcome difference
+vs the from-scratch version.
+
+### C10-H3: Closing the terminal/discovered coverage gap is safe and raises DAG coverage
+Theorem A (THEOREMS.md) identifies the one proven
+divergence class: dag_certify's base case requires
+discovered(gid) even for TERMINAL entries, while the walk
+accepts genuine terminals and faithful repetition leaves
+without that check. Claim: skipping the discovered check
+for terminal entries only (flag cert_dag_term_open) makes
+D match W on this class exactly — dag_certified rises,
+verdicts and Unknown counts unchanged, zero divergences,
+zero false verdicts on dev corpora; final validation on
+the hold-out band plus a FRESH band (seeds 300000+) that
+played no part in motivating the change.
+Falsification: any divergence or false verdict with the
+flag on.
+
+### C10-H2 disposition (2026-12-02, autonomous): DEFERRED with reason (not refuted, not attempted)
+Theorem C's precondition machinery (dirty ancestor closure)
+already exists, but E8 measured that on dense graphs the
+search dirties nearly every decided entry's cone between
+validations — the frozen fraction H2 lives on is ~0 exactly
+on the corpus class where dag_us matters. Expected value
+is therefore low where it counts and nonzero only on
+structured corpora whose wall time is already negligible.
+Implementing it would also make a second load-bearing use
+of dirty-marking completeness. Decision: do not build it
+tonight; revisit if a workload appears with sparse merges
+between validations (e.g. production searches with rare
+SCC merges). The remaining dense dag_us is the cost of
+re-deriving large shared cones per round; no cheaper lever
+was identified this cycle.
