@@ -1,0 +1,96 @@
+F visit_zero Unknown { visits: 1, nodes: 1 }
+F visit_limit Unknown { visits: 4, nodes: 9 } probe_counts=(3, 0)
+F expired Unknown { visits: 0, nodes: 0 }
+F preset Unknown { visits: 0, nodes: 0 }
+F running_cancel visits=41 cutoffs=94 refinements=0 elapsed=60.802032ms
+F running_deadline visits=42 cutoffs=98 refinements=0 elapsed=60.535864ms
+FW visit_zero Unknown { visits: 1, nodes: 1 }
+FW visit_limit Unknown { visits: 4, nodes: 9 } probe_counts=(3, 0)
+FW expired Unknown { visits: 0, nodes: 0 }
+FW preset Unknown { visits: 0, nodes: 0 }
+FW running_cancel visits=48 cutoffs=86 refinements=0 elapsed=60.816685ms
+FW running_deadline visits=48 cutoffs=84 refinements=0 elapsed=60.330324ms
+FP visit_zero Unknown { visits: 1, nodes: 1 }
+FP visit_limit Unknown { visits: 4, nodes: 9 } probe_counts=(3, 2)
+FP expired Unknown { visits: 0, nodes: 0 }
+FP preset Unknown { visits: 0, nodes: 0 }
+FP running_cancel visits=28 cutoffs=79 refinements=22 elapsed=60.351847ms
+FP running_deadline visits=31 cutoffs=88 refinements=27 elapsed=60.429907ms
+mate1	F	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+mate1	FW	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+mate1	FP	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+white_mate1	F	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+white_mate1	FW	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+white_mate1	FP	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+drop_and_reverse	F	budget=1200	oracle=Unknown/5000	dfpn=NoMate	visits=3	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+drop_and_reverse	FW	budget=1200	oracle=Unknown/5000	dfpn=NoMate	visits=3	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+drop_and_reverse	FP	budget=1200	oracle=Unknown/5000	dfpn=NoMate	visits=3	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+double_king	F	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+double_king	FW	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+double_king	FP	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+solo_pawn	F	budget=1200	oracle=NoMate/1407	dfpn=NoMate	visits=1	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+solo_pawn	FW	budget=1200	oracle=NoMate/1407	dfpn=NoMate	visits=1	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+solo_pawn	FP	budget=1200	oracle=NoMate/1407	dfpn=NoMate	visits=1	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+nifu	F	budget=1200	oracle=Mate(1)/7	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+nifu	FW	budget=1200	oracle=Mate(1)/7	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+nifu	FP	budget=1200	oracle=Mate(1)/7	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+uchifuzume	F	budget=1200	oracle=Unknown/10000	dfpn=Unknown	visits=7131	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+uchifuzume	FW	budget=1200	oracle=Unknown/10000	dfpn=Unknown	visits=8286	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+uchifuzume	FP	budget=1200	oracle=Unknown/10000	dfpn=Unknown	visits=8687	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+capture_mate	F	budget=1200	oracle=Unknown/10000	dfpn=Mate	visits=102	cutoffs=1	refinements=0	dag_nodes=8	dag_bound=Some(7)	direct=true
+capture_mate	FW	budget=1200	oracle=Unknown/10000	dfpn=Mate	visits=102	cutoffs=1	refinements=0	dag_nodes=8	dag_bound=Some(7)	direct=true
+capture_mate	FP	budget=1200	oracle=Unknown/10000	dfpn=Mate	visits=102	cutoffs=1	refinements=1	dag_nodes=8	dag_bound=Some(7)	direct=true
+corner_gold	F	budget=1200	oracle=NoMate/1401	dfpn=NoMate	visits=1	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+corner_gold	FW	budget=1200	oracle=NoMate/1401	dfpn=NoMate	visits=1	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+corner_gold	FP	budget=1200	oracle=NoMate/1401	dfpn=NoMate	visits=1	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+lone_rook_cycle	F	budget=1200	oracle=NoMate/6966	dfpn=Unknown	visits=18	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+lone_rook_cycle	FW	budget=1200	oracle=NoMate/6966	dfpn=Unknown	visits=18	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+lone_rook_cycle	FP	budget=1200	oracle=NoMate/6966	dfpn=Unknown	visits=18	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+defender_stock_mate1	F	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+defender_stock_mate1	FW	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+defender_stock_mate1	FP	budget=1200	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+stock_mate1	F	budget=1200	oracle=Mate(1)/21	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+stock_mate1	FW	budget=1200	oracle=Mate(1)/21	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+stock_mate1	FP	budget=1200	oracle=Mate(1)/21	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+open_lures_mate1	F	budget=1200	oracle=Mate(1)/22	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+open_lures_mate1	FW	budget=1200	oracle=Mate(1)/22	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+open_lures_mate1	FP	budget=1200	oracle=Mate(1)/22	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+central_stock	F	budget=1200	oracle=Mate(1)/20	dfpn=Mate	visits=2	cutoffs=0	refinements=0	dag_nodes=7	dag_bound=Some(5)	direct=true
+central_stock	FW	budget=1200	oracle=Mate(1)/20	dfpn=Mate	visits=2	cutoffs=0	refinements=0	dag_nodes=7	dag_bound=Some(5)	direct=true
+central_stock	FP	budget=1200	oracle=Mate(1)/20	dfpn=Mate	visits=2	cutoffs=0	refinements=0	dag_nodes=7	dag_bound=Some(5)	direct=true
+z076_no_def_stock	F	budget=1200	oracle=Mate(3)/199	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=5	dag_bound=Some(3)	direct=true
+z076_no_def_stock	FW	budget=1200	oracle=Mate(3)/199	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=5	dag_bound=Some(3)	direct=true
+z076_no_def_stock	FP	budget=1200	oracle=Mate(3)/199	dfpn=Mate	visits=1	cutoffs=0	refinements=0	dag_nodes=5	dag_bound=Some(3)	direct=true
+z076_defender_gold	F	budget=1200	oracle=Mate(5)/3897	dfpn=Mate	visits=2	cutoffs=0	refinements=0	dag_nodes=11	dag_bound=Some(5)	direct=true
+z076_defender_gold	FW	budget=1200	oracle=Mate(5)/3897	dfpn=Mate	visits=2	cutoffs=0	refinements=0	dag_nodes=11	dag_bound=Some(5)	direct=true
+z076_defender_gold	FP	budget=1200	oracle=Mate(5)/3897	dfpn=Mate	visits=2	cutoffs=0	refinements=0	dag_nodes=11	dag_bound=Some(5)	direct=true
+z076	F	budget=1200	oracle=Unknown/150000	dfpn=Mate	visits=54	cutoffs=4	refinements=0	dag_nodes=230	dag_bound=Some(9)	direct=true
+z076	FW	budget=1200	oracle=Unknown/150000	dfpn=Mate	visits=50	cutoffs=4	refinements=0	dag_nodes=230	dag_bound=Some(9)	direct=true
+z076	FP	budget=1200	oracle=Unknown/150000	dfpn=Mate	visits=50	cutoffs=4	refinements=4	dag_nodes=230	dag_bound=Some(9)	direct=true
+budget=1200 oracle_decided=13 oracle_capped=4 definite_pairs=36 certificates=36 informative_oracle_pairs=0 complete_active_certificates=4 positive_same_position_pairs=0
+mate1	F	budget=4	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=5	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+mate1	FW	budget=4	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=5	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+mate1	FP	budget=4	oracle=Mate(1)/9	dfpn=Mate	visits=1	cutoffs=5	refinements=0	dag_nodes=2	dag_bound=Some(1)	direct=true
+corner_gold	F	budget=4	oracle=NoMate/1401	dfpn=NoMate	visits=1	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+corner_gold	FW	budget=4	oracle=NoMate/1401	dfpn=NoMate	visits=1	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+corner_gold	FP	budget=4	oracle=NoMate/1401	dfpn=NoMate	visits=1	cutoffs=0	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+lone_rook_cycle	F	budget=4	oracle=NoMate/6966	dfpn=Unknown	visits=26	cutoffs=55	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+lone_rook_cycle	FW	budget=4	oracle=NoMate/6966	dfpn=Unknown	visits=66	cutoffs=90	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+lone_rook_cycle	FP	budget=4	oracle=NoMate/6966	dfpn=Unknown	visits=20	cutoffs=43	refinements=8	dag_nodes=0	dag_bound=None	direct=false
+central_stock	F	budget=4	oracle=Mate(1)/20	dfpn=Mate	visits=128	cutoffs=621	refinements=0	dag_nodes=6	dag_bound=Some(5)	direct=true
+central_stock	FW	budget=4	oracle=Mate(1)/20	dfpn=Mate	visits=13	cutoffs=141	refinements=0	dag_nodes=6	dag_bound=Some(5)	direct=true
+central_stock	FP	budget=4	oracle=Mate(1)/20	dfpn=Mate	visits=13	cutoffs=141	refinements=3	dag_nodes=6	dag_bound=Some(5)	direct=true
+z076_no_def_stock	F	budget=4	oracle=Mate(3)/199	dfpn=Mate	visits=78	cutoffs=285	refinements=0	dag_nodes=5	dag_bound=Some(3)	direct=true
+z076_no_def_stock	FW	budget=4	oracle=Mate(3)/199	dfpn=Mate	visits=18	cutoffs=66	refinements=0	dag_nodes=5	dag_bound=Some(3)	direct=true
+z076_no_def_stock	FP	budget=4	oracle=Mate(3)/199	dfpn=Mate	visits=18	cutoffs=66	refinements=1	dag_nodes=5	dag_bound=Some(3)	direct=true
+z076_defender_gold	F	budget=4	oracle=Mate(5)/3897	dfpn=Mate	visits=152	cutoffs=580	refinements=0	dag_nodes=11	dag_bound=Some(5)	direct=true
+z076_defender_gold	FW	budget=4	oracle=Mate(5)/3897	dfpn=Mate	visits=47	cutoffs=176	refinements=0	dag_nodes=11	dag_bound=Some(5)	direct=true
+z076_defender_gold	FP	budget=4	oracle=Mate(5)/3897	dfpn=Mate	visits=47	cutoffs=176	refinements=2	dag_nodes=11	dag_bound=Some(5)	direct=true
+budget=4 oracle_decided=6 oracle_capped=0 definite_pairs=15 certificates=12 informative_oracle_pairs=7 complete_active_certificates=8 positive_same_position_pairs=3
+solo_pawn	F	budget=1	oracle=NoMate/1407	dfpn=NoMate	visits=2	cutoffs=2	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+solo_pawn	FW	budget=1	oracle=NoMate/1407	dfpn=NoMate	visits=2	cutoffs=2	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+solo_pawn	FP	budget=1	oracle=NoMate/1407	dfpn=NoMate	visits=2	cutoffs=2	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+corner_gold	F	budget=1	oracle=NoMate/1401	dfpn=NoMate	visits=4	cutoffs=4	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+corner_gold	FW	budget=1	oracle=NoMate/1401	dfpn=NoMate	visits=4	cutoffs=4	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+corner_gold	FP	budget=1	oracle=NoMate/1401	dfpn=NoMate	visits=4	cutoffs=4	refinements=0	dag_nodes=0	dag_bound=None	direct=false
+budget=1 oracle_decided=2 oracle_capped=0 definite_pairs=6 certificates=0 informative_oracle_pairs=2 complete_active_certificates=0 positive_same_position_pairs=0
