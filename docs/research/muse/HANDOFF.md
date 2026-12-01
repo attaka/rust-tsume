@@ -60,3 +60,13 @@ cargo run --release --example hunt_soundness -- --seeds 0..2000
   （モデル限り、本体不具合ではない）／層C 不変条件は全て保持。
   詳細は `SOUNDNESS.md` §6、未解決は §7。
 - 次の作業：z206 段階分離ベンチ（Issue #7 後続マイルストーン）。
+
+## 追記（2026-12-01 22:52 JST）— PR提出済み
+
+- PR #8: https://github.com/attaka/rust-tsume/pull/8
+  （head `2cf0509`、スナップショットpush 4コミット：
+  `f6b5537` / `817f22a` / `43c71ea` / `2cf0509`、基準 `85bed7c`）
+- 全テスト 126 passed / 0 failed / 1 ignored、clippy新規分 0 件。
+- ローカル作業ツリー：`~/workspace/shogi/rust-tsume-soundness`
+  （ブランチ `research/soundness-counterexamples`、ローカル
+  コミット履歴はスナップショットpushのためGitHub側と別系統）。
