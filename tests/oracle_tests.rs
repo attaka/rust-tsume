@@ -244,42 +244,87 @@ fn dfpn_agrees_with_oracle_on_small_positions() {
 fn oracle_v2_matches_reference_on_random_cyclic_confluent_graphs() {
     let mut state = 0x5EED_CAFE_BABE_1234u64;
     let mut next_u64 = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        state
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     };
 
+    let mut total_or = 0usize;
+    let mut total_and = 0usize;
+    let mut multi_leaf_graphs = 0usize;
+    let mut duplicate_edge_graphs = 0usize;
+    let mut cycle_edge_graphs = 0usize;
+    let mut confluent_graphs = 0usize;
+    let mut finite_deep_nodes = 0usize;
+    let mut escape_or_cycle_nodes = 0usize;
+
     for trial in 0..500 {
-        let n = 5 + (next_u64() % 76) as usize;
+        let n = 5 + ((next_u64() >> 32) % 76) as usize;
         let mut kinds = Vec::with_capacity(n);
         let mut mate_leaf = vec![false; n];
         let mut children = Vec::with_capacity(n);
 
         for slot in &mut mate_leaf {
-            let is_and = (next_u64() & 1) == 0;
-            kinds.push(if is_and { NodeKind::And } else { NodeKind::Or });
-            if is_and && (next_u64() % 6 == 0) {
-                *slot = true;
+            let is_and = (next_u64() >> 63) == 0;
+            if is_and {
+                total_and += 1;
+                kinds.push(NodeKind::And);
+                if ((next_u64() >> 32) % 6) == 0 {
+                    *slot = true;
+                }
+            } else {
+                total_or += 1;
+                kinds.push(NodeKind::Or);
             }
         }
         // Ensure at least one mate leaf on most trials.
         if !mate_leaf.iter().any(|&m| m) && trial % 5 != 0 {
+            if kinds[0] == NodeKind::Or {
+                total_or -= 1;
+                total_and += 1;
+            }
             kinds[0] = NodeKind::And;
             mate_leaf[0] = true;
         }
-        for &is_leaf in &mate_leaf {
+        let leaves_in_trial = mate_leaf.iter().filter(|&&m| m).count();
+        if leaves_in_trial >= 2 {
+            multi_leaf_graphs += 1;
+        }
+
+        let mut indegree = vec![0usize; n];
+        let mut has_dup = false;
+        let mut has_back_edge = false;
+        for (idx, &is_leaf) in mate_leaf.iter().enumerate() {
             if is_leaf {
                 children.push(Vec::new());
                 continue;
             }
-            let deg = (next_u64() % 5) as usize;
+            let deg = ((next_u64() >> 32) % 5) as usize;
             let mut cs = Vec::with_capacity(deg);
             for _ in 0..deg {
                 // Intentionally allow cycles, self-loops, confluence, and duplicate edges.
-                cs.push((next_u64() as usize) % n);
+                let target = ((next_u64() >> 32) as usize) % n;
+                if cs.contains(&target) {
+                    has_dup = true;
+                }
+                if target <= idx {
+                    has_back_edge = true;
+                }
+                indegree[target] += 1;
+                cs.push(target);
             }
             children.push(cs);
+        }
+        if has_dup {
+            duplicate_edge_graphs += 1;
+        }
+        if has_back_edge {
+            cycle_edge_graphs += 1;
+        }
+        if indegree.iter().any(|&d| d >= 2) {
+            confluent_graphs += 1;
         }
 
         let g = Graph {
@@ -293,7 +338,41 @@ fn oracle_v2_matches_reference_on_random_cyclic_confluent_graphs() {
             got, expected,
             "oracle v2 mismatch on random graph trial {trial}"
         );
+        for d in got {
+            match d {
+                Some(v) if v >= 2 => finite_deep_nodes += 1,
+                None => escape_or_cycle_nodes += 1,
+                _ => {}
+            }
+        }
     }
+
+    let total_nodes = total_or + total_and;
+    assert!(
+        total_or * 100 >= total_nodes * 30 && total_or * 100 <= total_nodes * 70,
+        "OR/AND ratio skewed: or={total_or}, and={total_and}"
+    );
+    assert!(
+        multi_leaf_graphs >= 50,
+        "too few multi-leaf graphs: {multi_leaf_graphs}"
+    );
+    assert!(
+        duplicate_edge_graphs >= 50,
+        "too few duplicate-edge graphs: {duplicate_edge_graphs}"
+    );
+    assert!(
+        cycle_edge_graphs >= 50,
+        "too few cycle-edge graphs: {cycle_edge_graphs}"
+    );
+    assert!(
+        confluent_graphs >= 50,
+        "too few confluent graphs: {confluent_graphs}"
+    );
+    assert!(finite_deep_nodes > 0, "no deep finite mate nodes produced");
+    assert!(
+        escape_or_cycle_nodes > 0,
+        "no escape/cycle None nodes produced"
+    );
 }
 
 #[test]
