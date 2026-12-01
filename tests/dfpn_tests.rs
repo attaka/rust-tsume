@@ -205,3 +205,74 @@ fn dfpn_normal_solve_populates_phase_timings() {
         other => panic!("expected z076 Mate, got {other:?}"),
     }
 }
+
+#[test]
+fn dfpn_root_rebuild_budget_disabled_skips_fallback_and_preserves_soundness() {
+    use rust_tsume::dfpn::RootRebuildBudget;
+
+    let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let mut s = DfpnSolver::new(2_000_000);
+    s.set_root_rebuild_budget(RootRebuildBudget {
+        max_nodes: 0,
+        max_ms: None,
+    });
+    match s.solve(&z076) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert_eq!(pv.len(), 3);
+            assert!(pv_minimal);
+            let t = s.last_timings();
+            assert_eq!(t.pp_root_rebuild_us, 0);
+            assert_eq!(t.pp_root_rebuild_nodes, 0);
+            assert!(!t.pp_root_rebuilt);
+            assert_eq!(t.pp_root_rebuild_stop, None);
+        }
+        other => panic!("expected z076 Mate, got {other:?}"),
+    }
+}
+
+#[test]
+fn dfpn_root_rebuild_budget_records_clone_and_node_stats() {
+    use rust_tsume::control::StopReason;
+    use rust_tsume::dfpn::RootRebuildBudget;
+
+    let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+
+    // Small budget stops promptly with NodeBudget without losing the mate result
+    let mut s_small = DfpnSolver::new(2_000_000);
+    s_small.set_root_rebuild_budget(RootRebuildBudget {
+        max_nodes: 50,
+        max_ms: None,
+    });
+    match s_small.solve(&z076) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert_eq!(pv.len(), 3);
+            assert!(pv_minimal);
+            let t = s_small.last_timings();
+            assert!(t.pp_root_rebuild_nodes >= 50);
+            assert!(!t.pp_root_rebuilt);
+            assert_eq!(t.pp_root_rebuild_stop, Some(StopReason::NodeBudget));
+        }
+        other => panic!("expected z076 Mate, got {other:?}"),
+    }
+
+    // Ample budget rebuilds root cleanly and populates clone counters
+    let mut s_ok = DfpnSolver::new(2_000_000);
+    s_ok.set_root_rebuild_budget(RootRebuildBudget {
+        max_nodes: 500_000,
+        max_ms: None,
+    });
+    match s_ok.solve(&z076) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert_eq!(pv.len(), 3);
+            assert!(pv_minimal);
+            let t = s_ok.last_timings();
+            assert!(t.pp_root_rebuilt);
+            assert!(t.pp_root_rebuild_nodes > 0);
+            assert!(t.pp_root_rebuild_calls > 0);
+            assert!(t.pp_root_rebuild_clone_calls > 0);
+            assert!(t.pp_root_rebuild_clone_nodes >= t.pp_root_rebuild_clone_calls);
+            assert_eq!(t.pp_root_rebuild_stop, None);
+        }
+        other => panic!("expected z076 Mate, got {other:?}"),
+    }
+}
