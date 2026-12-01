@@ -76,7 +76,7 @@ If component-wise `atk(P_new) <= atk(P_old)` and `def(P_new) >= def(P_old)`:
 ## 4. Baseline Notes (from `46ff34d`)
 
 - `cargo fmt --all -- --check` has pre-existing formatting diffs in untouched files (`examples/bench_dfpn.rs`, `examples/bench_nominal.rs`, etc.). Do not touch unrelated files when making functional changes.
-- `cargo clippy --all-targets --all-features -- -D warnings` has pre-existing lints in untouched files (`src/usi.rs`, `src/board.rs`, `src/solver.rs`, `tests/proofpieces_tests.rs`, `tests/usi_tests.rs`) and one pre-existing lint in `src/dfpn.rs` (`map_or`). Ensure zero new warnings in newly added/edited code.
+- `cargo clippy --all-targets --all-features -- -D warnings` has pre-existing lints in untouched files (`src/usi.rs`, `src/board.rs`, `src/solver.rs`, `tests/proofpieces_tests.rs`, `tests/usi_tests.rs`); `src/dfpn.rs`, `src/proof.rs`, `src/control.rs`, `src/mudaai.rs`, and `examples/bench_one.rs` have 0 warnings. Ensure zero new warnings in newly added/edited code.
 - `StopReason::MemoryBudget` / `Control::check_memory` in `src/control.rs` is scaffolding only until Phase F-2 enforces real arena/RSS memory caps in `DfpnSolver`.
 - Ignored slow test: `solver_tests::z010_excl_mate_in_19_with_chugai` (~1 min in release).
 
@@ -84,13 +84,13 @@ If component-wise `atk(P_new) <= atk(P_old)` and `def(P_new) >= def(P_old)`:
 
 ## 5. Active Research Priorities (Next Phases)
 
-1. **Phase B (Completed — see `bench/README.md`, `bench/results/phase_b_smoke*.csv`)**: Extended `examples/bench_one.rs`, `bench/run_matrix.py`, and `DfpnSolver::last_timings()` (`SolveTimings`):
-   - Strict resume key includes `git_sha`, `sfen_hash`, full config, `proof_only`, `dominance`, `cache_phase`, and `rep`; cross-platform RSS (`VmHWM` on Linux, `getrusage` on macOS) and env capture (`sysctl`/`/proc`).
-   - `ProofOnly` now records `last_proven_bound` on fresh proofs (`z010`: `proven_bound = 19` in `496 ms`, `2.9 MB` peak RSS).
-   - **Verified `z010` `post_ms` bottleneck (Apple M2)**: `post_ms = 31,042 ms` consists of **`root_rebuild_ms = 29,191.21 ms` (94.0%, `pp_root_rebuilt = 0`, +294 MB RSS)** from `populate_proof_pieces()` failing to extract the root and triggering `build_proof_for_with_control(..., 19)` (`Proof` tree cloning exhaustion), plus `refine_andor_ms = 1,807.93 ms` (5.8%). Meanwhile `harvest_extract_ms = 38.44 ms`, `harvest_verify_ms = 3.38 ms`, `pv_extract_ms = 0.44 ms`, `mudaai_filter_ms = 0.41 ms`. Phase C-1 (`ProofDag`) + Phase C-2 (direct arena DAG conversion) should target eliminating this fallback.
-2. **Phase E-1**: `oracle.rs` v2 backward-propagation (`O(V + E)`) verified against existing `solve_graph` on random cyclic/confluent AND/OR graphs.
-3. **Phase C-1**: Arena-based `ProofDag` (`ProofId = u32`, `ProofNode`) eliminating exponential `Proof` tree cloning in `Builder::memo` and `ProofPieces`, with cycle-rejecting & shared-memoized verifier.
-4. **Phase C-2 / C-3 / C-4**: In-search `ProofPieces` registration, Pareto frontier management per board, and safe USI solver reuse across `go` calls.
+1. **Phase B / B-2 (Completed — see `bench/README.md`, `bench/results/phase_b2_*.csv`, `bench/summarize.py`)**:
+   - Hardened `run_matrix.py` / `examples/bench_one.rs` with `git_sha`/`git_dirty`/`runner_sha256` provenance, full-config resume keys, streaming row-by-row `flush`+`os.fsync()`, and `BuildStats` rebuild internal instrumentation.
+   - Identified that `z010`'s 29.46s `root_rebuild_ms` (`legacy_2m`) was dominated by `rebuild_movegen_ms = 27,232 ms` (92.4%) and `rebuild_sfen_ms = 1,818 ms` (6.2%, 317.3 MB RSS), while `rebuild_clone_ms` was `5.02 ms` (<0.02%).
+   - Decoupled `RootRebuildBudget` and set deterministic default `{ max_nodes: 50_000, max_ms: None }` (retains `z076` warm reuse even in debug builds & across CPU speeds, cutting `z010` from **31,804 ms -> 2,912 ms (`~10.9x` speedup)** and RSS from **317.3 MB -> 17.3 MB (`94.5%` reduction)**; `z206` under 60s proves in df-pn at 48.15s with capped `564.61 ms` rebuild before timing out inside `refine_andor_ms`).
+2. **Phase E-1**: `oracle.rs` v2 backward-propagation (`O(V + E)`) verified against existing `solve_graph` on random cyclic/confluent AND/OR graphs, plus same-position oracle verification for `dominance_actually_prunes_during_search`.
+3. **Phase C-1**: Arena-based `ProofDag` (`ProofId = u32`, `ProofNode`) eliminating exponential `Proof` tree representation/key overhead in `Builder` and `ProofPieces`, with cycle-rejecting & shared-memoized verifier.
+4. **Phase C-2 / C-3 / C-4**: Direct arena-to-DAG proof extraction (replacing `build_proof_for` fallback), in-search `ProofPieces` registration, Pareto frontier management per board, and safe USI solver reuse across `go` calls.
 5. **Phase D**: Adaptive estimation strategies benchmarked against fixed depth-3 (`est_matrix.csv` showed depth-3 estimation slashes arena nodes/RSS on `z177` but triples wall time).
 6. **Phase E-2..E-6**: Abstract AND/OR graph testbed for `df-pn`, full GHI solution (Kishimoto-Müller 2004 vs KHO `RepetitionTable`), confluence double-counting elimination, TCA, sound disproof pieces.
 7. **Phase F & G**: Fixed-capacity TT, Arena GC under 256MB–2GB RSS caps, unified `MateStrict`/`MateModulo` semantics, and Lean 4 proof export.
