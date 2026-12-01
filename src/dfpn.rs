@@ -82,6 +82,9 @@ const BATCH: usize = 6;
 /// Depth (plies) and node budget of the initial-estimation search.
 const EST_DEPTH: usize = 3;
 const EST_BUDGET: u64 = 1200;
+/// Default per-search sub-budget cap for `DisproofSeedPolicy::CertifiedAcyclic`
+/// so certification never consumes enough budget to starve Phase S minimization.
+const DEFAULT_CERTIFIED_SEED_MAX_BUDGET: u64 = 50_000;
 /// Estimates are guidance, not facts: clamp them far below INF so an
 /// inconsistent estimate (large dn with pn > 0) can never stall or
 /// fabricate a parent's threshold decision.
@@ -289,6 +292,8 @@ pub struct DfpnSolver {
     minimization_policy: MinimizationPolicy,
     /// Policy for seeding certified acyclic disproofs into Phase S (Item 1).
     disproof_seed_policy: DisproofSeedPolicy,
+    /// Optional explicit step budget override for `DisproofSeedPolicy::CertifiedAcyclic`.
+    disproof_seed_budget: Option<u64>,
     /// Statistics from the most recent Phase S minimization call (if run).
     last_shortest_stats: Option<ShortestStats>,
     /// Proof-pieces cache (証明駒): persists across `solve` calls
@@ -644,6 +649,7 @@ impl DfpnSolver {
             last_covering_proof_dag: None,
             minimization_policy: MinimizationPolicy::ProofDagGuided,
             disproof_seed_policy: DisproofSeedPolicy::Off,
+            disproof_seed_budget: None,
             last_shortest_stats: None,
             ppt: ProofPieces::new(),
         }
@@ -778,6 +784,10 @@ impl DfpnSolver {
 
     pub fn disproof_seed_policy(&self) -> DisproofSeedPolicy {
         self.disproof_seed_policy
+    }
+
+    pub fn set_disproof_seed_budget(&mut self, budget: Option<u64>) {
+        self.disproof_seed_budget = budget;
     }
 
     pub fn last_shortest_stats(&self) -> Option<&ShortestStats> {
@@ -1222,11 +1232,17 @@ impl DfpnSolver {
                 }
                 MinimizationPolicy::KhBoundedDfpn | MinimizationPolicy::ProofDagGuided => {
                     let mut bounds = SharedBounds::new(self.attacker_color, self.use_dominance);
-                    let mut min_ctl =
-                        Control::new(stop_arc.as_deref(), self.deadline, Some(self.visit_budget));
+                    let seed_budget = self.disproof_seed_budget.unwrap_or_else(|| {
+                        (self.visit_budget / 4).min(DEFAULT_CERTIFIED_SEED_MAX_BUDGET)
+                    });
                     let mut seeded_count = 0usize;
+                    let mut seed_used = 0u64;
                     if self.disproof_seed_policy == DisproofSeedPolicy::CertifiedAcyclic {
-                        match self.certify_acyclic_unbounded_disproofs(&mut min_ctl) {
+                        let mut seed_ctl =
+                            Control::new(stop_arc.as_deref(), self.deadline, Some(seed_budget));
+                        let cert_res = self.certify_acyclic_unbounded_disproofs(&mut seed_ctl);
+                        seed_used = seed_ctl.nodes_used();
+                        match cert_res {
                             Ok(certified) => {
                                 seeded_count = certified.len();
                                 for idx in certified {
@@ -1244,6 +1260,14 @@ impl DfpnSolver {
                             }
                         }
                     }
+                    // Use a dedicated Control for minimization so a NodeBudget / MemoryBudget
+                    // sticky stop inside `seed_ctl` never aborts Phase S minimization, while
+                    // accounting for the steps spent by seeding against `visit_budget`.
+                    let mut min_ctl = Control::new(
+                        stop_arc.as_deref(),
+                        self.deadline,
+                        Some(self.visit_budget.saturating_sub(seed_used)),
+                    );
                     let t_min = Instant::now();
                     let initial_proof = self.last_proof_dag.clone();
                     let outcome = minimize_strict_mate_with_bounds(
@@ -1338,10 +1362,25 @@ impl DfpnSolver {
     }
 
     /// Least-fixed-point acyclic disproof certifier over `self.nodes` (Item 1).
-    /// Base `C_0` consists solely of attacker-to-move nodes with zero legal
-    /// checking moves; inductive steps require ALL moves of an OR node or ANY
-    /// move of an expanded AND node to be in `C`. Zero reliance on
-    /// `history_dependent`, `self.tt`, `self.dom`, or `estimate()`.
+    /// Base `C_0` consists solely of role-consistent attacker-to-move (`OR`) nodes
+    /// (`node.attacker == (node.board.turn == self.attacker_color)`) with `dn == 0`
+    /// whose state has no moves and zero legal checking moves
+    /// (`checking_moves(&node.board).is_empty()`). Inductive steps verify exact
+    /// legal moves (`evasions` / `checking_moves`) and `parent.board.apply(mv) ==
+    /// child.board` lazily as certified nodes propagate:
+    /// - Defender (`AND`) is certified iff an expanded child `(mv, c)` has a legal
+    ///   evasion `mv` and `parent.board.apply(mv) == nodes[c].board` with `c in C`.
+    /// - Attacker (`OR`) is certified iff every legal checking move `mv` has an
+    ///   expanded child `(mv, c)` with `c in C`, opposite role/turn, and
+    ///   `parent.board.apply(mv) == nodes[c].board`.
+    ///
+    /// Zero reliance on `history_dependent`, `self.index`, `self.tt`, `self.dom`,
+    /// or `estimate()`.
+    ///
+    /// Note: `ctl.check_memory(aux_bytes)` enforces auxiliary certifier buffer caps
+    /// when `Control::with_memory_budget` is configured, whereas production
+    /// arena/RSS `StopReason::MemoryBudget` enforcement in `DfpnSolver` and
+    /// `BoundedDfpn` is not yet implemented (Phase F-2).
     fn certify_acyclic_unbounded_disproofs(
         &self,
         ctl: &mut Control,
@@ -1360,6 +1399,12 @@ impl DfpnSolver {
         );
         ctl.check_memory(aux_bytes)?;
 
+        let role_ok = |idx: usize| -> bool {
+            self.nodes
+                .get(idx)
+                .is_some_and(|nd| nd.attacker == (nd.board.turn == self.attacker_color))
+        };
+
         let mut certified = vec![false; n];
         let mut remaining_or = vec![usize::MAX; n];
         let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1367,6 +1412,9 @@ impl DfpnSolver {
 
         for (idx, node) in self.nodes.iter().enumerate() {
             ctl.step()?;
+            if !role_ok(idx) {
+                continue;
+            }
             if node.attacker
                 && node.dn == 0
                 && (matches!(&node.state, NodeState::Terminal)
@@ -1379,7 +1427,12 @@ impl DfpnSolver {
             }
             if let NodeState::Expanded { moves, children } = &node.state {
                 if node.attacker {
-                    if !moves.is_empty() && children.len() == moves.len() {
+                    if !moves.is_empty()
+                        && children.len() == moves.len()
+                        && children
+                            .iter()
+                            .all(|&(_, c)| role_ok(c) && !self.nodes[c].attacker)
+                    {
                         let mut uniq: Vec<usize> = children.iter().map(|&(_, c)| c).collect();
                         uniq.sort_unstable();
                         uniq.dedup();
@@ -1391,7 +1444,14 @@ impl DfpnSolver {
                         }
                     }
                 } else {
-                    for &(_, c) in children {
+                    let mut uniq_and: Vec<usize> = children
+                        .iter()
+                        .map(|&(_, c)| c)
+                        .filter(|&c| role_ok(c) && self.nodes[c].attacker)
+                        .collect();
+                    uniq_and.sort_unstable();
+                    uniq_and.dedup();
+                    for c in uniq_and {
                         aux_bytes = aux_bytes.saturating_add(std::mem::size_of::<usize>());
                         ctl.check_memory(aux_bytes)?;
                         rev[c].push(idx);
@@ -1406,14 +1466,47 @@ impl DfpnSolver {
                 if certified[parent] {
                     continue;
                 }
-                if !self.nodes[parent].attacker {
-                    certified[parent] = true;
-                    queue.push_back(parent);
+                let parent_node = &self.nodes[parent];
+                if !parent_node.attacker {
+                    ctl.check_now()?;
+                    let (evs_real, evs_inter) = crate::movegen::evasion_moves(&parent_node.board);
+                    let valid = matches!(
+                        &parent_node.state,
+                        NodeState::Expanded { children, .. }
+                            if children.iter().any(|&(mv, child_idx)| {
+                                child_idx == c
+                                    && (evs_real.contains(&mv) || evs_inter.contains(&mv))
+                                    && parent_node.board.apply(mv) == self.nodes[c].board
+                            })
+                    );
+                    if valid {
+                        certified[parent] = true;
+                        queue.push_back(parent);
+                    }
                 } else if remaining_or[parent] != usize::MAX {
                     remaining_or[parent] -= 1;
                     if remaining_or[parent] == 0 {
-                        certified[parent] = true;
-                        queue.push_back(parent);
+                        ctl.check_now()?;
+                        let legal = crate::movegen::checking_moves(&parent_node.board);
+                        let valid = matches!(
+                            &parent_node.state,
+                            NodeState::Expanded { children, .. }
+                                if legal.iter().all(|&mv| {
+                                    children.iter().any(|&(m, child_idx)| {
+                                        m == mv
+                                            && certified[child_idx]
+                                            && !self.nodes[child_idx].attacker
+                                            && self.nodes[child_idx].board.turn
+                                                == self.attacker_color.opp()
+                                            && parent_node.board.apply(mv)
+                                                == self.nodes[child_idx].board
+                                    })
+                                })
+                        );
+                        if valid {
+                            certified[parent] = true;
+                            queue.push_back(parent);
+                        }
                     }
                 }
             }
@@ -1600,9 +1693,14 @@ impl DfpnSolver {
         // This does not by itself prove soundness -- see GHI.md for
         // the residual cases and the oracle-based full design.
         let mut share_blocked_hd = false;
+        let mut hash_collision = false;
         if !self.path.contains(&child_board.hash) {
             if let Some(&existing) = self.index.get(&child_board.hash) {
-                if self.nodes[existing].history_dependent && !self.ghi_unsafe {
+                if self.nodes[existing].board != child_board
+                    || self.nodes[existing].attacker != attacker
+                {
+                    hash_collision = true;
+                } else if self.nodes[existing].history_dependent && !self.ghi_unsafe {
                     self.nodes[parent].history_dependent = true;
                     self.hd_unshared += 1;
                     share_blocked_hd = true;
@@ -1643,7 +1741,7 @@ impl DfpnSolver {
         // is registered. A node created because sharing was blocked
         // by the GHI stopgap is per-occurrence too: registering it
         // would replace the shared node in the index.
-        let mut register = !share_blocked_hd;
+        let mut register = !share_blocked_hd && !hash_collision;
         if self.path.contains(&child_board.hash) {
             pn = INF;
             dn = 0;
@@ -2794,44 +2892,42 @@ mod tests {
 
     #[test]
     fn certified_acyclic_positive_negative_and_control() {
-        let checkless = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b - 1").unwrap();
-        let with_checks = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
-        let mv1 = dummy_move();
-        let mv2 = Move {
-            from: Some(0),
-            to: 2,
-            promote: false,
-            drop_kind: None,
-        };
+        let root_single = Board::from_sfen("9/9/9/4k4/9/4P4/9/9/9 b - 1").unwrap();
+        let mv_5f5e = Move::from_usi("5f5e").unwrap();
+        let and_after_5f5e = root_single.apply(mv_5f5e);
+        let mv_5d5e = Move::from_usi("5d5e").unwrap();
+        let checkless_leaf = and_after_5f5e.apply(mv_5d5e);
+        assert!(crate::movegen::checking_moves(&root_single) == vec![mv_5f5e]);
+        assert!(crate::movegen::checking_moves(&checkless_leaf).is_empty());
 
-        // 1. Positive synthetic case: OR 0 -> AND 1 -> checkless OR 2.
+        // 1. Positive Shogi case: OR 0 -> AND 1 -> checkless OR 2 with exact transitions.
         let mut pos = DfpnSolver::new(1000);
         pos.nodes.push(Node {
-            board: with_checks.clone(),
+            board: root_single.clone(),
             attacker: true,
             pn: INF,
             dn: 0,
             state: NodeState::Expanded {
-                moves: vec![mv1],
-                children: vec![(mv1, 1)],
+                moves: vec![mv_5f5e],
+                children: vec![(mv_5f5e, 1)],
             },
             history_dependent: false,
             estimated: true,
         });
         pos.nodes.push(Node {
-            board: checkless.clone(),
+            board: and_after_5f5e.clone(),
             attacker: false,
             pn: INF,
             dn: 0,
             state: NodeState::Expanded {
-                moves: vec![mv1],
-                children: vec![(mv1, 2)],
+                moves: vec![mv_5d5e],
+                children: vec![(mv_5d5e, 2)],
             },
             history_dependent: false,
             estimated: true,
         });
         pos.nodes.push(Node {
-            board: checkless.clone(),
+            board: checkless_leaf.clone(),
             attacker: true,
             pn: INF,
             dn: 0,
@@ -2848,25 +2944,25 @@ mod tests {
         // 2. Negative (cycle-only): OR 0 -> AND 1 -> OR 0, even with dn=0 and !history_dependent.
         let mut cyc = DfpnSolver::new(1000);
         cyc.nodes.push(Node {
-            board: with_checks.clone(),
+            board: root_single.clone(),
             attacker: true,
             pn: INF,
             dn: 0,
             state: NodeState::Expanded {
-                moves: vec![mv1],
-                children: vec![(mv1, 1)],
+                moves: vec![mv_5f5e],
+                children: vec![(mv_5f5e, 1)],
             },
             history_dependent: false,
             estimated: true,
         });
         cyc.nodes.push(Node {
-            board: with_checks.clone(),
+            board: and_after_5f5e.clone(),
             attacker: false,
             pn: INF,
             dn: 0,
             state: NodeState::Expanded {
-                moves: vec![mv1],
-                children: vec![(mv1, 0)],
+                moves: vec![mv_5d5e],
+                children: vec![(mv_5d5e, 0)],
             },
             history_dependent: false,
             estimated: true,
@@ -2876,22 +2972,43 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // 3. Negative (unexpanded attacker branch): OR 0 has 2 moves, only 1 child created.
+        // 3. Negative (unexpanded attacker branch): 5d5c and 5d5c+ are both legal checking moves,
+        //    but only 1 child is created.
+        let or_two_checks = Board::from_sfen("9/4k4/9/4P4/9/9/9/9/9 b - 1").unwrap();
+        let mv_5d5c = Move::from_usi("5d5c").unwrap();
+        let mv_5d5cp = Move::from_usi("5d5c+").unwrap();
+        assert_eq!(crate::movegen::checking_moves(&or_two_checks).len(), 2);
+        let and_5d5c = or_two_checks.apply(mv_5d5c);
+        let mv_5b5c = Move::from_usi("5b5c").unwrap();
+        let leaf_5b5c = and_5d5c.apply(mv_5b5c);
+
         let mut partial = DfpnSolver::new(1000);
         partial.nodes.push(Node {
-            board: with_checks,
+            board: or_two_checks.clone(),
             attacker: true,
             pn: INF,
             dn: 0,
             state: NodeState::Expanded {
-                moves: vec![mv1, mv2],
-                children: vec![(mv1, 1)],
+                moves: vec![mv_5d5c, mv_5d5cp],
+                children: vec![(mv_5d5c, 1)],
             },
             history_dependent: false,
             estimated: true,
         });
         partial.nodes.push(Node {
-            board: checkless,
+            board: and_5d5c.clone(),
+            attacker: false,
+            pn: INF,
+            dn: 0,
+            state: NodeState::Expanded {
+                moves: vec![mv_5b5c],
+                children: vec![(mv_5b5c, 2)],
+            },
+            history_dependent: false,
+            estimated: true,
+        });
+        partial.nodes.push(Node {
+            board: leaf_5b5c.clone(),
             attacker: true,
             pn: INF,
             dn: 0,
@@ -2899,15 +3016,133 @@ mod tests {
             history_dependent: false,
             estimated: true,
         });
-        // Checkless leaf 1 is certified, while partial OR 0 with unexpanded branch is NOT.
         assert_eq!(
             partial
+                .certify_acyclic_unbounded_disproofs(&mut ctl)
+                .unwrap(),
+            vec![1, 2]
+        );
+
+        // 4a. Negative (AND board.apply(mv) != child.board, simulating hash-shared collision).
+        let wrong_leaf = Board::from_sfen("9/9/9/9/3k5/9/9/9/9 b - 1").unwrap();
+        let mut and_mismatch = DfpnSolver::new(1000);
+        and_mismatch.nodes.push(Node {
+            board: and_after_5f5e.clone(),
+            attacker: false,
+            pn: INF,
+            dn: 0,
+            state: NodeState::Expanded {
+                moves: vec![mv_5d5e],
+                children: vec![(mv_5d5e, 1)],
+            },
+            history_dependent: false,
+            estimated: true,
+        });
+        and_mismatch.nodes.push(Node {
+            board: wrong_leaf,
+            attacker: true,
+            pn: INF,
+            dn: 0,
+            state: NodeState::Terminal,
+            history_dependent: false,
+            estimated: true,
+        });
+        assert_eq!(
+            and_mismatch
                 .certify_acyclic_unbounded_disproofs(&mut ctl)
                 .unwrap(),
             vec![1]
         );
 
-        // 4. Control support: Cancelled, Deadline, NodeBudget, MemoryBudget.
+        // 4b. Negative (OR `moves` omits a real legal checking move even when children.len() == moves.len()).
+        let mut or_omitted = DfpnSolver::new(1000);
+        or_omitted.nodes.push(Node {
+            board: or_two_checks,
+            attacker: true,
+            pn: INF,
+            dn: 0,
+            state: NodeState::Expanded {
+                moves: vec![mv_5d5c],
+                children: vec![(mv_5d5c, 1)],
+            },
+            history_dependent: false,
+            estimated: true,
+        });
+        or_omitted.nodes.push(Node {
+            board: and_5d5c,
+            attacker: false,
+            pn: INF,
+            dn: 0,
+            state: NodeState::Expanded {
+                moves: vec![mv_5b5c],
+                children: vec![(mv_5b5c, 2)],
+            },
+            history_dependent: false,
+            estimated: true,
+        });
+        or_omitted.nodes.push(Node {
+            board: leaf_5b5c,
+            attacker: true,
+            pn: INF,
+            dn: 0,
+            state: NodeState::Terminal,
+            history_dependent: false,
+            estimated: true,
+        });
+        assert_eq!(
+            or_omitted
+                .certify_acyclic_unbounded_disproofs(&mut ctl)
+                .unwrap(),
+            vec![1, 2]
+        );
+
+        // 4c. Negative (OR child board does not equal parent.board.apply(mv)).
+        let other_and = Board::from_sfen("9/9/4k4/4P4/9/9/9/9/9 w - 1").unwrap();
+        let mv_5c5d = Move::from_usi("5c5d").unwrap();
+        let other_leaf = other_and.apply(mv_5c5d);
+        let mut or_wrong_child = DfpnSolver::new(1000);
+        or_wrong_child.nodes.push(Node {
+            board: root_single,
+            attacker: true,
+            pn: INF,
+            dn: 0,
+            state: NodeState::Expanded {
+                moves: vec![mv_5f5e],
+                children: vec![(mv_5f5e, 1)],
+            },
+            history_dependent: false,
+            estimated: true,
+        });
+        // Node 1 is a valid certified AND node, but NOT for `root_single.apply(mv_5f5e)`.
+        or_wrong_child.nodes.push(Node {
+            board: other_and,
+            attacker: false,
+            pn: INF,
+            dn: 0,
+            state: NodeState::Expanded {
+                moves: vec![mv_5c5d],
+                children: vec![(mv_5c5d, 2)],
+            },
+            history_dependent: false,
+            estimated: true,
+        });
+        or_wrong_child.nodes.push(Node {
+            board: other_leaf,
+            attacker: true,
+            pn: INF,
+            dn: 0,
+            state: NodeState::Terminal,
+            history_dependent: false,
+            estimated: true,
+        });
+        assert_eq!(
+            or_wrong_child
+                .certify_acyclic_unbounded_disproofs(&mut ctl)
+                .unwrap(),
+            vec![1, 2]
+        );
+
+        // 5. Control support: Cancelled, Deadline, NodeBudget, MemoryBudget.
         let stop = AtomicBool::new(true);
         let mut ctl_cancel = Control::new(Some(&stop), None, None);
         assert_eq!(

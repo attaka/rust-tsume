@@ -857,7 +857,7 @@ fn certified_acyclic_seeds_positive_shogi_disproofs_and_respects_cancellation() 
     let board = Board::from_sfen("9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1").unwrap();
 
     let mut s_cert = DfpnSolver::new(200_000);
-    s_cert.set_est_config(0, 0, false);
+    s_cert.set_est_config(3, 0, false); // Canonical Config A (3/0/0)
     s_cert.set_disproof_seed_policy(DisproofSeedPolicy::CertifiedAcyclic);
     let cert_pv = match s_cert.solve(&board) {
         DfpnResult::Mate { pv, pv_minimal, .. } => {
@@ -891,4 +891,24 @@ fn certified_acyclic_seeds_positive_shogi_disproofs_and_respects_cancellation() 
     let stop = Arc::new(AtomicBool::new(true));
     s_cancel.set_cancellation(Some(stop), None);
     assert!(matches!(s_cancel.solve(&board), DfpnResult::Unknown { .. }));
+}
+
+#[test]
+fn certified_acyclic_seed_budget_exhaustion_still_runs_minimization() {
+    let board = Board::from_sfen("9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1").unwrap();
+    let mut solver = DfpnSolver::new(200_000);
+    solver.set_est_config(3, 0, false); // Canonical Config A (3/0/0)
+    solver.set_disproof_seed_policy(DisproofSeedPolicy::CertifiedAcyclic);
+    solver.set_disproof_seed_budget(Some(1));
+    match solver.solve(&board) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert!(pv_minimal);
+            assert!(verify_pv_excl(&board, &pv));
+            let stats = solver.last_shortest_stats().expect("ShortestStats missing");
+            assert_eq!(stats.seeded_disproofs, 0);
+            assert!(stats.iterations >= 1);
+            assert!(stats.bounded_visits > 0);
+        }
+        other => panic!("expected Mate after seed budget exhaustion, got {other:?}"),
+    }
 }
