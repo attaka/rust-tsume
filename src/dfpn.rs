@@ -140,6 +140,26 @@ struct DomEntry {
     dn: u32,
 }
 
+/// Witness data attached to an arena node settled without growing full
+/// child nodes (via `estimate` or `ProofPieces`).
+///
+/// Five distinct plies concepts are kept separate across the solver
+/// (Phase A-1):
+/// 1. `pv`: one concrete legal mating witness (may follow a single
+///    defence shorter than the position's full forced-mate bound).
+/// 2. Longest defence line in a proof tree.
+/// 3. `upper_bound`: proven forced-mate plies upper bound across all
+///    defences of the proof behind this node; bounded re-searches
+///    (`refine_mate` and proof-tree rebuilds) must use this bound,
+///    never `pv.len()`.
+/// 4. Strict shortest mate length (mudaai-allowing shortest forced mate).
+/// 5. Nominal mate length (modulo mudaai, after `filter_pv`).
+#[derive(Clone)]
+struct ProvenLeaf {
+    pv: Vec<Move>,
+    upper_bound: usize,
+}
+
 pub struct DfpnSolver {
     nodes: Vec<Node>,
     /// Graph index: full position hash -> arena index. Every created
@@ -150,15 +170,9 @@ pub struct DfpnSolver {
     on_path: std::collections::HashSet<usize>,
     tt: HashMap<u64, (u32, u32)>,
     dom: HashMap<u64, Vec<DomEntry>>,
-    /// Mating lines for nodes proven by the estimation search, used by
-    /// PV extraction (the nodes themselves stay unexpanded).
-    /// A proven line for a node, with the proof's plies bound kept
-    /// separately (Phase 0.1-2): the line is one defence's witness,
-    /// the bound is the longest line of the proof behind it. The
-    /// two are different quantities and must not be conflated --
-    /// bounded re-searches and rebuilds use the bound, PV
-    /// presentation uses the line.
-    proof_pv: HashMap<usize, (Vec<Move>, usize)>,
+    /// Proven-leaf witnesses and their separate forced-mate upper bounds
+    /// (Phase A-1).
+    proven_leaves: HashMap<usize, ProvenLeaf>,
     path: Vec<u64>,
     visits: u64,
     visit_budget: u64,
@@ -366,7 +380,7 @@ impl DfpnSolver {
             on_path: std::collections::HashSet::new(),
             tt: HashMap::new(),
             dom: HashMap::new(),
-            proof_pv: HashMap::new(),
+            proven_leaves: HashMap::new(),
             path: Vec::new(),
             visits: 0,
             visit_budget,
@@ -485,7 +499,7 @@ impl DfpnSolver {
         self.on_path.clear();
         self.tt.clear();
         self.dom.clear();
-        self.proof_pv.clear();
+        self.proven_leaves.clear();
         self.path.clear();
         self.visits = 0;
         self.est_nodes = 0;
@@ -611,7 +625,10 @@ impl DfpnSolver {
             self.populate_proof_pieces();
             match self.extract_pv(root) {
                 Some(pv) if verify_pv(board, &pv) => {
-                    let bound = pv.len();
+                    let bound = self
+                        .proven_upper_bound(root)
+                        .unwrap_or(pv.len())
+                        .max(pv.len());
                     self.refine_mate(board, pv, bound, visits, nodes)
                 }
                 _ => DfpnResult::Unknown { visits, nodes },
@@ -748,8 +765,8 @@ impl DfpnSolver {
     }
 
     /// Interpret an estimation result for node `idx` as
-    /// (pn, dn, terminal, history_dependent). A proven line is
-    /// stored into `proof_pv` as a side effect.
+    /// (pn, dn, terminal, history_dependent). A proven leaf witness is
+    /// stored into `proven_leaves` as a side effect.
     fn apply_estimate(
         &mut self,
         idx: usize,
@@ -759,7 +776,13 @@ impl DfpnSolver {
         if *epn == 0 {
             if let Some(line) = epv {
                 let n = line.len();
-                self.proof_pv.insert(idx, (line.clone(), n));
+                self.proven_leaves.insert(
+                    idx,
+                    ProvenLeaf {
+                        pv: line.clone(),
+                        upper_bound: n,
+                    },
+                );
                 return (0, INF, true, *epd);
             }
             return (*epn, *edn, false, *epd);
@@ -850,7 +873,13 @@ impl DfpnSolver {
             pn = 0;
             dn = INF;
             terminal = true;
-            self.proof_pv.insert(cidx, entry);
+            self.proven_leaves.insert(
+                cidx,
+                ProvenLeaf {
+                    pv: entry.0,
+                    upper_bound: entry.1,
+                },
+            );
         } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
             pn = tpn;
             dn = tdn;
@@ -868,7 +897,13 @@ impl DfpnSolver {
                 if r.0 == 0 {
                     if let Some(line) = r.2 {
                         let n = line.len();
-                        self.proof_pv.insert(cidx, (line, n));
+                        self.proven_leaves.insert(
+                            cidx,
+                            ProvenLeaf {
+                                pv: line,
+                                upper_bound: n,
+                            },
+                        );
                         terminal = true;
                     }
                 }
@@ -948,7 +983,13 @@ impl DfpnSolver {
                     if r.0 == 0 {
                         if let Some(line) = r.2 {
                             let n = line.len();
-                            self.proof_pv.insert(idx, (line, n));
+                            self.proven_leaves.insert(
+                                idx,
+                                ProvenLeaf {
+                                    pv: line,
+                                    upper_bound: n,
+                                },
+                            );
                             self.nodes[idx].state = NodeState::Terminal;
                         }
                     }
@@ -1147,9 +1188,13 @@ impl DfpnSolver {
         }
     }
 
-    /// Length of the PV below `idx` in a proven tree (attacker minimises,
-    /// defender maximises).
-    fn pv_len(
+    /// Proven forced-mate plies bound below `idx` for child selection in
+    /// `extract_pv` (attacker minimises, defender maximises).
+    ///
+    /// Uses `leaf.upper_bound` on `proven_leaves` hits (never `leaf.pv.len()`,
+    /// which may reflect a single shorter witness) and always removes `idx`
+    /// from `visiting` on return.
+    fn pv_selection_bound(
         &self,
         idx: usize,
         memo: &mut HashMap<usize, usize>,
@@ -1164,35 +1209,115 @@ impl DfpnSolver {
             // prefer an acyclic witness.
             return usize::MAX;
         }
-        if let Some(pv) = self.proof_pv.get(&idx) {
-            let v = pv.0.len();
-            memo.insert(idx, v);
-            return v;
-        }
-        let node = &self.nodes[idx];
-        let v = match &node.state {
-            NodeState::Expanded { children, .. } => {
-                if node.attacker {
-                    children
-                        .iter()
-                        .filter(|&&(_, c)| self.nodes[c].pn == 0)
-                        .map(|&(_, c)| 1usize.saturating_add(self.pv_len(c, memo, visiting)))
-                        .min()
-                        .unwrap_or(0)
-                } else {
-                    children
-                        .iter()
-                        .filter(|&&(_, c)| self.nodes[c].pn == 0)
-                        .map(|&(_, c)| 1usize.saturating_add(self.pv_len(c, memo, visiting)))
-                        .max()
-                        .unwrap_or(0)
+        let v = if let Some(leaf) = self.proven_leaves.get(&idx) {
+            leaf.upper_bound
+        } else {
+            let node = &self.nodes[idx];
+            match &node.state {
+                NodeState::Expanded { children, .. } => {
+                    if node.attacker {
+                        children
+                            .iter()
+                            .filter(|&&(_, c)| self.nodes[c].pn == 0)
+                            .map(|&(_, c)| {
+                                1usize.saturating_add(self.pv_selection_bound(c, memo, visiting))
+                            })
+                            .min()
+                            .unwrap_or(0)
+                    } else {
+                        children
+                            .iter()
+                            .filter(|&&(_, c)| self.nodes[c].pn == 0)
+                            .map(|&(_, c)| {
+                                1usize.saturating_add(self.pv_selection_bound(c, memo, visiting))
+                            })
+                            .max()
+                            .unwrap_or(0)
+                    }
                 }
+                _ => 0,
             }
-            _ => 0,
         };
         visiting.remove(&idx);
         memo.insert(idx, v);
         v
+    }
+
+    /// Exact proven forced-mate plies upper bound across all defences in
+    /// the proven arena subgraph rooted at `root`. Returns `None` if any
+    /// required defender reply is unexpanded, unproven, or cyclic.
+    fn proven_upper_bound(&self, root: usize) -> Option<usize> {
+        fn rec(
+            solver: &DfpnSolver,
+            idx: usize,
+            memo: &mut HashMap<usize, Option<usize>>,
+            visiting: &mut std::collections::HashSet<usize>,
+        ) -> Option<usize> {
+            if let Some(&cached) = memo.get(&idx) {
+                return cached;
+            }
+            if !visiting.insert(idx) {
+                return None;
+            }
+            let res = if let Some(leaf) = solver.proven_leaves.get(&idx) {
+                Some(leaf.upper_bound)
+            } else {
+                let node = &solver.nodes[idx];
+                if node.pn != 0 {
+                    None
+                } else {
+                    match &node.state {
+                        NodeState::Terminal => {
+                            if !node.attacker && is_mated(&node.board) {
+                                Some(0)
+                            } else {
+                                None
+                            }
+                        }
+                        NodeState::Unexpanded => None,
+                        NodeState::Expanded { moves, children } => {
+                            if node.attacker {
+                                children
+                                    .iter()
+                                    .filter(|&&(_, c)| solver.nodes[c].pn == 0)
+                                    .filter_map(|&(_, c)| rec(solver, c, memo, visiting))
+                                    .min()
+                                    .map(|b| 1usize.saturating_add(b))
+                            } else if children.len() != moves.len() {
+                                None
+                            } else {
+                                let mut max_b = 0usize;
+                                let mut all_ok = true;
+                                for &(_, c) in children {
+                                    if solver.nodes[c].pn != 0 {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    let Some(b) = rec(solver, c, memo, visiting) else {
+                                        all_ok = false;
+                                        break;
+                                    };
+                                    if b > max_b {
+                                        max_b = b;
+                                    }
+                                }
+                                if all_ok {
+                                    Some(1usize.saturating_add(max_b))
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            visiting.remove(&idx);
+            memo.insert(idx, res);
+            res
+        }
+        let mut memo = HashMap::new();
+        let mut visiting = std::collections::HashSet::new();
+        rec(self, root, &mut memo, &mut visiting)
     }
 
     /// After a successful proof, harvest proof trees from the
@@ -1240,14 +1365,19 @@ impl DfpnSolver {
         // The root (arena index 0) matters most: if the arena walk
         // could not rebuild its tree (deep subtrees proven through
         // shared nodes), fall back to the exhaustive builder,
-        // bounded by the df-pn line's length.
+        // bounded by the proven upper bound (not just a single line's
+        // length).
         let root_board = self.nodes[0].board.clone();
         if !self.ppt.has(&root_board, self.attacker_color) && ctl.check_now().is_ok() {
             if let Some(line) = self.extract_pv(0) {
+                let bound = self
+                    .proven_upper_bound(0)
+                    .unwrap_or(line.len())
+                    .max(line.len());
                 let outcome = build_proof_for_with_control(
                     &root_board,
                     self.attacker_color,
-                    line.len(),
+                    bound,
                     &mut ctl,
                 );
                 if let Some(tree) = outcome.proof {
@@ -1290,7 +1420,7 @@ impl DfpnSolver {
                 if !node.attacker && is_mated(&node.board) {
                     Ok(Some(Proof::Mated))
                 } else if node.pn == 0 {
-                    let Some((_line, bound)) = self.proof_pv.get(&idx) else {
+                    let Some(leaf) = self.proven_leaves.get(&idx) else {
                         return Ok(None);
                     };
                     if ctl.remaining_budget().unwrap_or(0) == 0 {
@@ -1300,7 +1430,7 @@ impl DfpnSolver {
                     let outcome = build_proof_for_with_control(
                         &node.board,
                         self.attacker_color,
-                        *bound,
+                        leaf.upper_bound,
                         &mut child_ctl,
                     );
                     ctl.absorb_child(&child_ctl);
@@ -1351,8 +1481,8 @@ impl DfpnSolver {
             if !seen.insert(idx) {
                 return None; // proof walk cycled; no presentable line
             }
-            if let Some((pv, _bound)) = self.proof_pv.get(&idx).cloned() {
-                out.extend(pv);
+            if let Some(leaf) = self.proven_leaves.get(&idx) {
+                out.extend(leaf.pv.iter().copied());
                 return Some(out);
             }
             if self.nodes[idx].state == NodeState::Unexpanded && self.nodes[idx].pn == 0 {
@@ -1375,7 +1505,7 @@ impl DfpnSolver {
                                 self.nodes[c].pn == 0 && !seen.contains(&c)
                             })
                             .min_by_key(|&&(_, c)| {
-                                self.pv_len(c, &mut memo, &mut visiting)
+                                self.pv_selection_bound(c, &mut memo, &mut visiting)
                             })
                     } else {
                         children
@@ -1384,7 +1514,7 @@ impl DfpnSolver {
                                 self.nodes[c].pn == 0 && !seen.contains(&c)
                             })
                             .max_by_key(|&&(_, c)| {
-                                self.pv_len(c, &mut memo, &mut visiting)
+                                self.pv_selection_bound(c, &mut memo, &mut visiting)
                             })
                     };
                     let &(mv, c) = chosen?;
@@ -1400,5 +1530,115 @@ impl DfpnSolver {
                 NodeState::Unexpanded => return None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_move() -> Move {
+        Move {
+            from: Some(0),
+            to: 1,
+            promote: false,
+            drop_kind: None,
+        }
+    }
+
+    #[test]
+    fn proven_upper_bound_uses_leaf_bound_not_pv_len() {
+        let b = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
+        let mut solver = DfpnSolver::new(1000);
+        // Node 0: attacker expanded -> child 1 (defender expanded) -> child 2 (proven leaf: pv len 2, bound 8)
+        // Expected root bound: 1 + 1 + 8 = 10, even though extracted pv len is 4.
+        solver.nodes.push(Node {
+            board: b.clone(),
+            attacker: true,
+            pn: 0,
+            dn: INF,
+            state: NodeState::Expanded {
+                moves: vec![dummy_move()],
+                children: vec![(dummy_move(), 1)],
+            },
+            history_dependent: false,
+            estimated: true,
+        });
+        solver.nodes.push(Node {
+            board: b.clone(),
+            attacker: false,
+            pn: 0,
+            dn: INF,
+            state: NodeState::Expanded {
+                moves: vec![dummy_move()],
+                children: vec![(dummy_move(), 2)],
+            },
+            history_dependent: false,
+            estimated: true,
+        });
+        solver.nodes.push(Node {
+            board: b,
+            attacker: true,
+            pn: 0,
+            dn: INF,
+            state: NodeState::Terminal,
+            history_dependent: false,
+            estimated: true,
+        });
+        solver.proven_leaves.insert(
+            2,
+            ProvenLeaf {
+                pv: vec![dummy_move(), dummy_move(), dummy_move()],
+                upper_bound: 9,
+            },
+        );
+        assert_eq!(solver.proven_upper_bound(0), Some(11));
+
+        let mut memo = HashMap::new();
+        let mut visiting = std::collections::HashSet::new();
+        assert_eq!(solver.pv_selection_bound(0, &mut memo, &mut visiting), 11);
+        assert!(visiting.is_empty(), "visiting set must not leak on leaf hit");
+    }
+
+    #[test]
+    fn proven_upper_bound_rejects_partial_defender_expansion() {
+        let b = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
+        let mut solver = DfpnSolver::new(1000);
+        let mv1 = dummy_move();
+        let mv2 = Move {
+            from: Some(0),
+            to: 2,
+            promote: false,
+            drop_kind: None,
+        };
+        solver.nodes.push(Node {
+            board: b.clone(),
+            attacker: false,
+            pn: 0,
+            dn: INF,
+            state: NodeState::Expanded {
+                moves: vec![mv1, mv2],
+                children: vec![(mv1, 1)],
+            },
+            history_dependent: false,
+            estimated: true,
+        });
+        solver.nodes.push(Node {
+            board: b,
+            attacker: true,
+            pn: 0,
+            dn: INF,
+            state: NodeState::Terminal,
+            history_dependent: false,
+            estimated: true,
+        });
+        solver.proven_leaves.insert(
+            1,
+            ProvenLeaf {
+                pv: vec![mv1],
+                upper_bound: 1,
+            },
+        );
+        assert_eq!(solver.proven_upper_bound(0), None);
     }
 }
