@@ -391,7 +391,11 @@ fn estimate(
         if allowance.saturating_sub(1) < width {
             hints.cache.cuts += 1;
             let cost = width.min(EST_CLAMP as u64) as u32;
-            return if attacker { (1, cost, None, false) } else { (cost, 1, None, false) };
+            return if attacker {
+                (1, cost, None, false)
+            } else {
+                (cost, 1, None, false)
+            };
         }
         child_allowance = (allowance - 1) / width;
     }
@@ -406,7 +410,8 @@ fn estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cpv, cpd) = estimate(&cb, false, depth - 1, ctl, path, hints, child_allowance);
+            let (cpn, cdn, cpv, cpd) =
+                estimate(&cb, false, depth - 1, ctl, path, hints, child_allowance);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 break;
@@ -448,7 +453,8 @@ fn estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cpv, cpd) = estimate(&cb, true, depth - 1, ctl, path, hints, child_allowance);
+            let (cpn, cdn, cpv, cpd) =
+                estimate(&cb, true, depth - 1, ctl, path, hints, child_allowance);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 all_proven = false;
@@ -599,6 +605,7 @@ impl DfpnSolver {
         self.proof_only = on;
     }
 
+    /// Heuristic cache hits and width cutoffs in the current solve.
     pub fn probe_reuse_counts(&self) -> (u64, u64) {
         (self.frontier.cache.hits, self.frontier.cache.cuts)
     }
@@ -1045,7 +1052,10 @@ impl DfpnSolver {
         let mut ctl = Control::new(stop_arc.as_deref(), self.deadline, Some(self.est_budget));
         let mut path = path;
         let t_est = if self.prof { Some(Instant::now()) } else { None };
-        let r = estimate(board, attacker, self.est_depth, &mut ctl, &mut path, &mut self.frontier, self.est_budget);
+        let r = estimate(
+            board, attacker, self.est_depth, &mut ctl, &mut path, &mut self.frontier,
+            self.est_budget,
+        );
         self.est_nodes += ctl.nodes_used();
         if ctl.is_aborted_externally() {
             self.aborted = true;

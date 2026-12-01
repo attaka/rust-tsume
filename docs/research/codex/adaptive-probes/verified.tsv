@@ -1,0 +1,4 @@
+problem	reported_upper_bound	independent_check
+z206	53	unverified nodes=250001 stop=Some(NodeBudget)
+z076	9	accepted bound=9 nodes=21268
+z010	19	unverified nodes=250001 stop=Some(NodeBudget)

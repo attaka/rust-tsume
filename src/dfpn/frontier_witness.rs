@@ -130,6 +130,10 @@ mod tests {
         engine.set_proof_only(true);
         assert!(matches!(engine.solve(&board), DfpnResult::Mate { .. }));
         assert!(engine.estimate_movegen_counts().1 > 0);
+        #[cfg(feature = "research-probe-cache")]
+        assert!(engine.probe_reuse_counts().0 > 0);
+        #[cfg(feature = "research-adaptive-probes")]
+        assert!(engine.probe_reuse_counts().1 > 0);
         let bound = engine.last_proven_upper_bound().unwrap();
         let proof = build_proof_with_budget(&board, bound, 100_000).unwrap();
         assert!(check_proof(&board, &proof));

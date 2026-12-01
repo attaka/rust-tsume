@@ -1,0 +1,29 @@
+// Evaluator input is the measured strict upper bound and the starting SFEN.
+// This program does not call the experimental engine.
+use rust_tsume::board::Board;
+use rust_tsume::proof::{build_proof_for_controlled, check_proof, proof_plies};
+use std::time::{Duration, Instant};
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let bound = args.next().expect("bound").parse().expect("integer plies");
+    let board = Board::from_sfen(&args.next().expect("SFEN")).expect("valid SFEN");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let result =
+        build_proof_for_controlled(&board, board.turn, bound, 250_000, None, Some(deadline));
+    match result.proof {
+        Some(proof) => {
+            assert!(check_proof(&board, &proof));
+            assert!(proof_plies(&proof) <= bound);
+            println!(
+                "accepted bound={} nodes={}",
+                proof_plies(&proof),
+                result.nodes_used
+            );
+        }
+        None => println!(
+            "unverified nodes={} stop={:?}",
+            result.nodes_used, result.stop_reason
+        ),
+    }
+}
