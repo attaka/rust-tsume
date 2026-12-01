@@ -33,10 +33,15 @@ From studying `komori-n/KomoringHeights` (`mate_len.hpp`, `search_result.hpp`, `
    - Because `SharedBounds` accumulates **both** proven subtrees (`proven_len`) and path-independent disproof lower bounds (`disproven_len`) across iterations, each subsequent `rem = best_len - 2` query prunes hopeless lines immediately and confirms `best_len` is exact minimal `L*` as soon as `rem = best_len - 2` returns `Dn() == 0` (path-independently disproven).
 4. **Difference Between KH Baseline and `rust-tsume` Phase S**:
    - **Disproof Soundness & Finite vs Unbounded Separation**: Finite `disproven_len = k < UNBOUNDED` ONLY means "no forced mate in `<= k` plies", NEVER "no forced mate at any depth" (`UNBOUNDED`). `SharedBounds` strictly distinguishes finite `MateLen` bounds from `MateLen::UNBOUNDED`, and never exports finite-bound disproofs into unbounded `DfpnSolver` state.
-   - **Cross-Path GHI Guard (Muse PR #8)**: KH uses `RepetitionTable` keyed by `path_key_` plus `repetition_start`. Following Muse's PR #8 model-level GHI analysis, our `BoundedDfpn` explicitly tracks `rep_ancestor: Option<(usize, ExactBoardKey)>` (minimum recursion depth of any path-repetition leaf contributing to a disproof):
-     - A disproof depending on a repetition ancestor at depth `rd < node_depth` may only stay on the active ancestor chain that contains `path_keys[rd] == rkey`.
-     - Cross-path sharing verifies `path_keys.get(rd) == Some(&rkey)` upon reuse; mismatches unlink cleanly into a fresh unshared node rather than propagating a false disproof.
-     - Only disproofs with `rep_ancestor == None` (including cycles completely closed at `rd == node_depth`) are persisted to `SharedBounds` / `dom` and allowed to certify `ExactMinimal`.
+   - **Cross-Path GHI Guard & Root Invariant (Muse PR #8 + C5 Adversarial Review)**:
+     - Following Muse's PR #8 Cycle 2–7 analysis (especially C5 stale `history_dependent` flag collapse), `DfpnSolver::refine_mate` **never** transfers `(!history_dependent && dn == 0)` or `self.dom` entries from initial df-pn into `SharedBounds`. Under `DisproofSeedPolicy::Off` (default), minimization starts with an empty disproof table; under `DisproofSeedPolicy::CertifiedAcyclic`, only an independent least-fixed-point acyclic fixpoint rooted strictly at checkless attacker-to-move terminals (`checking_moves(&b).is_empty()`) is seeded.
+     - `BoundedDfpn` explicitly tracks `rep_deps: Vec<(usize, ExactBoardKey)>` (all path-repetition ancestor dependencies `(rd, rkey)` with `rd < node_depth`):
+       - Cross-path sharing verifies `path_keys.get(rd) == Some(&rkey)` upon reuse; mismatches unlink cleanly into a fresh unshared node (`ghi_repairs += 1`) rather than propagating a false disproof.
+       - Only disproofs with `rep_deps.is_empty()` are persisted to `SharedBounds` / `dom` and allowed to certify `ExactMinimal`.
+       - At the root (`my_depth == 0`), `d.0 < 0` is structurally empty (`debug_assert!(root_reps.is_empty())`); any internal cycles back to root genuinely belong to the root subproblem, while cross-path sibling cycles are defended dynamically via `rep_deps_match_path` unsharing/repair (`ghi_repairs`).
+     - **Single-Attacker Binding & Verified Disproof API**:
+       - `SharedBounds::new(attacker: Color, use_dominance: bool)` binds a `SharedBounds` instance to a single attacker color and refuses cross-color queries/updates.
+       - Unverified public disproof injection APIs (`record_disproof`, `record_unbounded_disproof`, `seed_dom_unbounded`) are private; external callers must go through `SharedBounds::record_verified_disproof(&mut self, board, dlen, ctl)`, which verifies finite disproofs using an isolated path-independent `BoundedDfpn` and accepts `MateLen::UNBOUNDED` only on checkless attacker-to-move boards.
    - **Do Not Exclude Shorter Lines Outside Initial `ProofDag`**: `ProofDag` interior entries in `ProofDagGuided` ONLY:
      1. Instant-prove a node (`pn = 0`) when its stored `exact_plies <= rem`, returning its verified `SubDag` without search; and
      2. Put the `ProofDag`'s `attack_move` hint **first** in attacker move ordering — all other legal checking moves remain unpruned so shorter lines outside `initial_proof` are never missed!
@@ -56,8 +61,9 @@ From studying `komori-n/KomoringHeights` (`mate_len.hpp`, `search_result.hpp`, `
   - `ProofDagGuided` (default): `initial_proof` interior indexing (`exact_plies` instant proof + `attack_move` move-ordering hint, zero move pruning) + learned disproof/proof bounds.
   - `KhBoundedDfpn`: KH baseline reusing initial unbounded disproofs and cross-iteration `SharedBounds` / `dom`, **without** `initial_proof` interior seeding or `attack_move` hints.
   - `LegacyAndOr`: existing `Solver::solve(board, ub)` iterative deepening (`exclude_mudaai = false`) retained solely for controlled ablation.
-- `pub struct SharedBounds`: persistent per-minimize (and optionally caller-seeded) exact `(proven_len, disproven_len)` table + bounded hand-dominance `dom` table.
-- `pub struct ShortestStats`: `iterations`, `bounded_visits`, `bounded_nodes`, `est_nodes`, `proof_reuse_hits`, `disproof_reuse_hits`, `disproof_entries`, `proof_entries`, `ghi_aborts`.
+- `pub enum DisproofSeedPolicy`: `Off` (default) vs `CertifiedAcyclic`.
+- `pub struct SharedBounds`: single-attacker (`attacker: Color`) persistent `(proven_len, disproven_len)` table + bounded hand-dominance `dom` table with `record_verified_disproof`.
+- `pub struct ShortestStats`: `iterations`, `bounded_visits`, `bounded_nodes`, `est_nodes`, `proof_reuse_hits`, `disproof_reuse_hits`, `disproof_entries`, `proof_entries`, `ghi_aborts`, `ghi_repairs`, `seeded_disproofs`.
 - `pub enum ShortestOutcome`:
   - `ExactMinimal { strict_plies: usize, pv: Vec<Move>, proof_dag: Arc<ProofDag>, stats: ShortestStats }`
   - `Incomplete { best_plies: usize, best_pv: Option<Vec<Move>>, best_proof: Option<Arc<ProofDag>>, stop_reason: Option<StopReason>, stats: ShortestStats }`
