@@ -449,6 +449,12 @@ pub fn check_distances(graph: &Graph, dist: &[Option<u32>]) -> bool {
 /// each And node in the region) such that every reachable node
 /// stays `None` forever. This is the NoMate certificate, checked
 /// by region closure rather than by any solver's fixed point.
+///
+/// Contract (pinned by Cycle 1 exhaustive tests, FAILURES.md
+/// F5): this certifies the *visited region* only. Entries for
+/// nodes the closure never visits are uninterpreted and may be
+/// arbitrary. Callers needing a global certificate must pair
+/// this with [`check_distances`].
 pub fn check_nomate_region(graph: &Graph, dist: &[Option<u32>], root: usize) -> bool {
     if dist.get(root) != Some(&None) {
         return false;
@@ -1026,4 +1032,57 @@ pub fn shrink<F: Fn(&Graph) -> bool>(graph: &Graph, pred: F) -> Graph {
             return cur;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cycle 1: exhaustive certificate enumeration and mutation testing
+// ---------------------------------------------------------------------------
+
+/// Enumerate every assignment `dist: V -> None | Some(0..=max_val)`
+/// accepted by [`check_distances`]. Feasible only for small
+/// graphs ((max_val + 2)^n assignments).
+///
+/// Bound argument: in any accepted assignment, a node with
+/// value d has a witness chain (Or: follow a min child; And:
+/// follow a max child) of d strictly decreasing steps ending
+/// at a mate leaf, and strictly decreasing values cannot
+/// repeat a node, so d <= n - 1. Enumerating to 2n is
+/// therefore generous: if the checker is correct, the unique
+/// accepted assignment is the true one.
+pub fn accepted_assignments(graph: &Graph, max_val: u32) -> Vec<Vec<Option<u32>>> {
+    let n = graph.kinds.len();
+    let base = (max_val + 2) as u64;
+    let total = base.pow(n as u32);
+    let mut out = Vec::new();
+    let mut dist = vec![None; n];
+    for code in 0..total {
+        let mut x = code;
+        for cell in dist.iter_mut() {
+            let digit = (x % base) as u32;
+            *cell = if digit == 0 { None } else { Some(digit - 1) };
+            x /= base;
+        }
+        if check_distances(graph, &dist) {
+            out.push(dist.clone());
+        }
+    }
+    out
+}
+
+/// All single-node mutations of `dist`: for each node, every
+/// replacement value in `None | Some(0..=max_val)` different
+/// from the current one.
+pub fn single_mutations(dist: &[Option<u32>], max_val: u32) -> Vec<Vec<Option<u32>>> {
+    let mut out = Vec::new();
+    for v in 0..dist.len() {
+        for digit in 0..=(max_val + 1) {
+            let val = if digit == 0 { None } else { Some(digit - 1) };
+            if val != dist[v] {
+                let mut m = dist.to_vec();
+                m[v] = val;
+                out.push(m);
+            }
+        }
+    }
+    out
 }

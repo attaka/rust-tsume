@@ -1,0 +1,9 @@
+date,cycle,experiment,corpus,metric,value,unit,sha,notes
+2026-12-01,E0,layerB-agreement,600 random graphs,agreement,600/600,graphs,f6edce3,reference vs oracle distances
+2026-12-01,E0,layerA-hunt,15000 comparisons,mismatches,0,count,f6edce3,5 gen configs x 3 model configs x 1000 seeds
+2026-12-01,E0,stopgap-nomate-rate,5000 graphs,nomate_confirmed,1129/3523,graphs,f6edce3,32.0 percent combined sweep
+2026-12-01,E0,unsafe-nomate-rate,5000 graphs,nomate_confirmed,3514/3523,graphs,f6edce3,99.7 percent but FalseNoMate exists (hand-built)
+2026-12-01,E0,full-test-suite,release,passed,129/130,tests,f6edce3,1 ignored pre-existing z010 slow test
+2026-12-01,C1,exhaustive-assignments,30 graphs n=5 x 248832 assignments,unexpected_acceptances,0,count,PENDING,check_distances accepted set == truth
+2026-12-01,C1,mutation-sweep,500 graphs n=9,mutations_rejected,85500/85500,count,PENDING,single-node mutations of true certificates
+2026-12-01,C1,region-soundness,12 graphs n=4 exhaustive,acceptance_over_mate_root,0,count,PENDING,refined C1-H2 soundness core

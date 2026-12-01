@@ -382,3 +382,122 @@ fn checker_rejects_other_corruptions() {
     // node 3 cannot be in. Keep the rejection expectation:
     assert!(!check_distances(&g2, &c2));
 }
+
+// ---------------------------------------------------------------------------
+// Cycle 1: exhaustive enumeration + mutation testing of the
+// certificate checkers themselves (C1-H1 / C1-H2).
+// ---------------------------------------------------------------------------
+
+use rust_tsume::soundness::{accepted_assignments, single_mutations};
+
+#[test]
+fn exhaustive_assignments_unique_on_small_graphs() {
+    // Handcrafted small graphs, including cycles and a
+    // miniature pollution-free GHI shape.
+    let hand = [
+        "O>1;A!",
+        "O>1,2;A!;A>3;O>4;A!",
+        "O>1;A>0",
+        "O>1;A>2;O>1",
+        "O>1,2;A>3;A>3;A",
+        "O>1;A>2,3;O!;A",
+    ];
+    for s in hand {
+        let g = decode(s);
+        let truth = reference_solve(&g);
+        let accepted = accepted_assignments(&g, 2 * g.kinds.len() as u32);
+        assert_eq!(
+            accepted,
+            vec![truth],
+            "graph {s}: accepted set must be exactly the truth"
+        );
+    }
+    // Generated graphs, n = 4 and n = 5.
+    for (nodes, seeds) in [(4usize, 12u64), (5, 4)] {
+        let cfg = GenConfig::shogi_like(nodes);
+        for seed in 0..seeds {
+            let g = gen_graph(seed, &cfg);
+            let truth = reference_solve(&g);
+            let accepted = accepted_assignments(&g, 2 * nodes as u32);
+            assert_eq!(
+                accepted,
+                vec![truth],
+                "generated n={nodes} seed={seed}: accepted set must be exactly the truth"
+            );
+        }
+    }
+}
+
+#[test]
+fn nomate_region_soundness_core_on_small_graphs() {
+    // Refined C1-H2 (FAILURES.md F5): check_nomate_region
+    // certifies the region it visits, not the whole assignment.
+    // Exhaustively enumerate assignments on small graphs and
+    // require the soundness core: acceptance implies the root
+    // is truly NoMate. Completeness: the true assignment is
+    // accepted exactly when the root is NoMate.
+    let cfg = GenConfig::shogi_like(4);
+    for seed in 0..12u64 {
+        let g = gen_graph(seed, &cfg);
+        let truth = reference_solve(&g);
+        let n = g.kinds.len();
+        let max_val = 2 * n as u32;
+        let base = (max_val + 2) as u64;
+        let total = base.pow(n as u32);
+        let mut dist = vec![None; n];
+        for code in 0..total {
+            let mut x = code;
+            for cell in dist.iter_mut() {
+                let digit = (x % base) as u32;
+                *cell = if digit == 0 { None } else { Some(digit - 1) };
+                x /= base;
+            }
+            if check_nomate_region(&g, &dist, 0) {
+                assert_eq!(
+                    truth[0], None,
+                    "seed {seed}: region accepted over a mate root with {dist:?}"
+                );
+            }
+        }
+        assert_eq!(
+            check_nomate_region(&g, &truth, 0),
+            truth[0].is_none(),
+            "seed {seed}: completeness of the region checker on the truth"
+        );
+    }
+}
+
+#[test]
+fn nomate_region_ignores_entries_outside_the_region() {
+    // Specification pin (F5): on `O>3;A;O;A` the root reaches
+    // only node 3. An assignment that lies about the
+    // unreachable node 1 is still a valid *region* certificate
+    // for the root. Callers needing a global certificate must
+    // pair the region check with check_distances, which does
+    // reject this assignment.
+    let g = decode("O>3;A;O;A");
+    let truth = reference_solve(&g);
+    assert_eq!(truth, vec![None, None, None, None]);
+    let annotated = vec![None, Some(0), None, None];
+    assert!(check_nomate_region(&g, &annotated, 0));
+    assert!(!check_distances(&g, &annotated));
+}
+
+#[test]
+fn single_mutations_of_true_certificates_are_rejected() {
+    let cfg = GenConfig::shogi_like(8);
+    let mut checked = 0usize;
+    for seed in 0..100u64 {
+        let g = gen_graph(seed, &cfg);
+        let truth = reference_solve(&g);
+        let max_val = 2 * g.kinds.len() as u32;
+        for m in single_mutations(&truth, max_val) {
+            assert!(
+                !check_distances(&g, &m),
+                "seed {seed}: mutated certificate accepted: {m:?} vs truth {truth:?}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 5_000, "mutation corpus too small: {checked}");
+}

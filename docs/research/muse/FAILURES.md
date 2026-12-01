@@ -1,0 +1,62 @@
+# Failures and Rejected Approaches (Muse workstream)
+
+Failures are assets: each entry states what was tried, the
+measured outcome, the root cause when known, and what replaced
+it. Nothing is deleted from this file; superseded entries are
+marked as such.
+
+## F1 — Verifier `any`-check accepted inflated distances (2026-12-01)
+- What: first version of `check_distances` required only that
+  *some* Or child matched d−1.
+- Outcome: non-shortest distance certificates could pass.
+- Found by: external review of PR #8 (not by own tests — the
+  corpus only ever fed true certificates, so acceptance of
+  false ones was never exercised).
+- Fix: require min child distance = d−1; negative tests added.
+- Lesson: a checker fed only true certificates proves nothing
+  about its rejection behaviour. → Cycle 1 mutation testing.
+
+## F2 — NoMate region check ignored mate terminals (2026-12-01)
+- What: `check_nomate_region` never tested `mate_leaf`.
+- Outcome: an all-None certificate over a mate-in-1 graph
+  passed the region check.
+- Found by: external review of PR #8.
+- Fix: explicit mate-leaf rejection; negative test added.
+
+## F3 — Model df-pn livelock on cyclic graphs (2026-12-01)
+- What: first version of the graph df-pn model could loop
+  forever re-selecting a child whose values never changed;
+  the visit budget never fired because expansions were not
+  the loop's currency.
+- Outcome: first full hunt run hung > 2 min, killed.
+- Fix: global step cap + no-progress break. Recorded as an
+  open question whether production df-pn has an analogous
+  stagnation mode (different guards exist there; unproven
+  either way — see SOUNDNESS.md §7.5).
+
+## F4 — Report transcription error (2026-12-01)
+- What: verdict table in SOUNDNESS.md listed tree-search
+  Unknown as 2,413 instead of 2,418 (rows summed to 4,995,
+  not 5,000).
+- Found by: external review. Fixed in f6edce3.
+- Lesson: tables copied by hand from tool output drift;
+  future tables are generated or sum-checked.
+
+## F5 — C1-H2 overstated the region checker's contract (2026-12-01)
+- What: my hypothesis claimed `check_nomate_region` accepts
+  iff the *whole assignment* is the truth. Exhaustive
+  enumeration (seed 0, graph `O>3;A;O;A`) produced an accepted
+  assignment that lies about node 1 — a node unreachable from
+  the root.
+- Root cause: specification error in my claim, not a checker
+  soundness bug. The region checker certifies the region it
+  visits; entries outside it are uninterpreted.
+- Resolution: hypothesis refined to the soundness core
+  (acceptance ⇒ root truly NoMate) + completeness on the
+  truth; the region-local contract is now documented on the
+  function and pinned by a dedicated test
+  (`nomate_region_ignores_entries_outside_the_region`).
+  Callers needing a global certificate pair it with
+  `check_distances`.
+- Lesson: state the exact contract before testing; "the
+  checker verifies the certificate" was ambiguous about scope.
