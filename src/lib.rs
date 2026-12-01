@@ -5,6 +5,7 @@ pub mod movegen;
 pub mod mudaai;
 pub mod oracle;
 pub mod proof;
+pub mod proofpieces;
 pub mod sakui;
 pub mod piece;
 pub mod solver;

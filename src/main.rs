@@ -37,7 +37,11 @@ fn main() {
                 i += 1;
             }
             "--proof-only" => {
+                // ProofOnly is a df-pn mode: implying --dfpn keeps
+                // `--proof-only` alone from silently running the
+                // AND/OR solver instead.
                 proof_only = true;
+                use_dfpn = true;
                 i += 1;
             }
             "--sakui" => {
@@ -121,16 +125,23 @@ fn main() {
                     nodes,
                     pv_minimal
                 );
-                let (filtered, removed) = rust_tsume::mudaai::filter_pv(&board, &pv);
-                if removed > 0 {
-                    let usi_f: Vec<String> =
-                        filtered.iter().map(|m| m.to_usi()).collect();
-                    println!(
-                        "without mudaai ({} pair(s) removed): mate in {}: {}",
-                        removed,
-                        filtered.len(),
-                        usi_f.join(" ")
-                    );
+                // In ProofOnly mode the CLI skips the mudaai filter
+                // too (the solver already skipped refinement): the
+                // filter is not part of the proof, and on long mates
+                // it costs real time that total_ms above would
+                // otherwise hide.
+                if !proof_only {
+                    let (filtered, removed) = rust_tsume::mudaai::filter_pv(&board, &pv);
+                    if removed > 0 {
+                        let usi_f: Vec<String> =
+                            filtered.iter().map(|m| m.to_usi()).collect();
+                        println!(
+                            "without mudaai ({} pair(s) removed): mate in {}: {}",
+                            removed,
+                            filtered.len(),
+                            usi_f.join(" ")
+                        );
+                    }
                 }
             }
             DfpnResult::NoMate { visits, nodes } => {

@@ -58,7 +58,9 @@
 
 use crate::board::{Board, Move, Z_SQ, Z_TURN};
 use crate::piece::Color;
-use crate::movegen::{checking_moves, evasion_moves};
+use crate::movegen::{checking_moves, evasion_moves, is_mated};
+use crate::proof::{check_proof, Proof};
+use crate::proofpieces::ProofPieces;
 use crate::solver::verify_pv;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -117,6 +119,12 @@ struct Node {
     dn: u32,
     state: NodeState,
     history_dependent: bool,
+    /// Whether the initial estimation has been applied to this
+    /// node. Always true in eager mode (estimation runs at child
+    /// creation); in lazy mode it stays false until the node is
+    /// first visited, so children that are created but never
+    /// searched cost no estimation at all.
+    estimated: bool,
 }
 
 /// One dominance-index entry: a position's hands and last stored
@@ -155,6 +163,12 @@ pub struct DfpnSolver {
     prof: bool,
     est_depth: usize,
     est_budget: u64,
+    /// Lazy estimation (RT_EST_LAZY): children are created with
+    /// pn = dn = 1 and the detailed estimation runs only when a
+    /// node is first visited. Profiling showed estimation consumes
+    /// over 99.5% of proof time while many created children are
+    /// never visited at all.
+    est_lazy: bool,
     t_estimate_ns: u64,
     t_expand_ns: u64,
     t_apply_ns: u64,
@@ -188,6 +202,9 @@ pub struct DfpnSolver {
     /// to reproduce the pre-stopgap behaviour when hunting for GHI
     /// counterexamples against the oracle. Never on in production.
     ghi_unsafe: bool,
+    /// Proof-pieces cache (証明駒): persists across `solve` calls
+    /// on this instance, unlike the per-search state above.
+    ppt: ProofPieces,
 }
 
 fn sat_add(a: u32, b: u32) -> u32 {
@@ -357,6 +374,9 @@ impl DfpnSolver {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(EST_BUDGET),
+            est_lazy: std::env::var("RT_EST_LAZY")
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(false),
             t_estimate_ns: 0,
             t_expand_ns: 0,
             t_apply_ns: 0,
@@ -369,7 +389,20 @@ impl DfpnSolver {
             last_proof_ms: 0,
             hd_unshared: 0,
             ghi_unsafe: false,
+            ppt: ProofPieces::new(),
         }
+    }
+
+    pub fn proof_pieces_hits(&self) -> u64 {
+        self.ppt.hits()
+    }
+
+    pub fn proof_pieces_len(&self) -> usize {
+        self.ppt.len()
+    }
+
+    pub fn clear_proof_pieces(&mut self) {
+        self.ppt.clear();
     }
 
     pub fn hd_unshared(&self) -> u64 {
@@ -378,6 +411,15 @@ impl DfpnSolver {
 
     pub fn set_ghi_unsafe_for_testing(&mut self, on: bool) {
         self.ghi_unsafe = on;
+    }
+
+    /// Configure the initial estimation (depth in plies, node
+    /// budget per estimation, lazy = estimate on first visit
+    /// instead of at child creation).
+    pub fn set_est_config(&mut self, depth: usize, budget: u64, lazy: bool) {
+        self.est_depth = depth;
+        self.est_budget = budget;
+        self.est_lazy = lazy;
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
@@ -444,6 +486,21 @@ impl DfpnSolver {
         // The attacker is the side to move at the root; dominance
         // compares hands by this role (review round 2, P1-1).
         self.attacker_color = board.turn;
+        // Proof-pieces reuse: a stored proof tree whose used
+        // attacker pieces are covered by the current hand, against
+        // a defender hand no larger than at proof time, yields a
+        // mating line for this exact position.
+        if let Some(line) = self.ppt.lookup(board) {
+            if verify_pv(board, &line) {
+                self.last_proof_ms = 0;
+                return DfpnResult::Mate {
+                    pv: line,
+                    visits: 0,
+                    nodes: 0,
+                    pv_minimal: false,
+                };
+            }
+        }
         let root = self.nodes.len();
         self.nodes.push(Node {
             board: board.clone(),
@@ -452,6 +509,7 @@ impl DfpnSolver {
             dn: 1,
             state: NodeState::Unexpanded,
             history_dependent: false,
+            estimated: false,
         });
         self.index.insert(board.hash, root);
         let t0 = Instant::now();
@@ -519,6 +577,7 @@ impl DfpnSolver {
             };
         }
         if root_pn == 0 {
+            self.populate_proof_pieces();
             match self.extract_pv(root) {
                 Some(pv) if verify_pv(board, &pv) => {
                     // Refine with the exhaustive AND/OR search in
@@ -631,6 +690,49 @@ impl DfpnSolver {
         })
     }
 
+    /// Run the initial estimation once, with profiling and node
+    /// accounting. `path` holds the ancestors of `board`
+    /// (excluding `board` itself).
+    fn run_estimate(
+        &mut self,
+        board: &Board,
+        attacker: bool,
+        path: Vec<u64>,
+    ) -> (u32, u32, Option<Vec<Move>>, bool) {
+        let mut budget = self.est_budget;
+        let mut path = path;
+        let t_est = if self.prof { Some(Instant::now()) } else { None };
+        let r = estimate(board, attacker, self.est_depth, &mut budget, &mut path);
+        self.est_nodes += self.est_budget - budget;
+        if let Some(t) = t_est {
+            self.t_estimate_ns += t.elapsed().as_nanos() as u64;
+            self.n_estimate += 1;
+        }
+        r
+    }
+
+    /// Interpret an estimation result for node `idx` as
+    /// (pn, dn, terminal, history_dependent). A proven line is
+    /// stored into `proof_pv` as a side effect.
+    fn apply_estimate(
+        &mut self,
+        idx: usize,
+        r: &(u32, u32, Option<Vec<Move>>, bool),
+    ) -> (u32, u32, bool, bool) {
+        let (epn, edn, epv, epd) = r;
+        if *epn == 0 {
+            if let Some(line) = epv {
+                self.proof_pv.insert(idx, line.clone());
+                return (0, INF, true, *epd);
+            }
+            return (*epn, *edn, false, *epd);
+        }
+        if *epn == INF && *edn == 0 && !*epd {
+            return (INF, 0, true, false);
+        }
+        (*epn, *edn, false, *epd)
+    }
+
     /// Create the child node for `mv` played in node `parent`, with
     /// its initial (pn, dn) from, in order: path repetition, the
     /// transposition table, dominance (disproof only), and the
@@ -668,10 +770,21 @@ impl DfpnSolver {
                 }
             }
         }
+        // Proof-pieces reuse (before TT / dominance / estimation):
+        // a stored proof tree that transfers to this child's exact
+        // position proves it on the spot, with a presentable line.
+        let ppt_line = if self.path.contains(&child_board.hash) {
+            None
+        } else {
+            self.ppt
+                .lookup(&child_board)
+                .filter(|line| verify_pv(&child_board, line))
+        };
         let cidx = self.nodes.len();
         let (mut pn, mut dn) = (1u32, 1u32);
         let mut terminal = false;
         let mut hist = false;
+        let mut estimated = true;
         // Path-repetition leaves are per-occurrence terminals and are
         // not registered in the graph index; every other created node
         // is registered. A node created because sharing was blocked
@@ -684,27 +797,27 @@ impl DfpnSolver {
             terminal = true;
             hist = true;
             register = false;
+        } else if let Some(line) = ppt_line {
+            pn = 0;
+            dn = INF;
+            terminal = true;
+            self.proof_pv.insert(cidx, line);
         } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
             pn = tpn;
             dn = tdn;
-            if pn == 0 {
+            if pn == 0 && self.est_lazy {
+                // Defer the line-recovery estimation to the first
+                // visit (it may never be needed).
+                estimated = false;
+            } else if pn == 0 {
                 // Proven by an earlier visit, but this node has no
                 // subtree to extract a line from. Try to recover the
                 // line with the estimation search; if that fails the
                 // node stays unexpanded and PV extraction completes
                 // the proof on demand.
-                let mut budget = self.est_budget;
-                let mut path = self.path.clone();
-                let t_est = if self.prof { Some(Instant::now()) } else { None };
-                let (epn, _, epv, _) =
-                    estimate(&child_board, attacker, self.est_depth, &mut budget, &mut path);
-                self.est_nodes += EST_BUDGET - budget;
-                if let Some(t) = t_est {
-                    self.t_estimate_ns += t.elapsed().as_nanos() as u64;
-                    self.n_estimate += 1;
-                }
-                if epn == 0 {
-                    if let Some(line) = epv {
+                let r = self.run_estimate(&child_board, attacker, self.path.clone());
+                if r.0 == 0 {
+                    if let Some(line) = r.2 {
                         self.proof_pv.insert(cidx, line);
                         terminal = true;
                     }
@@ -714,37 +827,17 @@ impl DfpnSolver {
             pn = INF;
             dn = 0;
             terminal = true;
+        } else if self.est_lazy {
+            // Lazy estimation: keep pn = dn = 1 for now; the
+            // detailed estimation runs on first visit.
+            estimated = false;
         } else {
-            let mut budget = self.est_budget;
-            let mut path = self.path.clone();
-            let t_est = if self.prof { Some(Instant::now()) } else { None };
-            let (epn, edn, epv, epd) =
-                estimate(&child_board, attacker, self.est_depth, &mut budget, &mut path);
-            self.est_nodes += EST_BUDGET - budget;
-            if let Some(t) = t_est {
-                self.t_estimate_ns += t.elapsed().as_nanos() as u64;
-                self.n_estimate += 1;
-            }
-            if epn == 0 {
-                if let Some(line) = epv {
-                    self.proof_pv.insert(cidx, line);
-                    pn = 0;
-                    dn = INF;
-                    terminal = true;
-                } else {
-                    pn = epn;
-                    dn = edn;
-                }
-                hist = epd;
-            } else if epn == INF && edn == 0 && !epd {
-                pn = INF;
-                dn = 0;
-                terminal = true;
-            } else {
-                pn = epn;
-                dn = edn;
-                hist = epd;
-            }
+            let r = self.run_estimate(&child_board, attacker, self.path.clone());
+            let (p2, d2, t2, h2) = self.apply_estimate(cidx, &r);
+            pn = p2;
+            dn = d2;
+            terminal = t2;
+            hist = h2;
         }
         let child_hash = child_board.hash;
         self.nodes.push(Node {
@@ -758,6 +851,7 @@ impl DfpnSolver {
                 NodeState::Unexpanded
             },
             history_dependent: hist,
+            estimated,
         });
         if register {
             self.index.insert(child_hash, cidx);
@@ -787,6 +881,45 @@ impl DfpnSolver {
     }
 
     fn dfpn_inner(&mut self, idx: usize, thpn: u32, thdn: u32) {
+        // Lazy estimation: run the estimation deferred from child
+        // creation now, on first visit. The node's own hash is on
+        // the path (pushed by `dfpn`), so the seed path drops it.
+        if self.est_lazy && !self.nodes[idx].estimated {
+            self.nodes[idx].estimated = true;
+            if self.nodes[idx].state == NodeState::Unexpanded {
+                if self.nodes[idx].pn == 0 {
+                    // TT-proven at creation; only line recovery is
+                    // owed. Failure keeps (0, INF) and lets PV
+                    // extraction complete the proof on demand.
+                    let board = self.nodes[idx].board.clone();
+                    let attacker = self.nodes[idx].attacker;
+                    let seed = self.path[..self.path.len().saturating_sub(1)].to_vec();
+                    let r = self.run_estimate(&board, attacker, seed);
+                    if r.0 == 0 {
+                        if let Some(line) = r.2 {
+                            self.proof_pv.insert(idx, line);
+                            self.nodes[idx].state = NodeState::Terminal;
+                        }
+                    }
+                    return;
+                }
+                let board = self.nodes[idx].board.clone();
+                let attacker = self.nodes[idx].attacker;
+                let seed = self.path[..self.path.len().saturating_sub(1)].to_vec();
+                let r = self.run_estimate(&board, attacker, seed);
+                let (pn, dn, terminal, hist) = self.apply_estimate(idx, &r);
+                self.nodes[idx].pn = pn;
+                self.nodes[idx].dn = dn;
+                if hist {
+                    self.nodes[idx].history_dependent = true;
+                }
+                if terminal {
+                    self.nodes[idx].state = NodeState::Terminal;
+                    return;
+                }
+            }
+        }
+
         // Expansion: generate the move list, create the first batch.
         if self.nodes[idx].state == NodeState::Unexpanded {
             let board = self.nodes[idx].board.clone();
@@ -1009,6 +1142,85 @@ impl DfpnSolver {
         visiting.remove(&idx);
         memo.insert(idx, v);
         v
+    }
+
+    /// After a successful proof, harvest proof trees from the
+    /// arena into the proof-pieces cache. A node contributes when
+    /// it is proven (pn = 0), not history-dependent, and fully
+    /// expanded; the extracted tree is validated with the
+    /// independent checker before it is stored, so arena quirks
+    /// can never poison the cache.
+    fn populate_proof_pieces(&mut self) {
+        let mut budget: u32 = 200_000;
+        let mut inserted = 0;
+        for idx in 0..self.nodes.len() {
+            if inserted >= 256 || budget == 0 {
+                break;
+            }
+            if self.nodes[idx].pn != 0 || self.nodes[idx].history_dependent {
+                continue;
+            }
+            if let Some(tree) = self.extract_arena_proof(idx, 0, &mut budget) {
+                let board = self.nodes[idx].board.clone();
+                if check_proof(&board, &tree) {
+                    self.ppt.insert(&board, tree);
+                    inserted += 1;
+                }
+            }
+        }
+    }
+
+    /// Rebuild a `Proof` tree for a proven arena node from its
+    /// expanded children. Terminal nodes proven by an estimation
+    /// line have no tree in the arena and yield `None`.
+    fn extract_arena_proof(
+        &self,
+        idx: usize,
+        depth: usize,
+        budget: &mut u32,
+    ) -> Option<Proof> {
+        if depth > 400 || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let node = &self.nodes[idx];
+        if node.pn != 0 {
+            return None;
+        }
+        match &node.state {
+            NodeState::Terminal => {
+                if !node.attacker && is_mated(&node.board) {
+                    Some(Proof::Mated)
+                } else {
+                    None
+                }
+            }
+            NodeState::Expanded { moves, children } => {
+                if children.len() != moves.len() {
+                    return None; // partially expanded: no full tree
+                }
+                if node.attacker {
+                    for &(mv, c) in children {
+                        if self.nodes[c].pn == 0 {
+                            let sub = self.extract_arena_proof(c, depth + 1, budget)?;
+                            return Some(Proof::Attack {
+                                mv,
+                                child: Box::new(sub),
+                            });
+                        }
+                    }
+                    None
+                } else {
+                    let mut replies = Vec::with_capacity(children.len());
+                    for &(mv, c) in children {
+                        let sub = self.extract_arena_proof(c, depth + 1, budget)?;
+                        replies.push((mv, sub));
+                    }
+                    Some(Proof::Defend { replies })
+                }
+            }
+            NodeState::Unexpanded => None,
+        }
     }
 
     fn extract_pv(&mut self, root: usize) -> Option<Vec<Move>> {
