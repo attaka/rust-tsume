@@ -70,3 +70,14 @@ cargo run --release --example hunt_soundness -- --seeds 0..2000
 - ローカル作業ツリー：`~/workspace/shogi/rust-tsume-soundness`
   （ブランチ `research/soundness-counterexamples`、ローカル
   コミット履歴はスナップショットpushのためGitHub側と別系統）。
+
+## 追記（2026-12-01 23:05 JST）— レビュー修正
+
+- PR #8 レビュー（P1×2・P2）に対応：`check_distances` の
+  Or 最小距離検査、`check_nomate_region` の詰み終端拒否、
+  negative テスト 3 件追加、z076 上限テスト強化、集計表の
+  転記誤り（2,413→2,418）と 68% の対象範囲の明記を修正。
+- 次の研究課題（本人指示）：GHI 応急策で失われた正しい反証の
+  安全な回復（TCA／経路依存反証の分離／履歴条件付き反証
+  キャッシュ／SCC 循環解決の比較）。z206 段階分離ベンチと
+  並行し、本体実装とは競合させない。

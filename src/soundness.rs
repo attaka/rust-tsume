@@ -398,8 +398,13 @@ pub fn check_distances(graph: &Graph, dist: &[Option<u32>]) -> bool {
                 if d == 0 {
                     return false;
                 }
-                let ok = graph.children[v].iter().any(|&c| dist[c] == Some(d - 1));
-                if !ok {
+                // The claimed distance must be the *minimum* over
+                // the children: some child attains d - 1 and no
+                // child is shorter. (Review P1: an `any` check
+                // alone accepts inflated, non-shortest distances
+                // whenever any child happens to match d - 1.)
+                let min_child = graph.children[v].iter().filter_map(|&c| dist[c]).min();
+                if min_child != Some(d - 1) {
                     return false;
                 }
             }
@@ -460,7 +465,10 @@ pub fn check_nomate_region(graph: &Graph, dist: &[Option<u32>], root: usize) -> 
     region[root] = true;
     let mut stack = vec![root];
     while let Some(u) = stack.pop() {
-        if dist[u].is_some() {
+        // Review P1: a mate terminal inside the region refutes
+        // the avoidance claim outright, whatever the (possibly
+        // corrupted) certificate says about its distance.
+        if graph.mate_leaf[u] || dist[u].is_some() {
             return false;
         }
         match graph.kinds[u] {

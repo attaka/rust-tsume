@@ -298,3 +298,87 @@ fn shortest_mate_requires_disproof_of_shorter_bounds() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Negative tests for the certificate checkers themselves
+// (PR #8 review: a verifier that accepts corrupted certificates
+// is worthless; both P1 holes below were real bugs in the first
+// version of the checkers, found by external review).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn checker_rejects_inflated_or_distance_with_shorter_child() {
+    // Node 0 (Or) has two mate children: node 1 is a mate leaf
+    // (distance 0) and node 2 is a chain of distance 2
+    // (And over Or over mate leaf). The true
+    // distance of node 0 is 1 (the minimum). A corrupted
+    // certificate claiming 3 matches child 2 at d-1 = 2, which
+    // the original `any` check accepted.
+    let g = decode("O>1,2;A!;A>3;O>4;A!");
+    let truth = reference_solve(&g);
+    assert_eq!(truth[0], Some(1));
+    assert!(check_distances(&g, &truth));
+    let mut corrupted = truth.clone();
+    corrupted[0] = Some(3);
+    assert!(
+        !check_distances(&g, &corrupted),
+        "inflated Or distance must be rejected"
+    );
+}
+
+#[test]
+fn checker_rejects_mate_leaf_inside_nomate_region() {
+    // Root (Or) leads directly to a mate leaf: the position is
+    // mate in 1, so an all-None certificate claiming an
+    // avoidance region must be rejected. The original region
+    // check never tested mate_leaf and accepted this.
+    let g = decode("O>1;A!");
+    let truth = reference_solve(&g);
+    assert_eq!(truth[0], Some(1));
+    let lying: Vec<Option<u32>> = vec![None, None];
+    assert!(
+        !check_nomate_region(&g, &lying, 0),
+        "mate leaf inside a claimed NoMate region must be rejected"
+    );
+    // And the honest region check on a genuine NoMate graph
+    // still passes.
+    let g2 = decode("O>1;A>2;A");
+    let truth2 = reference_solve(&g2);
+    assert_eq!(truth2[0], None);
+    assert!(check_nomate_region(&g2, &truth2, 0));
+}
+
+#[test]
+fn checker_rejects_other_corruptions() {
+    let g = decode("O>1,2;A>3,4;A>5,6;O>7,8;O>12;O>9;O>10;A>5;A>11;A>3;A!;O>13;A;A!");
+    let truth = reference_solve(&g);
+    assert!(check_distances(&g, &truth));
+    // Deflate the root distance.
+    let mut c = truth.clone();
+    c[0] = Some(5);
+    assert!(!check_distances(&g, &c), "deflated root must be rejected");
+    // Erase a mate distance the root depends on.
+    let mut c = truth.clone();
+    c[5] = None;
+    assert!(
+        !check_distances(&g, &c),
+        "erased key distance must be rejected"
+    );
+    // Claim a mate leaf has a nonzero distance.
+    let mut c = truth.clone();
+    c[10] = Some(2);
+    assert!(!check_distances(&g, &c), "mate leaf distance must be 0");
+    // Claim an And node's distance while one child is None.
+    let g2 = decode("O>1;A>2,3;O!;A");
+    let mut c2 = vec![Some(2), Some(1), Some(0), None];
+    assert!(
+        !check_distances(&g2, &c2),
+        "And distance with a None child must be rejected"
+    );
+    c2[3] = Some(0);
+    // node 3 is a non-mate terminal And: claiming a distance for
+    // it is also invalid (its true distance is None via the
+    // parent escape)... node 1 (And) requires ALL children in;
+    // node 3 cannot be in. Keep the rejection expectation:
+    assert!(!check_distances(&g2, &c2));
+}

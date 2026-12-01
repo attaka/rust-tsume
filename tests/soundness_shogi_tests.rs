@@ -47,12 +47,13 @@ fn depth_bound_never_fabricates_mate() {
     for bound in [1usize, 3, 5, 7] {
         let mut solver = Solver::new(2_000_000);
         solver.set_exclude_mudaai(false);
+        // Review P2: the strict distance is known to be exactly 9,
+        // so ANY mate claim below bound 9 is a fabrication and
+        // must fail the test — not merely a claim longer than
+        // the bound.
         match solver.solve(&board, bound) {
             SolveResult::Mate { plies, .. } => {
-                assert!(
-                    plies <= bound,
-                    "mate in {plies} claimed under bound {bound}"
-                );
+                panic!("fabricated mate in {plies} under bound {bound} (strict distance is 9)");
             }
             SolveResult::NoMateWithinDepth { .. } | SolveResult::Unknown { .. } => {}
         }
