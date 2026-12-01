@@ -177,13 +177,10 @@ impl<'a> Control<'a> {
     /// `NodeBudget` cap unless `self`'s own budget is now exceeded).
     pub fn absorb_child(&mut self, child: &Control) {
         self.nodes_used = self.nodes_used.saturating_add(child.nodes_used);
-        match child.stopped {
-            Some(
-                r @ (StopReason::Cancelled | StopReason::Deadline | StopReason::MemoryBudget),
-            ) => {
-                self.stopped = Some(r);
-            }
-            _ => {}
+        if let Some(r @ (StopReason::Cancelled | StopReason::Deadline | StopReason::MemoryBudget)) =
+            child.stopped
+        {
+            self.stopped = Some(r);
         }
         if self.stopped.is_none() {
             if let Some(limit) = self.node_budget {

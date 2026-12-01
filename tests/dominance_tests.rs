@@ -119,9 +119,18 @@ fn dominance_matches_oracle_on_double_king_and_reverse_check() {
         ("dk_reverse_check_atk_p", "k6r1/9/9/9/9/9/9/6g2/6B1K b P 1"),
         ("dk_reverse_check_def_p", "k6r1/9/9/9/9/9/9/6g2/6B1K b p 1"),
         // Double-king where defender reverse pawn drop could be uchifuzume on attacker king
-        ("dk_def_rev_uchifuzume_base", "k8/9/9/9/9/9/6B2/6g2/8K b - 1"),
-        ("dk_def_rev_uchifuzume_def_p", "k8/9/9/9/9/9/6B2/6g2/8K b p 1"),
-        ("dk_def_rev_uchifuzume_atk_g", "k8/9/9/9/9/9/6B2/6g2/8K b Gp 1"),
+        (
+            "dk_def_rev_uchifuzume_base",
+            "k8/9/9/9/9/9/6B2/6g2/8K b - 1",
+        ),
+        (
+            "dk_def_rev_uchifuzume_def_p",
+            "k8/9/9/9/9/9/6B2/6g2/8K b p 1",
+        ),
+        (
+            "dk_def_rev_uchifuzume_atk_g",
+            "k8/9/9/9/9/9/6B2/6g2/8K b Gp 1",
+        ),
         // Double-king mate-in-1 with rook/gold
         ("dk_mate1", "8k/9/8P/9/9/9/9/9/K6R1 b G 1"),
         ("dk_mate1_def_p", "8k/9/8P/9/9/9/9/9/K6R1 b Gp 1"),
