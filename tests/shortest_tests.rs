@@ -648,7 +648,7 @@ fn massive_abstract_graph_differential_and_ghi_repair_verification() {
     let mut verify_graph = |g: &rust_tsume::oracle::Graph, tag: &str| {
         tested_graphs += 1;
         let expected = reference_solve(g);
-        let mut bounds = GraphSharedBounds::new();
+        let mut bounds = GraphSharedBounds::for_graph(g);
         // Check a ladder of depth bounds reusing `GraphSharedBounds`.
         for max_d in [1u32, 3, 5, 8, 12] {
             tested_queries += 1;
@@ -759,4 +759,136 @@ fn massive_abstract_graph_differential_and_ghi_repair_verification() {
     eprintln!(
         "graph_differential_summary: graphs={tested_graphs} queries={tested_queries} ghi_repairs={total_ghi_repairs}"
     );
+}
+
+#[test]
+fn graph_shared_bounds_rejects_cross_graph_pollution() {
+    use rust_tsume::oracle::{Graph, NodeKind};
+
+    // Graph A (mate in 1): OR 0 -> AND 1 (mate leaf).
+    let g_mate = Graph {
+        kinds: vec![NodeKind::Or, NodeKind::And],
+        children: vec![vec![1], vec![]],
+        mate_leaf: vec![false, true],
+    };
+    // Graph B (same 2-node shape, no mate): OR 0 -> AND 1 (non-mate dead-end).
+    let g_nomate = Graph {
+        kinds: vec![NodeKind::Or, NodeKind::And],
+        children: vec![vec![1], vec![]],
+        mate_leaf: vec![false, false],
+    };
+
+    // 1. Mate -> NoMate contamination attempt: must return Unknown on g_nomate.
+    let mut bounds_mate = GraphSharedBounds::for_graph(&g_mate);
+    assert!(bounds_mate.matches_graph(&g_mate));
+    assert!(!bounds_mate.matches_graph(&g_nomate));
+    assert_eq!(
+        solve_graph_within(&g_mate, 0, 1, &mut bounds_mate, 10_000).verdict,
+        GraphVerdict::Proven(1)
+    );
+    let contaminated = solve_graph_within(&g_nomate, 0, 1, &mut bounds_mate, 10_000);
+    assert_eq!(contaminated.verdict, GraphVerdict::Unknown);
+    assert_eq!(contaminated.visits, 0);
+
+    // 2. NoMate -> Mate contamination attempt: must return Unknown on g_mate and leave it intact.
+    let mut bounds_nomate = GraphSharedBounds::for_graph(&g_nomate);
+    assert!(matches!(
+        solve_graph_within(&g_nomate, 0, 1, &mut bounds_nomate, 10_000).verdict,
+        GraphVerdict::DisprovenWithin {
+            root_reps_empty: true
+        }
+    ));
+    let contaminated_m = solve_graph_within(&g_mate, 0, 1, &mut bounds_nomate, 10_000);
+    assert_eq!(contaminated_m.verdict, GraphVerdict::Unknown);
+    assert_eq!(contaminated_m.visits, 0);
+}
+
+#[test]
+fn graph_model_rejects_malformed_graphs_and_oob_root() {
+    use rust_tsume::oracle::{Graph, NodeKind};
+
+    let malformed_cases = [
+        // Empty graph
+        Graph {
+            kinds: vec![],
+            children: vec![],
+            mate_leaf: vec![],
+        },
+        // Mismatched parallel vec lengths
+        Graph {
+            kinds: vec![NodeKind::Or, NodeKind::And],
+            children: vec![vec![1]],
+            mate_leaf: vec![false, true],
+        },
+        // Out-of-bounds child id
+        Graph {
+            kinds: vec![NodeKind::Or, NodeKind::And],
+            children: vec![vec![99], vec![]],
+            mate_leaf: vec![false, true],
+        },
+    ];
+    for g in &malformed_cases {
+        let mut bounds = GraphSharedBounds::for_graph(g);
+        let out = solve_graph_within(g, 0, 3, &mut bounds, 10_000);
+        assert_eq!(out.verdict, GraphVerdict::Unknown);
+        assert_eq!(out.visits, 0);
+        assert_eq!(minimize_graph_mate(g, 0, 3, 10_000), (None, 0, true));
+    }
+
+    // Valid graph with out-of-range root index.
+    let valid = Graph {
+        kinds: vec![NodeKind::Or, NodeKind::And],
+        children: vec![vec![1], vec![]],
+        mate_leaf: vec![false, true],
+    };
+    let mut bounds = GraphSharedBounds::for_graph(&valid);
+    assert_eq!(
+        solve_graph_within(&valid, 5, 3, &mut bounds, 10_000).verdict,
+        GraphVerdict::Unknown
+    );
+    assert_eq!(minimize_graph_mate(&valid, 5, 3, 10_000), (None, 0, true));
+}
+
+#[test]
+fn certified_acyclic_seeds_positive_shogi_disproofs_and_respects_cancellation() {
+    // 1b=p, 2b=p, 3c=G, 2d=P, 1d=k, 2e=p, 2f=S, 3g=B, no hand:
+    // - 2f2e+ / 2f2e leads after 1d2e to ZERO legal checking moves (certified acyclic disproof).
+    // - 2f1e 1d1c 3c2c forces 3-ply mate.
+    let board = Board::from_sfen("9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1").unwrap();
+
+    let mut s_cert = DfpnSolver::new(200_000);
+    s_cert.set_est_config(0, 0, false);
+    s_cert.set_disproof_seed_policy(DisproofSeedPolicy::CertifiedAcyclic);
+    let cert_pv = match s_cert.solve(&board) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert!(pv_minimal);
+            assert!(pv.len() >= 3);
+            assert!(verify_pv_excl(&board, &pv));
+            let stats = s_cert.last_shortest_stats().expect("ShortestStats missing");
+            assert!(
+                stats.seeded_disproofs > 0,
+                "expected positive seeded_disproofs > 0 on checkless decoy branch, stats={stats:?}"
+            );
+            pv
+        }
+        other => panic!("expected Mate with CertifiedAcyclic, got {other:?}"),
+    };
+
+    let mut s_off = DfpnSolver::new(200_000);
+    s_off.set_disproof_seed_policy(DisproofSeedPolicy::Off);
+    match s_off.solve(&board) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert!(pv_minimal);
+            assert_eq!(pv.len(), cert_pv.len());
+            assert_eq!(s_off.last_shortest_stats().unwrap().seeded_disproofs, 0);
+        }
+        other => panic!("expected Mate with Off, got {other:?}"),
+    }
+
+    // Cancelled solver under CertifiedAcyclic must yield Unknown, never Mate/NoMate.
+    let mut s_cancel = DfpnSolver::new(200_000);
+    s_cancel.set_disproof_seed_policy(DisproofSeedPolicy::CertifiedAcyclic);
+    let stop = Arc::new(AtomicBool::new(true));
+    s_cancel.set_cancellation(Some(stop), None);
+    assert!(matches!(s_cancel.solve(&board), DfpnResult::Unknown { .. }));
 }

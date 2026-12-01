@@ -2060,15 +2060,50 @@ pub mod graph_model {
         pub ghi_aborts: u64,
     }
 
-    /// Persistent `(disproven_len, proven_len)` interval table keyed by `gid`.
-    #[derive(Debug, Clone, Default)]
+    /// Structural identity of a [`Graph`] used to bind a [`GraphSharedBounds`]
+    /// instance against cross-graph proof/disproof cache contamination.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct GraphIdentity {
+        kinds: Vec<NodeKind>,
+        children: Vec<Vec<usize>>,
+        mate_leaf: Vec<bool>,
+    }
+
+    impl GraphIdentity {
+        fn from_graph(graph: &Graph) -> Self {
+            Self {
+                kinds: graph.kinds.clone(),
+                children: graph.children.clone(),
+                mate_leaf: graph.mate_leaf.clone(),
+            }
+        }
+
+        fn matches(&self, graph: &Graph) -> bool {
+            self.kinds == graph.kinds
+                && self.children == graph.children
+                && self.mate_leaf == graph.mate_leaf
+        }
+    }
+
+    /// Persistent `(disproven_len, proven_len)` interval table bound to a single [`Graph`].
+    #[derive(Debug, Clone)]
     pub struct GraphSharedBounds {
+        identity: GraphIdentity,
         entries: HashMap<usize, (MateLen, MateLen)>,
     }
 
     impl GraphSharedBounds {
-        pub fn new() -> Self {
-            Self::default()
+        /// Create a bounds table bound to `graph`.
+        pub fn for_graph(graph: &Graph) -> Self {
+            Self {
+                identity: GraphIdentity::from_graph(graph),
+                entries: HashMap::new(),
+            }
+        }
+
+        /// Returns true iff this table is bound to a graph structurally identical to `graph`.
+        pub fn matches_graph(&self, graph: &Graph) -> bool {
+            self.identity.matches(graph)
         }
 
         pub fn clear(&mut self) {
@@ -2559,6 +2594,10 @@ pub mod graph_model {
     }
 
     /// Solve whether `root` can force a leaf within `max_depth` steps on `graph`.
+    ///
+    /// Returns [`GraphVerdict::Unknown`] (never panicking or polluting `bounds`) if
+    /// `graph` fails [`crate::soundness::graph_shape_ok`], `root` is out of range,
+    /// or `bounds` is bound to a different graph.
     pub fn solve_graph_within(
         graph: &Graph,
         root: usize,
@@ -2566,6 +2605,17 @@ pub mod graph_model {
         bounds: &mut GraphSharedBounds,
         budget: u64,
     ) -> GraphOutcome {
+        if !crate::soundness::graph_shape_ok(graph)
+            || root >= graph.kinds.len()
+            || !bounds.matches_graph(graph)
+        {
+            return GraphOutcome {
+                verdict: GraphVerdict::Unknown,
+                visits: 0,
+                ghi_repairs: 0,
+                ghi_aborts: 0,
+            };
+        }
         let rem = MateLen::from_plies(max_depth as usize);
         let mut solver = GraphBoundedDfpn::new(graph, root, rem, bounds, budget);
         if !solver.nodes[0].terminal && !solver.aborted {
@@ -2617,14 +2667,18 @@ pub mod graph_model {
 
     /// Iterative bounded shortening on general `Graph` (`d -> d - 1`), sharing
     /// `GraphSharedBounds` across iterations just like KH minimization.
-    /// Returns `(exact_min_depth, total_ghi_repairs, all_root_reps_empty)`.
+    /// Returns `(None, 0, true)` safely without panicking on malformed graphs or
+    /// out-of-range `root`.
     pub fn minimize_graph_mate(
         graph: &Graph,
         root: usize,
         upper_bound: u32,
         budget: u64,
     ) -> (Option<u32>, u64, bool) {
-        let mut bounds = GraphSharedBounds::new();
+        if !crate::soundness::graph_shape_ok(graph) || root >= graph.kinds.len() {
+            return (None, 0, true);
+        }
+        let mut bounds = GraphSharedBounds::for_graph(graph);
         let mut best: Option<u32> = None;
         let mut total_repairs = 0u64;
         let mut all_empty = true;
