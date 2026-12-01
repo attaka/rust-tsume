@@ -1,0 +1,1021 @@
+//! Counterexample-driven soundness verification testbed
+//! (research branch `research/soundness-counterexamples`).
+//!
+//! This module deliberately does **not** modify the production
+//! search. It provides three independent instruments and compares
+//! them against each other and against the production solver:
+//!
+//! 1. A deterministic generator of small abstract AND/OR graphs
+//!    ([`gen_graph`]) with cycles, confluence, duplicate edges and
+//!    mate leaves, encoded in a compact string form ([`encode`] /
+//!    [`decode`]) so a counterexample can be pasted into a
+//!    regression test verbatim.
+//! 2. An independent exact reference solver
+//!    ([`reference_solve`]) based on bounded top-down recursion --
+//!    a different algorithm from both the production df-pn and the
+//!    bottom-up fixed point in [`crate::oracle`]. Local certificate
+//!    checks ([`check_distances`], [`check_nomate_region`]) verify
+//!    a claimed solution without trusting any solver.
+//! 3. A miniature graph df-pn ([`GraphDfpn`]) that re-creates the
+//!    production solver's *design decisions* (arena sharing,
+//!    pn/dn summation, repetition-as-disproof leaves, the GHI
+//!    stopgap and its unsafe counterpart) on abstract graphs, so
+//!    structural counterexamples can be searched for at scale.
+//!    It is a model, not the production code: a mismatch here is a
+//!    candidate, and only a shogi-layer reproduction (see
+//!    `tests/soundness_tests.rs`) promotes it to a production bug.
+//!
+//! The mathematical basis and the hypotheses under test (H1-H6)
+//! are recorded in `SOUNDNESS.md`.
+
+use crate::oracle::{Graph, NodeKind};
+use std::collections::HashMap;
+
+// ---------------------------------------------------------------------------
+// Deterministic RNG (SplitMix64, same family as the oracle tests)
+// ---------------------------------------------------------------------------
+
+/// SplitMix64 PRNG: tiny, deterministic, seed-reproducible.
+#[derive(Debug, Clone)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform integer in `0..n` (n must be positive).
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+
+    /// True with probability `permille / 1000`.
+    pub fn chance(&mut self, permille: u32) -> bool {
+        (self.next_u64() % 1000) < permille as u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graph encoding: "O>1,2;A>3;A!;A>0"  ('!' = mate leaf, no '>' = no children)
+// ---------------------------------------------------------------------------
+
+/// Serialize a graph to its compact canonical form.
+pub fn encode(graph: &Graph) -> String {
+    let mut out = String::new();
+    for i in 0..graph.kinds.len() {
+        if i > 0 {
+            out.push(';');
+        }
+        out.push(match graph.kinds[i] {
+            NodeKind::Or => 'O',
+            NodeKind::And => 'A',
+        });
+        if graph.mate_leaf[i] {
+            out.push('!');
+        }
+        if !graph.children[i].is_empty() {
+            out.push('>');
+            for (j, c) in graph.children[i].iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str(&c.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Parse the compact form produced by [`encode`].
+pub fn decode(text: &str) -> Graph {
+    let mut kinds = Vec::new();
+    let mut children = Vec::new();
+    let mut mate_leaf = Vec::new();
+    if text.trim().is_empty() {
+        return Graph {
+            kinds,
+            children,
+            mate_leaf,
+        };
+    }
+    for part in text.split(';') {
+        let part = part.trim();
+        let (head, kids) = match part.split_once('>') {
+            Some((h, k)) => (h, Some(k)),
+            None => (part, None),
+        };
+        kinds.push(if head.starts_with('O') {
+            NodeKind::Or
+        } else {
+            NodeKind::And
+        });
+        mate_leaf.push(head.contains('!'));
+        children.push(match kids {
+            Some(k) if !k.is_empty() => k.split(',').map(|x| x.trim().parse().unwrap()).collect(),
+            _ => Vec::new(),
+        });
+    }
+    Graph {
+        kinds,
+        children,
+        mate_leaf,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generator
+// ---------------------------------------------------------------------------
+
+/// Parameters of the random AND/OR graph generator. Probabilities
+/// are per-mille so configurations stay integer-exact and portable.
+#[derive(Debug, Clone, Copy)]
+pub struct GenConfig {
+    /// Number of nodes (root is node 0, always `Or`).
+    pub nodes: usize,
+    /// If true, kinds alternate by index parity (even = Or,
+    /// odd = And), mirroring shogi plies. If false, kinds are
+    /// drawn at random (root still Or).
+    pub alternating: bool,
+    /// Probability of each forward edge i -> j (j > i).
+    pub forward_edge_permille: u32,
+    /// Probability of each backward/self edge i -> j (j <= i);
+    /// these create cycles and repetition opportunities.
+    pub back_edge_permille: u32,
+    /// Probability that an And node is a mate leaf (terminal).
+    pub mate_leaf_permille: u32,
+    /// If true, edges may be duplicated (the same child listed
+    /// twice), probing aggregation over parallel edges.
+    pub duplicate_edges: bool,
+}
+
+impl GenConfig {
+    /// Shogi-like default: alternating kinds, moderate branching,
+    /// some cycles, few mate leaves.
+    pub fn shogi_like(nodes: usize) -> Self {
+        Self {
+            nodes,
+            alternating: true,
+            forward_edge_permille: 260,
+            back_edge_permille: 90,
+            mate_leaf_permille: 140,
+            duplicate_edges: false,
+        }
+    }
+}
+
+/// Generate one graph deterministically from `seed` and `cfg`.
+///
+/// Construction notes: forward edges alone form a DAG; back edges
+/// (including self loops) are added afterwards and are the only
+/// source of cycles. Mate leaves are terminal: their children are
+/// cleared, matching the oracle's seed semantics.
+pub fn gen_graph(seed: u64, cfg: &GenConfig) -> Graph {
+    let mut rng = SplitMix64::new(seed);
+    let n = cfg.nodes;
+    let mut kinds = Vec::with_capacity(n);
+    for i in 0..n {
+        let kind = if cfg.alternating {
+            if i % 2 == 0 {
+                NodeKind::Or
+            } else {
+                NodeKind::And
+            }
+        } else if i == 0 || rng.chance(500) {
+            NodeKind::Or
+        } else {
+            NodeKind::And
+        };
+        kinds.push(kind);
+    }
+    let mut mate_leaf = vec![false; n];
+    for i in 0..n {
+        if kinds[i] == NodeKind::And && rng.chance(cfg.mate_leaf_permille) {
+            mate_leaf[i] = true;
+        }
+    }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        if mate_leaf[i] {
+            continue;
+        }
+        for j in 0..n {
+            if j == i {
+                if rng.chance(cfg.back_edge_permille) {
+                    children[i].push(j);
+                }
+            } else if j > i {
+                if rng.chance(cfg.forward_edge_permille) {
+                    children[i].push(j);
+                    if cfg.duplicate_edges && rng.chance(120) {
+                        children[i].push(j);
+                    }
+                }
+            } else if rng.chance(cfg.back_edge_permille) {
+                children[i].push(j);
+            }
+        }
+    }
+    Graph {
+        kinds,
+        children,
+        mate_leaf,
+    }
+}
+
+/// Structural statistics used to describe the searched space
+/// honestly (how much of it actually contains cycles/confluence).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphStats {
+    pub nodes: usize,
+    pub edges: usize,
+    /// Nodes with two or more distinct parents.
+    pub confluent_nodes: usize,
+    /// Nodes that can reach themselves (lie on a cycle).
+    pub cyclic_nodes: usize,
+    /// Nodes reachable from the root.
+    pub reachable: usize,
+}
+
+pub fn graph_stats(graph: &Graph) -> GraphStats {
+    let n = graph.kinds.len();
+    let edges: usize = graph.children.iter().map(|c| c.len()).sum();
+    let mut parents = vec![0usize; n];
+    for cs in &graph.children {
+        let mut seen: Vec<usize> = Vec::new();
+        for &c in cs {
+            if !seen.contains(&c) {
+                seen.push(c);
+                parents[c] += 1;
+            }
+        }
+    }
+    let confluent_nodes = parents.iter().filter(|&&p| p >= 2).count();
+    // Reachability via iterative DFS from each node (test-scale n).
+    let mut reachable_from = vec![vec![false; n]; n];
+    for (s, row) in reachable_from.iter_mut().enumerate() {
+        let mut stack = vec![s];
+        while let Some(u) = stack.pop() {
+            for &c in &graph.children[u] {
+                if !row[c] {
+                    row[c] = true;
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    let cyclic_nodes = (0..n).filter(|&i| reachable_from[i][i]).count();
+    let reachable = if n == 0 {
+        0
+    } else {
+        reachable_from[0].iter().filter(|&&r| r).count() + 1
+    };
+    GraphStats {
+        nodes: n,
+        edges,
+        confluent_nodes,
+        cyclic_nodes,
+        reachable,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Independent reference solver (bounded top-down recursion)
+// ---------------------------------------------------------------------------
+
+/// `mate_within[v][k]` memo table for one graph.
+struct RefSolver<'a> {
+    graph: &'a Graph,
+    memo: HashMap<(usize, u32), bool>,
+}
+
+impl<'a> RefSolver<'a> {
+    /// True iff the attacker forces mate from `v` within `k` plies.
+    /// Bounded recursion: cycles cannot make this diverge because
+    /// `k` strictly decreases. This is the *bounded attractor*:
+    /// `mate_within(v, k)` holds iff the least-fixed-point distance
+    /// of `v` is at most `k` (standard attractor induction).
+    fn within(&mut self, v: usize, k: u32) -> bool {
+        if self.graph.mate_leaf[v] {
+            return true;
+        }
+        if k == 0 {
+            return false;
+        }
+        if let Some(&hit) = self.memo.get(&(v, k)) {
+            return hit;
+        }
+        // Guard against pathological recursion on large k: the
+        // memo is keyed by (v, k) and k <= 2n by construction of
+        // `reference_solve`, so depth is bounded by 2n.
+        let kids = self.graph.children[v].clone();
+        let result = match self.graph.kinds[v] {
+            NodeKind::Or => kids.iter().any(|&c| self.within(c, k - 1)),
+            NodeKind::And => !kids.is_empty() && kids.iter().all(|&c| self.within(c, k - 1)),
+        };
+        self.memo.insert((v, k), result);
+        result
+    }
+}
+
+/// Bounded mate predicate: true iff the attacker forces mate
+/// from `v` within `k` plies. This is the Phase S invariant's
+/// building block: a strict mate in `d` plies is only *shortest*
+/// when `mate_within(root, d - 2)` (and every smaller bound) is
+/// refuted, not merely when a proof of length `d` exists.
+pub fn mate_within(graph: &Graph, v: usize, k: u32) -> bool {
+    let mut solver = RefSolver {
+        graph,
+        memo: HashMap::new(),
+    };
+    solver.within(v, k)
+}
+
+/// Exact mate distances via the independent top-down solver.
+/// Returns `Some(d)` with the exact distance in plies, or `None`
+/// when the defender avoids mate forever.
+///
+/// Bound justification: attractor iteration closes within `n`
+/// rounds on an `n`-node graph (each round adds at least one node
+/// or the set is closed), and each round raises distances by at
+/// most... distances are bounded by `n` for Or-roots in alternating
+/// graphs; `2n` is used as a safe bound for arbitrary kind layouts.
+pub fn reference_solve(graph: &Graph) -> Vec<Option<u32>> {
+    let n = graph.kinds.len();
+    let bound = 2 * n as u32;
+    let mut solver = RefSolver {
+        graph,
+        memo: HashMap::new(),
+    };
+    let mut out = Vec::with_capacity(n);
+    for v in 0..n {
+        let mut found = None;
+        for k in 0..=bound {
+            if solver.within(v, k) {
+                found = Some(k);
+                break;
+            }
+        }
+        out.push(found);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Local certificate checks (trust no solver)
+// ---------------------------------------------------------------------------
+
+/// Verify a claimed distance assignment locally: every node's
+/// claimed value must be justified by its children's claimed
+/// values, and every `None` must be justified too (an Or node is
+/// out only if all children are out; an And node is out only if
+/// it is a non-mate terminal or has a child that is out).
+/// These local conditions are necessary and sufficient for the
+/// assignment to be the least fixed point.
+pub fn check_distances(graph: &Graph, dist: &[Option<u32>]) -> bool {
+    let n = graph.kinds.len();
+    if dist.len() != n {
+        return false;
+    }
+    for v in 0..n {
+        if graph.mate_leaf[v] {
+            if dist[v] != Some(0) {
+                return false;
+            }
+            continue;
+        }
+        match (graph.kinds[v], dist[v]) {
+            (NodeKind::Or, Some(d)) => {
+                if d == 0 {
+                    return false;
+                }
+                let ok = graph.children[v].iter().any(|&c| dist[c] == Some(d - 1));
+                if !ok {
+                    return false;
+                }
+            }
+            (NodeKind::Or, None) => {
+                if graph.children[v].iter().any(|&c| dist[c].is_some()) {
+                    return false;
+                }
+            }
+            (NodeKind::And, Some(d)) => {
+                if d == 0 || graph.children[v].is_empty() {
+                    return false;
+                }
+                let mut max_child: Option<u32> = None;
+                for &c in &graph.children[v] {
+                    match dist[c] {
+                        Some(cd) => {
+                            max_child = Some(max_child.map_or(cd, |m| m.max(cd)));
+                        }
+                        None => return false,
+                    }
+                }
+                if max_child != Some(d - 1) {
+                    return false;
+                }
+            }
+            (NodeKind::And, None) => {
+                if graph.children[v].is_empty() {
+                    // Non-mate terminal And node: correctly out.
+                    continue;
+                }
+                if graph.children[v].iter().all(|&c| dist[c].is_some()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Verify the defender's avoidance region directly: starting from
+/// a `None` root, the defender has a strategy (a chosen child for
+/// each And node in the region) such that every reachable node
+/// stays `None` forever. This is the NoMate certificate, checked
+/// by region closure rather than by any solver's fixed point.
+pub fn check_nomate_region(graph: &Graph, dist: &[Option<u32>], root: usize) -> bool {
+    if dist.get(root) != Some(&None) {
+        return false;
+    }
+    // Region = nodes reachable from root when Or nodes follow all
+    // children (attacker chooses) and And nodes follow the single
+    // chosen escaping child. Existence of a choice function with
+    // a closed region is checked greedily: a node is "safe" if it
+    // is None and (Or: all children safe-or-None) -- the standard
+    // greatest-fixed-point view. We check the necessary closure
+    // conditions that any avoidance strategy must satisfy:
+    let n = graph.kinds.len();
+    let mut region = vec![false; n];
+    region[root] = true;
+    let mut stack = vec![root];
+    while let Some(u) = stack.pop() {
+        if dist[u].is_some() {
+            return false;
+        }
+        match graph.kinds[u] {
+            NodeKind::Or => {
+                for &c in &graph.children[u] {
+                    if !region[c] {
+                        region[c] = true;
+                        stack.push(c);
+                    }
+                }
+            }
+            NodeKind::And => {
+                // The defender needs at least one None child, or
+                // the node must be a non-mate terminal.
+                if graph.children[u].is_empty() {
+                    continue;
+                }
+                match graph.children[u].iter().find(|&&c| dist[c].is_none()) {
+                    Some(&c) => {
+                        if !region[c] {
+                            region[c] = true;
+                            stack.push(c);
+                        }
+                    }
+                    None => return false,
+                }
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Miniature graph df-pn (a model of the production solver's design)
+// ---------------------------------------------------------------------------
+
+/// Proof/disproof number infinity (mirrors `dfpn::INF` scale).
+pub const G_INF: u32 = 1_000_000_000;
+
+/// Verdict of the graph df-pn model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GVerdict {
+    Mate,
+    NoMate,
+    Unknown,
+}
+
+/// Configuration of [`GraphDfpn`]: each flag isolates one design
+/// decision of the production solver.
+#[derive(Debug, Clone, Copy)]
+pub struct DfpnConfig {
+    /// Visit (expansion) budget. Exhaustion yields `Unknown`,
+    /// never `NoMate`.
+    pub budget: u64,
+    /// GHI stopgap: history-dependent nodes are not shared (a
+    /// private copy is made instead) and a history-dependent
+    /// root disproof is reported as `Unknown`.
+    pub stopgap: bool,
+    /// Arena sharing of graph nodes across parents (confluence).
+    /// When false, every parent gets a private copy (tree search).
+    pub share: bool,
+}
+
+impl DfpnConfig {
+    pub fn production_like(budget: u64) -> Self {
+        Self {
+            budget,
+            stopgap: true,
+            share: true,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GNode {
+    gid: usize,
+    pn: u32,
+    dn: u32,
+    expanded: bool,
+    terminal: bool,
+    children: Vec<usize>,
+    history_dependent: bool,
+}
+
+/// Depth-first proof-number search over an abstract AND/OR graph,
+/// re-creating the production solver's structural decisions:
+///
+/// * one arena node per graph node, shared by all parents
+///   (unless `share == false` or the stopgap unshares it);
+/// * pn/dn aggregation Or: (min pn, sum dn), And: (sum pn, min dn),
+///   saturating at [`G_INF`] -- shared subtrees are summed once
+///   per parent edge (the known double-counting exposure);
+/// * descending into a graph node already on the current path is
+///   a repetition leaf (pn = INF, dn = 0, history-dependent),
+///   matching the engine's "repetition = attacker failure" model;
+/// * history dependence is re-propagated from *all* children at
+///   every aggregation (the production stopgap's fix), but a node
+///   that finished aggregating before a child became
+///   history-dependent keeps its stored values -- the documented
+///   residual risk in `GHI.md` section 3.
+///
+/// Deliberately not modelled (production-only machinery, covered
+/// at the shogi layer instead): initial estimation, delayed
+/// expansion, dominance, proof pieces.
+pub struct GraphDfpn<'a> {
+    graph: &'a Graph,
+    cfg: DfpnConfig,
+    arena: Vec<GNode>,
+    shared: HashMap<usize, usize>,
+    visits: u64,
+    /// Global search-step counter (loop iterations across all
+    /// recursive calls). Classic df-pn progress arguments rely on
+    /// threshold monotonicity that shared/cyclic graphs can defeat
+    /// locally, so the model carries a hard step cap: exceeding it
+    /// aborts the search and the verdict falls back to `Unknown`.
+    steps: u64,
+    step_cap: u64,
+    pub unshared_copies: u64,
+}
+
+impl<'a> GraphDfpn<'a> {
+    pub fn new(graph: &'a Graph, cfg: DfpnConfig) -> Self {
+        Self {
+            graph,
+            cfg,
+            arena: Vec::new(),
+            shared: HashMap::new(),
+            visits: 0,
+            steps: 0,
+            step_cap: 300_000,
+            unshared_copies: 0,
+        }
+    }
+
+    fn fresh_node(&mut self, gid: usize) -> usize {
+        let (pn, dn, terminal) = if self.graph.mate_leaf[gid] {
+            (0, G_INF, true)
+        } else {
+            (1, 1, false)
+        };
+        self.arena.push(GNode {
+            gid,
+            pn,
+            dn,
+            expanded: terminal,
+            terminal,
+            children: Vec::new(),
+            history_dependent: false,
+        });
+        self.arena.len() - 1
+    }
+
+    /// Materialize the arena node for graph node `gid` as a child
+    /// reached under `path` (graph ids from the root to the parent,
+    /// inclusive of the parent).
+    fn materialize(&mut self, gid: usize, path: &[usize]) -> usize {
+        if self.cfg.share {
+            if let Some(&idx) = self.shared.get(&gid) {
+                let polluted = self.arena[idx].history_dependent;
+                if !(polluted && self.cfg.stopgap) {
+                    return idx;
+                }
+                // Stopgap: do not share a history-dependent node.
+                self.unshared_copies += 1;
+                return self.fresh_node(gid);
+            }
+        }
+        let _ = path;
+        let idx = self.fresh_node(gid);
+        if self.cfg.share {
+            self.shared.insert(gid, idx);
+        }
+        idx
+    }
+
+    fn expand(&mut self, idx: usize, path: &[usize]) {
+        let gid = self.arena[idx].gid;
+        let mut full_path: Vec<usize> = path.to_vec();
+        full_path.push(gid);
+        let gchildren = self.graph.children[gid].clone();
+        let mut kids = Vec::with_capacity(gchildren.len());
+        for cg in gchildren {
+            if full_path.contains(&cg) {
+                // Repetition leaf: disproven, history-dependent.
+                self.arena.push(GNode {
+                    gid: cg,
+                    pn: G_INF,
+                    dn: 0,
+                    expanded: true,
+                    terminal: true,
+                    children: Vec::new(),
+                    history_dependent: true,
+                });
+                kids.push(self.arena.len() - 1);
+            } else {
+                kids.push(self.materialize(cg, &full_path));
+            }
+        }
+        let node = &mut self.arena[idx];
+        node.children = kids;
+        node.expanded = true;
+        if node.children.is_empty() && !node.terminal {
+            // Or with no checking move, or And with no evasion and
+            // not mated: the attacker fails here, path-independently.
+            node.pn = G_INF;
+            node.dn = 0;
+            node.terminal = true;
+        }
+    }
+
+    fn aggregate(&mut self, idx: usize) {
+        let node = self.arena[idx].clone();
+        if !node.expanded || node.terminal {
+            return;
+        }
+        let mut hd = false;
+        let (mut pn, mut dn) = match self.graph.kinds[node.gid] {
+            NodeKind::Or => {
+                let mut pn = G_INF;
+                let mut dn = 0u32;
+                for &c in &node.children {
+                    let ch = &self.arena[c];
+                    pn = pn.min(ch.pn);
+                    dn = dn.saturating_add(ch.dn).min(G_INF);
+                    hd |= ch.history_dependent;
+                }
+                (pn, dn)
+            }
+            NodeKind::And => {
+                let mut pn = 0u32;
+                let mut dn = G_INF;
+                for &c in &node.children {
+                    let ch = &self.arena[c];
+                    pn = pn.saturating_add(ch.pn).min(G_INF);
+                    dn = dn.min(ch.dn);
+                    hd |= ch.history_dependent;
+                }
+                (pn, dn)
+            }
+        };
+        if node.children.is_empty() {
+            pn = G_INF;
+            dn = 0;
+        }
+        let cur = &mut self.arena[idx];
+        cur.pn = pn;
+        cur.dn = dn;
+        cur.history_dependent = hd;
+    }
+
+    fn search(&mut self, idx: usize, pn_t: u32, dn_t: u32, path: &mut Vec<usize>) {
+        loop {
+            self.steps += 1;
+            if self.steps > self.step_cap {
+                return;
+            }
+            let node = self.arena[idx].clone();
+            if node.pn == 0 || node.dn == 0 {
+                return;
+            }
+            if self.visits >= self.cfg.budget {
+                return;
+            }
+            if !node.expanded {
+                self.visits += 1;
+                self.expand(idx, path);
+                self.aggregate(idx);
+                let after = &self.arena[idx];
+                if after.pn == 0 || after.dn == 0 || after.pn > pn_t || after.dn > dn_t {
+                    return;
+                }
+                continue;
+            }
+            if node.children.is_empty() {
+                return;
+            }
+            // Select the most-proving child and compute its
+            // thresholds (classic df-pn MID formulas).
+            let kind = self.graph.kinds[node.gid];
+            let (best, pn_c, dn_c) = match kind {
+                NodeKind::Or => {
+                    let mut best = node.children[0];
+                    let mut second_pn = G_INF;
+                    for &c in &node.children {
+                        let ch = &self.arena[c];
+                        if ch.pn < self.arena[best].pn {
+                            second_pn = second_pn.min(self.arena[best].pn);
+                            best = c;
+                        } else {
+                            second_pn = second_pn.min(ch.pn);
+                        }
+                    }
+                    let b = &self.arena[best];
+                    let pn_c = pn_t.min(second_pn.saturating_add(1).min(G_INF));
+                    let dn_c = dn_t.saturating_sub(node.dn.saturating_sub(b.dn)).min(G_INF);
+                    (best, pn_c, dn_c)
+                }
+                NodeKind::And => {
+                    let mut best = node.children[0];
+                    let mut second_dn = G_INF;
+                    for &c in &node.children {
+                        let ch = &self.arena[c];
+                        if ch.dn < self.arena[best].dn {
+                            second_dn = second_dn.min(self.arena[best].dn);
+                            best = c;
+                        } else {
+                            second_dn = second_dn.min(ch.dn);
+                        }
+                    }
+                    let b = &self.arena[best];
+                    let dn_c = dn_t.min(second_dn.saturating_add(1).min(G_INF));
+                    let pn_c = pn_t.saturating_sub(node.pn.saturating_sub(b.pn)).min(G_INF);
+                    (best, pn_c, dn_c)
+                }
+            };
+            // A shared child whose graph node is already on the
+            // path is a repetition for *this* descent: treat the
+            // edge as a disproof leaf without touching stored
+            // values, by aggregating with an override.
+            let best_gid = self.arena[best].gid;
+            if best_gid == node.gid || path.contains(&best_gid) {
+                // Record the repetition directly on this node:
+                // for Or it can never prove the node; for And it
+                // disproves the node along this path.
+                match kind {
+                    NodeKind::And => {
+                        let cur = &mut self.arena[idx];
+                        cur.dn = 0;
+                        cur.pn = G_INF;
+                        cur.history_dependent = true;
+                    }
+                    NodeKind::Or => {
+                        // This child is unusable on this path. If it
+                        // is the only child, the node is disproven
+                        // along this path.
+                        if node.children.len() == 1 {
+                            let cur = &mut self.arena[idx];
+                            cur.dn = 0;
+                            cur.pn = G_INF;
+                            cur.history_dependent = true;
+                        } else {
+                            // Recompute this node's values with the
+                            // repeated child priced as a disproof
+                            // leaf (INF, 0) for this path, without
+                            // touching the shared child's stored
+                            // values.
+                            let mut pn = G_INF;
+                            let mut dn = 0u32;
+                            for &c in &node.children {
+                                let ch = &self.arena[c];
+                                let (cp, cd) = if c == best {
+                                    (G_INF, 0)
+                                } else {
+                                    (ch.pn, ch.dn)
+                                };
+                                pn = pn.min(cp);
+                                dn = dn.saturating_add(cd).min(G_INF);
+                            }
+                            let cur = &mut self.arena[idx];
+                            cur.history_dependent = true;
+                            cur.pn = pn;
+                            cur.dn = dn;
+                        }
+                    }
+                }
+                return;
+            }
+            let before = (node.pn, node.dn);
+            let child_before = (self.arena[best].pn, self.arena[best].dn);
+            path.push(node.gid);
+            self.search(best, pn_c, dn_c, path);
+            path.pop();
+            self.aggregate(idx);
+            let after = &self.arena[idx];
+            if after.pn == 0 || after.dn == 0 || after.pn > pn_t || after.dn > dn_t {
+                return;
+            }
+            // No-progress guard: if neither this node nor the
+            // selected child changed value, re-selecting the same
+            // child cannot help; stop instead of spinning.
+            let child_after = (self.arena[best].pn, self.arena[best].dn);
+            if (after.pn, after.dn) == before && child_after == child_before {
+                return;
+            }
+        }
+    }
+
+    /// Solve the root (graph node 0). Returns the verdict and the
+    /// number of expansions used.
+    pub fn solve_root(&mut self) -> (GVerdict, u64) {
+        if self.graph.kinds.is_empty() {
+            return (GVerdict::Unknown, 0);
+        }
+        let root = self.materialize(0, &[]);
+        let mut path = Vec::new();
+        // df-pn is run repeatedly with full thresholds; each run
+        // either solves the root or exhausts the visit budget.
+        self.search(root, G_INF, G_INF, &mut path);
+        let node = &self.arena[root];
+        let verdict = if node.pn == 0 {
+            GVerdict::Mate
+        } else if node.dn == 0 {
+            if node.history_dependent && self.cfg.stopgap {
+                GVerdict::Unknown
+            } else {
+                GVerdict::NoMate
+            }
+        } else {
+            GVerdict::Unknown
+        };
+        (verdict, self.visits)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comparison harness
+// ---------------------------------------------------------------------------
+
+/// A verdict mismatch between the model df-pn and the exact
+/// reference solution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mismatch {
+    /// Model says Mate, reference says NoMate.
+    FalseMate,
+    /// Model says NoMate, reference says Mate.
+    FalseNoMate,
+    /// Model says Mate/NoMate with a wrong... (verdicts only;
+    /// distances are not compared for df-pn).
+    None,
+}
+
+/// Compare one graph under one df-pn configuration against the
+/// exact reference. `Unknown` from the model is never a mismatch
+/// (it is the sound three-valued outcome); only definite verdicts
+/// that contradict the reference count.
+pub fn compare_graph(graph: &Graph, cfg: DfpnConfig) -> Option<Mismatch> {
+    if graph.kinds.is_empty() {
+        return None;
+    }
+    let reference = reference_solve(graph);
+    let mut solver = GraphDfpn::new(graph, cfg);
+    let (verdict, _) = solver.solve_root();
+    match (verdict, reference[0]) {
+        (GVerdict::Mate, None) => Some(Mismatch::FalseMate),
+        (GVerdict::NoMate, Some(_)) => Some(Mismatch::FalseNoMate),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Counterexample shrinker
+// ---------------------------------------------------------------------------
+
+/// Renumber a graph keeping only nodes reachable from the root,
+/// in BFS discovery order. Kinds and mate flags follow their node.
+pub fn normalize_reachable(graph: &Graph) -> Graph {
+    let n = graph.kinds.len();
+    if n == 0 {
+        return graph.clone();
+    }
+    let mut order: Vec<usize> = vec![0];
+    let mut new_id: HashMap<usize, usize> = HashMap::new();
+    new_id.insert(0, 0);
+    let mut head = 0;
+    while head < order.len() {
+        let u = order[head];
+        head += 1;
+        for &c in &graph.children[u] {
+            if let std::collections::hash_map::Entry::Vacant(e) = new_id.entry(c) {
+                e.insert(order.len());
+                order.push(c);
+            }
+        }
+    }
+    let m = order.len();
+    let mut kinds = vec![NodeKind::Or; m];
+    let mut mate_leaf = vec![false; m];
+    let mut children = vec![Vec::new(); m];
+    for (new, &old) in order.iter().enumerate() {
+        kinds[new] = graph.kinds[old];
+        mate_leaf[new] = graph.mate_leaf[old];
+        children[new] = graph.children[old].iter().map(|c| new_id[c]).collect();
+    }
+    Graph {
+        kinds,
+        children,
+        mate_leaf,
+    }
+}
+
+/// Greedily shrink a graph while `pred` keeps holding: try removing
+/// each edge, clearing each mate flag, and removing each non-root
+/// node (with renumbering), in rounds, until no single step helps.
+/// The result is 1-minimal for these moves, not globally minimal.
+pub fn shrink<F: Fn(&Graph) -> bool>(graph: &Graph, pred: F) -> Graph {
+    let mut cur = normalize_reachable(graph);
+    loop {
+        let mut improved = false;
+        // Remove one edge.
+        'edges: for i in 0..cur.kinds.len() {
+            for j in 0..cur.children[i].len() {
+                let mut cand = cur.clone();
+                cand.children[i].remove(j);
+                let cand = normalize_reachable(&cand);
+                if cand.kinds.len() <= cur.kinds.len() && pred(&cand) {
+                    cur = cand;
+                    improved = true;
+                    break 'edges;
+                }
+            }
+        }
+        if improved {
+            continue;
+        }
+        // Clear one mate flag (only if the node then keeps meaning:
+        // a cleared leaf becomes a childless node).
+        for i in 0..cur.kinds.len() {
+            if cur.mate_leaf[i] {
+                let mut cand = cur.clone();
+                cand.mate_leaf[i] = false;
+                if pred(&cand) {
+                    cur = cand;
+                    improved = true;
+                    break;
+                }
+            }
+        }
+        if improved {
+            continue;
+        }
+        // Remove one non-root node entirely.
+        for victim in 1..cur.kinds.len() {
+            let mut cand = cur.clone();
+            for cs in cand.children.iter_mut() {
+                cs.retain(|&c| c != victim);
+            }
+            cand.kinds.remove(victim);
+            cand.mate_leaf.remove(victim);
+            cand.children.remove(victim);
+            for cs in cand.children.iter_mut() {
+                for c in cs.iter_mut() {
+                    if *c > victim {
+                        *c -= 1;
+                    }
+                }
+            }
+            let cand = normalize_reachable(&cand);
+            if pred(&cand) {
+                cur = cand;
+                improved = true;
+                break;
+            }
+        }
+        if !improved {
+            return cur;
+        }
+    }
+}
