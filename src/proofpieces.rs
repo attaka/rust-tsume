@@ -155,11 +155,19 @@ fn extract_line(board: &Board, proof: &Proof, attacker: Color) -> Option<Vec<Mov
                 if board.turn != attacker.opp() {
                     return false;
                 }
+                // The extracted line is the proof's longest line:
+                // try the defender's replies longest-subtree first
+                // (Phase 0.1-2). Taking the first legal reply made
+                // the presented line depend on storage order and
+                // could show a shorter defence than the proof's
+                // bound.
                 let legal = legal_moves(board);
-                for (mv, sub) in replies {
-                    if !legal.contains(mv) {
-                        continue;
-                    }
+                let mut cands: Vec<&(Move, Proof)> = replies
+                    .iter()
+                    .filter(|(mv, _)| legal.contains(mv))
+                    .collect();
+                cands.sort_by_key(|(_, sub)| std::cmp::Reverse(proof_plies(sub)));
+                for (mv, sub) in cands {
                     line.push(*mv);
                     if rec(&board.apply(*mv), sub, attacker, line) {
                         return true;
@@ -229,10 +237,11 @@ impl ProofPieces {
 
     /// If a stored proof transfers to `board`, return a mating
     /// line valid under `board`'s current hands, together with the
-    /// stored tree's longest line in plies. The two differ: the
-    /// extracted line follows the first available defence, while
-    /// the tree's longest line is the strict bound the proof
-    /// guarantees -- callers that re-run a bounded shortest search
+    /// stored tree's longest line in plies. The extracted line is
+    /// the tree's longest line (extraction prefers the defender's
+    /// longest replies), so the two agree at the root; the bound
+    /// is still reported separately because it -- not any single
+    /// line -- is the quantity bounded re-searches must use -- callers that re-run a bounded shortest search
     /// must use the latter as the bound, or the search correctly
     /// reports "no mate" within the shorter line's length even
     /// though the proof is valid (plan 0-4: the length of one

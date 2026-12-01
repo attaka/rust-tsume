@@ -149,7 +149,13 @@ pub struct DfpnSolver {
     dom: HashMap<u64, Vec<DomEntry>>,
     /// Mating lines for nodes proven by the estimation search, used by
     /// PV extraction (the nodes themselves stay unexpanded).
-    proof_pv: HashMap<usize, Vec<Move>>,
+    /// A proven line for a node, with the proof's plies bound kept
+    /// separately (Phase 0.1-2): the line is one defence's witness,
+    /// the bound is the longest line of the proof behind it. The
+    /// two are different quantities and must not be conflated --
+    /// bounded re-searches and rebuilds use the bound, PV
+    /// presentation uses the line.
+    proof_pv: HashMap<usize, (Vec<Move>, usize)>,
     path: Vec<u64>,
     visits: u64,
     visit_budget: u64,
@@ -743,7 +749,8 @@ impl DfpnSolver {
         let (epn, edn, epv, epd) = r;
         if *epn == 0 {
             if let Some(line) = epv {
-                self.proof_pv.insert(idx, line.clone());
+                let n = line.len();
+                self.proof_pv.insert(idx, (line.clone(), n));
                 return (0, INF, true, *epd);
             }
             return (*epn, *edn, false, *epd);
@@ -804,8 +811,7 @@ impl DfpnSolver {
             // line on parity alone (plan 0-2).
             self.ppt
                 .lookup(&child_board, self.attacker_color)
-                .map(|(line, _tree_plies)| line)
-                .filter(|line| verify_pv_for(&child_board, line, self.attacker_color))
+                .filter(|(line, _)| verify_pv_for(&child_board, line, self.attacker_color))
         };
         let cidx = self.nodes.len();
         let (mut pn, mut dn) = (1u32, 1u32);
@@ -824,11 +830,11 @@ impl DfpnSolver {
             terminal = true;
             hist = true;
             register = false;
-        } else if let Some(line) = ppt_line {
+        } else if let Some(entry) = ppt_line {
             pn = 0;
             dn = INF;
             terminal = true;
-            self.proof_pv.insert(cidx, line);
+            self.proof_pv.insert(cidx, entry);
         } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
             pn = tpn;
             dn = tdn;
@@ -845,7 +851,8 @@ impl DfpnSolver {
                 let r = self.run_estimate(&child_board, attacker, self.path.clone());
                 if r.0 == 0 {
                     if let Some(line) = r.2 {
-                        self.proof_pv.insert(cidx, line);
+                        let n = line.len();
+                        self.proof_pv.insert(cidx, (line, n));
                         terminal = true;
                     }
                 }
@@ -924,7 +931,8 @@ impl DfpnSolver {
                     let r = self.run_estimate(&board, attacker, seed);
                     if r.0 == 0 {
                         if let Some(line) = r.2 {
-                            self.proof_pv.insert(idx, line);
+                            let n = line.len();
+                            self.proof_pv.insert(idx, (line, n));
                             self.nodes[idx].state = NodeState::Terminal;
                         }
                     }
@@ -1141,7 +1149,7 @@ impl DfpnSolver {
             return usize::MAX;
         }
         if let Some(pv) = self.proof_pv.get(&idx) {
-            let v = pv.len();
+            let v = pv.0.len();
             memo.insert(idx, v);
             return v;
         }
@@ -1274,9 +1282,11 @@ impl DfpnSolver {
                     // Proven by an estimation line or a TT hit: the
                     // arena holds a line, not a tree. Rebuild the
                     // tree for this (small) subtree with the
-                    // exhaustive builder, bounded by the line's
-                    // length.
-                    let line = self.proof_pv.get(&idx)?;
+                    // exhaustive builder, bounded by the stored
+                    // proof's plies bound -- not by the extracted
+                    // line's length, which follows one defence and
+                    // can be shorter (Phase 0.1-2).
+                    let (_line, bound) = self.proof_pv.get(&idx)?;
                     let allowance = (*budget).min(200_000);
                     if allowance == 0 {
                         return None;
@@ -1289,7 +1299,7 @@ impl DfpnSolver {
                     let outcome = build_proof_for_controlled(
                         &node.board,
                         self.attacker_color,
-                        line.len(),
+                        *bound,
                         allowance as u64,
                         self.stop.as_deref(),
                         self.deadline,
@@ -1335,7 +1345,7 @@ impl DfpnSolver {
             if !seen.insert(idx) {
                 return None; // proof walk cycled; no presentable line
             }
-            if let Some(pv) = self.proof_pv.get(&idx).cloned() {
+            if let Some((pv, _bound)) = self.proof_pv.get(&idx).cloned() {
                 out.extend(pv);
                 return Some(out);
             }

@@ -241,9 +241,11 @@ fn proof_pieces_defender_node_roles() {
     let (line, plies) = pp
         .lookup(&board, Color::Black)
         .expect("tree validates and transfers under Black attacker");
-    assert_eq!(line.len(), 2);
-    // The tree's longest line goes through both interpositions.
+    // The tree's longest line goes through both interpositions,
+    // and extraction now returns that longest line (Phase 0.1-2;
+    // it previously returned the first stored reply's 2-ply line).
     assert_eq!(plies, 4);
+    assert_eq!(line.len(), 4);
     assert!(pp.lookup(&board, Color::White).is_none());
     let bigger = Board::from_sfen("4k4/3P1P3/3S1S3/9/4R4/9/9/9/9 w 3p 1").unwrap();
     assert!(pp.lookup(&bigger, Color::Black).is_none());
@@ -283,4 +285,28 @@ fn proof_pieces_unvalidatable_tree_not_reused() {
     pp.insert(&board, w2_tree(), Color::Black);
     let smaller = Board::from_sfen("4k4/3P1P3/3S1S3/9/4R4/9/9/9/9 w p 1").unwrap();
     assert!(pp.lookup(&smaller, Color::Black).is_none());
+}
+
+/// Phase 0.1-2: the line extracted on reuse is the stored tree's
+/// longest line (the defender's longest replies), not whichever
+/// defence happens to be stored first. For z076 the strict tree's
+/// longest line is 9 plies, so the reused line must be 9 long and
+/// agree with the reported bound.
+#[test]
+fn proof_pieces_lookup_extracts_the_longest_line() {
+    use rust_tsume::piece::Color;
+    use rust_tsume::proof::{build_proof_for, proof_plies};
+    use rust_tsume::proofpieces::ProofPieces;
+    let board = Board::from_sfen(Z076).unwrap();
+    let tree = build_proof_for(&board, Color::Black, 9).expect("z076 tree");
+    assert_eq!(proof_plies(&tree), 9);
+    let mut ppt = ProofPieces::new();
+    ppt.insert(&board, tree, Color::Black);
+    let (line, bound) = ppt.lookup(&board, Color::Black).expect("reuse must succeed");
+    assert_eq!(bound, 9);
+    assert_eq!(
+        line.len(),
+        bound,
+        "extracted line must be the tree's longest line"
+    );
 }
