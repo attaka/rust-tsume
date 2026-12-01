@@ -244,9 +244,29 @@ pub struct DfpnSolver {
     /// Proven forced-mate upper bound of the last `solve()` (None when
     /// unknown or not a mate).
     last_proven_bound: Option<usize>,
+    /// Detailed per-phase wall-clock breakdown of the last `solve()`.
+    last_timings: SolveTimings,
     /// Proof-pieces cache (証明駒): persists across `solve` calls
     /// on this instance, unlike the per-search state above.
     ppt: ProofPieces,
+}
+
+/// Per-phase wall-clock breakdown (in microseconds) and counters of
+/// the most recent `DfpnSolver::solve()` call (Phase B).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SolveTimings {
+    pub root_pp_lookup_us: u64,
+    pub proof_search_us: u64,
+    pub pp_harvest_extract_us: u64,
+    pub pp_harvest_verify_us: u64,
+    pub pp_root_rebuild_us: u64,
+    pub pp_root_verify_us: u64,
+    pub pp_harvested: usize,
+    pub pp_root_rebuilt: bool,
+    pub pv_extract_us: u64,
+    pub refine_andor_us: u64,
+    pub mudaai_filter_us: u64,
+    pub total_us: u64,
 }
 
 fn sat_add(a: u32, b: u32) -> u32 {
@@ -453,6 +473,7 @@ impl DfpnSolver {
             use_dominance: true,
             dominance_hits: 0,
             last_proven_bound: None,
+            last_timings: SolveTimings::default(),
             ppt: ProofPieces::new(),
         }
     }
@@ -515,6 +536,10 @@ impl DfpnSolver {
         self.last_proven_bound
     }
 
+    pub fn last_timings(&self) -> &SolveTimings {
+        &self.last_timings
+    }
+
     pub fn set_arena_cap(&mut self, cap: usize) {
         self.arena_cap = cap;
     }
@@ -541,6 +566,13 @@ impl DfpnSolver {
     }
 
     pub fn solve(&mut self, board: &Board) -> DfpnResult {
+        let t_total = Instant::now();
+        let res = self.solve_inner(board);
+        self.last_timings.total_us = t_total.elapsed().as_micros() as u64;
+        res
+    }
+
+    fn solve_inner(&mut self, board: &Board) -> DfpnResult {
         // A solver instance may be reused for another position: reset
         // all per-search state first. (Before this reset, a second
         // `solve` appended a new root but searched from index 0 --
@@ -561,7 +593,14 @@ impl DfpnSolver {
         self.hd_unshared = 0;
         self.dominance_hits = 0;
         self.aborted = false;
+        self.last_proof_ms = 0;
         self.last_proven_bound = None;
+        self.last_timings = SolveTimings::default();
+        self.t_estimate_ns = 0;
+        self.t_expand_ns = 0;
+        self.t_apply_ns = 0;
+        self.n_estimate = 0;
+        self.n_links = 0;
         // The attacker is the side to move at the root; dominance
         // compares hands by this role (review round 2, P1-1).
         self.attacker_color = board.turn;
@@ -570,19 +609,21 @@ impl DfpnSolver {
         // a defender hand no larger than at proof time, yields a
         // mating line and current-board upper bound for this position.
         {
+            let t_root_pp = Instant::now();
             let mut root_ctl = Control::new(
                 self.stop.as_deref(),
                 self.deadline,
                 Some(self.visit_budget.min(500_000)),
             );
-            match self
+            let lookup = self
                 .ppt
-                .lookup_controlled(board, self.attacker_color, &mut root_ctl)
-            {
+                .lookup_controlled(board, self.attacker_color, &mut root_ctl);
+            match lookup {
                 Ok(Some(vp)) if verify_pv(board, &vp.pv) => {
+                    self.last_timings.root_pp_lookup_us = t_root_pp.elapsed().as_micros() as u64;
                     self.last_proof_ms = 0;
+                    self.last_proven_bound = Some(vp.upper_bound);
                     if self.proof_only {
-                        self.last_proven_bound = Some(vp.upper_bound);
                         return DfpnResult::Mate {
                             pv: vp.pv,
                             visits: 0,
@@ -590,7 +631,6 @@ impl DfpnSolver {
                             pv_minimal: false,
                         };
                     }
-                    self.last_proven_bound = Some(vp.upper_bound);
                     return self.refine_mate(
                         board,
                         vp.pv,
@@ -600,6 +640,7 @@ impl DfpnSolver {
                     );
                 }
                 Err(StopReason::Cancelled | StopReason::Deadline) => {
+                    self.last_timings.root_pp_lookup_us = t_root_pp.elapsed().as_micros() as u64;
                     self.aborted = true;
                     self.last_proof_ms = 0;
                     return DfpnResult::Unknown {
@@ -607,7 +648,9 @@ impl DfpnSolver {
                         nodes: 0,
                     };
                 }
-                _ => {}
+                _ => {
+                    self.last_timings.root_pp_lookup_us = t_root_pp.elapsed().as_micros() as u64;
+                }
             }
         }
         let root = self.nodes.len();
@@ -643,6 +686,7 @@ impl DfpnSolver {
             );
         }
         self.last_proof_ms = t_proof.as_millis();
+        self.last_timings.proof_search_us = t_proof.as_micros() as u64;
         if self.aborted {
             return DfpnResult::Unknown { visits, nodes };
         }
@@ -668,21 +712,34 @@ impl DfpnSolver {
         if self.proof_only {
             // LONG_MATE_ROADMAP Phase 1: verdict and raw df-pn line
             // only -- no minimal-length confirmation, no mudaai
-            // filtering. Proof ability is measured on its own. The
-            // one mating line is still verified (a path-independent
-            // check of a single line, not a re-search).
+            // filtering. Proof ability is measured on its own. Still
+            // extract and record `last_proven_bound` explicitly.
             return match (root_pn, root_dn) {
                 (0, _) => {
+                    let t_pv = Instant::now();
                     let stop_arc = self.stop.clone();
                     let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
-                    match self.extract_pv(root, &mut post_ctl) {
-                        Ok(Some(pv)) if verify_pv(board, &pv) => DfpnResult::Mate {
-                            pv,
-                            visits,
-                            nodes,
-                            pv_minimal: false,
-                        },
-                        _ => DfpnResult::Unknown { visits, nodes },
+                    let pv = match self.extract_pv(root, &mut post_ctl) {
+                        Ok(Some(pv)) if verify_pv(board, &pv) => pv,
+                        _ => {
+                            self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                            return DfpnResult::Unknown { visits, nodes };
+                        }
+                    };
+                    let Ok(bound) = self.proven_upper_bound(root, &mut post_ctl) else {
+                        self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                        return DfpnResult::Unknown { visits, nodes };
+                    };
+                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    self.last_proven_bound = match bound {
+                        ProvenBound::Known(ub) => Some(ub),
+                        ProvenBound::Unknown => None,
+                    };
+                    DfpnResult::Mate {
+                        pv,
+                        visits,
+                        nodes,
+                        pv_minimal: false,
                     }
                 }
                 (_, 0) => DfpnResult::NoMate { visits, nodes },
@@ -691,21 +748,26 @@ impl DfpnSolver {
         }
         if root_pn == 0 {
             self.populate_proof_pieces();
+            let t_pv = Instant::now();
             let stop_arc = self.stop.clone();
             let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
-            match self.extract_pv(root, &mut post_ctl) {
-                Ok(Some(pv)) if verify_pv(board, &pv) => {
-                    let Ok(bound) = self.proven_upper_bound(root, &mut post_ctl) else {
-                        return DfpnResult::Unknown { visits, nodes };
-                    };
-                    self.last_proven_bound = match bound {
-                        ProvenBound::Known(ub) => Some(ub),
-                        ProvenBound::Unknown => None,
-                    };
-                    self.refine_mate(board, pv, bound, visits, nodes)
+            let pv = match self.extract_pv(root, &mut post_ctl) {
+                Ok(Some(pv)) if verify_pv(board, &pv) => pv,
+                _ => {
+                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    return DfpnResult::Unknown { visits, nodes };
                 }
-                _ => DfpnResult::Unknown { visits, nodes },
-            }
+            };
+            let Ok(bound) = self.proven_upper_bound(root, &mut post_ctl) else {
+                self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                return DfpnResult::Unknown { visits, nodes };
+            };
+            self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+            self.last_proven_bound = match bound {
+                ProvenBound::Known(ub) => Some(ub),
+                ProvenBound::Unknown => None,
+            };
+            self.refine_mate(board, pv, bound, visits, nodes)
         } else if root_dn == 0 {
             DfpnResult::NoMate { visits, nodes }
         } else {
@@ -738,20 +800,27 @@ impl DfpnSolver {
             let mut andor = crate::solver::Solver::new(self.visit_budget);
             andor.set_exclude_mudaai(false);
             andor.set_cancellation(self.stop.clone(), self.deadline);
-            match andor.solve(board, ub) {
+            let t_andor = Instant::now();
+            let andor_res = andor.solve(board, ub);
+            self.last_timings.refine_andor_us = t_andor.elapsed().as_micros() as u64;
+            match andor_res {
                 crate::solver::SolveResult::Mate { pv: pv2, .. } => {
+                    let t_mudaai = Instant::now();
                     let Ok((filtered, removed)) =
                         crate::mudaai::filter_pv_controlled(board, &pv2, &mut post_ctl)
                     else {
+                        self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
                         return DfpnResult::Unknown { visits, nodes };
                     };
                     if removed > 0 {
-                        match crate::mudaai::verify_line_modulo_controlled(
+                        let verified = crate::mudaai::verify_line_modulo_controlled(
                             board,
                             &filtered,
                             board.turn,
                             &mut post_ctl,
-                        ) {
+                        );
+                        self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+                        match verified {
                             Ok(true) => {
                                 return DfpnResult::Mate {
                                     pv: filtered,
@@ -763,6 +832,8 @@ impl DfpnSolver {
                             Ok(false) => {}
                             Err(_) => return DfpnResult::Unknown { visits, nodes },
                         }
+                    } else {
+                        self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
                     }
                     return DfpnResult::Mate {
                         pv: pv2,
@@ -781,18 +852,22 @@ impl DfpnSolver {
         // refinement did not complete: fall back to the proven witness
         // line with futile-interposition pairs filtered out, and never
         // claim `pv_minimal: true`.
+        let t_mudaai = Instant::now();
         let Ok((filtered, removed)) =
             crate::mudaai::filter_pv_controlled(board, &pv, &mut post_ctl)
         else {
+            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
             return DfpnResult::Unknown { visits, nodes };
         };
         if removed > 0 {
-            match crate::mudaai::verify_line_modulo_controlled(
+            let verified = crate::mudaai::verify_line_modulo_controlled(
                 board,
                 &filtered,
                 board.turn,
                 &mut post_ctl,
-            ) {
+            );
+            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+            match verified {
                 Ok(true) => {
                     return DfpnResult::Mate {
                         pv: filtered,
@@ -804,6 +879,8 @@ impl DfpnSolver {
                 Ok(false) => {}
                 Err(_) => return DfpnResult::Unknown { visits, nodes },
             }
+        } else {
+            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
         }
         DfpnResult::Mate {
             pv,
@@ -1496,27 +1573,42 @@ impl DfpnSolver {
             if self.nodes[idx].pn != 0 || self.nodes[idx].history_dependent {
                 continue;
             }
-            let tree = match self.extract_arena_proof(idx, 0, &mut walk_ctl) {
+            let t_ext = Instant::now();
+            let extracted = self.extract_arena_proof(idx, 0, &mut walk_ctl);
+            self.last_timings.pp_harvest_extract_us += t_ext.elapsed().as_micros() as u64;
+            let tree = match extracted {
                 Ok(Some(t)) => t,
                 Ok(None) => continue,
                 Err(_) => break,
             };
             let board = self.nodes[idx].board.clone();
-            match check_proof_for_controlled(&board, &tree, self.attacker_color, &mut walk_ctl) {
+            let t_ver = Instant::now();
+            let checked =
+                check_proof_for_controlled(&board, &tree, self.attacker_color, &mut walk_ctl);
+            let mut broke = false;
+            match checked {
                 Ok(true) => {
                     if self
                         .ppt
                         .insert_controlled(&board, tree, self.attacker_color, &mut walk_ctl)
                         .is_err()
                     {
-                        break;
+                        broke = true;
+                    } else {
+                        inserted += 1;
                     }
-                    inserted += 1;
                 }
                 Ok(false) => {}
-                Err(_) => break,
+                Err(_) => {
+                    broke = true;
+                }
+            }
+            self.last_timings.pp_harvest_verify_us += t_ver.elapsed().as_micros() as u64;
+            if broke {
+                break;
             }
         }
+        self.last_timings.pp_harvested = inserted;
         ctl.absorb_child(&walk_ctl);
         // The root (arena index 0) matters most: if the arena walk
         // could not rebuild its tree (deep subtrees proven through
@@ -1526,26 +1618,32 @@ impl DfpnSolver {
         let root_board = self.nodes[0].board.clone();
         if !self.ppt.has(&root_board, self.attacker_color) && ctl.check_now().is_ok() {
             if let Ok(ProvenBound::Known(bound)) = self.proven_upper_bound(0, &mut ctl) {
+                let t_reb = Instant::now();
                 let outcome = build_proof_for_with_control(
                     &root_board,
                     self.attacker_color,
                     bound,
                     &mut ctl,
                 );
+                self.last_timings.pp_root_rebuild_us = t_reb.elapsed().as_micros() as u64;
                 if let Some(tree) = outcome.proof {
-                    if let Ok(true) = check_proof_for_controlled(
-                        &root_board,
-                        &tree,
-                        self.attacker_color,
-                        &mut ctl,
-                    ) {
-                        let _ = self.ppt.insert_controlled(
+                    let t_rver = Instant::now();
+                    if matches!(
+                        check_proof_for_controlled(
                             &root_board,
-                            tree,
+                            &tree,
                             self.attacker_color,
                             &mut ctl,
-                        );
+                        ),
+                        Ok(true)
+                    ) && self
+                        .ppt
+                        .insert_controlled(&root_board, tree, self.attacker_color, &mut ctl)
+                        .is_ok()
+                    {
+                        self.last_timings.pp_root_rebuilt = true;
                     }
+                    self.last_timings.pp_root_verify_us = t_rver.elapsed().as_micros() as u64;
                 }
             }
         }
@@ -1647,9 +1745,7 @@ impl DfpnSolver {
                 // expanded here: complete the proof on demand.
                 self.dfpn(idx, INF, INF);
                 if self.aborted {
-                    if let Err(reason) = ctl.check_now() {
-                        return Err(reason);
-                    }
+                    ctl.check_now()?;
                     return Ok(None);
                 }
             }
