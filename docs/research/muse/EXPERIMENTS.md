@@ -226,3 +226,17 @@ Reproduce: `cargo run --release --example incremental_hunt`
   soundness of Cycle 3 does NOT transfer to partially
   expanded graphs under the naive policy; invalidation
   design is Cycle 7's subject.
+
+### E6 addendum — adversarial review (2026-12-02)
+
+All C6 counts independently reproduced and extended:
+biased-family mutations (20,880 graphs) FN 5,580;
+larger/denser random corpora (2,100, n up to 30, back
+edges to 800 permille) FN 0; children-order permutations
+of structured bases FN 41/83. FN counts are budget-
+invariant (1k-200k). Event-level instrumentation confirms
+insert-empty -> merge -> hit-empty on 104/104 FN graphs.
+The 4 incremental escapes (mutation idx 36/61/140/142)
+are explained: the added edge pulls an ancestor common
+to every disjoint approach into the merged SCC, making
+the second path's signature non-empty.

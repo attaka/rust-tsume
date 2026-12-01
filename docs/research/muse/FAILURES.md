@@ -162,3 +162,22 @@ marked as such.
   the tested scope; completeness scoped to alternating
   graphs (all tested sizes) and dense graphs up to ~16-20
   nodes at budget 50k.
+
+## F12 — C6-H2's single-node necessity form was too narrow (Cycle 6 adversarial review, 2026-12-02)
+
+The hypothesis "every incremental FalseNoMate involves an
+SCC merge enlarging the component of an already-cached
+node on the mate path" survives only in cone form. A
+single-node full-split intervention removes the FN in
+only 5/104 graphs; the pollution lives in a cone (here
+{5, 7, 9} — the repetition target 3 is never itself a
+stored-disproof entry), and a fixpoint split of the whole
+cone removes the FN in 104/104. Additionally the
+condition is necessary but not sufficient: 55 graphs
+satisfy it yet stay correctly Mate, because the false
+disproof must also be *consumed on the deciding path* —
+the root is Or, and if another branch's proof completes
+without consuming the polluted entries, the stored
+pollution decides nothing. Lesson, again: state necessity
+claims at the granularity the mechanism actually operates
+at (cones and deciding paths), not at single nodes.

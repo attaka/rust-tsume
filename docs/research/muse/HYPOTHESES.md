@@ -153,7 +153,20 @@ construction argument, not a separate experiment.)
 
 ## Cycle 6 — SCC safety on partially expanded graphs (done, pending adversarial review)
 
-Status (2026-12-02): C6-H1 CONFIRMED decisively. The naive
+Status (2026-12-02): C6-H1 CONFIRMED decisively, and the
+adversarial review verified the mechanism at the event
+level (insert-empty → merge → re-hit-empty on all 104 FN
+graphs; first-insertion signatures empty in 317/317
+candidate instances). C6-H2 survives only qualified
+(FAILURES.md F12): necessity holds for the pollution
+*cone*, not a single node, and it is not sufficient —
+the false disproof must also be consumed on the deciding
+path (55 correct-despite-merge graphs). The 4 mutation
+graphs where incremental escapes while unsafe fails are
+exactly the contrapositive: an added edge pulls the root
+(or the critical And) into the merged SCC, so the second
+path's signature becomes non-empty and no collision can
+occur. No FalseMate in ~26,000 graphs. The naive
 incremental variant (`GMode::SccIncremental`: SCCs over the
 discovered subgraph, refreshed at each expansion, entries
 never invalidated) reproduces the unsafe failure profile
