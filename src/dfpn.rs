@@ -205,6 +205,8 @@ pub enum ProvenBound {
 
 pub struct DfpnSolver {
     frontier: frontier_witness::FrontierHints,
+    probe_order: ProbeOrder,
+    probe_order_mode: u8,
     nodes: Vec<Node>,
     /// Graph index: full position hash -> arena index. Every created
     /// node is registered here except path-repetition leaves.
@@ -395,6 +397,32 @@ struct EstWitness {
 
 pub(crate) mod frontier_witness;
 
+#[derive(Default)]
+struct ProbeOrder {
+    last: [Option<Move>; 2],
+    promotions: u64,
+}
+
+impl ProbeOrder {
+    fn promote(&mut self, moves: &mut [Move], attacker: bool, mode: u8) {
+        if mode == 0 || (!attacker && mode < 2) { return; }
+        if let Some(i) = self.last[attacker as usize]
+            .and_then(|mv| moves.iter().position(|&candidate| candidate == mv))
+        {
+            if i > 0 {
+                moves[..=i].rotate_right(1);
+                self.promotions += 1;
+            }
+        }
+    }
+
+    fn remember(&mut self, attacker: bool, mv: Move, mode: u8, path_dependent: bool) {
+        if mode != 0 && (attacker || mode >= 2) && !path_dependent {
+            self.last[attacker as usize] = Some(mv);
+        }
+    }
+}
+
 /// Bounded AND/OR used for initial estimation under [`Control`].
 /// Returns `(pn, dn, witness, path_dependent)`. `(0, INF, Some(w))`
 /// is an exact mate proof within `depth` (preserving a full [`Proof`]
@@ -409,6 +437,8 @@ fn estimate(
     ctl: &mut Control,
     path: &mut Vec<u64>,
     hints: &mut frontier_witness::FrontierHints,
+    order: &mut ProbeOrder,
+    order_mode: u8,
 ) -> (u32, u32, Option<EstWitness>, bool) {
     if ctl.step().is_err() {
         return (1, 1, None, false);
@@ -422,7 +452,7 @@ fn estimate(
     {
         return (1, 1, None, false);
     }
-    let moves = gen_moves(board, attacker);
+    let mut moves = gen_moves(board, attacker);
     hints.generated += 1;
     if cfg!(feature = "research-frontier-witness") && depth == 0 {
         hints.remember(board, attacker, &moves);
@@ -448,6 +478,9 @@ fn estimate(
     if depth == 0 {
         return (1, 1, None, false);
     }
+    if cfg!(feature = "research-probe-order") {
+        order.promote(&mut moves, attacker, order_mode);
+    }
     path.push(board.hash);
     let mut path_dep = false;
     let result = if attacker {
@@ -459,7 +492,7 @@ fn estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cw, cpd) = estimate(&cb, false, depth - 1, keep_proof, ctl, path, hints);
+            let (cpn, cdn, cw, cpd) = estimate(&cb, false, depth - 1, keep_proof, ctl, path, hints, order, order_mode);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 break;
@@ -479,6 +512,7 @@ fn estimate(
                 } else {
                     None
                 };
+                order.remember(true, mv, order_mode, path_dep);
                 proven = Some(EstWitness {
                     pv: line,
                     upper_bound: 1 + w.upper_bound,
@@ -521,13 +555,14 @@ fn estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cw, cpd) = estimate(&cb, true, depth - 1, keep_proof, ctl, path, hints);
+            let (cpn, cdn, cw, cpd) = estimate(&cb, true, depth - 1, keep_proof, ctl, path, hints, order, order_mode);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 all_proven = false;
                 break;
             }
             if cdn == 0 {
+                order.remember(false, mv, order_mode, path_dep);
                 disproven = true;
                 all_proven = false;
                 break;
@@ -603,6 +638,8 @@ impl DfpnSolver {
             deadline: None,
             prof: std::env::var_os("RT_DFPN_PROFILE").is_some(),
             frontier: Default::default(),
+            probe_order: Default::default(),
+            probe_order_mode: 0,
             est_depth: std::env::var("RT_EST_DEPTH")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -707,6 +744,16 @@ impl DfpnSolver {
 
     pub fn solve_mode(&self) -> SolveMode {
         self.solve_mode
+    }
+
+    /// 0 disables ordering, 1 orders attack moves, 2 orders both roles.
+    pub fn set_probe_order_mode(&mut self, mode: u8) {
+        assert!(mode <= 2 && (mode == 0 || cfg!(feature = "research-probe-order")));
+        self.probe_order_mode = mode;
+    }
+
+    pub fn probe_order_promotions(&self) -> u64 {
+        self.probe_order.promotions
     }
 
     pub fn estimate_movegen_counts(&self) -> (u64, u64) {
@@ -859,6 +906,7 @@ impl DfpnSolver {
         self.path.clear();
         self.visits = 0;
         self.frontier = Default::default();
+        self.probe_order = Default::default();
         self.est_nodes = 0;
         self.max_depth = 0;
         self.hd_unshared = 0;
@@ -1629,6 +1677,8 @@ impl DfpnSolver {
             &mut ctl,
             &mut path,
             &mut self.frontier,
+            &mut self.probe_order,
+            self.probe_order_mode,
         );
         self.est_nodes += ctl.nodes_used();
         if ctl.is_aborted_externally() {
@@ -3164,5 +3214,57 @@ mod tests {
             pos.certify_acyclic_unbounded_disproofs(&mut ctl_mb),
             Err(StopReason::MemoryBudget)
         );
+    }
+}
+
+#[cfg(all(test, feature = "research-probe-order"))]
+mod probe_order_tests {
+    use super::*;
+    use crate::proof::{build_proof_with_budget, check_proof};
+
+    #[test]
+    fn promotion_is_stable_exact_and_role_scoped() {
+        let a = Move::from_usi("7g7f").unwrap();
+        let b = Move::from_usi("2g2f").unwrap();
+        let c = Move::from_usi("P*5e").unwrap();
+        let mut order = ProbeOrder::default();
+        order.remember(true, c, 2, true);
+        let mut moves = [a, b, c];
+        order.promote(&mut moves, true, 2);
+        assert_eq!(moves, [a, b, c]);
+        order.remember(true, c, 2, false);
+        order.promote(&mut moves, false, 2);
+        assert_eq!(moves, [a, b, c]);
+        order.promote(&mut moves, true, 1);
+        assert_eq!(moves, [c, a, b]);
+        assert_eq!(order.promotions, 1);
+        order.remember(false, b, 1, false);
+        order.promote(&mut moves, false, 1);
+        assert_eq!(moves, [c, a, b]);
+        let mut missing = [a, b];
+        order.promote(&mut missing, true, 2);
+        assert_eq!(missing, [a, b]);
+        order.remember(false, b, 2, false);
+        order.promote(&mut moves, false, 2);
+        assert_eq!(moves, [b, c, a]);
+        assert_eq!(order.promotions, 2);
+    }
+
+    #[test]
+    fn modes_preserve_checkable_smoke_proof_and_reset() {
+        let sfen = include_str!("../bench/problems_smoke.tsv").lines().next().unwrap().split('\t').nth(2).unwrap();
+        let board = Board::from_sfen(sfen).unwrap();
+        for mode in 0..=2 {
+            let mut solver = DfpnSolver::new(100);
+            solver.set_proof_only(true);
+            solver.set_probe_order_mode(mode);
+            assert!(matches!(solver.solve(&board), DfpnResult::Mate { .. }));
+            let proof = build_proof_with_budget(&board, solver.last_proven_upper_bound().unwrap(), 100_000).unwrap();
+            assert!(check_proof(&board, &proof));
+            solver.probe_order.last = [Some(Move::from_usi("7g7f").unwrap()); 2];
+            solver.probe_order.promotions = u64::MAX;
+            solver.solve(&board);
+            assert_ne!(solver.probe_order.promotions, u64::MAX);
+        }
     }
 }
