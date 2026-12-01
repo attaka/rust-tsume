@@ -15,11 +15,29 @@
 //! Together these say the composed line is a genuine forced mate of
 //! exactly its stated length, which is what "solving as composed"
 //! (作意通りに解ける) means in checkable form.
+//!
+//! All sub-queries are three-valued ([`Verdict`]): a node budget
+//! running out yields `Unknown`, never a verdict. An alternative
+//! whose status is unknown makes its [`AltCheck`] not-ok, so
+//! `holds` is true only when every check was actually proven.
+//! (Until 2026-12-01 this module returned plain `bool` and counted
+//! budget exhaustion as "does not mate", which could report a work
+//! with an unexamined mating alternative as complete. Review P0-1.)
 
 use crate::board::{Board, Move};
 use crate::movegen::{checking_moves, is_mated, legal_moves};
-use crate::mudaai::{is_mate_modulo, verify_line_modulo};
+use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo};
 use std::collections::HashMap;
+
+/// Three-valued outcome of a bounded mate query: the proposition
+/// holds, it provably does not hold, or the search budget ran out
+/// before either could be established.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Verdict {
+    Yes,
+    No,
+    Unknown,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AltCheck {
@@ -27,10 +45,13 @@ pub struct AltCheck {
     pub ply: usize,
     /// How many alternative moves exist at that node.
     pub alternatives: usize,
-    /// For a defender ply: alternatives that still mate in time (want:
-    /// all). For an attacker ply: alternatives that also mate in time
-    /// (want: 0).
+    /// For a defender ply: alternatives proven to still mate in time
+    /// (want: all). For an attacker ply: alternatives proven to also
+    /// mate in time (want: 0).
     pub mating_alternatives: usize,
+    /// Alternatives whose status could not be proven either way
+    /// (node budget exhausted). Any unknown makes `ok` false.
+    pub unknown_alternatives: usize,
     pub ok: bool,
 }
 
@@ -45,7 +66,10 @@ pub struct SakuiReport {
 struct Ctx {
     nodes: u64,
     budget: u64,
-    memo: HashMap<(u64, usize), bool>,
+    /// Only proven verdicts (`Yes` / `No`) are memoised; an `Unknown`
+    /// is never stored, so a budget-starved subtree cannot poison a
+    /// later query that has budget left.
+    memo: HashMap<(u64, usize), Verdict>,
 }
 
 impl Ctx {
@@ -59,54 +83,75 @@ impl Ctx {
 }
 
 /// Attacker to move: is there a forced mate within `plies` plies,
-/// counting the end modulo mudaai?
-fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> bool {
+/// counting the end modulo mudaai? `Yes` = proven mate, `No` =
+/// proven no mate within `plies`, `Unknown` = budget exhausted.
+fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
     if plies == 0 {
-        return false;
+        return Verdict::No;
     }
     ctx.nodes += 1;
     if ctx.nodes > ctx.budget {
-        return false; // unproven counts as no
+        return Verdict::Unknown;
     }
     let key = (board.key(), plies);
     if let Some(&v) = ctx.memo.get(&key) {
         return v;
     }
-    let mut result = false;
+    let mut saw_unknown = false;
     for mv in checking_moves(board) {
         let child = board.apply(mv);
-        if defender_fails(&child, plies - 1, ctx) {
-            result = true;
-            break;
+        match defender_fails(&child, plies - 1, ctx) {
+            Verdict::Yes => {
+                ctx.memo.insert(key, Verdict::Yes);
+                return Verdict::Yes;
+            }
+            Verdict::No => {}
+            Verdict::Unknown => saw_unknown = true,
         }
     }
-    ctx.memo.insert(key, result);
-    result
+    if saw_unknown {
+        return Verdict::Unknown;
+    }
+    ctx.memo.insert(key, Verdict::No);
+    Verdict::No
 }
 
 /// Defender to move (in check): does every defence end in mate within
-/// `plies` further plies (modulo mudaai at the end)?
-fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> bool {
+/// `plies` further plies (modulo mudaai at the end)? Same three-valued
+/// contract as [`attacker_mates`].
+fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
     if is_mated(board) {
-        return true;
+        return Verdict::Yes;
     }
-    if is_mate_modulo(board) {
-        return true;
+    match is_mate_modulo_checked(board) {
+        Some(true) => return Verdict::Yes,
+        Some(false) => {}
+        // The modulo check itself ran out of budget: the position
+        // may still be mate modulo mudaai (which the ply-counting
+        // search below cannot be trusted to refute), so stay honest.
+        None => return Verdict::Unknown,
     }
     if plies == 0 {
-        return false;
+        return Verdict::No;
     }
     ctx.nodes += 1;
     if ctx.nodes > ctx.budget {
-        return false;
+        return Verdict::Unknown;
     }
+    let mut saw_unknown = false;
     for d in legal_moves(board) {
         let child = board.apply(d);
-        if !attacker_mates(&child, plies - 1, ctx) {
-            return false;
+        match attacker_mates(&child, plies - 1, ctx) {
+            Verdict::Yes => {}
+            Verdict::No => return Verdict::No,
+            Verdict::Unknown => saw_unknown = true,
         }
     }
-    true
+    if saw_unknown {
+        Verdict::Unknown
+    } else {
+        Verdict::Yes
+    }
 }
 
 pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
@@ -128,18 +173,22 @@ pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
                 .collect();
             let total = alts.len();
             let mut mating = 0;
+            let mut unknown = 0;
             for alt in &alts {
                 let child = pos.apply(*alt);
                 let mut ctx = Ctx::new(2_000_000);
-                if attacker_mates(&child, remaining_after, &mut ctx) {
-                    mating += 1;
+                match attacker_mates(&child, remaining_after, &mut ctx) {
+                    Verdict::Yes => mating += 1,
+                    Verdict::No => {}
+                    Verdict::Unknown => unknown += 1,
                 }
             }
             defences.push(AltCheck {
                 ply: i + 1,
                 alternatives: total,
                 mating_alternatives: mating,
-                ok: mating == total,
+                unknown_alternatives: unknown,
+                ok: unknown == 0 && mating == total,
             });
         } else {
             let alts: Vec<Move> = checking_moves(pos)
@@ -148,18 +197,22 @@ pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
                 .collect();
             let total = alts.len();
             let mut mating = 0;
+            let mut unknown = 0;
             for alt in &alts {
                 let child = pos.apply(*alt);
                 let mut ctx = Ctx::new(2_000_000);
-                if defender_fails(&child, remaining_after, &mut ctx) {
-                    mating += 1;
+                match defender_fails(&child, remaining_after, &mut ctx) {
+                    Verdict::Yes => mating += 1,
+                    Verdict::No => {}
+                    Verdict::Unknown => unknown += 1,
                 }
             }
             attackers.push(AltCheck {
                 ply: i + 1,
                 alternatives: total,
                 mating_alternatives: mating,
-                ok: mating == 0,
+                unknown_alternatives: unknown,
+                ok: unknown == 0 && mating == 0,
             });
         }
     }

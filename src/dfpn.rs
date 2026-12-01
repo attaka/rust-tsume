@@ -338,6 +338,23 @@ impl DfpnSolver {
     }
 
     pub fn solve(&mut self, board: &Board) -> DfpnResult {
+        // A solver instance may be reused for another position: reset
+        // all per-search state first. (Before this reset, a second
+        // `solve` appended a new root but searched from index 0 --
+        // the previous position's root -- and could return the
+        // previous position's verdict. Review P0-4, 2026-12-01.)
+        // Configuration (visit budget, arena cap, cancellation) is
+        // deliberately preserved.
+        self.nodes.clear();
+        self.index.clear();
+        self.on_path.clear();
+        self.tt.clear();
+        self.dom.clear();
+        self.proof_pv.clear();
+        self.path.clear();
+        self.visits = 0;
+        self.aborted = false;
+        let root = self.nodes.len();
         self.nodes.push(Node {
             board: board.clone(),
             attacker: true,
@@ -346,9 +363,9 @@ impl DfpnSolver {
             state: NodeState::Unexpanded,
             history_dependent: false,
         });
-        self.index.insert(board.hash, 0);
+        self.index.insert(board.hash, root);
         let t0 = Instant::now();
-        self.dfpn(0, INF, INF);
+        self.dfpn(root, INF, INF);
         let t_proof = t0.elapsed();
         let visits = self.visits;
         let nodes = self.nodes.len();
@@ -361,10 +378,10 @@ impl DfpnSolver {
         if self.aborted {
             return DfpnResult::Unknown { visits, nodes };
         }
-        let root_pn = self.nodes[0].pn;
-        let root_dn = self.nodes[0].dn;
+        let root_pn = self.nodes[root].pn;
+        let root_dn = self.nodes[root].dn;
         if root_pn == 0 {
-            match self.extract_pv(0) {
+            match self.extract_pv(root) {
                 Some(pv) if verify_pv(board, &pv) => {
                     // Refine with the exhaustive AND/OR search in
                     // mudaai-allowing mode, bounded by the df-pn line's

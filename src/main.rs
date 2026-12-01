@@ -73,14 +73,14 @@ fn main() {
         println!("sakui line_valid_modulo: {}", report.line_valid);
         for d in &report.defences {
             println!(
-                "  defence ply {}: {} alternatives, {} still mate (ok={})",
-                d.ply, d.alternatives, d.mating_alternatives, d.ok
+                "  defence ply {}: {} alternatives, {} still mate, {} unknown (ok={})",
+                d.ply, d.alternatives, d.mating_alternatives, d.unknown_alternatives, d.ok
             );
         }
         for a in &report.attackers {
             println!(
-                "  attacker ply {}: {} alternatives, {} also mate (ok={})",
-                a.ply, a.alternatives, a.mating_alternatives, a.ok
+                "  attacker ply {}: {} alternatives, {} also mate, {} unknown (ok={})",
+                a.ply, a.alternatives, a.mating_alternatives, a.unknown_alternatives, a.ok
             );
         }
         println!("sakui holds: {}", report.holds);

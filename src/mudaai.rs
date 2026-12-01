@@ -66,19 +66,15 @@ fn mate_modulo(
     if legal.is_empty() {
         return Ok(true);
     }
-    // Canonicalise drop interpositions by destination square: the piece
-    // type of a dropped interposition does not change whether it is
-    // futile, so one representative per square is enough.
-    let mut seen_drop_squares = HashSet::new();
-    let mut defenses = Vec::new();
-    for mv in legal {
-        if mv.from.is_none() && is_interposition(board, mv) {
-            if !seen_drop_squares.insert(mv.to) {
-                continue;
-            }
-        }
-        defenses.push(mv);
-    }
+    // Every defence is examined, including every piece type of a
+    // drop interposition on the same square. An earlier version kept
+    // only one representative drop per square, claiming the piece
+    // type cannot change futility; that equivalence does not hold --
+    // the dropped piece's own attacks differ, and capturing different
+    // pieces leaves the attacker with different hand pieces -- so
+    // the shortcut could declare a position mate-modulo on the
+    // strength of one piece type alone. (Review P0-2, 2026-12-01.)
+    let defenses = legal;
     let mut result = true;
     for mv in defenses {
         if !is_interposition(board, mv) {
@@ -143,12 +139,19 @@ pub fn verify_line_modulo(board: &Board, pv: &[Move]) -> bool {
     mate_modulo(&cur, &mut budget, 0, &mut memo).unwrap_or(false)
 }
 
+/// Checked variant: `None` when the node budget ran out, so callers
+/// that must not confuse "unproven" with "not mate" (the sakui
+/// verifier) can keep the two apart.
+pub fn is_mate_modulo_checked(board: &Board) -> Option<bool> {
+    let mut budget = Budget { nodes: 0 };
+    let mut memo = HashMap::new();
+    mate_modulo(board, &mut budget, 0, &mut memo).ok()
+}
+
 /// Public wrapper: is this defender-to-move position mate modulo mudaai?
 /// Budget exhaustion counts as "not verified" (false).
 pub fn is_mate_modulo(board: &Board) -> bool {
-    let mut budget = Budget { nodes: 0 };
-    let mut memo = HashMap::new();
-    mate_modulo(board, &mut budget, 0, &mut memo).unwrap_or(false)
+    is_mate_modulo_checked(board).unwrap_or(false)
 }
 
 /// Indices i where pv[i] is an interposition and pv[i+1] captures it.

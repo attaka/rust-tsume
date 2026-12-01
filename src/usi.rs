@@ -330,7 +330,10 @@ pub fn solve_mate(
                     UsiMateResult::Timeout
                 }
             }
-            SolveResult::NoMateWithinDepth { .. } => UsiMateResult::Nomate,
+            // No mate *within the depth limit* is not a no-mate
+            // proof: a longer mate may exist. Only df-pn's unbounded
+            // proof may answer `nomate`. (Review P0-3, 2026-12-01.)
+            SolveResult::NoMateWithinDepth { .. } => UsiMateResult::Timeout,
             _ => UsiMateResult::Timeout,
         };
     }
@@ -348,7 +351,9 @@ pub fn solve_mate(
                     UsiMateResult::Timeout
                 }
             }
-            SolveResult::NoMateWithinDepth { .. } => UsiMateResult::Nomate,
+            // Same as the `go depth` path: MaxPlies is a search cap,
+            // not a no-mate proof. (Review P0-3, 2026-12-01.)
+            SolveResult::NoMateWithinDepth { .. } => UsiMateResult::Timeout,
             _ => UsiMateResult::Timeout,
         };
     }
