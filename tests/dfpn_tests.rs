@@ -215,7 +215,7 @@ fn dfpn_root_rebuild_budget_disabled_skips_fallback_and_preserves_soundness() {
         default_s.root_rebuild_budget(),
         RootRebuildBudget {
             max_nodes: 50_000,
-            max_ms: Some(500),
+            max_ms: None,
         }
     );
 
