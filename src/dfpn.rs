@@ -747,6 +747,10 @@ impl DfpnSolver {
         self.arena_cap = cap;
     }
 
+    pub fn set_visit_budget(&mut self, budget: u64) {
+        self.visit_budget = budget;
+    }
+
     /// Cooperative cancellation, same contract as `Solver`: aborting
     /// yields `Unknown`, never a false verdict.
     pub fn set_cancellation(&mut self, stop: Option<Arc<AtomicBool>>, deadline: Option<Instant>) {
@@ -772,14 +776,22 @@ impl DfpnSolver {
         let t_total = Instant::now();
         let res = self.solve_inner(board);
         self.last_timings.total_us = t_total.elapsed().as_micros() as u64;
-        let active_dag = self
-            .last_proof_dag
-            .as_ref()
-            .or(self.last_covering_proof_dag.as_ref());
-        self.last_timings.proof_dag_nodes =
-            self.proof_dag.len() + active_dag.map_or(0, |d| d.len());
-        self.last_timings.proof_dag_bytes =
-            self.proof_dag.estimated_bytes() + active_dag.map_or(0, |d| d.estimated_bytes());
+        let (final_dag_nodes, final_dag_bytes) = match (
+            self.last_proof_dag.as_ref(),
+            self.last_covering_proof_dag.as_ref(),
+        ) {
+            (Some(exact), Some(cov)) if Arc::ptr_eq(exact, cov) => {
+                (exact.len(), exact.estimated_bytes())
+            }
+            (Some(exact), Some(cov)) => (
+                exact.len() + cov.len(),
+                exact.estimated_bytes() + cov.estimated_bytes(),
+            ),
+            (Some(d), None) | (None, Some(d)) => (d.len(), d.estimated_bytes()),
+            (None, None) => (0, 0),
+        };
+        self.last_timings.proof_dag_nodes = self.proof_dag.len() + final_dag_nodes;
+        self.last_timings.proof_dag_bytes = self.proof_dag.estimated_bytes() + final_dag_bytes;
         res
     }
 
@@ -838,6 +850,16 @@ impl DfpnSolver {
                     self.last_proof_ms = 0;
                     self.last_proven_bound = Some(vp.upper_bound);
                     self.last_covering_proof_dag = Some(Arc::clone(&dag));
+                    if self.solve_mode == SolveMode::ProofOnly {
+                        self.last_timings.root_pp_lookup_us =
+                            t_root_pp.elapsed().as_micros() as u64;
+                        return DfpnResult::Mate {
+                            pv: vp.pv,
+                            visits: 0,
+                            nodes: 0,
+                            pv_minimal: false,
+                        };
+                    }
                     let exact_dag = match check_proof_dag_for_controlled(
                         board,
                         &dag,
@@ -901,10 +923,13 @@ impl DfpnSolver {
                     };
                     self.last_proof_dag = exact_dag;
                     self.last_timings.root_pp_lookup_us = t_root_pp.elapsed().as_micros() as u64;
-                    if matches!(
-                        self.solve_mode,
-                        SolveMode::ProofOnly | SolveMode::ProofDagOnly
-                    ) {
+                    if self.solve_mode == SolveMode::ProofDagOnly {
+                        if self.last_proof_dag.is_none() {
+                            return DfpnResult::Unknown {
+                                visits: 0,
+                                nodes: 0,
+                            };
+                        }
                         return DfpnResult::Mate {
                             pv: vp.pv,
                             visits: 0,
@@ -1050,6 +1075,9 @@ impl DfpnSolver {
                 ProvenBound::Unknown => None,
             };
             if self.solve_mode == SolveMode::ProofDagOnly {
+                if self.last_proof_dag.is_none() {
+                    return DfpnResult::Unknown { visits, nodes };
+                }
                 return DfpnResult::Mate {
                     pv,
                     visits,
@@ -1918,19 +1946,19 @@ impl DfpnSolver {
                 );
                 if matches!(checked, Ok(true)) {
                     let shared = Arc::new(dag);
+                    self.last_covering_proof_dag = Some(Arc::clone(&shared));
+                    self.last_proof_dag = Some(Arc::clone(&shared));
+                    self.last_timings.pp_root_extracted_direct = true;
                     if self
                         .ppt
                         .insert_dag_controlled(
                             &root_board,
-                            Arc::clone(&shared),
+                            shared,
                             self.attacker_color,
                             &mut walk_ctl,
                         )
                         .is_ok()
                     {
-                        self.last_covering_proof_dag = Some(Arc::clone(&shared));
-                        self.last_proof_dag = Some(shared);
-                        self.last_timings.pp_root_extracted_direct = true;
                         inserted += 1;
                     }
                 }
@@ -2042,20 +2070,15 @@ impl DfpnSolver {
                         Ok(true)
                     ) {
                         let shared = Arc::new(dag);
-                        if self
-                            .ppt
-                            .insert_dag_controlled(
-                                &root_board,
-                                Arc::clone(&shared),
-                                self.attacker_color,
-                                &mut verify_ctl,
-                            )
-                            .is_ok()
-                        {
-                            self.last_covering_proof_dag = Some(Arc::clone(&shared));
-                            self.last_proof_dag = Some(shared);
-                            self.last_timings.pp_root_rebuilt = true;
-                        }
+                        self.last_covering_proof_dag = Some(Arc::clone(&shared));
+                        self.last_proof_dag = Some(Arc::clone(&shared));
+                        self.last_timings.pp_root_rebuilt = true;
+                        let _ = self.ppt.insert_dag_controlled(
+                            &root_board,
+                            shared,
+                            self.attacker_color,
+                            &mut verify_ctl,
+                        );
                     }
                     self.last_timings.pp_root_verify_us += t_rver.elapsed().as_micros() as u64;
                 }
