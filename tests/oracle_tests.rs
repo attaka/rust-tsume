@@ -4,7 +4,10 @@
 
 use rust_tsume::board::Board;
 use rust_tsume::dfpn::{DfpnResult, DfpnSolver};
-use rust_tsume::oracle::{oracle_solve, solve_graph, Graph, NodeKind, OracleVerdict};
+use rust_tsume::oracle::{
+    oracle_solve, solve_graph, solve_graph_reference, solve_graph_with_frontier, Graph, NodeKind,
+    OracleVerdict,
+};
 
 fn graph(kinds: &[NodeKind], children: &[&[usize]], leaves: &[bool]) -> Graph {
     Graph {
@@ -138,12 +141,19 @@ fn abstract_distances_are_node_order_invariant() {
             mate_leaf: perm.iter().map(|&o| g.mate_leaf[o]).collect(),
         };
         let d2 = solve_graph(&g2);
-        assert_eq!(d2[inv[root]], Some(3), "root distance changed under permutation {perm:?}");
+        assert_eq!(
+            d2[inv[root]],
+            Some(3),
+            "root distance changed under permutation {perm:?}"
+        );
         let mut sorted1: Vec<Option<u32>> = base.clone();
         let mut sorted2 = d2.clone();
         sorted1.sort();
         sorted2.sort();
-        assert_eq!(sorted1, sorted2, "distance multiset changed under permutation {perm:?}");
+        assert_eq!(
+            sorted1, sorted2,
+            "distance multiset changed under permutation {perm:?}"
+        );
     }
 }
 
@@ -198,13 +208,13 @@ fn dfpn_agrees_with_oracle_on_small_positions() {
     // the same verdict from df-pn (ProofOnly). This is the
     // differential test the GHI design is validated against.
     let positions = [
-        "8k/9/8P/9/9/9/9/9/7R1 b G 1",          // mate in 1
-        "1r7/9/9/9/9/9/p8/9/K8 w g 1",          // mate in 1, white
-        "9/9/9/9/4k4/9/9/9/9 b G 1",            // lone gold: no mate
-        "9/9/9/9/4k4/9/9/9/4R4 b - 1",          // lone rook: cycles exist
-        // Wide-branching positions (e.g. rook + bishop vs a roaming
-        // king) exceed the oracle's enumeration cap even at shallow
-        // depth; the oracle is a small-graph instrument by design.
+        "8k/9/8P/9/9/9/9/9/7R1 b G 1", // mate in 1
+        "1r7/9/9/9/9/9/p8/9/K8 w g 1", // mate in 1, white
+        "9/9/9/9/4k4/9/9/9/9 b G 1",   // lone gold: no mate
+        "9/9/9/9/4k4/9/9/9/4R4 b - 1", // lone rook: cycles exist
+                                       // Wide-branching positions (e.g. rook + bishop vs a roaming
+                                       // king) exceed the oracle's enumeration cap even at shallow
+                                       // depth; the oracle is a small-graph instrument by design.
     ];
     for sfen in positions {
         let b = Board::from_sfen(sfen).unwrap();
@@ -214,7 +224,8 @@ fn dfpn_agrees_with_oracle_on_small_positions() {
         match ov {
             OracleVerdict::Mate(d) => match dv {
                 DfpnResult::Mate { pv, .. } => assert_eq!(
-                    pv.len() as u32, d,
+                    pv.len() as u32,
+                    d,
                     "mate distance differs on {sfen}: oracle {d}, dfpn {}",
                     pv.len()
                 ),
@@ -227,4 +238,137 @@ fn dfpn_agrees_with_oracle_on_small_positions() {
             OracleVerdict::Unknown => unreachable!(),
         }
     }
+}
+
+#[test]
+fn oracle_v2_matches_reference_on_random_cyclic_confluent_graphs() {
+    let mut state = 0x5EED_CAFE_BABE_1234u64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+
+    for trial in 0..500 {
+        let n = 5 + (next_u64() % 76) as usize;
+        let mut kinds = Vec::with_capacity(n);
+        let mut mate_leaf = vec![false; n];
+        let mut children = Vec::with_capacity(n);
+
+        for slot in &mut mate_leaf {
+            let is_and = (next_u64() & 1) == 0;
+            kinds.push(if is_and { NodeKind::And } else { NodeKind::Or });
+            if is_and && (next_u64() % 6 == 0) {
+                *slot = true;
+            }
+        }
+        // Ensure at least one mate leaf on most trials.
+        if !mate_leaf.iter().any(|&m| m) && trial % 5 != 0 {
+            kinds[0] = NodeKind::And;
+            mate_leaf[0] = true;
+        }
+        for &is_leaf in &mate_leaf {
+            if is_leaf {
+                children.push(Vec::new());
+                continue;
+            }
+            let deg = (next_u64() % 5) as usize;
+            let mut cs = Vec::with_capacity(deg);
+            for _ in 0..deg {
+                // Intentionally allow cycles, self-loops, confluence, and duplicate edges.
+                cs.push((next_u64() as usize) % n);
+            }
+            children.push(cs);
+        }
+
+        let g = Graph {
+            kinds,
+            children,
+            mate_leaf,
+        };
+        let got = solve_graph(&g);
+        let expected = solve_graph_reference(&g);
+        assert_eq!(
+            got, expected,
+            "oracle v2 mismatch on random graph trial {trial}"
+        );
+    }
+}
+
+#[test]
+fn oracle_v2_frontier_handling_and_duplicate_edges_are_sound() {
+    // Node 0: OR -> [1, 2]
+    // Node 1: AND -> [3, 4] (3 is mate_leaf, 4 is frontier: unproven)
+    // Node 2: AND -> [3, 3, 5] (duplicate edges to 3 + dead-end AND node 5)
+    // Node 3: AND (mate_leaf = true)
+    // Node 4: OR (frontier = true -> must stay None)
+    // Node 5: AND (dead-end, mate_leaf = false)
+    let g = graph(
+        &[
+            NodeKind::Or,
+            NodeKind::And,
+            NodeKind::And,
+            NodeKind::And,
+            NodeKind::Or,
+            NodeKind::And,
+        ],
+        &[&[1, 2], &[3, 4], &[3, 3, 5], &[], &[], &[]],
+        &[false, false, false, true, false, false],
+    );
+    let frontier = [false, false, false, false, true, false];
+    let d_frontier = solve_graph_with_frontier(&g, &frontier);
+    assert_eq!(d_frontier[3], Some(0));
+    assert_eq!(d_frontier[4], None, "frontier node must stay unproven");
+    assert_eq!(
+        d_frontier[1], None,
+        "AND parent of frontier must stay unproven"
+    );
+    assert_eq!(
+        d_frontier[2], None,
+        "AND parent of dead-end must stay unproven"
+    );
+    assert_eq!(d_frontier[0], None);
+
+    // Self-loop AND [0, 3] and duplicate OR [3, 3]
+    let g_loop = graph(
+        &[NodeKind::And, NodeKind::Or, NodeKind::And, NodeKind::And],
+        &[&[0, 3], &[3, 3], &[0, 3], &[]],
+        &[false, false, false, true],
+    );
+    assert_eq!(solve_graph(&g_loop), solve_graph_reference(&g_loop));
+    assert_eq!(solve_graph(&g_loop), vec![None, Some(1), None, Some(0)]);
+}
+
+#[test]
+fn oracle_v2_scales_linearly_on_large_cyclic_graph() {
+    // 20,000-node cyclic + confluent alternating AND/OR graph ending at mate leaf 0.
+    // Even nodes are OR with edges to i-1 and a cycle to (i+2)%n; odd nodes are AND -> [i-1].
+    let n = 20_000usize;
+    let mut kinds = Vec::with_capacity(n);
+    let mut children = Vec::with_capacity(n);
+    let mut mate_leaf = vec![false; n];
+    mate_leaf[0] = true;
+    for i in 0..n {
+        if i == 0 {
+            kinds.push(NodeKind::And);
+            children.push(Vec::new());
+        } else if i % 2 == 1 {
+            kinds.push(NodeKind::And);
+            children.push(vec![i - 1]);
+        } else {
+            kinds.push(NodeKind::Or);
+            // Alternate cycle/confluence edge without wrapping directly to 0.
+            let back = if i + 2 < n { i + 2 } else { n - 2 };
+            children.push(vec![i - 1, back]);
+        }
+    }
+    let g = Graph {
+        kinds,
+        children,
+        mate_leaf,
+    };
+    let d = solve_graph(&g);
+    assert_eq!(d[0], Some(0));
+    assert_eq!(d[n - 1], Some((n - 1) as u32));
 }
