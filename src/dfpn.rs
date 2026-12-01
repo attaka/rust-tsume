@@ -181,6 +181,7 @@ pub enum ProvenBound {
 }
 
 pub struct DfpnSolver {
+    frontier: frontier_witness::FrontierHints,
     nodes: Vec<Node>,
     /// Graph index: full position hash -> arena index. Every created
     /// node is registered here except path-repetition leaves.
@@ -359,6 +360,8 @@ struct EstWitness {
     proof: Option<Proof>,
 }
 
+mod frontier_witness;
+
 /// Bounded AND/OR used for initial estimation under [`Control`].
 /// Returns `(pn, dn, witness, path_dependent)`. `(0, INF, Some(w))`
 /// is an exact mate proof within `depth` (preserving a full [`Proof`]
@@ -372,6 +375,7 @@ fn estimate(
     keep_proof: bool,
     ctl: &mut Control,
     path: &mut Vec<u64>,
+    hints: &mut frontier_witness::FrontierHints,
 ) -> (u32, u32, Option<EstWitness>, bool) {
     if ctl.step().is_err() {
         return (1, 1, None, false);
@@ -379,7 +383,17 @@ fn estimate(
     if path.contains(&board.hash) {
         return (INF, 0, None, true);
     }
+    if cfg!(feature = "research-frontier-witness")
+        && depth == 0
+        && hints.has_witness(board, attacker)
+    {
+        return (1, 1, None, false);
+    }
     let moves = gen_moves(board, attacker);
+    hints.generated += 1;
+    if cfg!(feature = "research-frontier-witness") && depth == 0 {
+        hints.remember(board, attacker, &moves);
+    }
     if moves.is_empty() {
         return if attacker {
             (INF, 0, None, false)
@@ -412,7 +426,7 @@ fn estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cw, cpd) = estimate(&cb, false, depth - 1, keep_proof, ctl, path);
+            let (cpn, cdn, cw, cpd) = estimate(&cb, false, depth - 1, keep_proof, ctl, path, hints);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 break;
@@ -474,7 +488,7 @@ fn estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cw, cpd) = estimate(&cb, true, depth - 1, keep_proof, ctl, path);
+            let (cpn, cdn, cw, cpd) = estimate(&cb, true, depth - 1, keep_proof, ctl, path, hints);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 all_proven = false;
@@ -555,6 +569,7 @@ impl DfpnSolver {
             stop: None,
             deadline: None,
             prof: std::env::var_os("RT_DFPN_PROFILE").is_some(),
+            frontier: Default::default(),
             est_depth: std::env::var("RT_EST_DEPTH")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -642,6 +657,10 @@ impl DfpnSolver {
 
     pub fn set_proof_only(&mut self, on: bool) {
         self.proof_only = on;
+    }
+
+    pub fn estimate_movegen_counts(&self) -> (u64, u64) {
+        (self.frontier.generated, self.frontier.hits)
     }
 
     pub fn est_nodes(&self) -> u64 {
@@ -741,6 +760,7 @@ impl DfpnSolver {
         self.last_proof_dag = None;
         self.path.clear();
         self.visits = 0;
+        self.frontier = Default::default();
         self.est_nodes = 0;
         self.max_depth = 0;
         self.hd_unshared = 0;
@@ -1153,6 +1173,7 @@ impl DfpnSolver {
             self.keep_proofs,
             &mut ctl,
             &mut path,
+            &mut self.frontier,
         );
         self.est_nodes += ctl.nodes_used();
         if ctl.is_aborted_externally() {

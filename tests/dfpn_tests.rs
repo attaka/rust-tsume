@@ -370,3 +370,34 @@ fn dfpn_extracts_verified_root_proof_dag_directly_on_z010() {
         .expect("z010 last_proof_dag should be stored");
     assert!(check_proof_dag(&z010, dag));
 }
+
+#[cfg(feature = "research-frontier-witness")]
+#[test]
+fn dfpn_frontier_witness_coexists_with_direct_proof_dag_on_z076() {
+    use rust_tsume::dfpn::RootRebuildBudget;
+    use rust_tsume::proof::check_proof_dag;
+
+    let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let mut s = DfpnSolver::new(2_000_000);
+    s.set_root_rebuild_budget(RootRebuildBudget {
+        max_nodes: 0,
+        max_ms: None,
+    });
+    match s.solve(&z076) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert_eq!(pv.len(), 3);
+            assert!(pv_minimal);
+        }
+        other => panic!("expected z076 Mate, got {other:?}"),
+    }
+    let (_generated, hits) = s.estimate_movegen_counts();
+    assert!(
+        hits > 0,
+        "expected frontier witness reuse hits under feature research-frontier-witness"
+    );
+    let t = s.last_timings();
+    assert!(t.pp_root_extracted_direct);
+    assert_eq!(t.pp_root_rebuild_nodes, 0);
+    let dag = s.last_proof_dag().expect("last_proof_dag should be stored");
+    assert!(check_proof_dag(&z076, dag));
+}
