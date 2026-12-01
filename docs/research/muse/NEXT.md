@@ -43,3 +43,35 @@ shogi layer; initial-estimation / delayed-expansion model
 extensions; TCA proper (C3-H3, still untested); the
 Cycle 3 completeness ceiling (step-cap freeze) as a model
 termination question.
+
+## Second phase (owner goal, 2026-12-02): Cycles 6-10
+
+Goal: Incremental SCC-conditioned DFPN for production
+search, where the full graph is never known upfront.
+Complete-graph soundness (Cycles 1-5) must not be confused
+with partially-expanded-graph soundness.
+
+6. **Cycle 6**: SCC safety on partially expanded graphs —
+   when a newly discovered edge merges SCCs, do cache keys
+   computed under the old partition become invalid?
+   (C6-H1: naive incremental conditioning is unsound;
+   C6-H2: failures need a merge hitting an already-cached
+   node on a mate path.)
+7. **Cycle 7**: incremental SCC maintenance and cache
+   invalidation strategies (drop-on-merge, epoch counters,
+   signature widening), measured for soundness + cost.
+8. **Cycle 8**: history-signature compression (SCC-local
+   path sets blow up combinatorially in large SCCs;
+   candidate: entry-point sets, bitsets, bounded signatures
+   with sound fallback).
+9. **Cycle 9**: shogi-layer application — SFEN positions
+   exhibiting the pollution topology; does the production
+   solver's GHI window manifest on real positions?
+10. **Cycle 10**: experimental integration into the
+    production df-pn behind a feature flag, fair comparison
+    against the existing algorithm (wall-clock, solve rate,
+    peak memory), as a separate PR. No direct main pushes,
+    no unapproved merges.
+
+Each cycle: independent adversarial review, mathematical
+basis, counterexamples, measurements, failure records.

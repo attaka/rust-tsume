@@ -150,3 +150,24 @@ Under `GMode::SccConditioned` the history_dependent flag
 plays no role in sharing keys or in the root verdict, so
 staleness of the flag cannot affect outcomes. (Stated as a
 construction argument, not a separate experiment.)
+
+## Cycle 6 — SCC safety on partially expanded graphs (second phase)
+
+Setting: production search never sees the full graph. A
+node's children become visible only at expansion, so SCCs
+exist only over the *discovered* subgraph and change as
+edges are revealed. A newly discovered edge can merge two
+SCCs; a cache entry keyed (v, P ∩ SCC_old(v)) may then be
+read in a context where SCC_new(v) is larger and the
+signature no longer captures all relevant history.
+
+### C6-H1: Naive incremental SCC conditioning is unsound
+If signatures are computed under the current discovered
+partition but old entries are kept after merges, the
+model will produce FalseNoMate on cyclic corpora where
+the complete-graph SccConditioned is exact.
+### C6-H2: Merge-on-mate-path is necessary
+Every such failure involves an SCC merge that (a) happens
+after a node was cached under the smaller partition and
+(b) enlarges the SCC of a node on the root's mate path.
+Merges elsewhere are harmless.
