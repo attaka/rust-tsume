@@ -188,3 +188,25 @@ Reproduce: `cargo run --release --example stale_hunt`
   risk window; whether the production solver has a live
   instance of the window is a separate question for the
   shogi layer (not tested here).
+
+## E5 addendum — adversarial review of Cycle 5 (2026-12-01)
+
+The collapse claim survives instance-level comparison and
+is strengthened: StaleStopgap is verdict-for-verdict
+IDENTICAL to Unsafe on all 39,744 graphs compared at
+budget 50,000 (random sweep, GHI family, counterexample
+mutations, 20,960 biased-family mutations, 8,924 mutation
+walks, 5,253 children-order permutations, extra random
+regimes to n=30) — identical FalseNoMate sets, identical
+Unknown sets, zero divergences in either direction.
+Budget ladders (500..1M, plus micro-budgets 1..233) show
+no budget or step-cap dependence: both modes switch on
+the false profile between budgets 8 and 13 alike.
+Targeted probes against the two residual mechanisms
+StaleStopgap retains over Unsafe (root distrust on direct
+flags, unsharing of directly flagged nodes) could not make
+them fire: in these dynamics the root's dn reaches 0 via
+aggregation before its revisit branch can be selected,
+and the one directly flagged node in the counterexample
+(node 9) has no later-expanding parent. Stopgap itself:
+zero false verdicts in >100,000 runs.

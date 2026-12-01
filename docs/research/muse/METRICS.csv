@@ -26,3 +26,5 @@ date,cycle,experiment,corpus,metric,value,unit,sha,notes
 2026-12-01,C3R,adversarial-review,dense non-alternating n=30 @50k,unknown on true nomate,up to 39%,graphs,46a7677,F11 completeness boundary; alternating complete thru n=30
 2026-12-01,C5,stale-stopgap,GHI family 800,false_nomate,400,graphs,13b3774,identical to unsafe; fresh stopgap = 0
 2026-12-01,C5,stale-stopgap,mutations 196,false_nomate,104,graphs,13b3774,identical to unsafe
+2026-12-01,C5R,adversarial-review,39744 graphs @50k + budget ladders,stale vs unsafe verdict divergence,0,graphs,59ce27d,instance-level identical incl. FN sets
+2026-12-01,C5R,adversarial-review,>100000 stopgap runs,false verdicts,0,runs,59ce27d,stopgap sanity clean everywhere

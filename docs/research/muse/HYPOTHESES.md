@@ -129,7 +129,7 @@ drawing conclusions.
 - Test expectations are never edited to make a run pass;
   a wrong expectation is itself recorded in FAILURES.md.
 
-## Cycle 5 — The stopgap's load-bearing detail (done, pending adversarial review)
+## Cycle 5 — The stopgap's load-bearing detail (done; adversarial review passed, claim strengthened to instance-level identity with Unsafe — see E5 addendum)
 
 ### C5-H1: Stale history-dependence flags collapse the stopgap to unsafe sharing
 The production stopgap (as modelled) re-propagates
