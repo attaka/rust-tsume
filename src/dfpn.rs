@@ -178,6 +178,9 @@ pub struct DfpnSolver {
     /// milliseconds; the post-processing phases are excluded, so
     /// proof time and post time can be reported separately.
     last_proof_ms: u128,
+    /// How often the GHI stopgap refused to share a
+    /// history-dependent node during the last search.
+    hd_unshared: u64,
 }
 
 fn sat_add(a: u32, b: u32) -> u32 {
@@ -349,7 +352,12 @@ impl DfpnSolver {
             est_nodes: 0,
             max_depth: 0,
             last_proof_ms: 0,
+            hd_unshared: 0,
         }
+    }
+
+    pub fn hd_unshared(&self) -> u64 {
+        self.hd_unshared
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
@@ -411,6 +419,7 @@ impl DfpnSolver {
         self.visits = 0;
         self.est_nodes = 0;
         self.max_depth = 0;
+        self.hd_unshared = 0;
         self.aborted = false;
         // The attacker is the side to move at the root; dominance
         // compares hands by this role (review round 2, P1-1).
@@ -452,16 +461,38 @@ impl DfpnSolver {
         }
         let root_pn = self.nodes[root].pn;
         let root_dn = self.nodes[root].dn;
+        if self.nodes[root].history_dependent && root_dn == 0 {
+            // GHI stopgap (Phase 0-B): a *disproof* whose value
+            // depended on path history is not reported. The
+            // dependence flows through repetition leaves (pn = INF,
+            // dn = 0): an AND node's dn is the minimum over its
+            // children, so one path-dependent "escape by repetition"
+            // can fabricate a no-mate verdict for a different path.
+            // A *proof* cannot be fabricated that way -- a repetition
+            // leaf never helps an AND node reach pn = 0 -- and both
+            // modes below verify the mating line itself, which is a
+            // path-independent fact. (Blanket "root HD => Unknown"
+            // was tried first and rejected: ordinary mating positions
+            // such as z076 naturally grow repetition leaves in their
+            // graph and all turned Unknown.) This is a safety net,
+            // not a soundness proof -- see GHI.md.
+            return DfpnResult::Unknown { visits, nodes };
+        }
         if self.proof_only {
             // LONG_MATE_ROADMAP Phase 1: verdict and raw df-pn line
             // only -- no minimal-length confirmation, no mudaai
-            // filtering. Proof ability is measured on its own.
+            // filtering. Proof ability is measured on its own. The
+            // one mating line is still verified (a path-independent
+            // check of a single line, not a re-search).
             return match (root_pn, root_dn) {
-                (0, _) => DfpnResult::Mate {
-                    pv: self.extract_pv(root).unwrap_or_default(),
-                    visits,
-                    nodes,
-                    pv_minimal: false,
+                (0, _) => match self.extract_pv(root) {
+                    Some(pv) if verify_pv(board, &pv) => DfpnResult::Mate {
+                        pv,
+                        visits,
+                        nodes,
+                        pv_minimal: false,
+                    },
+                    _ => DfpnResult::Unknown { visits, nodes },
                 },
                 (_, 0) => DfpnResult::NoMate { visits, nodes },
                 _ => DfpnResult::Unknown { visits, nodes },
@@ -598,13 +629,23 @@ impl DfpnSolver {
         // follow: repetition is tested on the board, and an ancestor
         // found here would already have been caught by it, since the
         // path holds exactly the ancestors' hashes).
+        // GHI stopgap (Phase 0-B, 2026-12-01): a history-dependent
+        // node is never shared. Its (pn, dn) may hold only under the
+        // path that produced them, so a new parent gets a fresh,
+        // unregistered node evaluated under its own path instead.
+        // This does not by itself prove soundness -- see GHI.md for
+        // the residual cases and the oracle-based full design.
+        let mut share_blocked_hd = false;
         if !self.path.contains(&child_board.hash) {
             if let Some(&existing) = self.index.get(&child_board.hash) {
-                self.n_links += 1;
                 if self.nodes[existing].history_dependent {
                     self.nodes[parent].history_dependent = true;
+                    self.hd_unshared += 1;
+                    share_blocked_hd = true;
+                } else {
+                    self.n_links += 1;
+                    return existing;
                 }
-                return existing;
             }
         }
         let cidx = self.nodes.len();
@@ -613,8 +654,10 @@ impl DfpnSolver {
         let mut hist = false;
         // Path-repetition leaves are per-occurrence terminals and are
         // not registered in the graph index; every other created node
-        // is registered.
-        let mut register = true;
+        // is registered. A node created because sharing was blocked
+        // by the GHI stopgap is per-occurrence too: registering it
+        // would replace the shared node in the index.
+        let mut register = !share_blocked_hd;
         if self.path.contains(&child_board.hash) {
             pn = INF;
             dn = 0;
@@ -791,6 +834,17 @@ impl DfpnSolver {
             }
             self.nodes[idx].pn = pn_n;
             self.nodes[idx].dn = dn_n;
+            // History dependence propagates at every aggregation,
+            // not only along the descended child: a child that became
+            // history-dependent after this node linked it (through
+            // another parent's exploration) marks this node too
+            // (Phase 0-B propagation check).
+            if children
+                .iter()
+                .any(|&(_, c)| self.nodes[c].history_dependent)
+            {
+                self.nodes[idx].history_dependent = true;
+            }
             if pn_n >= thpn || dn_n >= thdn {
                 break;
             }

@@ -3,6 +3,7 @@ pub mod dfpn;
 pub mod kif;
 pub mod movegen;
 pub mod mudaai;
+pub mod oracle;
 pub mod sakui;
 pub mod piece;
 pub mod solver;
