@@ -155,6 +155,13 @@ fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
 }
 
 pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
+    verify_sakui_with_budget(board, line, 2_000_000)
+}
+
+/// [`verify_sakui`] with an explicit per-alternative node budget
+/// (exposed so tests can exercise the `Unknown` path without a
+/// position that needs millions of nodes).
+pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> SakuiReport {
     let line_valid = verify_line_modulo(board, line);
     let mut positions: Vec<Board> = vec![board.clone()];
     for mv in line {
@@ -176,7 +183,7 @@ pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
             let mut unknown = 0;
             for alt in &alts {
                 let child = pos.apply(*alt);
-                let mut ctx = Ctx::new(2_000_000);
+                let mut ctx = Ctx::new(budget);
                 match attacker_mates(&child, remaining_after, &mut ctx) {
                     Verdict::Yes => mating += 1,
                     Verdict::No => {}
@@ -200,7 +207,7 @@ pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
             let mut unknown = 0;
             for alt in &alts {
                 let child = pos.apply(*alt);
-                let mut ctx = Ctx::new(2_000_000);
+                let mut ctx = Ctx::new(budget);
                 match defender_fails(&child, remaining_after, &mut ctx) {
                     Verdict::Yes => mating += 1,
                     Verdict::No => {}

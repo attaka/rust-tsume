@@ -143,6 +143,66 @@ fn solve_nomate_via_usi() {
 }
 
 #[test]
+fn solve_depth_limited_no_mate_is_timeout_not_nomate() {
+    // Regression (review P0-3, 2026-12-01): "no mate within depth N"
+    // is not a no-mate proof. z076 is mate in 3 (excl), so depth 1
+    // must answer timeout, never nomate -- on both the `go depth`
+    // path and the UseDFPN=false path.
+    let board = Board::from_sfen(
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+    )
+    .unwrap();
+    let go = GoParams {
+        mate: true,
+        depth: Some(1),
+        ..Default::default()
+    };
+    assert_eq!(
+        solve_mate(&board, &UsiOptions::default(), &go, None),
+        UsiMateResult::Timeout
+    );
+    let mut opts = UsiOptions::default();
+    opts.use_dfpn = false;
+    opts.max_plies = 1;
+    let go2 = GoParams {
+        mate: true,
+        mate_ms: Some(10_000),
+        ..Default::default()
+    };
+    assert_eq!(
+        solve_mate(&board, &opts, &go2, None),
+        UsiMateResult::Timeout
+    );
+}
+
+#[test]
+fn parse_position_rejects_illegal_moves_without_panic() {
+    // Regression (review P1-7, 2026-12-01): promoting the king used
+    // to panic inside Board::apply.
+    assert!(parse_position(&tokens("position startpos moves 5i5h+")).is_err());
+    // A pawn cannot jump two squares.
+    assert!(parse_position(&tokens("position startpos moves 7g7e")).is_err());
+    // Moving the opponent's piece (a white pawn on black's turn).
+    assert!(parse_position(&tokens("position startpos moves 3c3d")).is_err());
+    // Dropping a king is not a legal move.
+    assert!(parse_position(&tokens(
+        "position sfen 8k/9/8P/9/9/9/9/9/7R1 b G 1 moves K*1b"
+    ))
+    .is_err());
+}
+
+#[test]
+fn sfen_rejects_impossible_hand_counts_without_panic() {
+    // Regression (review P1-7, 2026-12-01): `20P` used to panic on
+    // the Zobrist hand table (20 entries per kind).
+    assert!(Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b 20P 1").is_err());
+    assert!(Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b 3R 1").is_err());
+    assert!(Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b 99999999999999999999P 1").is_err());
+    // The maximum real counts still parse.
+    assert!(Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b 18P2R2B4G4S4N4L 1").is_ok());
+}
+
+#[test]
 fn solve_timeout_when_budget_too_small() {
     // z076 cannot be solved with a visit budget of 10; the engine must
     // say timeout, never nomate.

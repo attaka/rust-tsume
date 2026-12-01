@@ -45,3 +45,20 @@ fn dfpn_bare_king_no_mate() {
         other => panic!("expected no mate, got {other:?}"),
     }
 }
+
+#[test]
+fn dfpn_solver_reuse_across_positions() {
+    // Regression (review P0-4, 2026-12-01): a reused solver used to
+    // search from the previous position's root and return its
+    // verdict for the new position.
+    let nomate = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b G 1").unwrap();
+    let mate1 = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
+    let mut s = DfpnSolver::new(1_000_000);
+    assert!(matches!(s.solve(&nomate), DfpnResult::NoMate { .. }));
+    match s.solve(&mate1) {
+        DfpnResult::Mate { pv, .. } => assert_eq!(pv.len(), 1),
+        other => panic!("reused solver: expected mate in 1, got {other:?}"),
+    }
+    // The other order must work too: mate first, then no-mate.
+    assert!(matches!(s.solve(&nomate), DfpnResult::NoMate { .. }));
+}

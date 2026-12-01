@@ -26,6 +26,7 @@
 
 use crate::board::{Board, Move};
 use crate::dfpn::{DfpnResult, DfpnSolver};
+use crate::movegen::legal_moves;
 use crate::solver::{verify_pv_excl, SolveResult, Solver};
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,23 +186,15 @@ pub fn parse_position(tokens: &[&str]) -> Result<Board, String> {
         while idx < tokens.len() {
             let mv = Move::from_usi(tokens[idx])
                 .ok_or_else(|| format!("bad move {}", tokens[idx]))?;
-            // Guard `Board::apply`'s unwraps: reject moves whose origin
-            // is empty or whose dropped piece is not in hand.
-            match mv.from {
-                Some(from) => {
-                    if board.squares[from as usize].is_none() {
-                        return Err(format!("move {} from empty square", tokens[idx]));
-                    }
-                }
-                None => {
-                    let kind = mv.drop_kind.unwrap();
-                    let hk = kind
-                        .as_hand_kind()
-                        .ok_or_else(|| format!("move {} is not droppable", tokens[idx]))?;
-                    if board.hand(board.turn)[hk as usize] == 0 {
-                        return Err(format!("move {} not in hand", tokens[idx]));
-                    }
-                }
+            // Validate against the fully legal move list before
+            // `Board::apply`, whose unwraps assume a generated move.
+            // This rejects empty origins, opponent pieces, drops not
+            // in hand or of undroppable kinds, illegal movement, and
+            // impossible promotions -- promoting the king (`5i5h+`)
+            // used to reach `promoted().unwrap()` and panic.
+            // (Review P1-7, 2026-12-01.)
+            if !legal_moves(&board).contains(&mv) {
+                return Err(format!("illegal move {}", tokens[idx]));
             }
             board = board.apply(mv);
             idx += 1;

@@ -39,6 +39,11 @@ pub struct Move {
 }
 impl Move {
     pub fn from_usi(s: &str) -> Option<Move> {
+        // Byte-slicing below is only safe on ASCII input; a non-ASCII
+        // token could otherwise panic on a char boundary.
+        if !s.is_ascii() {
+            return None;
+        }
         let b = s.as_bytes();
         if b.len() >= 4 && b[1] == b'*' {
             let kind = PieceKind::from_sfen_char(b[0] as char)?;
@@ -221,10 +226,28 @@ impl Board {
         };
         // hands
         if parts[2] != "-" {
+            // Validate counts against the number of pieces that exist
+            // in shogi. Unchecked counts used to flow into the Zobrist
+            // hand table (20 entries per kind) and panic on input such
+            // as `20P` -- an SFEN error, not a crash. (Review P1-7,
+            // 2026-12-01.)
+            fn max_hand(hk: HandKind) -> u32 {
+                match hk {
+                    HandKind::Pawn => 18,
+                    HandKind::Lance | HandKind::Knight | HandKind::Silver | HandKind::Gold => 4,
+                    HandKind::Bishop | HandKind::Rook => 2,
+                }
+            }
             let mut count: u32 = 0;
             for c in parts[2].chars() {
                 if let Some(d) = c.to_digit(10) {
-                    count = count * 10 + d;
+                    count = count
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(d))
+                        .ok_or_else(|| format!("hand count too large in {}", parts[2]))?;
+                    if count > 18 {
+                        return Err(format!("hand count too large in {}", parts[2]));
+                    }
                     continue;
                 }
                 let hk = HandKind::from_piece_char(c)
@@ -236,7 +259,15 @@ impl Board {
                 } else {
                     Color::White
                 };
-                board.hand_mut(color)[hk as usize] += n as u8;
+                let total = board.hand(color)[hk as usize] as u32 + n;
+                if total > max_hand(hk) {
+                    return Err(format!(
+                        "too many hand pieces {c} in {} (max {})",
+                        parts[2],
+                        max_hand(hk)
+                    ));
+                }
+                board.hand_mut(color)[hk as usize] = total as u8;
             }
         }
         board.hash = board.compute_hash();

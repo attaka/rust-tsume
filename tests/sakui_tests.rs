@@ -1,6 +1,6 @@
 use rust_tsume::board::{Board, Move};
 use rust_tsume::kif::sakui_line_from_kif;
-use rust_tsume::sakui::verify_sakui;
+use rust_tsume::sakui::{verify_sakui, verify_sakui_with_budget};
 
 fn usi_line(s: &str) -> Vec<Move> {
     s.split_whitespace().map(|t| Move::from_usi(t).unwrap()).collect()
@@ -23,6 +23,42 @@ fn kif_parser_extracts_composed_lines() {
     assert_eq!(
         sakui_line_from_kif(z027).unwrap(),
         usi_line("S*3b 4a3b 3a2b+ 3b4c 1c3c+ 2a3c R*4e 3c4e B*5b 5c5b G*4d")
+    );
+}
+
+#[test]
+fn sakui_budget_exhaustion_is_unknown_not_no_mate() {
+    // Regression (review P0-1, 2026-12-01): with a starved budget the
+    // verifier must report unknowns and withhold `holds`, not count
+    // unexamined alternatives as non-mating.
+    let b = Board::from_sfen(
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+    )
+    .unwrap();
+    let line = usi_line("7e7b+ 9d9g 7f7c");
+    // Budget 0: nothing that needs search nodes can be proven, so
+    // every defence alternative (which needs at least one attacker
+    // node) must come back unknown. (A merely small budget is not
+    // enough: the mate-modulo shortcut settles many z076
+    // alternatives without spending search nodes.)
+    let report = verify_sakui_with_budget(&b, &line, 0);
+    assert!(report.line_valid);
+    assert!(!report.holds);
+    assert!(
+        report
+            .attackers
+            .iter()
+            .chain(report.defences.iter())
+            .any(|c| c.unknown_alternatives > 0),
+        "expected at least one unknown alternative: {report:?}"
+    );
+    assert!(
+        report
+            .attackers
+            .iter()
+            .chain(report.defences.iter())
+            .all(|c| c.unknown_alternatives == 0 || !c.ok),
+        "an alternative with unknowns must not be ok: {report:?}"
     );
 }
 
