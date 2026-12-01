@@ -64,3 +64,78 @@ fn z027_no_interpositions_unchanged() {
     assert_eq!(filtered.len(), 11);
     assert_eq!(removed, 0);
 }
+
+#[test]
+fn verify_line_modulo_rejects_attacker_mated_by_reverse_check() {
+    use rust_tsume::movegen::{checking_moves, is_mated, legal_moves};
+    use rust_tsume::piece::Color;
+    use rust_tsume::mudaai::verify_line_modulo_for;
+    use rust_tsume::sakui::verify_sakui;
+    use rust_tsume::solver::{verify_pv, verify_pv_excl, verify_pv_for};
+
+    // Candidate 1: WK 9a, WR 2a, WG 3h, BB 3i, BK 1i.
+    // 3i2h checks WK 9a; 3h2h captures BB and mates BK 1i by reverse check.
+    let board1 = Board::from_sfen("k6r1/9/9/9/9/9/9/6g2/6B1K b - 1").unwrap();
+    let pv1 = parse_pv("3i2h 3h2h");
+    assert!(checking_moves(&board1).contains(&pv1[0]));
+    let b1 = board1.apply(pv1[0]);
+    assert!(legal_moves(&b1).contains(&pv1[1]));
+    let b2 = b1.apply(pv1[1]);
+    assert_eq!(b2.turn, Color::Black);
+    assert!(is_mated(&b2), "attacker must be strictly mated");
+
+    assert!(!verify_pv(&board1, &pv1));
+    assert!(!verify_pv_for(&board1, &pv1, Color::Black));
+    assert!(!verify_line_modulo(&board1, &pv1));
+    assert!(!verify_line_modulo_for(&board1, &pv1, Color::Black));
+    assert!(!verify_pv_excl(&board1, &pv1));
+    let report1 = verify_sakui(&board1, &pv1);
+    assert!(!report1.line_valid);
+    assert!(!report1.holds);
+
+    // Candidate 2 (variant from solver_tests): BB on 3g.
+    let board2 = Board::from_sfen("k6r1/9/9/9/9/9/6B2/6g2/8K b - 1").unwrap();
+    let pv2 = parse_pv("3g2h 3h2h");
+    assert!(checking_moves(&board2).contains(&pv2[0]));
+    let b2_1 = board2.apply(pv2[0]);
+    assert!(legal_moves(&b2_1).contains(&pv2[1]));
+    let b2_2 = b2_1.apply(pv2[1]);
+    assert_eq!(b2_2.turn, Color::Black);
+    assert!(is_mated(&b2_2));
+
+    assert!(!verify_line_modulo(&board2, &pv2));
+    assert!(!verify_pv_excl(&board2, &pv2));
+    let report2 = verify_sakui(&board2, &pv2);
+    assert!(!report2.line_valid);
+    assert!(!report2.holds);
+}
+
+#[test]
+fn verify_line_modulo_rejects_attacker_mate_modulo_by_reverse_check() {
+    use rust_tsume::movegen::{checking_moves, is_mated, legal_moves};
+    use rust_tsume::mudaai::{is_mate_modulo, verify_line_modulo_for};
+    use rust_tsume::piece::Color;
+    use rust_tsume::sakui::verify_sakui;
+    use rust_tsume::solver::verify_pv_excl;
+
+    // WR 1a, WK 2c, WG 1d, WG 2g, WP 2h, BK 1i; Black holds G and P.
+    // G*2d checks WK 2c; 1d2d opens WR 1a check on BK 1i.
+    // BK 1i cannot move and only has futile pawn drops P*1b..P*1h,
+    // so after 1d2d Black (attacker) is not strictly mated, only mate-modulo.
+    let board = Board::from_sfen("8r/9/7k1/8g/9/9/7g1/7p1/8K b GP 1").unwrap();
+    let pv = parse_pv("G*2d 1d2d");
+    assert!(checking_moves(&board).contains(&pv[0]));
+    let b1 = board.apply(pv[0]);
+    assert!(legal_moves(&b1).contains(&pv[1]));
+    let b2 = b1.apply(pv[1]);
+    assert_eq!(b2.turn, Color::Black);
+    assert!(!is_mated(&b2), "attacker has pawn interpositions left");
+    assert!(is_mate_modulo(&b2), "attacker is mate modulo mudaai");
+
+    assert!(!verify_line_modulo(&board, &pv));
+    assert!(!verify_line_modulo_for(&board, &pv, Color::Black));
+    assert!(!verify_pv_excl(&board, &pv));
+    let report = verify_sakui(&board, &pv);
+    assert!(!report.line_valid);
+    assert!(!report.holds);
+}

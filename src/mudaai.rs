@@ -6,8 +6,8 @@
 //! futile interpositions.
 
 use crate::board::{Board, Move};
-use crate::movegen::{captures_on, evasion_moves, in_check, is_mated, legal_moves};
-use crate::piece::PieceKind;
+use crate::movegen::{captures_on, checking_moves, evasion_moves, in_check, is_mated, legal_moves};
+use crate::piece::{Color, PieceKind};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -141,17 +141,25 @@ fn mate_modulo(
     Ok(result)
 }
 
-/// Replay `pv` from `board`: every move legal, every attacker move gives
-/// check, and the line ends in strict mate or mate modulo mudaai.
+/// Replay `pv` from `board`: every attacker move is a legal checking
+/// move, every defender move is legal, and the line ends with the
+/// *defender* to move in strict mate or mate modulo mudaai.
 pub fn verify_line_modulo(board: &Board, pv: &[Move]) -> bool {
     if pv.is_empty() {
         return false;
     }
+    verify_line_modulo_for(board, pv, board.turn)
+}
+
+/// Role-explicit form of [`verify_line_modulo`]: `attacker` is the
+/// attacking colour (which need not be the side to move at `board`).
+/// Rejects any line whose final position has the attacker to move
+/// (e.g. the attacker mated or mate-modulo by a reverse check).
+pub fn verify_line_modulo_for(board: &Board, pv: &[Move], attacker: Color) -> bool {
     let mut cur = board.clone();
-    for (i, mv) in pv.iter().enumerate() {
-        let attacker_turn = i % 2 == 0;
-        let legal = if attacker_turn {
-            crate::movegen::checking_moves(&cur)
+    for mv in pv {
+        let legal = if cur.turn == attacker {
+            checking_moves(&cur)
         } else {
             legal_moves(&cur)
         };
@@ -159,6 +167,9 @@ pub fn verify_line_modulo(board: &Board, pv: &[Move]) -> bool {
             return false;
         }
         cur = cur.apply(*mv);
+    }
+    if cur.turn != attacker.opp() {
+        return false;
     }
     if is_mated(&cur) {
         return true;
@@ -186,12 +197,14 @@ pub fn is_mate_modulo(board: &Board) -> bool {
     is_mate_modulo_checked(board).unwrap_or(false)
 }
 
-/// Indices i where pv[i] is an interposition and pv[i+1] captures it.
+/// Indices i where pv[i] is a defender interposition and pv[i+1] captures it.
 fn pair_starts(board: &Board, pv: &[Move]) -> Vec<usize> {
+    let attacker = board.turn;
     let mut cur = board.clone();
     let mut starts = Vec::new();
     for (i, mv) in pv.iter().enumerate() {
-        if i + 1 < pv.len()
+        if cur.turn != attacker
+            && i + 1 < pv.len()
             && is_interposition(&cur, *mv)
             && pv[i + 1].from.is_some()
             && pv[i + 1].to == mv.to
