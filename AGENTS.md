@@ -62,6 +62,15 @@ If component-wise `atk(P_new) <= atk(P_old)` and `def(P_new) >= def(P_old)`:
 | **A-1** | `c4d502f` | Replaced `proof_pv` tuple with `ProvenLeaf { pv, upper_bound }`; replaced `pv_len` with `pv_selection_bound` (reading `upper_bound` and fixing `visiting` cleanup); added `proven_upper_bound()` and wired it into `solve()` and `populate_proof_pieces()` root fallback. | `src/dfpn.rs` unit tests (`proven_upper_bound_uses_leaf_bound_not_pv_len`, `proven_upper_bound_rejects_partial_defender_expansion`). |
 | **A-5** | `67e44e5` | Hardened `DomEntry` with exact `squares`, `turn`, `attacker`; restricted `dom` inserts to `dn == 0`; added `DfpnSolver::set_use_dominance`; fixed `pn_n`/`dn_n` unused-assignment warnings. | `tests/dominance_tests.rs`: differential tests vs `oracle_solve` across single-king, nifu, uchifuzume, double-king + reverse check, captures, white-attacker, cycles, and hand-lattice monotonicity. |
 
+### PR #1 Review Follow-ups (`4eeb4cf`..`c9fb63b`) & Open Residuals
+
+- Merged `origin/main` (`010ccde`) (`c5ebfc0`), replaced `pv.len()` bound fallbacks with explicit `ProvenBound::{Known, Unknown}` (`4eeb4cf`), wired `Control` through `mudaai`, `estimate`, `extract_pv`, and `proven_upper_bound` (`cb47b40`), and added `dominance_hits()`, non-vacuous oracle checks, and the Theorem 2 GHI caveat (`c9fb63b`).
+- **Open Residuals tracked across Phase B–F**:
+  1. **Same-position oracle check for dominance pruning (`tests/dominance_tests.rs`)**: `dominance_actually_prunes_during_search` triggers `dominance_hits >= 2` on `8k/7P1/7L1/9/9/9/9/9/9 b GP 1` while verifying bounded oracle agreement on separate corner positions; verify `oracle_solve` agreement on the *exact* pruning position once Oracle v2 (`O(V+E)`, Phase E-1) is available.
+  2. **`ProofOnly` proven upper bound**: On fresh `ProofOnly` mates in `src/dfpn.rs`, populate `last_proven_bound` alongside `SolveTimings` (addressed in Phase B).
+  3. **Single-PV vs Full Forced-Mate Verification**: Continue separating single-line verification (`verify_pv`) from complete proof verification (`check_proof_for` / `proven_upper_bound`).
+  4. **GHI & Real Memory Enforcement**: Keep GHI (`Phase E-3`) and actual `StopReason::MemoryBudget` arena/RSS enforcement (`Phase F-2`) tracked as open soundness/resource items.
+
 ---
 
 ## 4. Baseline Notes (from `46ff34d`)
@@ -75,10 +84,10 @@ If component-wise `atk(P_new) <= atk(P_old)` and `def(P_new) >= def(P_old)`:
 
 ## 5. Active Research Priorities (Next Phases)
 
-1. **Phase B**: Extend Muse's existing Phase 1-1 benchmark infrastructure (`bench/run_matrix.py`, `bench/README.md`, `examples/bench_one.rs`, `bench/results/smoke.csv`) rather than rebuilding from scratch:
-   - Include git SHA, SFEN, and full config in resume keys.
-   - Separate cold/warm measurements cleanly, persist incremental results, run multiple independent repetitions, enforce memory caps, and break out proof harvest, proof verification, refinement, and mudaai filtering timings.
-   - Prioritize profiling & eliminating `z010`'s `post_ms` bottleneck (104.909s out of 105.783s total in `bench/results/smoke.csv`).
+1. **Phase B (Completed — see `bench/README.md`, `bench/results/phase_b_smoke*.csv`)**: Extended `examples/bench_one.rs`, `bench/run_matrix.py`, and `DfpnSolver::last_timings()` (`SolveTimings`):
+   - Strict resume key includes `git_sha`, `sfen_hash`, full config, `proof_only`, `dominance`, `cache_phase`, and `rep`; cross-platform RSS (`VmHWM` on Linux, `getrusage` on macOS) and env capture (`sysctl`/`/proc`).
+   - `ProofOnly` now records `last_proven_bound` on fresh proofs (`z010`: `proven_bound = 19` in `496 ms`, `2.9 MB` peak RSS).
+   - **Verified `z010` `post_ms` bottleneck (Apple M2)**: `post_ms = 31,042 ms` consists of **`root_rebuild_ms = 29,191.21 ms` (94.0%, `pp_root_rebuilt = 0`, +294 MB RSS)** from `populate_proof_pieces()` failing to extract the root and triggering `build_proof_for_with_control(..., 19)` (`Proof` tree cloning exhaustion), plus `refine_andor_ms = 1,807.93 ms` (5.8%). Meanwhile `harvest_extract_ms = 38.44 ms`, `harvest_verify_ms = 3.38 ms`, `pv_extract_ms = 0.44 ms`, `mudaai_filter_ms = 0.41 ms`. Phase C-1 (`ProofDag`) + Phase C-2 (direct arena DAG conversion) should target eliminating this fallback.
 2. **Phase E-1**: `oracle.rs` v2 backward-propagation (`O(V + E)`) verified against existing `solve_graph` on random cyclic/confluent AND/OR graphs.
 3. **Phase C-1**: Arena-based `ProofDag` (`ProofId = u32`, `ProofNode`) eliminating exponential `Proof` tree cloning in `Builder::memo` and `ProofPieces`, with cycle-rejecting & shared-memoized verifier.
 4. **Phase C-2 / C-3 / C-4**: In-search `ProofPieces` registration, Pareto frontier management per board, and safe USI solver reuse across `go` calls.

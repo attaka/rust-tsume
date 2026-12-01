@@ -10,9 +10,7 @@ fn solve(sfen: &str, budget: u64) -> DfpnResult {
 #[test]
 fn dfpn_mate_in_one() {
     match solve("8k/9/8P/9/9/9/9/9/7R1 b G 1", 1_000_000) {
-        DfpnResult::Mate {
-            pv, pv_minimal, ..
-        } => {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
             assert_eq!(pv.len(), 1);
             assert!(pv_minimal);
         }
@@ -28,9 +26,7 @@ fn dfpn_z076_excl_mate_in_three() {
         "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
         10_000_000,
     ) {
-        DfpnResult::Mate {
-            pv, pv_minimal, ..
-        } => {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
             assert_eq!(pv.len(), 3);
             assert!(pv_minimal);
         }
@@ -68,16 +64,11 @@ fn dfpn_proof_only_skips_refinement() {
     // LONG_MATE_ROADMAP Phase 1: ProofOnly returns the strict df-pn
     // line (9 plies for z076) without the minimal/mudaai refinement
     // that the full pipeline applies (which reports 3).
-    let b = Board::from_sfen(
-        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
-    )
-    .unwrap();
+    let b = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let mut s = DfpnSolver::new(10_000_000);
     s.set_proof_only(true);
     match s.solve(&b) {
-        DfpnResult::Mate {
-            pv, pv_minimal, ..
-        } => {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
             assert_eq!(pv.len(), 9);
             assert!(!pv_minimal);
         }
@@ -130,7 +121,10 @@ fn dfpn_expired_and_short_deadlines_stop_promptly_including_estimate() {
     s_expired.set_cancellation(None, Some(Instant::now() - Duration::from_secs(1)));
     match s_expired.solve(&b) {
         DfpnResult::Unknown { visits, .. } => {
-            assert!(visits <= 1, "expired deadline did too many visits: {visits}");
+            assert!(
+                visits <= 1,
+                "expired deadline did too many visits: {visits}"
+            );
             assert!(
                 s_expired.est_nodes() <= 1,
                 "expired deadline must not run full estimate: {}",
@@ -155,4 +149,59 @@ fn dfpn_expired_and_short_deadlines_stop_promptly_including_estimate() {
         elapsed < Duration::from_millis(500),
         "short deadline overran: {elapsed:?}"
     );
+}
+
+#[test]
+fn dfpn_proof_only_records_proven_upper_bound_and_timings() {
+    // Mate-in-1 and z076 (9 strict plies / 3 nominal) in ProofOnly mode
+    let b1 = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/9 b G 1").unwrap();
+    let mut s = DfpnSolver::new(1_000_000);
+    s.set_proof_only(true);
+    match s.solve(&b1) {
+        DfpnResult::Mate { pv, .. } => {
+            assert_eq!(pv.len(), 1);
+            assert_eq!(s.last_proven_upper_bound(), Some(1));
+            assert!(s.last_timings().total_us >= s.last_timings().proof_search_us);
+        }
+        other => panic!("expected Mate, got {other:?}"),
+    }
+
+    let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let mut s2 = DfpnSolver::new(2_000_000);
+    s2.set_proof_only(true);
+    match s2.solve(&z076) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert!(!pv.is_empty());
+            assert!(!pv_minimal);
+            let ub = s2
+                .last_proven_upper_bound()
+                .expect("ProofOnly fresh mate should record proven upper bound");
+            assert!(
+                ub >= pv.len(),
+                "proven upper bound {ub} must be >= pv.len() {}",
+                pv.len()
+            );
+            assert!(s2.last_timings().total_us >= s2.last_timings().proof_search_us);
+        }
+        other => panic!("expected z076 Mate in ProofOnly, got {other:?}"),
+    }
+}
+
+#[test]
+fn dfpn_normal_solve_populates_phase_timings() {
+    let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let mut s = DfpnSolver::new(2_000_000);
+    match s.solve(&z076) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert_eq!(pv.len(), 3);
+            assert!(pv_minimal);
+            let t = s.last_timings();
+            assert!(t.total_us >= t.proof_search_us);
+            assert!(
+                t.refine_andor_us > 0 || t.mudaai_filter_us > 0 || t.pp_harvest_extract_us > 0,
+                "expected post-processing timings to be recorded on normal z076 solve: {t:?}"
+            );
+        }
+        other => panic!("expected z076 Mate, got {other:?}"),
+    }
 }
