@@ -388,13 +388,18 @@ pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
                     if !drop_square_ok(board, mover, hk, bsq) {
                         continue;
                     }
-                    // A drop can never expose the own king.
-                    inter.push(Move {
+                    // A drop can never expose the own king, but a
+                    // pawn drop that mates the attacker's king
+                    // (reverse check) is uchifuzume and illegal.
+                    let mv = Move {
                         from: None,
                         to: bsq,
                         promote: false,
                         drop_kind: Some(hk.to_piece_kind()),
-                    });
+                    };
+                    if !is_uchifuzume(board, mv) {
+                        inter.push(mv);
+                    }
                 }
                 f += df;
                 r += dr;
@@ -431,6 +436,23 @@ pub fn any_evasion(board: &Board) -> bool {
     !real.is_empty() || !inter.is_empty()
 }
 
+/// Is `mv` a pawn-drop mate (打ち歩詰め)? Only a pawn drop can be:
+/// it is illegal exactly when the drop gives check and the opponent
+/// is mated. This is the single definition every generation entry
+/// point applies -- attacker and defender alike (a defender pawn
+/// drop that mates the attacker's king by reverse check is equally
+/// illegal). `legal_moves` inlines the same test against its
+/// already-applied board; `checking_moves` applies it in its own
+/// drop loop. (Review round 2, P0-2, 2026-12-01: the rule used to
+/// exist only in `checking_moves`.)
+pub fn is_uchifuzume(board: &Board, mv: Move) -> bool {
+    if mv.from.is_some() || mv.drop_kind != Some(PieceKind::Pawn) {
+        return false;
+    }
+    let next = board.apply(mv);
+    in_check(&next, board.turn.opp()) && is_mated(&next)
+}
+
 /// Fully legal moves for the side to move.
 pub fn legal_moves(board: &Board) -> Vec<Move> {
     let mover = board.turn;
@@ -438,7 +460,19 @@ pub fn legal_moves(board: &Board) -> Vec<Move> {
         .into_iter()
         .filter(|mv| {
             let next = board.apply(*mv);
-            !in_check(&next, mover)
+            if in_check(&next, mover) {
+                return false;
+            }
+            // Uchifuzume (see `is_uchifuzume`), inlined against the
+            // board already applied for the king-safety test.
+            if mv.from.is_none()
+                && mv.drop_kind == Some(PieceKind::Pawn)
+                && in_check(&next, mover.opp())
+                && is_mated(&next)
+            {
+                return false;
+            }
+            true
         })
         .collect()
 }

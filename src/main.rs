@@ -27,12 +27,17 @@ fn main() {
     let mut max_plies: usize = 9;
     let mut node_limit: u64 = 2_000_000;
     let mut use_dfpn = false;
+    let mut proof_only = false;
     let mut sakui_line: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
             "--dfpn" => {
                 use_dfpn = true;
+                i += 1;
+            }
+            "--proof-only" => {
+                proof_only = true;
                 i += 1;
             }
             "--sakui" => {
@@ -89,7 +94,18 @@ fn main() {
     if use_dfpn {
         use rust_tsume::dfpn::{DfpnResult, DfpnSolver};
         let mut solver = DfpnSolver::new(node_limit);
-        match solver.solve(&board) {
+        solver.set_proof_only(proof_only);
+        let t_start = std::time::Instant::now();
+        let result = solver.solve(&board);
+        let total_ms = t_start.elapsed().as_millis();
+        println!(
+            "stats: proof_ms={} total_ms={} est_nodes={} max_depth={}",
+            solver.last_proof_ms(),
+            total_ms,
+            solver.est_nodes(),
+            solver.max_depth()
+        );
+        match result {
             DfpnResult::Mate {
                 pv,
                 visits,

@@ -163,6 +163,19 @@ pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
 /// position that needs millions of nodes).
 pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> SakuiReport {
     let line_valid = verify_line_modulo(board, line);
+    if !line_valid {
+        // The line itself is not a legal mating line (or does not
+        // mate): there is nothing further to check. Building the
+        // position list anyway would `apply` illegal moves and
+        // panic on input such as a move from an empty square
+        // (review round 2, P1-2).
+        return SakuiReport {
+            line_valid: false,
+            defences: Vec::new(),
+            attackers: Vec::new(),
+            holds: false,
+        };
+    }
     let mut positions: Vec<Board> = vec![board.clone()];
     for mv in line {
         let next = positions.last().unwrap().apply(*mv);

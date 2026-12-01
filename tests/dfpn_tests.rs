@@ -62,3 +62,30 @@ fn dfpn_solver_reuse_across_positions() {
     // The other order must work too: mate first, then no-mate.
     assert!(matches!(s.solve(&nomate), DfpnResult::NoMate { .. }));
 }
+
+#[test]
+fn dfpn_proof_only_skips_refinement() {
+    // LONG_MATE_ROADMAP Phase 1: ProofOnly returns the strict df-pn
+    // line (9 plies for z076) without the minimal/mudaai refinement
+    // that the full pipeline applies (which reports 3).
+    let b = Board::from_sfen(
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+    )
+    .unwrap();
+    let mut s = DfpnSolver::new(10_000_000);
+    s.set_proof_only(true);
+    match s.solve(&b) {
+        DfpnResult::Mate {
+            pv, pv_minimal, ..
+        } => {
+            assert_eq!(pv.len(), 9);
+            assert!(!pv_minimal);
+        }
+        other => panic!("expected strict mate in 9, got {other:?}"),
+    }
+    assert!(s.est_nodes() > 0, "estimation cost must be counted");
+    // max_depth is the deepest df-pn descent, which is shallower
+    // than the PV here: the estimation search proves subtrees
+    // without growing the df-pn path.
+    assert!(s.max_depth() > 0);
+}

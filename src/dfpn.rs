@@ -149,6 +149,35 @@ pub struct DfpnSolver {
     aborted: bool,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
+    /// Profiling accumulators (roadmap 1-1), active only when the
+    /// RT_DFPN_PROFILE env var is set. Measurement only: no search
+    /// behaviour depends on them.
+    prof: bool,
+    t_estimate_ns: u64,
+    t_expand_ns: u64,
+    t_apply_ns: u64,
+    n_estimate: u64,
+    n_links: u64,
+    /// The attacker's colour for the current `solve` call (the side
+    /// to move at the root). Dominance compares hands by role --
+    /// attacker vs defender -- not by fixed colour (review round 2,
+    /// P1-1: a white-to-move root inverted the relation).
+    attacker_color: Color,
+    /// ProofOnly mode (LONG_MATE_ROADMAP Phase 1): return the df-pn
+    /// verdict and its raw PV, skipping the minimal-length
+    /// confirmation and the mudaai post-processing, so proof ability
+    /// and shortest-line ability are measured separately.
+    proof_only: bool,
+    /// Internal nodes consumed by the initial-estimation searches
+    /// (sum of budget spent in `estimate` calls). Counted always:
+    /// df-pn visit counts alone hide this cost (review round 2).
+    est_nodes: u64,
+    /// Deepest path length reached during the last search.
+    max_depth: usize,
+    /// Wall time of the df-pn phase of the last `solve`, in
+    /// milliseconds; the post-processing phases are excluded, so
+    /// proof time and post time can be reported separately.
+    last_proof_ms: u128,
 }
 
 fn sat_add(a: u32, b: u32) -> u32 {
@@ -309,7 +338,34 @@ impl DfpnSolver {
             aborted: false,
             stop: None,
             deadline: None,
+            prof: std::env::var_os("RT_DFPN_PROFILE").is_some(),
+            t_estimate_ns: 0,
+            t_expand_ns: 0,
+            t_apply_ns: 0,
+            n_estimate: 0,
+            n_links: 0,
+            attacker_color: Color::Black,
+            proof_only: false,
+            est_nodes: 0,
+            max_depth: 0,
+            last_proof_ms: 0,
         }
+    }
+
+    pub fn set_proof_only(&mut self, on: bool) {
+        self.proof_only = on;
+    }
+
+    pub fn est_nodes(&self) -> u64 {
+        self.est_nodes
+    }
+
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    pub fn last_proof_ms(&self) -> u128 {
+        self.last_proof_ms
     }
 
     pub fn set_arena_cap(&mut self, cap: usize) {
@@ -353,7 +409,12 @@ impl DfpnSolver {
         self.proof_pv.clear();
         self.path.clear();
         self.visits = 0;
+        self.est_nodes = 0;
+        self.max_depth = 0;
         self.aborted = false;
+        // The attacker is the side to move at the root; dominance
+        // compares hands by this role (review round 2, P1-1).
+        self.attacker_color = board.turn;
         let root = self.nodes.len();
         self.nodes.push(Node {
             board: board.clone(),
@@ -375,11 +436,37 @@ impl DfpnSolver {
                 t_proof.as_secs_f64()
             );
         }
+        if self.prof {
+            let est = self.t_estimate_ns as f64 / 1e9;
+            let exp = self.t_expand_ns as f64 / 1e9;
+            let app = self.t_apply_ns as f64 / 1e9;
+            let rest = t_proof.as_secs_f64() - est - exp - app;
+            eprintln!(
+                "profile: proof={:.2}s estimate={:.2}s ({} calls) expand_gen={:.2}s apply={:.2}s rest={:.2}s links={}",
+                t_proof.as_secs_f64(), est, self.n_estimate, exp, app, rest, self.n_links
+            );
+        }
+        self.last_proof_ms = t_proof.as_millis();
         if self.aborted {
             return DfpnResult::Unknown { visits, nodes };
         }
         let root_pn = self.nodes[root].pn;
         let root_dn = self.nodes[root].dn;
+        if self.proof_only {
+            // LONG_MATE_ROADMAP Phase 1: verdict and raw df-pn line
+            // only -- no minimal-length confirmation, no mudaai
+            // filtering. Proof ability is measured on its own.
+            return match (root_pn, root_dn) {
+                (0, _) => DfpnResult::Mate {
+                    pv: self.extract_pv(root).unwrap_or_default(),
+                    visits,
+                    nodes,
+                    pv_minimal: false,
+                },
+                (_, 0) => DfpnResult::NoMate { visits, nodes },
+                _ => DfpnResult::Unknown { visits, nodes },
+            };
+        }
         if root_pn == 0 {
             match self.extract_pv(root) {
                 Some(pv) if verify_pv(board, &pv) => {
@@ -468,6 +555,9 @@ impl DfpnSolver {
         }
         let key = self.nodes[idx].board.hash;
         self.path.push(key);
+        if self.path.len() > self.max_depth {
+            self.max_depth = self.path.len();
+        }
         self.on_path.insert(idx);
         self.dfpn_inner(idx, thpn, thdn);
         self.on_path.remove(&idx);
@@ -481,18 +571,12 @@ impl DfpnSolver {
         let Some(entries) = self.dom.get(&board_key(board)) else {
             return false;
         };
+        let atk = board.hand(self.attacker_color);
+        let def = board.hand(self.attacker_color.opp());
         entries.iter().any(|e| {
             e.dn == 0
-                && board
-                    .hand_black
-                    .iter()
-                    .zip(e.atk.iter())
-                    .all(|(c, s)| c <= s)
-                && board
-                    .hand_white
-                    .iter()
-                    .zip(e.def.iter())
-                    .all(|(c, s)| c >= s)
+                && atk.iter().zip(e.atk.iter()).all(|(c, s)| c <= s)
+                && def.iter().zip(e.def.iter()).all(|(c, s)| c >= s)
         })
     }
 
@@ -503,7 +587,11 @@ impl DfpnSolver {
     fn make_child(&mut self, parent: usize, mv: Move) -> usize {
         let parent_board = self.nodes[parent].board.clone();
         let attacker = !self.nodes[parent].attacker;
+        let t_app = if self.prof { Some(Instant::now()) } else { None };
         let child_board = parent_board.apply(mv);
+        if let Some(t) = t_app {
+            self.t_apply_ns += t.elapsed().as_nanos() as u64;
+        }
         // Graph sharing: a position that already has a node reuses
         // it (the path-repetition case is handled below, before this
         // lookup, by the caller-visible order in the checks that
@@ -512,6 +600,7 @@ impl DfpnSolver {
         // path holds exactly the ancestors' hashes).
         if !self.path.contains(&child_board.hash) {
             if let Some(&existing) = self.index.get(&child_board.hash) {
+                self.n_links += 1;
                 if self.nodes[existing].history_dependent {
                     self.nodes[parent].history_dependent = true;
                 }
@@ -543,8 +632,14 @@ impl DfpnSolver {
                 // the proof on demand.
                 let mut budget = EST_BUDGET;
                 let mut path = self.path.clone();
+                let t_est = if self.prof { Some(Instant::now()) } else { None };
                 let (epn, _, epv, _) =
                     estimate(&child_board, attacker, EST_DEPTH, &mut budget, &mut path);
+                self.est_nodes += EST_BUDGET - budget;
+                if let Some(t) = t_est {
+                    self.t_estimate_ns += t.elapsed().as_nanos() as u64;
+                    self.n_estimate += 1;
+                }
                 if epn == 0 {
                     if let Some(line) = epv {
                         self.proof_pv.insert(cidx, line);
@@ -559,8 +654,14 @@ impl DfpnSolver {
         } else {
             let mut budget = EST_BUDGET;
             let mut path = self.path.clone();
+            let t_est = if self.prof { Some(Instant::now()) } else { None };
             let (epn, edn, epv, epd) =
                 estimate(&child_board, attacker, EST_DEPTH, &mut budget, &mut path);
+            self.est_nodes += EST_BUDGET - budget;
+            if let Some(t) = t_est {
+                self.t_estimate_ns += t.elapsed().as_nanos() as u64;
+                self.n_estimate += 1;
+            }
             if epn == 0 {
                 if let Some(line) = epv {
                     self.proof_pv.insert(cidx, line);
@@ -627,7 +728,11 @@ impl DfpnSolver {
         if self.nodes[idx].state == NodeState::Unexpanded {
             let board = self.nodes[idx].board.clone();
             let attacker = self.nodes[idx].attacker;
+            let t_exp = if self.prof { Some(Instant::now()) } else { None };
             let moves = gen_moves(&board, attacker);
+            if let Some(t) = t_exp {
+                self.t_expand_ns += t.elapsed().as_nanos() as u64;
+            }
             if moves.is_empty() {
                 if attacker {
                     self.nodes[idx].pn = INF;
@@ -766,8 +871,8 @@ impl DfpnSolver {
             self.tt.insert(board.hash, v);
             let entries = self.dom.entry(board_key(&board)).or_default();
             let entry = DomEntry {
-                atk: board.hand_black,
-                def: board.hand_white,
+                atk: *board.hand(self.attacker_color),
+                def: *board.hand(self.attacker_color.opp()),
                 pn: v.0,
                 dn: v.1,
             };
