@@ -58,11 +58,11 @@
 
 use crate::board::{Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
-use crate::movegen::{checking_moves, evasion_moves, is_mated, legal_moves};
+use crate::movegen::{checking_moves, evasion_moves, is_mated};
 use crate::piece::{Color, Piece};
 use crate::proof::{
-    build_proof_dag_for_with_control, check_proof_dag_for_controlled, Proof, ProofDag,
-    ProofDagNode, ProofId,
+    build_proof_dag_for_with_control, check_proof_dag_for_controlled,
+    specialize_proof_dag_for_controlled, Proof, ProofDag, ProofDagNode, ProofId,
 };
 use crate::proofpieces::ProofPieces;
 use crate::solver::{verify_pv, verify_pv_for};
@@ -82,6 +82,22 @@ const EST_BUDGET: u64 = 1200;
 /// inconsistent estimate (large dn with pn > 0) can never stall or
 /// fabricate a parent's threshold decision.
 const EST_CLAMP: u32 = 1_000_000;
+
+/// Post-proof behaviour after df-pn finds a mate (PR #6 Review #2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SolveMode {
+    /// Full verification, `ProofDag` extraction/caching, shortest-mate
+    /// confirmation, and `mudaai` filtering.
+    #[default]
+    Full,
+    /// Raw df-pn verdict and PV only (fast search-speed benchmark mode;
+    /// skips `ProofDag` assembly/registration and refinement).
+    ProofOnly,
+    /// Complete `ProofDag` extraction, independent DAG verification, and
+    /// `ProofPieces` caching without `refine_mate` shortest-mate or
+    /// `mudaai` post-processing.
+    ProofDagOnly,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DfpnResult {
@@ -223,11 +239,8 @@ pub struct DfpnSolver {
     /// attacker vs defender -- not by fixed colour (review round 2,
     /// P1-1: a white-to-move root inverted the relation).
     attacker_color: Color,
-    /// ProofOnly mode (LONG_MATE_ROADMAP Phase 1): return the df-pn
-    /// verdict and its raw PV, skipping the minimal-length
-    /// confirmation and the mudaai post-processing, so proof ability
-    /// and shortest-line ability are measured separately.
-    proof_only: bool,
+    /// Post-proof mode (`Full`, `ProofOnly`, or `ProofDagOnly`).
+    solve_mode: SolveMode,
     /// Internal nodes consumed by the initial-estimation searches
     /// (sum of budget spent in `estimate` calls). Counted always:
     /// df-pn visit counts alone hide this cost (review round 2).
@@ -261,8 +274,13 @@ pub struct DfpnSolver {
     proof_dag: ProofDag,
     /// Retain full subproofs from `estimate()` for zero-re-search root DAG extraction (Phase C-1).
     keep_proofs: bool,
-    /// Independently verified root `ProofDag` from the last `solve()` (if available).
+    /// Independently strictly verified root `ProofDag` for the exact
+    /// board of the last `solve()` (`check_proof_dag_for(board, dag, attacker) == true`).
     last_proof_dag: Option<Arc<ProofDag>>,
+    /// Verified covering `ProofDag` from the last `solve()` (equal to
+    /// `last_proof_dag` on fresh solves, or the original covering DAG
+    /// on `ProofPieces` cache hits when the defender hand shrank).
+    last_covering_proof_dag: Option<Arc<ProofDag>>,
     /// Proof-pieces cache (証明駒): persists across `solve` calls
     /// on this instance, unlike the per-search state above.
     ppt: ProofPieces,
@@ -587,7 +605,7 @@ impl DfpnSolver {
             n_estimate: 0,
             n_links: 0,
             attacker_color: Color::Black,
-            proof_only: false,
+            solve_mode: SolveMode::Full,
             est_nodes: 0,
             max_depth: 0,
             last_proof_ms: 0,
@@ -613,6 +631,7 @@ impl DfpnSolver {
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
             last_proof_dag: None,
+            last_covering_proof_dag: None,
             ppt: ProofPieces::new(),
         }
     }
@@ -656,7 +675,19 @@ impl DfpnSolver {
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
-        self.proof_only = on;
+        self.solve_mode = if on {
+            SolveMode::ProofOnly
+        } else {
+            SolveMode::Full
+        };
+    }
+
+    pub fn set_solve_mode(&mut self, mode: SolveMode) {
+        self.solve_mode = mode;
+    }
+
+    pub fn solve_mode(&self) -> SolveMode {
+        self.solve_mode
     }
 
     pub fn estimate_movegen_counts(&self) -> (u64, u64) {
@@ -699,8 +730,17 @@ impl DfpnSolver {
         self.keep_proofs
     }
 
+    /// Independently strictly verified `ProofDag` for the exact board
+    /// of the last `solve()` (`check_proof_dag_for(board, dag, attacker)`).
     pub fn last_proof_dag(&self) -> Option<&Arc<ProofDag>> {
         self.last_proof_dag.as_ref()
+    }
+
+    /// Verified covering `ProofDag` from the last `solve()` (equal to
+    /// `last_proof_dag` when strict, or the covering DAG reused across
+    /// hand dominance on cache hits).
+    pub fn last_covering_proof_dag(&self) -> Option<&Arc<ProofDag>> {
+        self.last_covering_proof_dag.as_ref()
     }
 
     pub fn set_arena_cap(&mut self, cap: usize) {
@@ -732,13 +772,14 @@ impl DfpnSolver {
         let t_total = Instant::now();
         let res = self.solve_inner(board);
         self.last_timings.total_us = t_total.elapsed().as_micros() as u64;
+        let active_dag = self
+            .last_proof_dag
+            .as_ref()
+            .or(self.last_covering_proof_dag.as_ref());
         self.last_timings.proof_dag_nodes =
-            self.proof_dag.len() + self.last_proof_dag.as_ref().map_or(0, |d| d.len());
-        self.last_timings.proof_dag_bytes = self.proof_dag.estimated_bytes()
-            + self
-                .last_proof_dag
-                .as_ref()
-                .map_or(0, |d| d.estimated_bytes());
+            self.proof_dag.len() + active_dag.map_or(0, |d| d.len());
+        self.last_timings.proof_dag_bytes =
+            self.proof_dag.estimated_bytes() + active_dag.map_or(0, |d| d.estimated_bytes());
         res
     }
 
@@ -758,6 +799,7 @@ impl DfpnSolver {
         self.proven_leaves.clear();
         self.proof_dag = ProofDag::new();
         self.last_proof_dag = None;
+        self.last_covering_proof_dag = None;
         self.path.clear();
         self.visits = 0;
         self.frontier = Default::default();
@@ -793,11 +835,76 @@ impl DfpnSolver {
                 .lookup_dag_controlled(board, self.attacker_color, &mut root_ctl);
             match lookup {
                 Ok(Some((vp, dag))) if verify_pv(board, &vp.pv) => {
-                    self.last_timings.root_pp_lookup_us = t_root_pp.elapsed().as_micros() as u64;
                     self.last_proof_ms = 0;
                     self.last_proven_bound = Some(vp.upper_bound);
-                    self.last_proof_dag = Some(dag);
-                    if self.proof_only {
+                    self.last_covering_proof_dag = Some(Arc::clone(&dag));
+                    let exact_dag = match check_proof_dag_for_controlled(
+                        board,
+                        &dag,
+                        self.attacker_color,
+                        &mut root_ctl,
+                    ) {
+                        Ok(true) => Some(dag),
+                        Ok(false) => match specialize_proof_dag_for_controlled(
+                            board,
+                            &dag,
+                            self.attacker_color,
+                            &mut root_ctl,
+                        ) {
+                            Ok(Some(spec)) => match check_proof_dag_for_controlled(
+                                board,
+                                &spec,
+                                self.attacker_color,
+                                &mut root_ctl,
+                            ) {
+                                Ok(true) => Some(Arc::new(spec)),
+                                Ok(false) => None,
+                                Err(e) => {
+                                    self.last_timings.root_pp_lookup_us =
+                                        t_root_pp.elapsed().as_micros() as u64;
+                                    if matches!(e, StopReason::Cancelled | StopReason::Deadline) {
+                                        self.aborted = true;
+                                        return DfpnResult::Unknown {
+                                            visits: 0,
+                                            nodes: 0,
+                                        };
+                                    }
+                                    None
+                                }
+                            },
+                            Ok(None) => None,
+                            Err(e) => {
+                                self.last_timings.root_pp_lookup_us =
+                                    t_root_pp.elapsed().as_micros() as u64;
+                                if matches!(e, StopReason::Cancelled | StopReason::Deadline) {
+                                    self.aborted = true;
+                                    return DfpnResult::Unknown {
+                                        visits: 0,
+                                        nodes: 0,
+                                    };
+                                }
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            self.last_timings.root_pp_lookup_us =
+                                t_root_pp.elapsed().as_micros() as u64;
+                            if matches!(e, StopReason::Cancelled | StopReason::Deadline) {
+                                self.aborted = true;
+                                return DfpnResult::Unknown {
+                                    visits: 0,
+                                    nodes: 0,
+                                };
+                            }
+                            None
+                        }
+                    };
+                    self.last_proof_dag = exact_dag;
+                    self.last_timings.root_pp_lookup_us = t_root_pp.elapsed().as_micros() as u64;
+                    if matches!(
+                        self.solve_mode,
+                        SolveMode::ProofOnly | SolveMode::ProofDagOnly
+                    ) {
                         return DfpnResult::Mate {
                             pv: vp.pv,
                             visits: 0,
@@ -883,11 +990,12 @@ impl DfpnSolver {
             // not a soundness proof -- see GHI.md.
             return DfpnResult::Unknown { visits, nodes };
         }
-        if self.proof_only {
+        if self.solve_mode == SolveMode::ProofOnly {
             // LONG_MATE_ROADMAP Phase 1: verdict and raw df-pn line
-            // only -- no minimal-length confirmation, no mudaai
-            // filtering. Proof ability is measured on its own. Still
-            // extract and record `last_proven_bound` explicitly.
+            // only -- no ProofDag extraction/caching, no minimal-length
+            // confirmation, no mudaai filtering. Proof ability is
+            // measured on its own. Still extract and record
+            // `last_proven_bound` explicitly.
             return match (root_pn, root_dn) {
                 (0, _) => {
                     let t_pv = Instant::now();
@@ -941,6 +1049,14 @@ impl DfpnSolver {
                 ProvenBound::Known(ub) => Some(ub),
                 ProvenBound::Unknown => None,
             };
+            if self.solve_mode == SolveMode::ProofDagOnly {
+                return DfpnResult::Mate {
+                    pv,
+                    visits,
+                    nodes,
+                    pv_minimal: false,
+                };
+            }
             self.refine_mate(board, pv, bound, visits, nodes)
         } else if root_dn == 0 {
             DfpnResult::NoMate { visits, nodes }
@@ -1812,6 +1928,7 @@ impl DfpnSolver {
                         )
                         .is_ok()
                     {
+                        self.last_covering_proof_dag = Some(Arc::clone(&shared));
                         self.last_proof_dag = Some(shared);
                         self.last_timings.pp_root_extracted_direct = true;
                         inserted += 1;
@@ -1935,6 +2052,7 @@ impl DfpnSolver {
                             )
                             .is_ok()
                         {
+                            self.last_covering_proof_dag = Some(Arc::clone(&shared));
                             self.last_proof_dag = Some(shared);
                             self.last_timings.pp_root_rebuilt = true;
                         }
@@ -2009,114 +2127,6 @@ impl DfpnSolver {
             res
         }
 
-        type SpecializeKey = (ProofId, u64, [u8; 7], [u8; 7], bool);
-
-        fn specialize_cached_subdag(
-            board: &Board,
-            src: &ProofDag,
-            src_id: ProofId,
-            out: &mut ProofDag,
-            map: &mut HashMap<SpecializeKey, ProofId>,
-            local_visiting: &mut std::collections::HashSet<ProofId>,
-            ctl: &mut Control,
-        ) -> Result<Option<ProofId>, StopReason> {
-            ctl.step()?;
-            if src_id == ProofDag::MATED_ID {
-                return Ok(if is_mated(board) {
-                    Some(ProofDag::MATED_ID)
-                } else {
-                    None
-                });
-            }
-            let key: SpecializeKey = (
-                src_id,
-                board.hash,
-                board.hand_black,
-                board.hand_white,
-                board.turn == Color::Black,
-            );
-            if let Some(&mapped) = map.get(&key) {
-                return Ok(Some(mapped));
-            }
-            if !local_visiting.insert(src_id) {
-                return Ok(None);
-            }
-            let Some(node) = src.nodes.get(src_id.0 as usize) else {
-                local_visiting.remove(&src_id);
-                return Ok(None);
-            };
-            let res = match node {
-                ProofDagNode::Mated => Ok(if is_mated(board) {
-                    Some(ProofDag::MATED_ID)
-                } else {
-                    None
-                }),
-                ProofDagNode::Attack { mv, child } => {
-                    if !checking_moves(board).contains(mv) {
-                        Ok(None)
-                    } else {
-                        let next = board.apply(*mv);
-                        match specialize_cached_subdag(
-                            &next,
-                            src,
-                            *child,
-                            out,
-                            map,
-                            local_visiting,
-                            ctl,
-                        )? {
-                            Some(mapped_child) => Ok(Some(out.add_attack(*mv, mapped_child))),
-                            None => Ok(None),
-                        }
-                    }
-                }
-                ProofDagNode::Defend { replies } => {
-                    let legal = legal_moves(board);
-                    if legal.is_empty() {
-                        Ok(if is_mated(board) {
-                            Some(ProofDag::MATED_ID)
-                        } else {
-                            None
-                        })
-                    } else {
-                        let mut out_replies = Vec::with_capacity(legal.len());
-                        let mut ok = true;
-                        for &(mv, cid) in replies {
-                            if !legal.contains(&mv) {
-                                continue;
-                            }
-                            let next = board.apply(mv);
-                            match specialize_cached_subdag(
-                                &next,
-                                src,
-                                cid,
-                                out,
-                                map,
-                                local_visiting,
-                                ctl,
-                            )? {
-                                Some(mapped_cid) => out_replies.push((mv, mapped_cid)),
-                                None => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if ok && out_replies.len() == legal.len() {
-                            Ok(Some(out.add_defend(out_replies)))
-                        } else {
-                            Ok(None)
-                        }
-                    }
-                }
-            };
-            local_visiting.remove(&src_id);
-            if let Ok(Some(mapped)) = res {
-                map.insert(key, mapped);
-            }
-            res
-        }
-
         #[allow(clippy::too_many_arguments)]
         fn extract_node(
             solver: &DfpnSolver,
@@ -2160,17 +2170,19 @@ impl DfpnSolver {
                                 )
                             }
                             Some(LeafProof::Cached(dag)) => {
-                                let mut cm = HashMap::new();
-                                let mut lv = std::collections::HashSet::new();
-                                specialize_cached_subdag(
+                                match specialize_proof_dag_for_controlled(
                                     &node.board,
                                     dag.as_ref(),
-                                    dag.root,
-                                    out,
-                                    &mut cm,
-                                    &mut lv,
+                                    solver.attacker_color,
                                     ctl,
-                                )
+                                )? {
+                                    Some(spec) => {
+                                        let mut cm = HashMap::new();
+                                        let mut lv = std::collections::HashSet::new();
+                                        copy_subdag(&spec, spec.root, out, &mut cm, &mut lv, ctl)
+                                    }
+                                    None => Ok(None),
+                                }
                             }
                             None => Ok(None),
                         }

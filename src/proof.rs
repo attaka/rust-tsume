@@ -813,6 +813,139 @@ pub fn check_proof_dag_for(board: &Board, dag: &ProofDag, attacker: Color) -> bo
     check_proof_dag_for_controlled(board, dag, attacker, &mut ctl).unwrap_or(false)
 }
 
+/// Specialize a covering `ProofDag` to `board`'s exact position under
+/// `attacker` by filtering out defender replies that are not legal on
+/// `board` (e.g., when transferring a cached proof DAG to a position
+/// with a smaller defender hand). Preserves `ProofDag` sharing per
+/// `(ProofId, ExactBoardKey)` and rejects cycles, illegal attacks, or
+/// uncovered legal defences cleanly.
+pub fn specialize_proof_dag_for_controlled(
+    board: &Board,
+    src: &ProofDag,
+    attacker: Color,
+    ctl: &mut Control,
+) -> Result<Option<ProofDag>, StopReason> {
+    #[allow(clippy::too_many_arguments)]
+    fn rec(
+        board: &Board,
+        src_id: ProofId,
+        src: &ProofDag,
+        attacker: Color,
+        out: &mut ProofDag,
+        visiting: &mut [bool],
+        memo: &mut HashMap<(ProofId, ExactBoardKey), Option<ProofId>>,
+        ctl: &mut Control,
+    ) -> Result<Option<ProofId>, StopReason> {
+        ctl.step()?;
+        let idx = src_id.0 as usize;
+        if idx >= src.nodes.len() || visiting[idx] {
+            return Ok(None);
+        }
+        let key = (src_id, ExactBoardKey::from_board(board));
+        if let Some(&cached) = memo.get(&key) {
+            return Ok(cached);
+        }
+        visiting[idx] = true;
+        let res = match &src.nodes[idx] {
+            ProofDagNode::Mated => {
+                if board.turn == attacker.opp()
+                    && in_check(board, board.turn)
+                    && legal_moves(board).is_empty()
+                {
+                    Ok(Some(ProofDag::MATED_ID))
+                } else {
+                    Ok(None)
+                }
+            }
+            ProofDagNode::Attack { mv, child } => {
+                if board.turn != attacker || !checking_moves(board).contains(mv) {
+                    Ok(None)
+                } else if let Some(mapped_child) = rec(
+                    &board.apply(*mv),
+                    *child,
+                    src,
+                    attacker,
+                    out,
+                    visiting,
+                    memo,
+                    ctl,
+                )? {
+                    Ok(Some(out.add_attack(*mv, mapped_child)))
+                } else {
+                    Ok(None)
+                }
+            }
+            ProofDagNode::Defend { replies } => {
+                if board.turn != attacker.opp() {
+                    Ok(None)
+                } else {
+                    let legal = legal_moves(board);
+                    if legal.is_empty() {
+                        if in_check(board, board.turn) {
+                            Ok(Some(ProofDag::MATED_ID))
+                        } else {
+                            Ok(None)
+                        }
+                    } else {
+                        let mut out_replies = Vec::with_capacity(legal.len());
+                        let mut ok = true;
+                        for mv in legal {
+                            let Some(&(_, cid)) = replies.iter().find(|(rm, _)| *rm == mv) else {
+                                ok = false;
+                                break;
+                            };
+                            if let Some(mapped_cid) = rec(
+                                &board.apply(mv),
+                                cid,
+                                src,
+                                attacker,
+                                out,
+                                visiting,
+                                memo,
+                                ctl,
+                            )? {
+                                out_replies.push((mv, mapped_cid));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            Ok(Some(out.add_defend(out_replies)))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
+            }
+        };
+        visiting[idx] = false;
+        let mapped = res?;
+        memo.insert(key, mapped);
+        Ok(mapped)
+    }
+
+    let mut out = ProofDag::new();
+    let mut visiting = vec![false; src.nodes.len()];
+    let mut memo = HashMap::new();
+    match rec(
+        board,
+        src.root,
+        src,
+        attacker,
+        &mut out,
+        &mut visiting,
+        &mut memo,
+        ctl,
+    )? {
+        Some(root_pid) => {
+            out.set_root(root_pid);
+            Ok(Some(out))
+        }
+        None => Ok(None),
+    }
+}
+
 type CoveringMemoVal = Option<(usize, Option<(Move, ProofId)>)>;
 
 fn verify_dag_covering_rec(

@@ -401,3 +401,151 @@ fn dfpn_frontier_witness_coexists_with_direct_proof_dag_on_z076() {
     let dag = s.last_proof_dag().expect("last_proof_dag should be stored");
     assert!(check_proof_dag(&z076, dag));
 }
+
+#[test]
+fn dfpn_cache_hit_distinguishes_exact_and_covering_proof_dag_across_hands() {
+    use rust_tsume::control::Control;
+    use rust_tsume::piece::Color;
+    use rust_tsume::proof::{check_proof_dag, verify_proof_dag_covering};
+    use std::sync::Arc;
+
+    // Defender pawn allows P*4b interposition after 2b3c (strict 3-ply mate); without
+    // defender pawn, 2b3c is immediate 1-ply mate.
+    let with_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let no_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
+    let extra_atk_g = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b Gp 1").unwrap();
+
+    let mut s = DfpnSolver::new(200_000);
+    match s.solve(&with_def_p) {
+        DfpnResult::Mate { pv, .. } => {
+            assert!(!pv.is_empty());
+            assert_eq!(s.last_proven_upper_bound(), Some(3));
+        }
+        other => panic!("expected Mate for with_def_p, got {other:?}"),
+    }
+    let initial_exact = s
+        .last_proof_dag()
+        .expect("fresh solve must populate strict last_proof_dag");
+    assert!(check_proof_dag(&with_def_p, initial_exact));
+    assert!(s.proof_pieces_len() >= 1);
+
+    // 1. Shrunken defender hand: cache hits, covering DAG stays valid under covering
+    //    semantics (upper_bound == 1) while failing strict check on `no_def_p`, and
+    //    `last_proof_dag()` returns a newly specialized strictly valid DAG.
+    match s.solve(&no_def_p) {
+        DfpnResult::Mate { pv, visits, .. } => {
+            assert_eq!(visits, 0, "expected ProofPieces cache hit");
+            assert_eq!(pv.len(), 1);
+            assert_eq!(s.last_proven_upper_bound(), Some(1));
+            assert!(s.proof_pieces_hits() >= 1);
+        }
+        other => panic!("expected cache-hit Mate for no_def_p, got {other:?}"),
+    }
+    let cov = s
+        .last_covering_proof_dag()
+        .expect("cache hit must populate last_covering_proof_dag");
+    let exact = s
+        .last_proof_dag()
+        .expect("cache hit with shrunken defender hand must specialize last_proof_dag");
+    assert!(
+        !check_proof_dag(&no_def_p, cov),
+        "original 3-ply DAG must fail strict check on immediate 1-ply no_def_p"
+    );
+    let mut ctl = Control::unlimited();
+    let verified_cov = verify_proof_dag_covering(&no_def_p, cov, Color::Black, &mut ctl)
+        .unwrap()
+        .expect("original DAG must pass covering verification on no_def_p");
+    assert_eq!(verified_cov.upper_bound, 1);
+    assert!(
+        check_proof_dag(&no_def_p, exact),
+        "last_proof_dag contract requires strict validity for current board"
+    );
+    assert!(
+        !Arc::ptr_eq(exact, cov),
+        "strict specialized DAG must be distinct from covering-only cached DAG"
+    );
+
+    // 2. Enlarged attacker hand with identical defender hand: original cached DAG
+    //    already passes strict check and is shared directly without cloning.
+    match s.solve(&extra_atk_g) {
+        DfpnResult::Mate { pv, visits, .. } => {
+            assert_eq!(visits, 0, "expected ProofPieces cache hit");
+            assert!(!pv.is_empty());
+            assert_eq!(s.last_proven_upper_bound(), Some(3));
+        }
+        other => panic!("expected cache-hit Mate for extra_atk_g, got {other:?}"),
+    }
+    let cov2 = s
+        .last_covering_proof_dag()
+        .expect("cache hit must populate last_covering_proof_dag");
+    let exact2 = s
+        .last_proof_dag()
+        .expect("cache hit with identical defender hand must populate last_proof_dag");
+    assert!(check_proof_dag(&extra_atk_g, exact2));
+    assert!(
+        Arc::ptr_eq(exact2, cov2),
+        "exact and covering Arc should be shared when cached DAG is already strictly valid"
+    );
+}
+
+#[test]
+fn dfpn_proof_dag_only_mode_extracts_verified_dag_without_refinement() {
+    use rust_tsume::dfpn::{RootRebuildBudget, SolveMode};
+    use rust_tsume::proof::check_proof_dag;
+
+    let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+
+    // ProofOnly keeps fast raw-search behaviour (no ProofDag post-processing).
+    let mut s_fast = DfpnSolver::new(2_000_000);
+    s_fast.set_proof_only(true);
+    assert_eq!(s_fast.solve_mode(), SolveMode::ProofOnly);
+    match s_fast.solve(&z076) {
+        DfpnResult::Mate { pv_minimal, .. } => assert!(!pv_minimal),
+        other => panic!("expected z076 ProofOnly Mate, got {other:?}"),
+    }
+    assert!(s_fast.last_proof_dag().is_none());
+    assert_eq!(s_fast.last_timings().refine_andor_us, 0);
+
+    // ProofDagOnly extracts and caches a verified complete ProofDag without running refine_mate.
+    let mut s_dag = DfpnSolver::new(2_000_000);
+    s_dag.set_solve_mode(SolveMode::ProofDagOnly);
+    s_dag.set_root_rebuild_budget(RootRebuildBudget {
+        max_nodes: 0,
+        max_ms: None,
+    });
+    match s_dag.solve(&z076) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert!(!pv.is_empty());
+            assert!(!pv_minimal);
+        }
+        other => panic!("expected z076 ProofDagOnly Mate, got {other:?}"),
+    }
+    let t = s_dag.last_timings();
+    assert!(t.pp_root_extracted_direct);
+    assert_eq!(t.pp_root_rebuild_nodes, 0);
+    assert_eq!(t.refine_andor_us, 0);
+    assert_eq!(t.mudaai_filter_us, 0);
+    assert_eq!(s_dag.last_proven_upper_bound(), Some(9));
+    let dag = s_dag
+        .last_proof_dag()
+        .expect("ProofDagOnly must expose strict last_proof_dag");
+    assert!(check_proof_dag(&z076, dag));
+
+    // Warm solve in ProofDagOnly hits cached ProofPieces without refinement too.
+    match s_dag.solve(&z076) {
+        DfpnResult::Mate {
+            visits, pv_minimal, ..
+        } => {
+            assert_eq!(visits, 0);
+            assert!(!pv_minimal);
+        }
+        other => panic!("expected warm z076 ProofDagOnly Mate, got {other:?}"),
+    }
+    assert_eq!(s_dag.last_timings().refine_andor_us, 0);
+    assert!(check_proof_dag(
+        &z076,
+        s_dag
+            .last_proof_dag()
+            .expect("warm ProofDagOnly solve must keep strict last_proof_dag")
+    ));
+}
