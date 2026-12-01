@@ -12,7 +12,7 @@ This file preserves architectural invariants, mathematical proofs, known pitfall
 2. **Five Distinct Plies / PV Concepts (`SEMANTICS.md` + Phase A-1)**
    1. **Single witness PV**: one concrete legal mating line (`pv`). Can follow a shorter defence than the full proof.
    2. **Longest defence line in a proof**: longest root-to-leaf path in a proof tree (`extract_pv` / `verify_proof_covering`).
-   3. **Proven forced-mate upper bound**: maximum plies across *all* defences in the proven tree/DAG (`ProvenLeaf.upper_bound`, `DfpnSolver::proven_upper_bound`, `VerifiedProof.upper_bound`). Bounded re-searches (`refine_mate`, `build_proof_for_*`) **must** use this bound, never `pv.len()`.
+   3. **Proven forced-mate upper bound**: maximum plies across *all* defences in the proven tree/DAG (`ProvenLeaf.upper_bound`, `DfpnSolver::proven_upper_bound`, `VerifiedProof.upper_bound`, wrapped in explicit `ProvenBound::{Known(usize), Unknown}`). Bounded re-searches (`refine_mate`, `build_proof_for_*`) **must** only use `ProvenBound::Known(ub)` and **never** fall back to `pv.len()` when `Unknown`.
    4. **Strict shortest mate length**: minimum forced plies under mudaai-allowing rules (matches `oracle_solve`).
    5. **Nominal mate length**: minimum plies modulo futile interpositions (`MateModulo` / `filter_pv`).
 3. **Terminal Side Check in All Line Verifiers (Phase A-3)**
@@ -47,6 +47,8 @@ If component-wise `atk(P_new) <= atk(P_old)` and `def(P_new) >= def(P_old)`:
 3. Captures transfer identical pieces, so the component-wise hand inequalities `atk <= atk_old` and `def >= def_old` are preserved step-by-step along any play.
 4. Hence the defender's infinite-horizon avoidance strategy at `P_old` (escaping or forcing repetition) transfers move-by-move to `P_new`, establishing `NoMate` at `P_new`.
 
+**Conditional Soundness Caveat (GHI Stopgap)**: Under the current GHI stopgap (`GHI.md` §3), `!history_dependent` does **not** fully guarantee true path-independence: a shared child that becomes `history_dependent` later through another parent is not re-aggregated into already-finished ancestors (`dfpn` does not re-propagate retroactively). Therefore `dom_disproven` remains conditionally sound pending Phase E-3 (full GHI separation of path-dependent vs path-independent disproofs).
+
 *Note*: The symmetric proof-direction hand dominance (without a concrete witness/proof tree) is **not** used directly in `dom` because `df-pn` requires a verifiable mating line / proof tree (`ProofPieces` handles proof-direction transfer safely with `verify_proof_covering`).
 
 ---
@@ -65,14 +67,18 @@ If component-wise `atk(P_new) <= atk(P_old)` and `def(P_new) >= def(P_old)`:
 ## 4. Baseline Notes (from `46ff34d`)
 
 - `cargo fmt --all -- --check` has pre-existing formatting diffs in untouched files (`examples/bench_dfpn.rs`, `examples/bench_nominal.rs`, etc.). Do not touch unrelated files when making functional changes.
-- `cargo clippy --all-targets --all-features -- -D warnings` has pre-existing lints in untouched files (`src/usi.rs`, `src/board.rs`, `src/solver.rs`, `tests/proofpieces_tests.rs`, `tests/usi_tests.rs`) and two pre-existing lints in `src/dfpn.rs` (`map_or`, `is_multiple_of`). Ensure zero new warnings in newly added/edited code.
+- `cargo clippy --all-targets --all-features -- -D warnings` has pre-existing lints in untouched files (`src/usi.rs`, `src/board.rs`, `src/solver.rs`, `tests/proofpieces_tests.rs`, `tests/usi_tests.rs`) and one pre-existing lint in `src/dfpn.rs` (`map_or`). Ensure zero new warnings in newly added/edited code.
+- `StopReason::MemoryBudget` / `Control::check_memory` in `src/control.rs` is scaffolding only until Phase F-2 enforces real arena/RSS memory caps in `DfpnSolver`.
 - Ignored slow test: `solver_tests::z010_excl_mate_in_19_with_chugai` (~1 min in release).
 
 ---
 
 ## 5. Active Research Priorities (Next Phases)
 
-1. **Phase B**: Persistent reproducible benchmark harness (`bench/run.py`, `bench/cases/`, `bench/configs/`, `bench/results/`) measuring `proof_ms`, `estimation_ms`, `est_nodes`, `arena_nodes`, `dfpn_visits`, `peak_rss`, `strict_plies`, `nominal_plies`.
+1. **Phase B**: Extend Muse's existing Phase 1-1 benchmark infrastructure (`bench/run_matrix.py`, `bench/README.md`, `examples/bench_one.rs`, `bench/results/smoke.csv`) rather than rebuilding from scratch:
+   - Include git SHA, SFEN, and full config in resume keys.
+   - Separate cold/warm measurements cleanly, persist incremental results, run multiple independent repetitions, enforce memory caps, and break out proof harvest, proof verification, refinement, and mudaai filtering timings.
+   - Prioritize profiling & eliminating `z010`'s `post_ms` bottleneck (104.909s out of 105.783s total in `bench/results/smoke.csv`).
 2. **Phase E-1**: `oracle.rs` v2 backward-propagation (`O(V + E)`) verified against existing `solve_graph` on random cyclic/confluent AND/OR graphs.
 3. **Phase C-1**: Arena-based `ProofDag` (`ProofId = u32`, `ProofNode`) eliminating exponential `Proof` tree cloning in `Builder::memo` and `ProofPieces`, with cycle-rejecting & shared-memoized verifier.
 4. **Phase C-2 / C-3 / C-4**: In-search `ProofPieces` registration, Pareto frontier management per board, and safe USI solver reuse across `go` calls.

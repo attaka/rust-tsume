@@ -239,6 +239,8 @@ pub struct DfpnSolver {
     ghi_unsafe: bool,
     /// Disproof-direction hand-dominance pruning (Phase A-5).
     use_dominance: bool,
+    /// Number of child prunings via `dom_disproven` during the last `solve()`.
+    dominance_hits: u64,
     /// Proven forced-mate upper bound of the last `solve()` (None when
     /// unknown or not a mate).
     last_proven_bound: Option<usize>,
@@ -449,6 +451,7 @@ impl DfpnSolver {
             hd_unshared: 0,
             ghi_unsafe: false,
             use_dominance: true,
+            dominance_hits: 0,
             last_proven_bound: None,
             ppt: ProofPieces::new(),
         }
@@ -477,6 +480,10 @@ impl DfpnSolver {
     /// Enable or disable disproof-direction hand-dominance pruning.
     pub fn set_use_dominance(&mut self, on: bool) {
         self.use_dominance = on;
+    }
+
+    pub fn dominance_hits(&self) -> u64 {
+        self.dominance_hits
     }
 
     /// Configure the initial estimation (depth in plies, node
@@ -552,6 +559,7 @@ impl DfpnSolver {
         self.est_nodes = 0;
         self.max_depth = 0;
         self.hd_unshared = 0;
+        self.dominance_hits = 0;
         self.aborted = false;
         self.last_proven_bound = None;
         // The attacker is the side to move at the root; dominance
@@ -1021,6 +1029,7 @@ impl DfpnSolver {
                 }
             }
         } else if self.dom_disproven(&child_board) {
+            self.dominance_hits += 1;
             pn = INF;
             dn = 0;
             terminal = true;
