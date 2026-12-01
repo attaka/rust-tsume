@@ -266,8 +266,11 @@ pub struct RootRebuildBudget {
 impl Default for RootRebuildBudget {
     fn default() -> Self {
         Self {
-            max_nodes: 2_000_000,
-            max_ms: None,
+            // 50k nodes / 500 ms retains small/medium root cache wins (e.g.
+            // z076 needs ~21.3k nodes / ~203 ms) while capping deep exhaustive
+            // fallbacks (z010 drops from ~31.8s / 317 MB to ~2.86s / 17 MB).
+            max_nodes: 50_000,
+            max_ms: Some(500),
         }
     }
 }

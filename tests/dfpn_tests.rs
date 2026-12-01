@@ -210,6 +210,15 @@ fn dfpn_normal_solve_populates_phase_timings() {
 fn dfpn_root_rebuild_budget_disabled_skips_fallback_and_preserves_soundness() {
     use rust_tsume::dfpn::RootRebuildBudget;
 
+    let default_s = DfpnSolver::new(1_000_000);
+    assert_eq!(
+        default_s.root_rebuild_budget(),
+        RootRebuildBudget {
+            max_nodes: 50_000,
+            max_ms: Some(500),
+        }
+    );
+
     let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let mut s = DfpnSolver::new(2_000_000);
     s.set_root_rebuild_budget(RootRebuildBudget {
