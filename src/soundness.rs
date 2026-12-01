@@ -386,6 +386,9 @@ pub fn check_distances(graph: &Graph, dist: &[Option<u32>]) -> bool {
     if dist.len() != n {
         return false;
     }
+    if graph.children.iter().flatten().any(|&c| c >= n) {
+        return false;
+    }
     for v in 0..n {
         if graph.mate_leaf[v] {
             if dist[v] != Some(0) {
@@ -456,55 +459,57 @@ pub fn check_distances(graph: &Graph, dist: &[Option<u32>]) -> bool {
 /// arbitrary. Callers needing a global certificate must pair
 /// this with [`check_distances`].
 pub fn check_nomate_region(graph: &Graph, dist: &[Option<u32>], root: usize) -> bool {
-    if dist.get(root) != Some(&None) {
+    let n = graph.kinds.len();
+    if dist.len() != n || root >= n {
         return false;
     }
-    // Region = nodes reachable from root when Or nodes follow all
-    // children (attacker chooses) and And nodes follow the single
-    // chosen escaping child. Existence of a choice function with
-    // a closed region is checked greedily: a node is "safe" if it
-    // is None and (Or: all children safe-or-None) -- the standard
-    // greatest-fixed-point view. We check the necessary closure
-    // conditions that any avoidance strategy must satisfy:
-    let n = graph.kinds.len();
-    let mut region = vec![false; n];
-    region[root] = true;
-    let mut stack = vec![root];
-    while let Some(u) = stack.pop() {
-        // Review P1: a mate terminal inside the region refutes
-        // the avoidance claim outright, whatever the (possibly
-        // corrupted) certificate says about its distance.
-        if graph.mate_leaf[u] || dist[u].is_some() {
-            return false;
+    if graph.children.iter().flatten().any(|&c| c >= n) {
+        return false;
+    }
+    if dist[root].is_some() {
+        return false;
+    }
+    // Existence semantics (Cycle 1 adversarial review, F6): the
+    // earlier implementation greedily committed to the first
+    // None child of each And node, which can miss a valid
+    // region for non-reference assignments. Compute instead
+    // the greatest fixed point of "safe" nodes:
+    //   safe(u) initially: dist[u] is None and not mate_leaf.
+    //   Or node: safe iff every child is safe.
+    //   And node: safe iff it is a non-mate terminal or some
+    //   child is safe.
+    // Iteratively remove unsafe nodes until stable. The
+    // surviving set, when it contains the root, is itself a
+    // closed avoidance region (every Or member's children are
+    // members; every And member has a member child or is a
+    // terminal), so acceptance exhibits a real defender
+    // strategy; and any real closed region is contained in
+    // the fixed point, so rejection proves none exists.
+    let mut safe: Vec<bool> = (0..n)
+        .map(|u| dist[u].is_none() && !graph.mate_leaf[u])
+        .collect();
+    loop {
+        let mut changed = false;
+        for u in 0..n {
+            if !safe[u] {
+                continue;
+            }
+            let ok = match graph.kinds[u] {
+                NodeKind::Or => graph.children[u].iter().all(|&c| safe[c]),
+                NodeKind::And => {
+                    graph.children[u].is_empty() || graph.children[u].iter().any(|&c| safe[c])
+                }
+            };
+            if !ok {
+                safe[u] = false;
+                changed = true;
+            }
         }
-        match graph.kinds[u] {
-            NodeKind::Or => {
-                for &c in &graph.children[u] {
-                    if !region[c] {
-                        region[c] = true;
-                        stack.push(c);
-                    }
-                }
-            }
-            NodeKind::And => {
-                // The defender needs at least one None child, or
-                // the node must be a non-mate terminal.
-                if graph.children[u].is_empty() {
-                    continue;
-                }
-                match graph.children[u].iter().find(|&&c| dist[c].is_none()) {
-                    Some(&c) => {
-                        if !region[c] {
-                            region[c] = true;
-                            stack.push(c);
-                        }
-                    }
-                    None => return false,
-                }
-            }
+        if !changed {
+            break;
         }
     }
-    true
+    safe[root]
 }
 
 // ---------------------------------------------------------------------------

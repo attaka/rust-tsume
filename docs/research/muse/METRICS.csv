@@ -4,6 +4,12 @@ date,cycle,experiment,corpus,metric,value,unit,sha,notes
 2026-12-01,E0,stopgap-nomate-rate,5000 graphs,nomate_confirmed,1129/3523,graphs,f6edce3,32.0 percent combined sweep
 2026-12-01,E0,unsafe-nomate-rate,5000 graphs,nomate_confirmed,3514/3523,graphs,f6edce3,99.7 percent but FalseNoMate exists (hand-built)
 2026-12-01,E0,full-test-suite,release,passed,129/130,tests,f6edce3,1 ignored pre-existing z010 slow test
-2026-12-01,C1,exhaustive-assignments,30 graphs n=5 x 248832 assignments,unexpected_acceptances,0,count,PENDING,check_distances accepted set == truth
-2026-12-01,C1,mutation-sweep,500 graphs n=9,mutations_rejected,85500/85500,count,PENDING,single-node mutations of true certificates
-2026-12-01,C1,region-soundness,12 graphs n=4 exhaustive,acceptance_over_mate_root,0,count,PENDING,refined C1-H2 soundness core
+2026-12-01,C1,exhaustive-assignments,30 graphs n=5 x 248832 assignments,unexpected_acceptances,0,count,592772b,check_distances accepted set == truth
+2026-12-01,C1,mutation-sweep,500 graphs n=9,mutations_rejected,85500/85500,count,592772b,single-node mutations of true certificates
+2026-12-01,C1,region-soundness,12 graphs n=4 exhaustive,acceptance_over_mate_root,0,count,592772b,refined C1-H2 soundness core
+2026-12-01,C1,adversarial-review,exhaustive n<=3 + 1.2M random assignments,claims_broken,0,count,9585d49,independent subagent; 2 secondary findings F6/F7 fixed
+2026-12-01,C4,z206-discover,z206 ProofOnly cold deadline 300s,proof_ms,109010,ms,85bed7c,mate pvlen 53 proven_bound 53 visits 75682 nodes 50527 rss 20MB VM 1.5vCPU
+2026-12-01,C4,z206-dag,z206 ProofDagOnly cold deadline 300s,total_ms,162891,ms,85bed7c,mate dag_nodes 18370 dag_bytes 631188 verify ~0.24s rss 23MB
+2026-12-01,C4,z206-full,z206 Full cold deadline 300s,verdict,unknown,,85bed7c,proof 108946ms then refine_andor 190858ms unfinished rss 283MB
+2026-12-01,C4,z206-disproof41,independent Solver bound 41,verdict,timeout_300s,,85bed7c,no verdict within external 300s timeout
+2026-12-01,C4,z206-strict43,independent Solver bound 43,verdict,timeout_300s,,85bed7c,no verdict within external 300s timeout

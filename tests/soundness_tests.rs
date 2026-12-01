@@ -501,3 +501,26 @@ fn single_mutations_of_true_certificates_are_rejected() {
     }
     assert!(checked > 5_000, "mutation corpus too small: {checked}");
 }
+
+#[test]
+fn nomate_region_decides_existence_not_greedy_choice() {
+    // Cycle 1 adversarial review (F6): on `A>1,2;O>3;A;O` with
+    // dist [None, None, None, Some(5)], a closed region exists
+    // (root And chooses the childless node 2), but the old
+    // greedy checker committed to the first None child (node
+    // 1), whose Or-expansion reaches the Some(5) node, and
+    // wrongly rejected. The GFP checker must accept.
+    let g = decode("A>1,2;O>3;A;O");
+    let dist = vec![None, None, None, Some(5)];
+    assert!(check_nomate_region(&g, &dist, 0));
+    // And it must still reject when no region exists: make
+    // node 2 a mate leaf, removing the only escape.
+    let g2 = decode("A>1,2;O>3;A!;O");
+    assert!(!check_nomate_region(&g2, &dist, 0));
+    // Malformed inputs are rejected, never panic (F7).
+    assert!(!check_nomate_region(&g, &[None], 0));
+    assert!(!check_nomate_region(&g, &dist, 99));
+    let bad = decode("O>5");
+    assert!(!check_distances(&bad, &[None]));
+    assert!(!check_nomate_region(&bad, &[None], 0));
+}

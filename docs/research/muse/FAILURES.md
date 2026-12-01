@@ -60,3 +60,24 @@ marked as such.
   `check_distances`.
 - Lesson: state the exact contract before testing; "the
   checker verifies the certificate" was ambiguous about scope.
+
+## F6 — Region checker was greedy, not existence-deciding (2026-12-01)
+- What: `check_nomate_region` committed to the first None
+  child of each And node. On `A>1,2;O>3;A;O` with dist
+  [None, None, None, Some(5)] a valid closed region exists
+  (choose node 2) but the checker rejected it via node 1.
+- Found by: Cycle 1 adversarial subagent review (executed
+  counterexample). Did not violate the on-truth exactness
+  claim, but the doc comment overstated the semantics.
+- Fix: replaced the greedy closure with the greatest fixed
+  point of safe nodes (Or: all children safe; And: some
+  child safe or terminal). Acceptance now decides existence
+  of a closed region. Regression test added.
+
+## F7 — Region checker panicked on malformed input (2026-12-01)
+- What: no length/bounds guard; over-long dist or
+  out-of-range root/child indices panicked instead of
+  returning false (its sibling checker already guarded).
+- Found by: Cycle 1 adversarial subagent review.
+- Fix: length, root-bounds, and child-range guards in both
+  checkers; regression tests added.

@@ -45,3 +45,22 @@ also land in METRICS.csv.
   pinned by tests. Not a soundness bug.
 - Reproduce: `cargo test --release --test soundness_tests`,
   `cargo run --release --example cert_hunt`.
+
+## E1b — Cycle 1 adversarial review + fixes (2026-12-01)
+
+- Independent subagent attacked both checkers without
+  access to the author's conclusions: exhaustive n<=3 graph
+  space (33,032 graphs incl. duplicate edges, self-loops,
+  mate_leaf with children), generated n=4..6 enumeration,
+  96,900 structured mutations, 1.2M random assignments,
+  9.6M region calls, u32::MAX distance claims. **Neither
+  claim was broken.**
+- Two secondary findings, both fixed with regression tests:
+  F6 (greedy region choice -> GFP existence semantics) and
+  F7 (missing input guards -> panics on malformed input).
+- After fixes: 17/17 soundness tests, exhaustive and
+  mutation scale runs unchanged (0 unexpected acceptances).
+- Before/after: checker acceptance on truth corpora is
+  identical; acceptance on arbitrary assignments grew
+  exactly by the previously-missed valid regions (F6 case),
+  rejection of malformed input changed from panic to false.
