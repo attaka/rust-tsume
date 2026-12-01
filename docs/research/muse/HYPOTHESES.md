@@ -200,3 +200,45 @@ Every such failure involves an SCC merge that (a) happens
 after a node was cached under the smaller partition and
 (b) enlarges the SCC of a node on the root's mate path.
 Merges elsewhere are harmless.
+
+## Cycle 7 — invalidation strategies (done, pending adversarial review)
+
+Four strategies on the incremental setting, compared in
+E7. Result: **certificate-based selective reuse
+(`SccIncrCertified`) is the winner** — sound on all
+corpora and, on the structured corpora, visits/arena
+statistically identical to the complete-graph SCC oracle
+(GHI family 10,000/12,800 vs 10,000/12,800; mutations
+2,688/3,531 vs 2,672/3,558), because valid proofs survive
+merges and only polluted derivations are re-searched.
+Full-history caching is sound and complete but pays the
+exactness tax on random graphs. Drop-all is sound and
+complete but the most expensive everywhere. Per-node
+generation counters are sound but decide almost nothing
+on structured corpora: version bumps are derivation-
+blind, so they invalidate entries whose derivations never
+touched the changed region, and the search churns
+(64,200 invalidations on the GHI family).
+
+Three implementation lessons, each forced by a measured
+failure (see EXPERIMENTS E7):
+1. Masked entries must read as a fresh node's (1, 1),
+   not (INF, INF): infinitely-hard-both-ways values
+   degenerate df-pn thresholds and starve the proving
+   branch. (1, 1) is verdict-safe because aggregation
+   reaches a decided 0 only through genuinely decided
+   children.
+2. Masking alone cannot restore completeness: a parent's
+   child link freezes the entry's creation-context
+   subtree, repetition leaves included. Masked children
+   must be re-materialized under the current path (in
+   materialize and at the search recursion site) — the
+   model's version of "ignore the stale TT entry and
+   re-search the node in the current tree".
+3. Certification must check key faithfulness, not just
+   the value: a derivation containing a repetition leaf
+   that targets an ancestor outside the entry's signature
+   is not reusable under that key, however correct it was
+   on its derivation path. Also, the entry under
+   certification is read raw; only other entries are read
+   through the mask.

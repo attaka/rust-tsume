@@ -1096,3 +1096,74 @@ fn mate_within_rejects_malformed_input_without_panicking() {
     assert!(!mate_within(&bad, 0, 3));
     assert!(!mate_within(&bad, 1, 3));
 }
+
+// ---------------------------------------------------------------------------
+// Cycle 7: invalidation strategies on partially expanded graphs.
+// ---------------------------------------------------------------------------
+
+use rust_tsume::soundness::{add_edge_mutations, remove_edge_mutations};
+
+#[test]
+fn certified_reuse_matches_full_graph_scc_on_ghi_family() {
+    // Certificate-based selective reuse restores complete-
+    // graph behavior on the structured family: no false
+    // verdicts and no Unknowns, where the naive incremental
+    // variant produces 400 FalseNoMate and plain generation
+    // masking produces 800 Unknown.
+    let cfg = DfpnConfig {
+        budget: 50_000,
+        stopgap: false,
+        share: true,
+    };
+    let (mut fnc, mut unk) = (0u32, 0u32);
+    for pad in 0..=3usize {
+        for seed in 0..200u64 {
+            let g = gen_ghi_biased(seed, pad);
+            let truth = reference_solve(&g)[0];
+            let v = GraphDfpn::with_mode(&g, cfg, GMode::SccIncrCertified)
+                .solve_root()
+                .0;
+            match (v, truth) {
+                (GVerdict::NoMate, Some(_)) | (GVerdict::Mate, None) => fnc += 1,
+                (GVerdict::Unknown, _) => unk += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(fnc, 0);
+    assert_eq!(unk, 0);
+}
+
+#[test]
+fn incremental_strategies_are_sound_on_mutations() {
+    // All four Cycle 7 strategies must produce zero false
+    // verdicts on the counterexample mutation corpus (the
+    // naive variant produces 100 FalseNoMate there).
+    let base = decode(GHI_COUNTEREXAMPLE);
+    let mut corpus = add_edge_mutations(&base);
+    corpus.extend(remove_edge_mutations(&base));
+    let cfg = DfpnConfig {
+        budget: 50_000,
+        stopgap: false,
+        share: true,
+    };
+    for mode in [
+        GMode::FullHistory,
+        GMode::SccIncrDropAll,
+        GMode::SccIncrGeneration,
+        GMode::SccIncrCertified,
+    ] {
+        for g in &corpus {
+            let truth = reference_solve(g)[0];
+            let v = GraphDfpn::with_mode(g, cfg, mode).solve_root().0;
+            assert!(
+                !matches!(
+                    (v, truth),
+                    (GVerdict::NoMate, Some(_)) | (GVerdict::Mate, None)
+                ),
+                "{mode:?} produced a false verdict on {}",
+                encode(g)
+            );
+        }
+    }
+}

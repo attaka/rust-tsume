@@ -590,6 +590,10 @@ struct GNode {
     terminal: bool,
     children: Vec<usize>,
     history_dependent: bool,
+    /// Component version at creation (SccIncrGeneration).
+    ver: u64,
+    /// Masked by certificate validation (SccIncrCertified).
+    invalid: bool,
 }
 
 /// Search strategy variants for the graph df-pn model
@@ -627,6 +631,36 @@ pub enum GMode {
     /// merges SCCs. Whether that naive policy is sound is
     /// exactly the question under test (C6-H1 predicts not).
     SccIncremental,
+    /// Safety baseline for the incremental setting: the
+    /// cache key is the node's *entire* path history. Sound
+    /// by construction (an entry is only ever read under the
+    /// exact history it was derived in) at maximal memory
+    /// cost — the comparison anchor for Cycle 7.
+    FullHistory,
+    /// Incremental SCC conditioning with drop-all
+    /// invalidation: whenever an SCC merge changes any
+    /// node's component, the whole arena and shared map are
+    /// reset. Simple, drastic (Cycle 7).
+    SccIncrDropAll,
+    /// Incremental SCC conditioning with per-node generation
+    /// counters: when a node's component changes, its
+    /// version bumps; arena entries carry the version at
+    /// creation and stale entries are masked at every read
+    /// (aggregation, selection, verdicts) and treated as
+    /// misses at materialization (Cycle 7).
+    SccIncrGeneration,
+    /// Incremental SCC conditioning with certificate-based
+    /// selective reuse: at each merge, every *decided* arena
+    /// entry (pn == 0 or dn == 0) is re-validated against
+    /// the exact solution of the current discovered graph,
+    /// and kept only if it agrees AND its true reachable
+    /// region is fully discovered (or it is terminal).
+    /// Entries failing validation are masked like stale
+    /// generations. Undecided entries are kept: in df-pn a
+    /// false decided value requires a chain of decided
+    /// values, so validating decided values suffices for
+    /// verdict soundness (Cycle 7).
+    SccIncrCertified,
     /// Sharing keyed by (node, path history restricted to
     /// the node's own SCC). Path dependence can only arise
     /// inside an SCC (a repetition closes a cycle, and a
@@ -804,8 +838,18 @@ pub struct GraphDfpn<'a> {
     /// at every expansion).
     scc: Vec<usize>,
     /// Graph nodes whose outgoing edges have been discovered
-    /// (expanded at least once). SccIncremental mode only.
+    /// (expanded at least once). Incremental modes only.
     discovered: Vec<bool>,
+    /// Per-graph-node component version
+    /// (SccIncrGeneration mode only).
+    versions: Vec<u64>,
+    /// Number of refreshes that changed some component.
+    pub merge_events: u64,
+    /// Entries masked by invalidation (Generation: bumped
+    /// versions; Certified: failed validations).
+    pub invalidations: u64,
+    /// Full arena resets (SccIncrDropAll).
+    pub resets: u64,
     arena: Vec<GNode>,
     shared: HashMap<(usize, Vec<usize>), usize>,
     visits: u64,
@@ -832,7 +876,10 @@ impl<'a> GraphDfpn<'a> {
     pub fn with_mode(graph: &'a Graph, cfg: DfpnConfig, mode: GMode) -> Self {
         let scc = match mode {
             GMode::SccConditioned => tarjan_scc(graph),
-            GMode::SccIncremental => {
+            GMode::SccIncremental
+            | GMode::SccIncrDropAll
+            | GMode::SccIncrGeneration
+            | GMode::SccIncrCertified => {
                 // Nothing expanded yet: the discovered
                 // subgraph has no edges, every node is its
                 // own component.
@@ -846,6 +893,10 @@ impl<'a> GraphDfpn<'a> {
             mode,
             scc,
             discovered: vec![false; graph.kinds.len()],
+            versions: vec![0; graph.kinds.len()],
+            merge_events: 0,
+            invalidations: 0,
+            resets: 0,
             arena: Vec::new(),
             shared: HashMap::new(),
             visits: 0,
@@ -858,8 +909,46 @@ impl<'a> GraphDfpn<'a> {
     /// Sharing key for `gid` reached under `path`: the graph
     /// node plus, in SccConditioned mode, the sorted set of
     /// path nodes belonging to gid's own SCC.
+    fn is_incremental(&self) -> bool {
+        matches!(
+            self.mode,
+            GMode::SccIncremental
+                | GMode::SccIncrDropAll
+                | GMode::SccIncrGeneration
+                | GMode::SccIncrCertified
+        )
+    }
+
+    /// Whether this arena entry's stored values must not be
+    /// trusted (stale generation, or failed certification).
+    fn masked(&self, idx: usize) -> bool {
+        let node = &self.arena[idx];
+        node.invalid
+            || (self.mode == GMode::SccIncrGeneration && node.ver != self.versions[node.gid])
+    }
+
+    /// Effective (pn, dn) of an entry. Masked entries read
+    /// as a fresh node's (1, 1) — "undecided, cheap to
+    /// re-search" — not as (INF, INF). Reading them as
+    /// infinitely hard both ways starves df-pn selection
+    /// (a masked sibling makes the parent's thresholds
+    /// degenerate and the proving branch is never selected;
+    /// measured in Cycle 7). (1, 1) is verdict-safe:
+    /// aggregation can only reach a decided 0 through a
+    /// genuinely decided child, never through a masked one.
+    fn eff(&self, idx: usize) -> (u32, u32) {
+        if self.masked(idx) {
+            (1, 1)
+        } else {
+            (self.arena[idx].pn, self.arena[idx].dn)
+        }
+    }
+
     fn share_key(&self, gid: usize, path: &[usize]) -> (usize, Vec<usize>) {
-        if matches!(self.mode, GMode::SccConditioned | GMode::SccIncremental) {
+        if self.mode == GMode::FullHistory {
+            return (gid, path.to_vec());
+        }
+        if matches!(self.mode, GMode::SccConditioned) || self.is_incremental() {
             let c = self.scc[gid];
             let mut sig: Vec<usize> = path
                 .iter()
@@ -880,6 +969,7 @@ impl<'a> GraphDfpn<'a> {
         } else {
             (1, 1, false)
         };
+        let ver = self.versions.get(gid).copied().unwrap_or(0);
         self.arena.push(GNode {
             gid,
             pn,
@@ -888,6 +978,8 @@ impl<'a> GraphDfpn<'a> {
             terminal,
             children: Vec::new(),
             history_dependent: false,
+            ver,
+            invalid: false,
         });
         self.arena.len() - 1
     }
@@ -900,12 +992,17 @@ impl<'a> GraphDfpn<'a> {
             let key = self.share_key(gid, path);
             if let Some(&idx) = self.shared.get(&key) {
                 let polluted = self.arena[idx].history_dependent;
-                if !(polluted && matches!(self.mode, GMode::Stopgap | GMode::StaleStopgap)) {
+                if polluted && matches!(self.mode, GMode::Stopgap | GMode::StaleStopgap) {
+                    // Stopgap: do not share a history-dependent node.
+                    self.unshared_copies += 1;
+                    return self.fresh_node(gid);
+                }
+                if !self.masked(idx) {
                     return idx;
                 }
-                // Stopgap: do not share a history-dependent node.
-                self.unshared_copies += 1;
-                return self.fresh_node(gid);
+                // Masked entry (stale generation or
+                // decertified): fall through and replace it
+                // in the map with a fresh node (Cycle 7).
             }
             let idx = self.fresh_node(gid);
             self.shared.insert(key, idx);
@@ -917,8 +1014,8 @@ impl<'a> GraphDfpn<'a> {
     /// Recompute SCCs over the discovered subgraph
     /// (SccIncremental): only expanded nodes contribute
     /// their outgoing edges.
-    fn refresh_scc(&mut self) {
-        let sub = Graph {
+    fn discovered_graph(&self) -> Graph {
+        Graph {
             kinds: self.graph.kinds.clone(),
             children: self
                 .graph
@@ -934,15 +1031,217 @@ impl<'a> GraphDfpn<'a> {
                 })
                 .collect(),
             mate_leaf: self.graph.mate_leaf.clone(),
+        }
+    }
+
+    /// Recompute SCCs over the discovered subgraph; returns
+    /// the graph nodes whose component membership changed.
+    fn refresh_scc(&mut self) -> Vec<usize> {
+        fn member_sets(scc: &[usize]) -> std::collections::HashMap<usize, Vec<usize>> {
+            let mut map: std::collections::HashMap<usize, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (v, &c) in scc.iter().enumerate() {
+                map.entry(c).or_default().push(v);
+            }
+            map
+        }
+        let old = member_sets(&self.scc);
+        self.scc = tarjan_scc(&self.discovered_graph());
+        let new = member_sets(&self.scc);
+        (0..self.scc.len())
+            .filter(|&v| old.get(&self.scc[v]) != new.get(&self.scc[v]))
+            .collect()
+    }
+
+    /// React to an SCC merge under the mode's strategy.
+    fn on_merge(&mut self, changed: &[usize]) {
+        self.merge_events += 1;
+        match self.mode {
+            GMode::SccIncrDropAll => {
+                self.resets += 1;
+                self.shared.clear();
+                let gids: Vec<usize> = self.arena.iter().map(|n| n.gid).collect();
+                for (i, &g) in gids.iter().enumerate() {
+                    let (pn, dn, terminal) = if self.graph.mate_leaf[g] {
+                        (0, G_INF, true)
+                    } else {
+                        (1, 1, false)
+                    };
+                    let node = &mut self.arena[i];
+                    node.pn = pn;
+                    node.dn = dn;
+                    node.expanded = terminal;
+                    node.terminal = terminal;
+                    node.children.clear();
+                    node.history_dependent = false;
+                    node.invalid = false;
+                }
+            }
+            GMode::SccIncrGeneration => {
+                for &g in changed {
+                    self.versions[g] += 1;
+                    self.invalidations += 1;
+                }
+            }
+            GMode::SccIncrCertified => {
+                self.validate_decided();
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the *derivation* of the decided value at
+    /// `idx` is a finite, fully discovered certificate that
+    /// is faithful to the entry's cache key `sig`.
+    /// The derivation region follows only deciding children
+    /// (pn proof: Or needs one child, And needs all; dn
+    /// proof: Or needs all, And needs one). A cycle in the
+    /// walk is not a finite certificate and fails.
+    ///
+    /// Key faithfulness: a repetition leaf inside the
+    /// derivation claims "this graph node is an ancestor".
+    /// That claim is path-independent only when the target
+    /// is an ancestor *within* the derivation itself, or
+    /// belongs to the entry's signature `sig` — exactly the
+    /// ancestors every reusing path is guaranteed to have.
+    /// An external repetition leaf targeting a node outside
+    /// `sig` makes the derivation non-reusable: some path
+    /// hitting the same key lacks that ancestor, and the
+    /// leaf's claim is false there. (This is the incremental
+    /// GHI hole one level down, inside certification.)
+    fn derivation_certifiable(&self, idx: usize, sig: Option<&[usize]>) -> bool {
+        let want_pn = self.arena[idx].pn == 0;
+        let mut visiting = std::collections::HashSet::new();
+        self.cert_rec(idx, want_pn, sig, &[], &mut visiting, true)
+    }
+
+    fn cert_rec(
+        &self,
+        idx: usize,
+        want_pn: bool,
+        sig: Option<&[usize]>,
+        walk: &[usize],
+        visiting: &mut std::collections::HashSet<usize>,
+        raw: bool,
+    ) -> bool {
+        // The entry under certification is read raw (its
+        // stored values are the claim being certified);
+        // every other entry is read through eff(), so
+        // masking propagates through the walk.
+        let (pn, dn) = if raw {
+            (self.arena[idx].pn, self.arena[idx].dn)
+        } else {
+            self.eff(idx)
         };
-        self.scc = tarjan_scc(&sub);
+        if (want_pn && pn != 0) || (!want_pn && dn != 0) {
+            return false;
+        }
+        let node = &self.arena[idx];
+        if node.terminal {
+            // A repetition leaf (terminal, not a mate leaf,
+            // graph node has children) asserts an ancestor
+            // claim; check its faithfulness. Genuine
+            // terminals are path-independent.
+            let is_repetition_leaf =
+                !self.graph.mate_leaf[node.gid] && !self.graph.children[node.gid].is_empty();
+            if is_repetition_leaf {
+                return walk.contains(&node.gid) || sig.map_or(false, |s| s.contains(&node.gid));
+            }
+            return true;
+        }
+        if !node.expanded || !self.discovered[node.gid] {
+            return false;
+        }
+        if !visiting.insert(idx) {
+            return false;
+        }
+        let mut child_walk: Vec<usize> = walk.to_vec();
+        child_walk.push(node.gid);
+        let ok = match (self.graph.kinds[node.gid], want_pn) {
+            (NodeKind::Or, true) => node
+                .children
+                .iter()
+                .any(|&c| self.cert_rec(c, true, sig, &child_walk, visiting, false)),
+            (NodeKind::And, true) => {
+                !node.children.is_empty()
+                    && node
+                        .children
+                        .iter()
+                        .all(|&c| self.cert_rec(c, true, sig, &child_walk, visiting, false))
+            }
+            (NodeKind::Or, false) => {
+                !node.children.is_empty()
+                    && node
+                        .children
+                        .iter()
+                        .all(|&c| self.cert_rec(c, false, sig, &child_walk, visiting, false))
+            }
+            (NodeKind::And, false) => node
+                .children
+                .iter()
+                .any(|&c| self.cert_rec(c, false, sig, &child_walk, visiting, false)),
+        };
+        visiting.remove(&idx);
+        ok
+    }
+
+    /// Certificate re-validation of decided arena entries
+    /// against the exact solution of the discovered graph
+    /// (SccIncrCertified). Terminals are edge-independent
+    /// and always kept; other decided entries must agree
+    /// with the exact discovered value and have a fully
+    /// discovered reachable region.
+    fn validate_decided(&mut self) {
+        let dist = scc_exact_solve(&self.discovered_graph());
+        // Invert the shared map: arena index -> its key
+        // signature (entries not in the map get None and are
+        // held to the strictest standard).
+        let mut sig_of: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for ((_, sig), &idx) in &self.shared {
+            sig_of.insert(idx, sig.clone());
+        }
+        let mut failures = 0u64;
+        let trace = std::env::var("RT_TRACE").is_ok();
+        for i in 0..self.arena.len() {
+            let node = &self.arena[i];
+            if node.terminal || (node.pn != 0 && node.dn != 0) {
+                continue;
+            }
+            if trace {
+                eprintln!(
+                    "  validate arena[{i}] gid={} stored=({},{}) invalid={}",
+                    node.gid, node.pn, node.dn, node.invalid
+                );
+            }
+            let g = node.gid;
+            let agrees = if node.pn == 0 {
+                dist[g].is_some()
+            } else {
+                dist[g].is_none()
+            };
+            let ok = agrees && self.derivation_certifiable(i, sig_of.get(&i).map(|v| &v[..]));
+            if ok {
+                // Re-certification: a previously masked entry
+                // whose value has since been re-derived
+                // cleanly becomes usable again.
+                self.arena[i].invalid = false;
+            } else if !self.arena[i].invalid {
+                self.arena[i].invalid = true;
+                failures += 1;
+            }
+        }
+        self.invalidations += failures;
     }
 
     fn expand(&mut self, idx: usize, path: &[usize]) {
         let gid = self.arena[idx].gid;
-        if self.mode == GMode::SccIncremental && !self.discovered[gid] {
+        if self.is_incremental() && !self.discovered[gid] {
             self.discovered[gid] = true;
-            self.refresh_scc();
+            let changed = self.refresh_scc();
+            if !changed.is_empty() {
+                self.on_merge(&changed);
+            }
         }
         let mut full_path: Vec<usize> = path.to_vec();
         full_path.push(gid);
@@ -967,6 +1266,8 @@ impl<'a> GraphDfpn<'a> {
                     terminal: true,
                     children: Vec::new(),
                     history_dependent: hd,
+                    ver: self.versions.get(cg).copied().unwrap_or(0),
+                    invalid: false,
                 });
                 kids.push(self.arena.len() - 1);
             } else {
@@ -996,10 +1297,10 @@ impl<'a> GraphDfpn<'a> {
                 let mut pn = G_INF;
                 let mut dn = 0u32;
                 for &c in &node.children {
-                    let ch = &self.arena[c];
-                    pn = pn.min(ch.pn);
-                    dn = dn.saturating_add(ch.dn).min(G_INF);
-                    hd |= ch.history_dependent;
+                    let (cpn, cdn) = self.eff(c);
+                    pn = pn.min(cpn);
+                    dn = dn.saturating_add(cdn).min(G_INF);
+                    hd |= self.arena[c].history_dependent;
                 }
                 (pn, dn)
             }
@@ -1007,10 +1308,10 @@ impl<'a> GraphDfpn<'a> {
                 let mut pn = 0u32;
                 let mut dn = G_INF;
                 for &c in &node.children {
-                    let ch = &self.arena[c];
-                    pn = pn.saturating_add(ch.pn).min(G_INF);
-                    dn = dn.min(ch.dn);
-                    hd |= ch.history_dependent;
+                    let (cpn, cdn) = self.eff(c);
+                    pn = pn.saturating_add(cpn).min(G_INF);
+                    dn = dn.min(cdn);
+                    hd |= self.arena[c].history_dependent;
                 }
                 (pn, dn)
             }
@@ -1028,13 +1329,24 @@ impl<'a> GraphDfpn<'a> {
     }
 
     fn search(&mut self, idx: usize, pn_t: u32, dn_t: u32, path: &mut Vec<usize>) {
+        let trace = std::env::var("RT_TRACE").is_ok();
+        if trace {
+            eprintln!(
+                "search enter arena[{idx}] gid={} stored=({},{}) eff={:?} path={path:?}",
+                self.arena[idx].gid,
+                self.arena[idx].pn,
+                self.arena[idx].dn,
+                self.eff(idx)
+            );
+        }
         loop {
             self.steps += 1;
             if self.steps > self.step_cap {
                 return;
             }
             let node = self.arena[idx].clone();
-            if node.pn == 0 || node.dn == 0 {
+            let (epn, edn) = self.eff(idx);
+            if epn == 0 || edn == 0 {
                 return;
             }
             if self.visits >= self.cfg.budget {
@@ -1044,8 +1356,8 @@ impl<'a> GraphDfpn<'a> {
                 self.visits += 1;
                 self.expand(idx, path);
                 self.aggregate(idx);
-                let after = &self.arena[idx];
-                if after.pn == 0 || after.dn == 0 || after.pn > pn_t || after.dn > dn_t {
+                let (apn, adn) = self.eff(idx);
+                if apn == 0 || adn == 0 || apn > pn_t || adn > dn_t {
                     return;
                 }
                 continue;
@@ -1056,39 +1368,41 @@ impl<'a> GraphDfpn<'a> {
             // Select the most-proving child and compute its
             // thresholds (classic df-pn MID formulas).
             let kind = self.graph.kinds[node.gid];
-            let (best, pn_c, dn_c) = match kind {
+            let (mut best, pn_c, dn_c) = match kind {
                 NodeKind::Or => {
                     let mut best = node.children[0];
                     let mut second_pn = G_INF;
                     for &c in &node.children {
-                        let ch = &self.arena[c];
-                        if ch.pn < self.arena[best].pn {
-                            second_pn = second_pn.min(self.arena[best].pn);
+                        let (cpn, _) = self.eff(c);
+                        let (bpn, _) = self.eff(best);
+                        if cpn < bpn {
+                            second_pn = second_pn.min(bpn);
                             best = c;
                         } else {
-                            second_pn = second_pn.min(ch.pn);
+                            second_pn = second_pn.min(cpn);
                         }
                     }
-                    let b = &self.arena[best];
+                    let (_, bdn) = self.eff(best);
                     let pn_c = pn_t.min(second_pn.saturating_add(1).min(G_INF));
-                    let dn_c = dn_t.saturating_sub(node.dn.saturating_sub(b.dn)).min(G_INF);
+                    let dn_c = dn_t.saturating_sub(edn.saturating_sub(bdn)).min(G_INF);
                     (best, pn_c, dn_c)
                 }
                 NodeKind::And => {
                     let mut best = node.children[0];
                     let mut second_dn = G_INF;
                     for &c in &node.children {
-                        let ch = &self.arena[c];
-                        if ch.dn < self.arena[best].dn {
-                            second_dn = second_dn.min(self.arena[best].dn);
+                        let (_, cdn) = self.eff(c);
+                        let (_, bdn0) = self.eff(best);
+                        if cdn < bdn0 {
+                            second_dn = second_dn.min(bdn0);
                             best = c;
                         } else {
-                            second_dn = second_dn.min(ch.dn);
+                            second_dn = second_dn.min(cdn);
                         }
                     }
-                    let b = &self.arena[best];
                     let dn_c = dn_t.min(second_dn.saturating_add(1).min(G_INF));
-                    let pn_c = pn_t.saturating_sub(node.pn.saturating_sub(b.pn)).min(G_INF);
+                    let (bpn, _) = self.eff(best);
+                    let pn_c = pn_t.saturating_sub(epn.saturating_sub(bpn)).min(G_INF);
                     (best, pn_c, dn_c)
                 }
             };
@@ -1179,6 +1493,31 @@ impl<'a> GraphDfpn<'a> {
             let before = (node.pn, node.dn);
             let child_before = (self.arena[best].pn, self.arena[best].dn);
             path.push(node.gid);
+            // Cycle 7: a masked child (stale generation or
+            // decertified) is re-materialized fresh under the
+            // current path and the parent link rewritten,
+            // mirroring production transposition-table
+            // behavior — the stale entry is ignored and the
+            // node re-searched in the current tree context.
+            // Without this, the link stays frozen to the
+            // entry's creation-context subtree (including its
+            // repetition leaves) and no fresh derivation is
+            // reachable through it.
+            if self.masked(best) {
+                let bg = self.arena[best].gid;
+                if trace {
+                    eprintln!("  rematerialize masked arena[{best}] gid={bg} under path={path:?}");
+                }
+                let fresh = self.materialize(bg, path);
+                if fresh != best {
+                    for c in &mut self.arena[idx].children {
+                        if *c == best {
+                            *c = fresh;
+                        }
+                    }
+                    best = fresh;
+                }
+            }
             self.search(best, pn_c, dn_c, path);
             path.pop();
             self.aggregate(idx);
@@ -1198,19 +1537,84 @@ impl<'a> GraphDfpn<'a> {
 
     /// Solve the root (graph node 0). Returns the verdict and the
     /// number of expansions used.
+    /// Number of arena entries created (memory proxy).
+    pub fn arena_len(&self) -> usize {
+        self.arena.len()
+    }
+
+    /// Debug: explain the certification state of one arena
+    /// entry (research diagnostics).
+    pub fn debug_certify(&self, idx: usize) -> String {
+        let dist = scc_exact_solve(&self.discovered_graph());
+        let mut sig_of: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for ((_, sig), &i) in &self.shared {
+            sig_of.insert(i, sig.clone());
+        }
+        let node = &self.arena[idx];
+        let g = node.gid;
+        format!(
+            "gid={g} pn={} dn={} dist={:?} sig={:?} certifiable={}",
+            node.pn,
+            node.dn,
+            dist[g],
+            sig_of.get(&idx),
+            self.derivation_certifiable(idx, sig_of.get(&idx).map(|v| &v[..]))
+        )
+    }
+
+    /// Debug dump of arena entries (research diagnostics).
+    pub fn arena_dump(&self) -> String {
+        let mut out = String::new();
+        for (i, n) in self.arena.iter().enumerate() {
+            out.push_str(&format!(
+                "arena[{i}] gid={} pn={} dn={} expanded={} terminal={} invalid={} hd={} children={:?}\n",
+                n.gid, n.pn, n.dn, n.expanded, n.terminal, n.invalid, n.history_dependent, n.children
+            ));
+        }
+        out
+    }
+
     pub fn solve_root(&mut self) -> (GVerdict, u64) {
         if self.graph.kinds.is_empty() || !graph_shape_ok(self.graph) {
             return (GVerdict::Unknown, 0);
         }
-        let root = self.materialize(0, &[]);
+        let mut root = self.materialize(0, &[]);
         let mut path = Vec::new();
-        // df-pn is run repeatedly with full thresholds; each run
-        // either solves the root or exhausts the visit budget.
-        self.search(root, G_INF, G_INF, &mut path);
+        // df-pn is run with full thresholds; the run either
+        // solves the root or exhausts the visit budget.
+        // Certified mode additionally validates after each
+        // run: a verdict derived after the last merge has
+        // not been validated yet, and if validation masks
+        // the root, the search resumes with the masked
+        // entries replaced — otherwise certification would
+        // trade false verdicts for permanent Unknowns.
+        let mut rounds = 0u32;
+        loop {
+            if self.masked(root) {
+                root = self.materialize(0, &[]);
+            }
+            self.search(root, G_INF, G_INF, &mut path);
+            if self.mode != GMode::SccIncrCertified {
+                break;
+            }
+            let before = self.invalidations;
+            self.validate_decided();
+            let (rpn, rdn) = self.eff(root);
+            rounds += 1;
+            if (rpn == 0 || rdn == 0)
+                || self.invalidations == before
+                || self.visits >= self.cfg.budget
+                || rounds >= 128
+            {
+                break;
+            }
+        }
         let node = &self.arena[root];
-        let verdict = if node.pn == 0 {
+        let (root_pn, root_dn) = self.eff(root);
+        let verdict = if root_pn == 0 {
             GVerdict::Mate
-        } else if node.dn == 0 {
+        } else if root_dn == 0 {
             if node.history_dependent && matches!(self.mode, GMode::Stopgap | GMode::StaleStopgap) {
                 GVerdict::Unknown
             } else {

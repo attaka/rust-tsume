@@ -57,9 +57,7 @@ with partially-expanded-graph soundness.
    (C6-H1: naive incremental conditioning is unsound;
    C6-H2: failures need a merge hitting an already-cached
    node on a mate path.)
-7. **Cycle 7**: incremental SCC maintenance and cache
-   invalidation strategies (drop-on-merge, epoch counters,
-   signature widening), measured for soundness + cost.
+7. **Cycle 7**: DONE (pending adversarial review) — certificate-based selective reuse wins: sound everywhere, oracle-identical cost on structured corpora (E7). Generation counters are sound but derivation-blind and decide ~nothing on structured corpora. Former plan: incremental SCC maintenance and cache invalidation strategies (drop-on-merge, epoch counters, signature widening), measured for soundness + cost.
 8. **Cycle 8**: history-signature compression (SCC-local
    path sets blow up combinatorially in large SCCs;
    candidate: entry-point sets, bitsets, bounded signatures

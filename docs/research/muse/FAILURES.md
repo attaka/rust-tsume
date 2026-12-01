@@ -181,3 +181,18 @@ without consuming the polluted entries, the stored
 pollution decides nothing. Lesson, again: state necessity
 claims at the granularity the mechanism actually operates
 at (cones and deciding paths), not at single nodes.
+
+## F13 — A silently unapplied patch (Cycle 7, process failure)
+
+The masked-entry fall-through in `materialize` was
+"installed" by a string replacement whose anchor did not
+match the actual function (the real code had the stopgap
+unsharing branch, not the simplified shape the patch
+expected). The replacement was a no-op and the success
+message was printed anyway; the defect surfaced only when
+a trace showed re-materialization returning the masked
+entry itself. Fix in process: every structural patch now
+asserts its anchor, and surprising behavior is traced
+before it is theorized about. The trace hooks (RT_TRACE)
+and arena/certify debug dumps added for this diagnosis
+are kept as research diagnostics.

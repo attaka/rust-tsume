@@ -240,3 +240,43 @@ The 4 incremental escapes (mutation idx 36/61/140/142)
 are explained: the added edge pulls an ancestor common
 to every disjoint approach into the merged SCC, making
 the second path's signature non-empty.
+
+## E7 — Cycle 7: invalidation strategy comparison (2026-12-02)
+
+Reproduce: `cargo run --release --example recovery_incr`
+(budget 50,000; FN/FM/unknown, total visits, total arena).
+
+Random sweep (1,500):
+- full-history: FN 0, unk 0, visits 12,029, arena 28,280
+- drop-all: FN 0, unk 0, visits 24,222, arena 49,193
+- generation: FN 0, unk 1,398, visits 13,577, arena 31,756
+- certified: FN 0, unk 8, visits 11,409, arena 23,976
+- full-graph SCC (oracle): FN 0, unk 0, visits 10,493, arena 24,830
+- naive incremental: FN 0, unk 0 (random graphs are kind)
+
+Biased GHI family (800):
+- full-history: FN 0, unk 0, visits 12,800, arena 16,800
+- drop-all: FN 0, unk 0, visits 33,200, arena 35,200
+- generation: FN 0, unk 800, visits 19,600, arena 26,000
+- certified: FN 0, unk 0, visits 10,000, arena 12,800
+- full-graph SCC: FN 0, unk 0, visits 10,000, arena 12,800
+- naive incremental: FN 400
+
+Mutations (196):
+- full-history: FN 0, unk 0, visits 3,128, arena 4,282
+- drop-all: FN 0, unk 0, visits 9,630, arena 10,854
+- generation: FN 0, unk 196
+- certified: FN 0, unk 0, visits 2,688, arena 3,531
+- full-graph SCC: FN 0, unk 0, visits 2,672, arena 3,558
+- naive incremental: FN 100
+
+Development path (each step measured): certified v1
+(subtree closure) random unk 437 / mutations FN 0 unk
+188; v2 (+ final validation) similar; v3 (derivation
+closure) mutations FN 1 — the key-faithfulness hole;
+v4 (+ signature check on repetition leaves, +
+re-certification) FN 0 everywhere but GHI family unk
+400 from the frozen-link problem; v5 (+ masked reads as
+(1,1), + re-materialization at materialize/recursion,
+after fixing a silently unapplied patch — see
+FAILURES.md F13) reaches the table above.

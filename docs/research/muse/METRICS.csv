@@ -30,3 +30,5 @@ date,cycle,experiment,corpus,metric,value,unit,sha,notes
 2026-12-01,C5R,adversarial-review,>100000 stopgap runs,false verdicts,0,runs,59ce27d,stopgap sanity clean everywhere
 2026-12-02,C6,incremental-scc,GHI family 800,false_nomate,400,graphs,d0ecd49,equals unsafe; full-graph scc = 0
 2026-12-02,C6,incremental-scc,mutations 196,false_nomate,100,graphs,d0ecd49,unsafe = 104; random sweep clean
+2026-12-02,C7,certified-reuse,GHI family 800,false_nomate+unknown,0+0,graphs,8b58e94,visits/arena identical to full-graph SCC oracle
+2026-12-02,C7,certified-reuse,random 1500,unknown,8,graphs,8b58e94,naive incremental FN on GHI family = 400 for contrast
