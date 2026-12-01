@@ -70,14 +70,20 @@ pub fn solve_graph(graph: &Graph) -> Vec<Option<u32>> {
             dist[i] = Some(0);
         }
     }
-    // Relaxation to the least fixed point: distances only ever
-    // decrease to their final value, and the graph is finite, so
-    // this terminates. (Test-scale graphs; no efficiency claims.)
+    // Relaxation to the least fixed point. A node's candidate is
+    // recomputed on every sweep and *replaces* the stored distance
+    // whenever it is smaller: a long path may be discovered before
+    // a short one (the outcome must not depend on node order), and
+    // only allowing decreases makes the stored values converge to
+    // the true shortest distances. Distances are positive integers
+    // that only ever decrease or appear, and the graph is finite,
+    // so this terminates. (Test-scale graphs; no efficiency
+    // claims.)
     loop {
         let mut changed = false;
         for i in 0..n {
-            if dist[i].is_some() {
-                continue;
+            if graph.mate_leaf[i] {
+                continue; // seeded at 0; final by definition
             }
             let cand = match graph.kinds[i] {
                 NodeKind::Or => graph.children[i]
@@ -99,9 +105,16 @@ pub fn solve_graph(graph: &Graph) -> Vec<Option<u32>> {
                     }
                 }
             };
-            if let Some(d) = cand {
-                dist[i] = Some(d);
-                changed = true;
+            match (cand, dist[i]) {
+                (Some(d), None) => {
+                    dist[i] = Some(d);
+                    changed = true;
+                }
+                (Some(d), Some(cur)) if d < cur => {
+                    dist[i] = Some(d);
+                    changed = true;
+                }
+                _ => {}
             }
         }
         if !changed {

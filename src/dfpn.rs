@@ -183,6 +183,11 @@ pub struct DfpnSolver {
     /// How often the GHI stopgap refused to share a
     /// history-dependent node during the last search.
     hd_unshared: u64,
+    /// Testing only: disable the GHI stopgap (share
+    /// history-dependent nodes, trust history-dependent disproofs)
+    /// to reproduce the pre-stopgap behaviour when hunting for GHI
+    /// counterexamples against the oracle. Never on in production.
+    ghi_unsafe: bool,
 }
 
 fn sat_add(a: u32, b: u32) -> u32 {
@@ -363,11 +368,16 @@ impl DfpnSolver {
             max_depth: 0,
             last_proof_ms: 0,
             hd_unshared: 0,
+            ghi_unsafe: false,
         }
     }
 
     pub fn hd_unshared(&self) -> u64 {
         self.hd_unshared
+    }
+
+    pub fn set_ghi_unsafe_for_testing(&mut self, on: bool) {
+        self.ghi_unsafe = on;
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
@@ -471,7 +481,7 @@ impl DfpnSolver {
         }
         let root_pn = self.nodes[root].pn;
         let root_dn = self.nodes[root].dn;
-        if self.nodes[root].history_dependent && root_dn == 0 {
+        if self.nodes[root].history_dependent && root_dn == 0 && !self.ghi_unsafe {
             // GHI stopgap (Phase 0-B): a *disproof* whose value
             // depended on path history is not reported. The
             // dependence flows through repetition leaves (pn = INF,
@@ -648,7 +658,7 @@ impl DfpnSolver {
         let mut share_blocked_hd = false;
         if !self.path.contains(&child_board.hash) {
             if let Some(&existing) = self.index.get(&child_board.hash) {
-                if self.nodes[existing].history_dependent {
+                if self.nodes[existing].history_dependent && !self.ghi_unsafe {
                     self.nodes[parent].history_dependent = true;
                     self.hd_unshared += 1;
                     share_blocked_hd = true;

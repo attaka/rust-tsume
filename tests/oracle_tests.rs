@@ -65,6 +65,88 @@ fn abstract_cycle_with_escape_stays_open() {
     assert_eq!(d[3], Some(2));
 }
 
+/// The review counterexample (2026-12-01): a root reachable by a
+/// long path (5 plies) that the sweep order resolves first, and a
+/// short path (3 plies) that resolves one level per sweep. The
+/// first version of solve_graph froze the first distance it set
+/// and reported 5; the relaxation must end at 3, in any node order.
+fn long_short_graph() -> (Graph, usize) {
+    // 0: AND mate leaf (dist 0)
+    // 1: AND -> [0]      (1)   long chain, cascades in one sweep
+    // 2: OR  -> [1]      (2)
+    // 3: AND -> [2]      (3)
+    // 4: OR  -> [3]      (4)
+    // 5: OR  -> [6]      (2)   short chain, child index above parent
+    // 6: AND -> [0]      (1)
+    // 7: OR  -> [4, 5]   root: min(5, 3) = 3
+    let g = graph(
+        &[
+            NodeKind::And,
+            NodeKind::And,
+            NodeKind::Or,
+            NodeKind::And,
+            NodeKind::Or,
+            NodeKind::Or,
+            NodeKind::And,
+            NodeKind::Or,
+        ],
+        &[&[], &[0], &[1], &[2], &[3], &[6], &[0], &[4, 5]],
+        &[true, false, false, false, false, false, false, false],
+    );
+    (g, 7)
+}
+
+#[test]
+fn abstract_shortest_distance_wins_over_discovery_order() {
+    let (g, root) = long_short_graph();
+    let d = solve_graph(&g);
+    assert_eq!(d[root], Some(3), "short path must replace the long one");
+    assert_eq!(d[4], Some(4));
+    assert_eq!(d[5], Some(2));
+}
+
+#[test]
+fn abstract_distances_are_node_order_invariant() {
+    let (g, root) = long_short_graph();
+    let base = solve_graph(&g);
+    let n = g.kinds.len();
+    // Deterministic LCG shuffles of the node indices.
+    let mut state = 0x9E3779B97F4A7C15u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize
+    };
+    for _ in 0..40 {
+        let mut perm: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = next() % (i + 1);
+            perm.swap(i, j);
+        }
+        // perm[new_index] = old_index
+        let mut inv = vec![0usize; n];
+        for (new, &old) in perm.iter().enumerate() {
+            inv[old] = new;
+        }
+        let g2 = Graph {
+            kinds: perm.iter().map(|&o| g.kinds[o]).collect(),
+            children: perm
+                .iter()
+                .map(|&o| g.children[o].iter().map(|&c| inv[c]).collect())
+                .collect(),
+            mate_leaf: perm.iter().map(|&o| g.mate_leaf[o]).collect(),
+        };
+        let d2 = solve_graph(&g2);
+        assert_eq!(d2[inv[root]], Some(3), "root distance changed under permutation {perm:?}");
+        let mut sorted1: Vec<Option<u32>> = base.clone();
+        let mut sorted2 = d2.clone();
+        sorted1.sort();
+        sorted2.sort();
+        assert_eq!(sorted1, sorted2, "distance multiset changed under permutation {perm:?}");
+    }
+}
+
 #[test]
 fn oracle_mate_in_one_both_colours() {
     let (v, _) = oracle_solve(
