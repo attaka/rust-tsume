@@ -10,8 +10,9 @@ df-pn の末端推定（初期証明数推定）の設定を、再現可能な�
 
 | ファイル | 役割 |
 |----------|------|
-| `run_matrix.py` | 計測ドライバ（Python 3、標準ライブラリのみ） |
-| `../examples/bench_one.rs` | 1局面専用ランナー。1プロセス＝1（作品, 設定, rep）。環境変数で設定を受け取り、機械可読な1行を解ごとに stdout へ出す |
+| `run_matrix.py` | 計測ドライバ（Python 3、標準ライブラリのみ、ストリーミング逐次保存） |
+| `summarize.py` | CSV 結果から中央値ベースの Markdown 比較表を生成 |
+| `../examples/bench_one.rs` | 1局面専用ランナー。1プロセス＝1（作品, 設定, ポリシー, rep）。環境変数で設定を受け取り、機械可読な1行を解ごとに stdout へ出す |
 | `problems_smoke.tsv` | スモーク用作品リスト（z076・z010） |
 | `problems_core.tsv` | コア作品リスト（z076・z027・z147・z206・z010） |
 | `results/` | 実行結果（CSV）と環境記録（`<結果名>.env.json`） |
@@ -44,14 +45,17 @@ python3 bench/run_matrix.py \
 - `--proof-only` は ProofOnly モード（最短化・無駄合除去なし）。
 - `--dominance 0|1`（既定 `1`）で反証方向持駒優越枝刈りの ON/OFF、
   `--visit-budget`（既定 `100000000`）で探索ノード上限を指定できる。
+- `--root-rebuild-nodes`（既定 `50000`、`0` でルート再構築無効化）、
+  `--root-rebuild-ms`（既定 `none`、ミリ秒整数で壁時計上限）、
+  `--policy-label` でルート再構築予算ポリシーを比較できる。
 
-### 再開
+### 再開と来歴管理
 
-結果 CSV に既にある
-`(git_sha, problem, sfen_hash, config, est_depth, est_budget, est_lazy, proof_only, dominance, cache_phase, rep)`
-の組はスキップされる（`--ignore-sha` を付けた場合のみ `git_sha` を無視）。
-中断したら同じコマンドを再実行すればよく、コード変更や SFEN 変更があった場合は
-別キーとして再計測される。条件を変えて測り直す場合は別の `--out` を使うことも推奨する。
+- 全行・`env.json` に `git_sha` / `git_dirty` / `runner_sha256`（実行バイナリの SHA-256 先頭16桁）を記録する。
+- `Popen` で `stdout` を行単位ストリーミング受信し、`cold` / `warm` の各完了時点で直ちに CSV 追記・`flush`・`os.fsync()` を行う。
+- 結果 CSV に既にある
+  `(git_sha, git_dirty, runner_sha256, problem, sfen_hash, config, policy, est_depth, est_budget, est_lazy, proof_only, dominance, visit_budget, timeout_s, mem_limit_mb, root_rebuild_nodes, root_rebuild_ms_cap, cache_phase, rep)`
+  の組はスキップされる（`--ignore-sha` 時のみ先頭3要素を無視）。中断・タイムアウト行も含め安全に再開できる。
 
 ## 推定方式 A〜G の定義
 
@@ -127,16 +131,40 @@ python3 bench/run_matrix.py \
 `post_ms` に現れる。該当行にはドライバが note 列へその旨を自動で
 記す。方式比較では proof_ms だけでなく total_ms を見ること。
 
-## Phase B 計測結果と制約（z010 `post_ms` ボトルネック診断）
+## Phase B / B-2 計測結果と制約（`z010` 後処理最適化・内部内訳）
 
-Phase B では `DfpnSolver::last_timings()` により後処理内訳が取得できるようになった（Apple M2 / macOS 計測：`bench/results/phase_b_smoke.csv`, `bench/results/phase_b_smoke_proofonly.csv`）。
+### 1. `z010` ルート再構築内部の真因内訳（`phase_b2_rebuild_sweep.csv`, Apple M2）
 
-- **`z010`（Config F cold）での実測内訳**：
-  - `ProofOnly` モード：`proof_ms = 496 ms` / `post_ms = 1 ms` / `proven_bound = 19` / `peak_rss_mb = 2.9 MB`
-  - 通常モード：`proof_ms = 496 ms` / `post_ms = 31,042 ms` / `total_ms = 31,538 ms` / `peak_rss_mb = 296.7 MB`
-  - `post_ms` 内訳：
-    - **`root_rebuild_ms = 29,191.21 ms`（94.0%）** — `populate_proof_pieces()` のアリーナ抽出がルートを網羅できずフォールバックの `build_proof_for_with_control(..., bound=19)` を起動、`Builder::memo` による `Proof` 木クローンで予算（2,000,000 ノード相当）と RSS 約 294 MB を消費したうえ失敗（`pp_root_rebuilt = 0`）。その結果 `warm` でもルート再利用が効かず再度 `29,052.31 ms` 費やす。
-    - `refine_andor_ms = 1,807.93 ms`（5.8%） — `Solver::solve` による最短化再探索。
-    - `harvest_extract_ms = 38.44 ms` / `harvest_verify_ms = 3.38 ms` / `pv_extract_ms = 0.44 ms` / `mudaai_filter_ms = 0.41 ms`。
-- 以上より、`z010` 後処理遅延の真因は無駄合処理や最短化ではなく、**Phase C-1（アリーナ `ProofDag`）および Phase C-2（アリーナ→DAG 直接変換・探索中登録）で解消すべき `Proof` 列挙型の指数クローン再構築**にある。
+`legacy_2m`（予算 2,000,000 ノード、時間制限なし）で `root_rebuild_ms = 29,456.13 ms` を費やした際の内訳は、`clone_proof_controlled` ではなく `Builder::build_uncached` 内の盤面生成・SFEN キー操作だった：
+
+- `rebuild_movegen_ms = 27,232.33 ms`（**92.4%**、`checking_moves` / `legal_moves` / `in_check`）
+- `rebuild_sfen_ms = 1,817.71 ms`（6.2%、1,779,231 回の `to_sfen()`＋`HashMap` 操作、RSS **317.3 MB**）
+- `rebuild_clone_ms = 5.02 ms`（<0.02%、`clone_calls = 69,052`, `clone_nodes = 220,769`）
+
+### 2. 8ポリシー比較（Config F, 独立3反復中央値, `phase_b2_rebuild_sweep.csv`）
+
+| 作品 | ポリシー | `cold total_ms` | `warm total_ms` | `cold rebuild_ms` | `cold rss_mb` | `warm pp_root_rebuilt` |
+|---|---|---:|---:|---:|---:|---|
+| z010 | `legacy_2m` (2M) | 31,804 | 31,732 | 29,456.13 | 317.3 | 0/3 (失敗) |
+| z010 | `disabled` (0) | 2,364 | 2,257 | 0.00 | 11.8 | 0/3 |
+| z010 | `nodes_10k` | 2,437 | 2,348 | 83.04 | 12.6 | 0/3 |
+| z010 | **`nodes_50k` (既定)** | **2,912** | **2,826** | **551.94** | **17.3** | 0/3 |
+| z010 | `nodes_100k` | 3,749 | 3,659 | 1,388.05 | 22.8 | 0/3 |
+| z010 | `nodes_500k` | 10,369 | 10,273 | 8,013.64 | 85.6 | 0/3 |
+| z010 | `time_50ms` | 2,400 | 2,324 | 50.32 | 12.4 | 0/3 |
+| z010 | `time_250ms` | 2,607 | 2,503 | 254.87 | 14.8 | 0/3 |
+| z010 | `time_500ms` | 2,861 | 2,785 | 501.39 | 17.1 | 0/3 |
+| z076 | `disabled` (0) | 324 | 314 | 0.00 | 3.5 | 0/3 (warm 退行) |
+| z076 | `nodes_10k` / `time_50ms` | 371–419 | 362–412 | 52.12–100.35 | 4.0–4.6 | 0/3 (warm 退行) |
+| z076 | **`nodes_50k` (既定)** | **528** | **69** | **204.94** | **6.0** | **3/3 (warm 有効)** |
+| z076 | `nodes_100k` / `nodes_500k` / `time_250ms` / `time_500ms` / `legacy_2m` | 526–528 | 68–70 | 203.19–204.58 | 6.0–6.1 | **3/3 (warm 有効)** |
+
+`max_ms: Some(500)` を既定にした場合、未最適化デバッグテスト（`proofpieces_tests::proof_pieces_reuse_z076_second_solve_is_free`）では 21,268 ノードの再構築が 500 ms を超えて失敗するため、`DfpnSolver::new()` の既定値は CPU 速度・ビルド種別に非依存で決定的な **`RootRebuildBudget { max_nodes: 50_000, max_ms: None }`** とした。`z076`（必要予算 21,268 ノード）の warm 再利用を保ちつつ、`z010` の所要時間を **31,804 ms → 2,912 ms（`~10.9x` 高速化）**、ピーク RSS を **317.3 MB → 17.3 MB（約 94.5% 削減）** へ改善している。`max_ms` は壁時計制限が必要な呼び出し元・実験向けのオプションとして保持する。
+
+### 3. コア問題群ベースライン（`bench/results/phase_b2_core.csv`, Config F, 60s）
+
+- `z076`: `mate` (3), `total_ms = 538 ms` (`rebuilt = 1`, `6.0 MB`)
+- `z010`: `mate` (19), `total_ms = 2,919 ms` (`proof_ms = 500`, `rebuild_ms = 551.69`, `refine_andor_ms = 1,823.49`, `17.3 MB`)
+- `z027` / `z147`: `unknown`（58s solver deadline で探索中に打ち切り）
+- `z206`: `unknown`（48,150 ms で df-pn 自体は詰み発見・`proven_bound = 53`、`rebuild_ms = 564.61` で 50k ノード予算打ち切り後、`refine_andor_ms = 9,007.44 ms` 中に 58s deadline 到達）
 - なお、ピーク RSS（`peak_rss_mb`）と `--mem-limit-mb`（Linux `RLIMIT_AS` のみ）については、warm 行は同一プロセスの累積値であり、macOS ではメモリ上限制御は未実装（Phase F-2 対象）。

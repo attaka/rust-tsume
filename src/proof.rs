@@ -245,24 +245,34 @@ fn check_strict_ctl(
     }
 }
 
-/// Clone a proof tree under [`Control`] so large tree copies respect
-/// budgets and cancellation (Phase A-4).
-pub fn clone_proof_controlled(proof: &Proof, ctl: &mut Control) -> Result<Proof, StopReason> {
+fn clone_proof_counted(
+    proof: &Proof,
+    ctl: &mut Control,
+    nodes: &mut u64,
+) -> Result<Proof, StopReason> {
     ctl.step()?;
+    *nodes += 1;
     match proof {
         Proof::Mated => Ok(Proof::Mated),
         Proof::Attack { mv, child } => Ok(Proof::Attack {
             mv: *mv,
-            child: Box::new(clone_proof_controlled(child, ctl)?),
+            child: Box::new(clone_proof_counted(child, ctl, nodes)?),
         }),
         Proof::Defend { replies } => {
             let mut out = Vec::with_capacity(replies.len());
             for (mv, sub) in replies {
-                out.push((*mv, clone_proof_controlled(sub, ctl)?));
+                out.push((*mv, clone_proof_counted(sub, ctl, nodes)?));
             }
             Ok(Proof::Defend { replies: out })
         }
     }
+}
+
+/// Clone a proof tree under [`Control`] so large tree copies respect
+/// budgets and cancellation (Phase A-4).
+pub fn clone_proof_controlled(proof: &Proof, ctl: &mut Control) -> Result<Proof, StopReason> {
+    let mut nodes = 0u64;
+    clone_proof_counted(proof, ctl, &mut nodes)
 }
 
 /// Number of plies (moves) in the longest certified line under [`Control`].
@@ -324,15 +334,29 @@ pub fn build_proof_for_with_budget(
     build_proof_for_controlled(board, attacker, max_plies, budget, None, None).proof
 }
 
+/// Internal work counters & timings of `build_proof_for_with_control` (Phase B-2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildStats {
+    pub build_calls: u64,
+    pub memo_hits: u64,
+    pub clone_calls: u64,
+    pub clone_nodes: u64,
+    pub clone_us: u64,
+    pub movegen_us: u64,
+    pub sfen_key_us: u64,
+}
+
 /// Outcome of a controlled build: the certificate (if found), the
 /// number of nodes actually consumed, whether the build stopped on
-/// external cancellation/deadline, and the exact [`StopReason`] if any.
+/// external cancellation/deadline, the exact [`StopReason`] if any,
+/// and internal work breakdown [`BuildStats`].
 #[derive(Debug)]
 pub struct BuildOutcome {
     pub proof: Option<Proof>,
     pub nodes_used: u64,
     pub cancelled: bool,
     pub stop_reason: Option<StopReason>,
+    pub stats: BuildStats,
 }
 
 /// [`build_proof_for`] under an explicit shared [`Control`] context
@@ -348,6 +372,13 @@ pub fn build_proof_for_with_control(
         attacker,
         memo: HashMap::new(),
         ctl,
+        build_calls: 0,
+        memo_hits: 0,
+        clone_calls: 0,
+        clone_nodes: 0,
+        clone_ns: 0,
+        movegen_ns: 0,
+        sfen_key_ns: 0,
     };
     let proof = builder.build(board, max_plies);
     let stop_reason = builder.ctl.stop_reason();
@@ -355,11 +386,22 @@ pub fn build_proof_for_with_control(
         stop_reason,
         Some(StopReason::Cancelled | StopReason::Deadline)
     );
+    let nodes_used = builder.ctl.nodes_used().saturating_sub(start_nodes);
+    let stats = BuildStats {
+        build_calls: builder.build_calls,
+        memo_hits: builder.memo_hits,
+        clone_calls: builder.clone_calls,
+        clone_nodes: builder.clone_nodes,
+        clone_us: builder.clone_ns / 1000,
+        movegen_us: builder.movegen_ns / 1000,
+        sfen_key_us: builder.sfen_key_ns / 1000,
+    };
     BuildOutcome {
         proof: if stop_reason.is_some() { None } else { proof },
-        nodes_used: builder.ctl.nodes_used().saturating_sub(start_nodes),
+        nodes_used,
         cancelled,
         stop_reason,
+        stats,
     }
 }
 
@@ -382,6 +424,13 @@ struct Builder<'a, 'b> {
     attacker: Color,
     memo: HashMap<(String, usize), Option<Proof>>,
     ctl: &'a mut Control<'b>,
+    build_calls: u64,
+    memo_hits: u64,
+    clone_calls: u64,
+    clone_nodes: u64,
+    clone_ns: u64,
+    movegen_ns: u64,
+    sfen_key_ns: u64,
 }
 
 impl<'a, 'b> Builder<'a, 'b> {
@@ -389,27 +438,46 @@ impl<'a, 'b> Builder<'a, 'b> {
         if self.ctl.step().is_err() {
             return None;
         }
+        self.build_calls += 1;
+        let t_key = Instant::now();
         let key = (board.to_sfen(), plies_left);
         if let Some(hit) = self.memo.get(&key) {
+            self.sfen_key_ns += t_key.elapsed().as_nanos() as u64;
+            self.memo_hits += 1;
             return match hit {
-                Some(p) => clone_proof_controlled(p, self.ctl).ok(),
+                Some(p) => {
+                    self.clone_calls += 1;
+                    let t_c = Instant::now();
+                    let cloned = clone_proof_counted(p, self.ctl, &mut self.clone_nodes).ok();
+                    self.clone_ns += t_c.elapsed().as_nanos() as u64;
+                    cloned
+                }
                 None => None,
             };
         }
+        self.sfen_key_ns += t_key.elapsed().as_nanos() as u64;
         let result = self.build_uncached(board, plies_left);
         if self.ctl.stop_reason().is_some() {
             return None;
         }
         match &result {
             Some(p) => {
-                if let Ok(cloned) = clone_proof_controlled(p, self.ctl) {
+                self.clone_calls += 1;
+                let t_c = Instant::now();
+                let cloned_res = clone_proof_counted(p, self.ctl, &mut self.clone_nodes);
+                self.clone_ns += t_c.elapsed().as_nanos() as u64;
+                if let Ok(cloned) = cloned_res {
+                    let t_ins = Instant::now();
                     self.memo.insert(key, Some(cloned));
+                    self.sfen_key_ns += t_ins.elapsed().as_nanos() as u64;
                 } else {
                     return None;
                 }
             }
             None => {
+                let t_ins = Instant::now();
                 self.memo.insert(key, None);
+                self.sfen_key_ns += t_ins.elapsed().as_nanos() as u64;
             }
         }
         result
@@ -420,7 +488,10 @@ impl<'a, 'b> Builder<'a, 'b> {
             if plies_left == 0 {
                 return None;
             }
-            for mv in checking_moves(board) {
+            let t_mg = Instant::now();
+            let checks = checking_moves(board);
+            self.movegen_ns += t_mg.elapsed().as_nanos() as u64;
+            for mv in checks {
                 let next = board.apply(mv);
                 if let Some(child) = self.build(&next, plies_left - 1) {
                     return Some(Proof::Attack {
@@ -431,14 +502,14 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             None
         } else {
+            let t_mg = Instant::now();
             let legal = legal_moves(board);
             if legal.is_empty() {
-                return if in_check(board, board.turn) {
-                    Some(Proof::Mated)
-                } else {
-                    None
-                };
+                let mated = in_check(board, board.turn);
+                self.movegen_ns += t_mg.elapsed().as_nanos() as u64;
+                return if mated { Some(Proof::Mated) } else { None };
             }
+            self.movegen_ns += t_mg.elapsed().as_nanos() as u64;
             if plies_left == 0 {
                 return None;
             }

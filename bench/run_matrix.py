@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
-"""Reproducible measurement driver for rust-tsume df-pn configs (Phase 1-1 + Phase B).
+"""Reproducible measurement driver for rust-tsume df-pn configs (Phase B / B-2).
 
-Runs examples/bench_one.rs (one process per (problem, config, rep)) and
-appends one CSV row per solve to the results file.
+Runs examples/bench_one.rs (one process per (problem, config, policy, rep))
+and streams one CSV row per solve to the results file as soon as each line is
+flushed by the child process.
 
 Key guarantees:
-- Strict resume key: (git_sha, problem, sfen_hash, config, est_depth,
-  est_budget, est_lazy, proof_only, dominance, cache_phase, rep) — unless
-  --ignore-sha is explicitly passed.
-- Incremental save: every row is flushed and fsynced immediately.
-- Cross-platform host environment capture (<results>.env.json) supporting
-  macOS sysctl and Linux /proc.
-- Per-phase profiling alignment: stderr profile lines map strictly to phases
-  that ran df-pn search (visits > 0), never duplicating cold stats into
-  root cache-hit warm rows.
-- Phase B post-processing breakdown: root_pp_ms, harvest_extract_ms,
-  harvest_verify_ms, root_rebuild_ms, root_verify_ms, pv_extract_ms,
-  refine_andor_ms, mudaai_filter_ms, pp_harvested, pp_root_rebuilt,
-  proven_bound, pv_minimal, dom_hits.
+- Strict resume key covering git_sha, git_dirty, runner_sha256, problem,
+  sfen_hash, config, policy, estimation knobs, proof_only, dominance,
+  visit_budget, timeout_s, mem_limit_mb, root_rebuild_nodes,
+  root_rebuild_ms_cap, cache_phase, and rep (--ignore-sha skips VCS/binary
+  provenance only).
+- Streaming incremental save: each BENCH1 line is parsed, written, flushed,
+  and fsynced immediately via Popen stdout iteration.
+- Binary + VCS provenance: records git_sha, git_dirty, and runner_sha256
+  in both <out>.env.json and every CSV row.
 """
 import argparse
 import csv
@@ -30,6 +27,7 @@ import resource
 import socket
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,16 +46,19 @@ CONFIGS = {
 }
 
 FIELDS = [
-    "run_id", "git_sha", "problem", "sfen_hash", "stated", "config", "rep",
-    "est_depth", "est_budget", "est_lazy", "proof_only", "dominance",
-    "visit_budget", "cache_phase", "verdict", "pvlen", "proven_bound",
-    "pv_minimal", "proof_ms", "post_ms", "total_ms", "wall_s",
-    "root_pp_ms", "harvest_extract_ms", "harvest_verify_ms",
-    "root_rebuild_ms", "root_verify_ms", "pv_extract_ms",
-    "refine_andor_ms", "mudaai_filter_ms", "pp_harvested", "pp_root_rebuilt",
-    "est_nodes", "est_calls", "est_time_s", "visits", "nodes",
-    "max_depth", "dom_hits", "pp_hits", "peak_rss_mb", "timeout_s",
-    "timed_out", "note",
+    "run_id", "git_sha", "git_dirty", "runner_sha256", "problem", "sfen_hash",
+    "stated", "config", "policy", "rep", "est_depth", "est_budget", "est_lazy",
+    "proof_only", "dominance", "visit_budget", "mem_limit_mb",
+    "root_rebuild_nodes", "root_rebuild_ms_cap", "cache_phase", "verdict",
+    "pvlen", "proven_bound", "pv_minimal", "proof_ms", "post_ms", "total_ms",
+    "wall_s", "root_pp_ms", "harvest_extract_ms", "harvest_verify_ms",
+    "root_rebuild_ms", "root_verify_ms", "rebuild_used_nodes", "rebuild_calls",
+    "rebuild_memo_hits", "rebuild_clone_calls", "rebuild_clone_nodes",
+    "rebuild_clone_ms", "rebuild_movegen_ms", "rebuild_sfen_ms",
+    "rebuild_stop", "pv_extract_ms", "refine_andor_ms", "mudaai_filter_ms",
+    "pp_harvested", "pp_root_rebuilt", "est_nodes", "est_calls", "est_time_s",
+    "visits", "nodes", "max_depth", "dom_hits", "pp_hits", "peak_rss_mb",
+    "timeout_s", "timed_out", "note",
 ]
 
 PROFILE_RE = re.compile(
@@ -65,11 +66,24 @@ PROFILE_RE = re.compile(
 )
 
 
-def git_sha() -> str:
-    return subprocess.run(
+def git_info() -> tuple[str, int]:
+    sha = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=REPO,
         capture_output=True, text=True, check=True,
     ).stdout.strip()
+    porcelain = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=REPO,
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    return sha, (1 if porcelain else 0)
+
+
+def file_sha256_short(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
 
 
 def short_sfen_hash(sfen: str) -> str:
@@ -78,16 +92,35 @@ def short_sfen_hash(sfen: str) -> str:
 
 def sysctl_value(key: str) -> str:
     try:
-        out = subprocess.run(
+        return subprocess.run(
             ["sysctl", "-n", key],
             capture_output=True, text=True, check=True,
         ).stdout.strip()
-        return out
     except (OSError, subprocess.CalledProcessError):
         return ""
 
 
-def environment_record(args, sha: str) -> dict:
+def query_effective_rrb(args) -> tuple[str, str]:
+    env = dict(os.environ)
+    env["RT_BENCH_PRINT_DEFAULTS"] = "1"
+    env["RT_BENCH_VISIT_BUDGET"] = str(args.visit_budget)
+    if args.root_rebuild_nodes is not None:
+        env["RT_BENCH_ROOT_REBUILD_NODES"] = str(args.root_rebuild_nodes)
+    if args.root_rebuild_ms is not None:
+        env["RT_BENCH_ROOT_REBUILD_MS"] = str(args.root_rebuild_ms)
+    out = subprocess.run(
+        [str(RUNNER)], env=env, capture_output=True, text=True, check=True,
+    ).stdout
+    for line in out.splitlines():
+        if line.startswith("DEFAULTS\t"):
+            kv = dict(p.split("=", 1) for p in line.split("\t")[1:])
+            return kv["root_rebuild_nodes"], kv["root_rebuild_ms_cap"]
+    raise RuntimeError(f"unexpected RT_BENCH_PRINT_DEFAULTS output: {out!r}")
+
+
+def environment_record(
+    args, sha: str, dirty: int, runner_hash: str, rrb_nodes: str, rrb_ms_cap: str
+) -> dict:
     cpu = "unknown"
     mem_mb = 0
     if sys.platform == "darwin":
@@ -112,6 +145,9 @@ def environment_record(args, sha: str) -> dict:
     return {
         "invoked_at": datetime.now(timezone.utc).isoformat(),
         "git_sha": sha,
+        "git_dirty": dirty,
+        "runner": str(RUNNER.relative_to(REPO)),
+        "runner_sha256": runner_hash,
         "host": socket.gethostname(),
         "os": platform.platform(),
         "kernel": platform.release(),
@@ -120,11 +156,13 @@ def environment_record(args, sha: str) -> dict:
         "cpu_count": os.cpu_count(),
         "mem_total_mb": mem_mb,
         "python": platform.python_version(),
-        "runner": str(RUNNER.relative_to(REPO)),
         "visit_budget": args.visit_budget,
         "dominance": args.dominance,
         "timeout_s_per_solve": args.timeout,
         "mem_limit_mb": args.mem_limit_mb,
+        "policy": args.policy_label,
+        "root_rebuild_nodes": rrb_nodes,
+        "root_rebuild_ms_cap": rrb_ms_cap,
         "reps": args.reps,
         "repeat_warm": bool(args.repeat),
         "proof_only": bool(args.proof_only),
@@ -135,16 +173,24 @@ def environment_record(args, sha: str) -> dict:
 def resume_key_from_row(row: dict, ignore_sha: bool) -> tuple:
     return (
         "" if ignore_sha else row.get("git_sha", ""),
+        "" if ignore_sha else str(row.get("git_dirty", "0")),
+        "" if ignore_sha else row.get("runner_sha256", ""),
         row.get("problem", ""),
         row.get("sfen_hash", ""),
         row.get("config", ""),
-        row.get("est_depth", ""),
-        row.get("est_budget", ""),
-        row.get("est_lazy", ""),
-        row.get("proof_only", ""),
-        row.get("dominance", "1"),
+        row.get("policy", "default"),
+        str(row.get("est_depth", "")),
+        str(row.get("est_budget", "")),
+        str(row.get("est_lazy", "")),
+        str(row.get("proof_only", "")),
+        str(row.get("dominance", "1")),
+        str(row.get("visit_budget", "100000000")),
+        str(row.get("timeout_s", "")),
+        str(row.get("mem_limit_mb", "")),
+        str(row.get("root_rebuild_nodes", "")),
+        str(row.get("root_rebuild_ms_cap", "")),
         row.get("cache_phase", ""),
-        row.get("rep", "1"),
+        str(row.get("rep", "1")),
     )
 
 
@@ -157,18 +203,6 @@ def load_done(path: Path, ignore_sha: bool) -> set:
     return done
 
 
-def parse_runner(stdout: str, stderr: str) -> tuple[list[dict], list[dict]]:
-    rows = []
-    for line in stdout.splitlines():
-        if line.startswith("BENCH1\t"):
-            kv = dict(p.split("=", 1) for p in line.split("\t")[1:])
-            rows.append(kv)
-    profs = []
-    for m in PROFILE_RE.finditer(stderr):
-        profs.append({"est_time_s": m.group(2), "est_calls": m.group(3)})
-    return rows, profs
-
-
 def make_preexec(mem_limit_mb: int | None):
     if mem_limit_mb is None or not sys.platform.startswith("linux"):
         return None
@@ -178,6 +212,55 @@ def make_preexec(mem_limit_mb: int | None):
         resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
 
     return _apply
+
+
+def build_base_row(
+    run_id: str,
+    sha: str,
+    dirty: int,
+    runner_hash: str,
+    pid: str,
+    shash: str,
+    stated: str,
+    cfg_name: str,
+    cfg: dict,
+    args,
+    rrb_nodes: str,
+    rrb_ms_cap: str,
+    phase: str,
+    rep_str: str,
+) -> dict:
+    return {
+        "run_id": run_id,
+        "git_sha": sha,
+        "git_dirty": dirty,
+        "runner_sha256": runner_hash,
+        "problem": pid,
+        "sfen_hash": shash,
+        "stated": stated,
+        "config": cfg_name,
+        "policy": args.policy_label,
+        "rep": rep_str,
+        "est_depth": cfg["RT_EST_DEPTH"],
+        "est_budget": cfg["RT_EST_BUDGET"],
+        "est_lazy": cfg["RT_EST_LAZY"],
+        "proof_only": int(args.proof_only),
+        "dominance": args.dominance,
+        "visit_budget": args.visit_budget,
+        "mem_limit_mb": "" if args.mem_limit_mb is None else args.mem_limit_mb,
+        "root_rebuild_nodes": rrb_nodes,
+        "root_rebuild_ms_cap": rrb_ms_cap,
+        "cache_phase": phase,
+        "timeout_s": args.timeout,
+        "timed_out": 0,
+        "note": "",
+    }
+
+
+def write_and_fsync(writer: csv.DictWriter, f, row: dict) -> None:
+    writer.writerow(row)
+    f.flush()
+    os.fsync(f.fileno())
 
 
 def main() -> int:
@@ -197,14 +280,22 @@ def main() -> int:
                     help="independent cold repetitions per (problem, config)")
     ap.add_argument("--mem-limit-mb", type=int, default=None,
                     help="optional virtual address cap (Linux RLIMIT_AS)")
+    ap.add_argument("--root-rebuild-nodes", type=int, default=None,
+                    help="override root proof rebuild max nodes (0 disables)")
+    ap.add_argument("--root-rebuild-ms", default=None,
+                    help="override root proof rebuild max ms ('none' or integer)")
+    ap.add_argument("--policy-label", default="default",
+                    help="policy label recorded in CSV 'policy' column")
     ap.add_argument("--ignore-sha", action="store_true",
-                    help="skip git_sha check when resuming existing CSV")
+                    help="skip git_sha/git_dirty/runner_sha256 in resume key")
     args = ap.parse_args()
 
     if not RUNNER.exists():
         sys.exit(f"runner not built: {RUNNER} (cargo build --release --examples)")
 
-    sha = git_sha()
+    sha, dirty = git_info()
+    runner_hash = file_sha256_short(RUNNER)
+    rrb_nodes, rrb_ms_cap = query_effective_rrb(args)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -212,7 +303,9 @@ def main() -> int:
     invocations = []
     if env_path.exists():
         invocations = json.loads(env_path.read_text())
-    invocations.append(environment_record(args, sha))
+    invocations.append(
+        environment_record(args, sha, dirty, runner_hash, rrb_nodes, rrb_ms_cap)
+    )
     env_path.write_text(json.dumps(invocations, indent=2, ensure_ascii=False))
 
     done = load_done(out_path, args.ignore_sha)
@@ -227,6 +320,8 @@ def main() -> int:
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     phases = ["cold", "warm"] if args.repeat else ["cold"]
     preexec = make_preexec(args.mem_limit_mb)
+    mem_str = "" if args.mem_limit_mb is None else str(args.mem_limit_mb)
+
     with out_path.open("a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDS)
         if new_file:
@@ -242,21 +337,33 @@ def main() -> int:
                         p for p in phases
                         if (
                             "" if args.ignore_sha else sha,
+                            "" if args.ignore_sha else str(dirty),
+                            "" if args.ignore_sha else runner_hash,
                             pid,
                             shash,
                             cfg_name,
+                            args.policy_label,
                             cfg["RT_EST_DEPTH"],
                             cfg["RT_EST_BUDGET"],
                             cfg["RT_EST_LAZY"],
                             str(int(args.proof_only)),
                             args.dominance,
+                            str(args.visit_budget),
+                            str(args.timeout),
+                            mem_str,
+                            rrb_nodes,
+                            rrb_ms_cap,
                             p,
                             rep_str,
                         ) not in done
                     ]
                     if not key_phases:
-                        print(f"skip {pid} {cfg_name} rep={rep} (already recorded)", flush=True)
+                        print(
+                            f"skip {pid} {cfg_name} [{args.policy_label}] rep={rep} (already recorded)",
+                            flush=True,
+                        )
                         continue
+
                     env = dict(os.environ)
                     env.update(cfg)
                     env["RT_BENCH_SFEN"] = sfen
@@ -265,67 +372,90 @@ def main() -> int:
                     env["RT_BENCH_REPEAT"] = "1" if args.repeat else "0"
                     env["RT_BENCH_DOMINANCE"] = args.dominance
                     env["RT_BENCH_VISIT_BUDGET"] = str(args.visit_budget)
+                    if args.root_rebuild_nodes is not None:
+                        env["RT_BENCH_ROOT_REBUILD_NODES"] = str(args.root_rebuild_nodes)
+                    if args.root_rebuild_ms is not None:
+                        env["RT_BENCH_ROOT_REBUILD_MS"] = str(args.root_rebuild_ms)
                     env["RT_DFPN_PROFILE"] = "1"
+
                     kill_after = args.timeout * len(phases) + 15
-                    t0 = time.monotonic()
-                    timed_out = 0
-                    try:
-                        proc = subprocess.run(
-                            [str(RUNNER)], env=env, capture_output=True,
-                            text=True, timeout=kill_after, preexec_fn=preexec,
-                        )
-                        stdout, stderr = proc.stdout, proc.stderr
-                    except subprocess.TimeoutExpired as e:
-                        timed_out = 1
-                        stdout = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
-                        stderr = (e.stderr or b"").decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
-                    wall_s = time.monotonic() - t0
-                    rows, profs = parse_runner(stdout, stderr)
-                    by_phase = {r["phase"]: r for r in rows}
+                    profs: list[dict] = []
+                    prof_lock = threading.Lock()
+                    timed_out_flag = threading.Event()
+                    t_start = time.monotonic()
+                    last_phase_t = t_start
+
+                    proc = subprocess.Popen(
+                        [str(RUNNER)],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        bufsize=1,
+                        preexec_fn=preexec,
+                    )
+
+                    def _read_stderr():
+                        assert proc.stderr is not None
+                        for err_line in proc.stderr:
+                            m = PROFILE_RE.search(err_line)
+                            if m:
+                                with prof_lock:
+                                    profs.append({
+                                        "est_time_s": m.group(2),
+                                        "est_calls": m.group(3),
+                                    })
+
+                    def _on_timeout():
+                        timed_out_flag.set()
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+
+                    stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+                    stderr_thread.start()
+                    timer = threading.Timer(kill_after, _on_timeout)
+                    timer.start()
+
+                    recorded_phases: set[str] = set()
                     prof_idx = 0
-                    # Align stderr `profile:` lines with phases in execution order.
-                    prof_by_phase: dict[str, dict] = {}
-                    for phase in phases:
-                        r = by_phase.get(phase)
-                        if r is not None and r.get("visits", "0") != "0":
-                            if prof_idx < len(profs):
-                                prof_by_phase[phase] = profs[prof_idx]
-                                prof_idx += 1
-                    for phase in key_phases:
-                        r = by_phase.get(phase)
-                        prof = prof_by_phase.get(phase, {})
-                        note = ""
-                        if timed_out and phase == phases[-1]:
-                            note = "driver timeout: process killed"
-                        if r is not None and r.get("visits") == "0":
-                            note = (note + "; " if note else "") + \
-                                "proof-pieces reuse: proof_ms=0/visits=0 is not zero cost (verification+refinement in total_ms/post_ms)"
-                        base = {
-                            "run_id": run_id,
-                            "git_sha": sha,
-                            "problem": pid,
-                            "sfen_hash": shash,
-                            "stated": stated,
-                            "config": cfg_name,
-                            "rep": rep_str,
-                            "est_depth": cfg["RT_EST_DEPTH"],
-                            "est_budget": cfg["RT_EST_BUDGET"],
-                            "est_lazy": cfg["RT_EST_LAZY"],
-                            "proof_only": int(args.proof_only),
-                            "dominance": args.dominance,
-                            "visit_budget": args.visit_budget,
-                            "cache_phase": phase,
-                            "timeout_s": args.timeout,
-                            "timed_out": timed_out,
-                            "note": note,
-                        }
-                        if r is None:
-                            base.update({
-                                "verdict": "timeout" if timed_out else "error",
-                                "wall_s": f"{wall_s:.1f}",
-                            })
-                        else:
-                            base.update({
+                    try:
+                        assert proc.stdout is not None
+                        for out_line in proc.stdout:
+                            if not out_line.startswith("BENCH1\t"):
+                                continue
+                            now_t = time.monotonic()
+                            phase_wall_s = now_t - last_phase_t
+                            last_phase_t = now_t
+                            r = dict(p.split("=", 1) for p in out_line.rstrip("\n").split("\t")[1:])
+                            phase = r["phase"]
+                            prof: dict = {}
+                            if r.get("visits", "0") != "0":
+                                # Wait briefly so the stderr reader thread observes the
+                                # pre-BENCH1 profile line before flushing this CSV row.
+                                deadline_wait = time.monotonic() + 0.05
+                                while time.monotonic() < deadline_wait:
+                                    with prof_lock:
+                                        if prof_idx < len(profs):
+                                            prof = profs[prof_idx]
+                                            prof_idx += 1
+                                            break
+                                    time.sleep(0.002)
+                            if phase not in key_phases:
+                                continue
+                            row = build_base_row(
+                                run_id, sha, dirty, runner_hash, pid, shash,
+                                stated, cfg_name, cfg, args, rrb_nodes,
+                                rrb_ms_cap, phase, rep_str,
+                            )
+                            note = ""
+                            if r.get("visits") == "0":
+                                note = (
+                                    "proof-pieces reuse: proof_ms=0/visits=0 is not zero cost "
+                                    "(verification+refinement in total_ms/post_ms)"
+                                )
+                            row.update({
                                 "verdict": r["verdict"],
                                 "pvlen": r["pvlen"],
                                 "proven_bound": r["proven_bound"],
@@ -333,12 +463,21 @@ def main() -> int:
                                 "proof_ms": r["proof_ms"],
                                 "post_ms": r["post_ms"],
                                 "total_ms": r["total_ms"],
-                                "wall_s": f"{wall_s:.1f}",
+                                "wall_s": f"{phase_wall_s:.2f}",
                                 "root_pp_ms": r["root_pp_ms"],
                                 "harvest_extract_ms": r["harvest_extract_ms"],
                                 "harvest_verify_ms": r["harvest_verify_ms"],
                                 "root_rebuild_ms": r["root_rebuild_ms"],
                                 "root_verify_ms": r["root_verify_ms"],
+                                "rebuild_used_nodes": r["rebuild_used_nodes"],
+                                "rebuild_calls": r["rebuild_calls"],
+                                "rebuild_memo_hits": r["rebuild_memo_hits"],
+                                "rebuild_clone_calls": r["rebuild_clone_calls"],
+                                "rebuild_clone_nodes": r["rebuild_clone_nodes"],
+                                "rebuild_clone_ms": r["rebuild_clone_ms"],
+                                "rebuild_movegen_ms": r["rebuild_movegen_ms"],
+                                "rebuild_sfen_ms": r["rebuild_sfen_ms"],
+                                "rebuild_stop": r["rebuild_stop"],
                                 "pv_extract_ms": r["pv_extract_ms"],
                                 "refine_andor_ms": r["refine_andor_ms"],
                                 "mudaai_filter_ms": r["mudaai_filter_ms"],
@@ -353,17 +492,46 @@ def main() -> int:
                                 "dom_hits": r["dom_hits"],
                                 "pp_hits": r["pp_hits"],
                                 "peak_rss_mb": round(int(r["peak_rss_kb"]) / 1024, 1),
+                                "note": note,
                             })
-                        writer.writerow(base)
-                        f.flush()
-                        os.fsync(f.fileno())
-                        done.add(resume_key_from_row({k: str(v) for k, v in base.items()}, args.ignore_sha))
-                        print(
-                            f"done {pid} {cfg_name} rep={rep} {phase}: "
-                            f"{base.get('verdict')} proof_ms={base.get('proof_ms', '-')} "
-                            f"post_ms={base.get('post_ms', '-')} total_ms={base.get('total_ms', '-')}",
-                            flush=True,
-                        )
+                            write_and_fsync(writer, f, row)
+                            recorded_phases.add(phase)
+                            done.add(resume_key_from_row({k: str(v) for k, v in row.items()}, args.ignore_sha))
+                            print(
+                                f"done {pid} {cfg_name} [{args.policy_label}] rep={rep} {phase}: "
+                                f"{row['verdict']} proof_ms={row['proof_ms']} "
+                                f"post_ms={row['post_ms']} rebuild_ms={row['root_rebuild_ms']} "
+                                f"clone_ms={row['rebuild_clone_ms']} total_ms={row['total_ms']}",
+                                flush=True,
+                            )
+                    finally:
+                        timer.cancel()
+                        proc.wait()
+                        stderr_thread.join(timeout=1.0)
+
+                    timed_out = 1 if timed_out_flag.is_set() else 0
+                    missing_phases = [p for p in key_phases if p not in recorded_phases]
+                    if missing_phases:
+                        total_wall_s = time.monotonic() - t_start
+                        for phase in missing_phases:
+                            row = build_base_row(
+                                run_id, sha, dirty, runner_hash, pid, shash,
+                                stated, cfg_name, cfg, args, rrb_nodes,
+                                rrb_ms_cap, phase, rep_str,
+                            )
+                            row.update({
+                                "verdict": "timeout" if timed_out else "error",
+                                "wall_s": f"{total_wall_s:.2f}",
+                                "timed_out": timed_out,
+                                "note": "driver timeout: process killed" if timed_out else f"runner exited rc={proc.returncode} without row",
+                            })
+                            write_and_fsync(writer, f, row)
+                            done.add(resume_key_from_row({k: str(v) for k, v in row.items()}, args.ignore_sha))
+                            print(
+                                f"done {pid} {cfg_name} [{args.policy_label}] rep={rep} {phase}: "
+                                f"{row['verdict']} wall_s={row['wall_s']}",
+                                flush=True,
+                            )
     return 0
 
 

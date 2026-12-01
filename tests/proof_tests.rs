@@ -6,8 +6,8 @@ use rust_tsume::control::{Control, StopReason};
 use rust_tsume::piece::Color;
 use rust_tsume::proof::{
     build_proof, build_proof_for, build_proof_for_controlled, build_proof_for_with_control,
-    check_proof, check_proof_for, check_proof_for_cancellable, clone_proof_controlled,
-    proof_plies, proof_plies_controlled, verify_proof_covering, Proof,
+    check_proof, check_proof_for, check_proof_for_cancellable, clone_proof_controlled, proof_plies,
+    proof_plies_controlled, verify_proof_covering, Proof,
 };
 use rust_tsume::proofpieces::attacker_hand_requirement_controlled;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -274,4 +274,16 @@ fn build_proof_for_with_control_mid_run_cancellation() {
     } else {
         assert!(out.proof.is_some());
     }
+}
+
+#[test]
+fn build_proof_for_with_control_reports_build_and_clone_stats() {
+    let b = Board::from_sfen(Z076).unwrap();
+    let mut ctl = Control::new(None, None, Some(2_000_000));
+    let out = build_proof_for_with_control(&b, Color::Black, 9, &mut ctl);
+    assert!(out.proof.is_some());
+    assert!(out.stats.build_calls > 0);
+    assert!(out.stats.clone_calls > 0);
+    assert!(out.stats.clone_nodes >= out.stats.clone_calls);
+    assert!(out.nodes_used >= out.stats.build_calls + out.stats.clone_nodes);
 }

@@ -1,21 +1,22 @@
 //! Single-position df-pn runner for the benchmark driver (`bench/run_matrix.py`).
 //! One process solves one position, so every invocation is a cold start for
 //! process-level caches; with `RT_BENCH_REPEAT=1` the same solver solves the
-//! position a second time and the second line is labelled `phase=warm` (the
-//! proof-pieces cache survives across `solve()` calls on one solver; everything
-//! else is reset by `solve()`).
+//! position a second time and the second line is labelled `phase=warm`.
 //!
 //! Configuration comes from the environment:
-//!   RT_BENCH_SFEN          position (required)
-//!   RT_BENCH_DEADLINE_MS   per-solve solver deadline (default 60000)
-//!   RT_BENCH_PROOF_ONLY    1 = ProofOnly mode (no refinement/filter)
-//!   RT_BENCH_REPEAT        1 = solve twice, second line phase=warm
-//!   RT_BENCH_DOMINANCE     0 = disable dominance pruning (default 1)
-//!   RT_BENCH_VISIT_BUDGET  visit budget per solve (default 100000000)
+//!   RT_BENCH_PRINT_DEFAULTS    1 = print compiled default caps and exit
+//!   RT_BENCH_SFEN              position (required unless printing defaults)
+//!   RT_BENCH_DEADLINE_MS       per-solve solver deadline (default 60000)
+//!   RT_BENCH_PROOF_ONLY        1 = ProofOnly mode (no refinement/filter)
+//!   RT_BENCH_REPEAT            1 = solve twice, second line phase=warm
+//!   RT_BENCH_DOMINANCE         0 = disable dominance pruning (default 1)
+//!   RT_BENCH_VISIT_BUDGET      visit budget per solve (default 100000000)
+//!   RT_BENCH_ROOT_REBUILD_NODES  override root rebuild node budget (`0` disables)
+//!   RT_BENCH_ROOT_REBUILD_MS     override root rebuild time cap in ms (`none` = None)
 //!   RT_EST_DEPTH / RT_EST_BUDGET / RT_EST_LAZY   estimation knobs
-//!   RT_DFPN_PROFILE        1 = profile split on stderr (driver parses
-//!                          the estimate call count and estimate time)
+//!   RT_DFPN_PROFILE            1 = profile split on stderr
 use rust_tsume::board::Board;
+use rust_tsume::control::StopReason;
 use rust_tsume::dfpn::{DfpnResult, DfpnSolver};
 use std::time::{Duration, Instant};
 
@@ -64,7 +65,55 @@ fn fmt_ms(us: u64) -> String {
     format!("{:.2}", us as f64 / 1000.0)
 }
 
+fn stop_reason_label(reason: Option<StopReason>) -> &'static str {
+    match reason {
+        None => "none",
+        Some(StopReason::NodeBudget) => "node_budget",
+        Some(StopReason::Deadline) => "deadline",
+        Some(StopReason::Cancelled) => "cancelled",
+        Some(StopReason::MemoryBudget) => "memory_budget",
+    }
+}
+
 fn main() {
+    let visit_budget: u64 = std::env::var("RT_BENCH_VISIT_BUDGET")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000_000);
+    let mut solver = DfpnSolver::new(visit_budget);
+
+    let mut rrb = solver.root_rebuild_budget();
+    let mut rrb_overridden = false;
+    if let Ok(v) = std::env::var("RT_BENCH_ROOT_REBUILD_NODES") {
+        if let Ok(n) = v.parse::<u64>() {
+            rrb.max_nodes = n;
+            rrb_overridden = true;
+        }
+    }
+    if let Ok(v) = std::env::var("RT_BENCH_ROOT_REBUILD_MS") {
+        if v.is_empty() || v.eq_ignore_ascii_case("none") {
+            rrb.max_ms = None;
+            rrb_overridden = true;
+        } else if let Ok(ms) = v.parse::<u64>() {
+            rrb.max_ms = Some(ms);
+            rrb_overridden = true;
+        }
+    }
+    if rrb_overridden {
+        solver.set_root_rebuild_budget(rrb);
+    }
+
+    let eff_rrb = solver.root_rebuild_budget();
+    let rrb_ms_cap: i64 = eff_rrb.max_ms.map(|m| m as i64).unwrap_or(-1);
+
+    if std::env::var("RT_BENCH_PRINT_DEFAULTS").as_deref() == Ok("1") {
+        println!(
+            "DEFAULTS\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}",
+            eff_rrb.max_nodes
+        );
+        return;
+    }
+
     let sfen = std::env::var("RT_BENCH_SFEN").expect("RT_BENCH_SFEN is required");
     let deadline_ms: u64 = std::env::var("RT_BENCH_DEADLINE_MS")
         .ok()
@@ -79,13 +128,8 @@ fn main() {
     let dominance = std::env::var("RT_BENCH_DOMINANCE")
         .map(|v| v != "0")
         .unwrap_or(true);
-    let visit_budget: u64 = std::env::var("RT_BENCH_VISIT_BUDGET")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100_000_000);
 
     let board = Board::from_sfen(&sfen).expect("invalid SFEN");
-    let mut solver = DfpnSolver::new(visit_budget);
     solver.set_proof_only(proof_only);
     solver.set_use_dominance(dominance);
 
@@ -118,13 +162,23 @@ fn main() {
             | DfpnResult::Unknown { visits, nodes } => (*visits, *nodes),
         };
         println!(
-            "BENCH1\tphase={phase}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={}\tpeak_rss_kb={}",
+            "BENCH1\tphase={phase}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={}\tpeak_rss_kb={}",
+            eff_rrb.max_nodes,
             total_ms.saturating_sub(proof_ms),
             fmt_ms(timings.root_pp_lookup_us),
             fmt_ms(timings.pp_harvest_extract_us),
             fmt_ms(timings.pp_harvest_verify_us),
             fmt_ms(timings.pp_root_rebuild_us),
             fmt_ms(timings.pp_root_verify_us),
+            timings.pp_root_rebuild_nodes,
+            timings.pp_root_rebuild_calls,
+            timings.pp_root_rebuild_memo_hits,
+            timings.pp_root_rebuild_clone_calls,
+            timings.pp_root_rebuild_clone_nodes,
+            fmt_ms(timings.pp_root_rebuild_clone_us),
+            fmt_ms(timings.pp_root_rebuild_movegen_us),
+            fmt_ms(timings.pp_root_rebuild_sfen_us),
+            stop_reason_label(timings.pp_root_rebuild_stop),
             fmt_ms(timings.pv_extract_us),
             fmt_ms(timings.refine_andor_us),
             fmt_ms(timings.mudaai_filter_us),

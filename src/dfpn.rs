@@ -68,7 +68,7 @@ use crate::solver::{verify_pv, verify_pv_for};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const INF: u32 = 1_000_000_000;
 
@@ -246,13 +246,38 @@ pub struct DfpnSolver {
     last_proven_bound: Option<usize>,
     /// Detailed per-phase wall-clock breakdown of the last `solve()`.
     last_timings: SolveTimings,
+    /// Independent resource cap for root proof-tree fallback rebuilds (Phase B-2).
+    root_rebuild_budget: RootRebuildBudget,
     /// Proof-pieces cache (証明駒): persists across `solve` calls
     /// on this instance, unlike the per-search state above.
     ppt: ProofPieces,
 }
 
+/// Independent resource cap for root fallback `build_proof_for_with_control`
+/// in `populate_proof_pieces()` (Phase B-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootRebuildBudget {
+    /// Maximum nodes for root fallback `build_proof_for_with_control` (`0` disables fallback).
+    pub max_nodes: u64,
+    /// Optional wall-clock cap in milliseconds for root fallback (`None` = solver deadline only).
+    pub max_ms: Option<u64>,
+}
+
+impl Default for RootRebuildBudget {
+    fn default() -> Self {
+        Self {
+            // Deterministic node cap (50k nodes, no wall-clock cap): preserves
+            // small/medium root cache wins even in debug/slower CPUs (e.g.
+            // z076 needs ~21.3k nodes) while capping deep exhaustive fallbacks
+            // (z010 drops from ~31.8s / 317 MB to ~3.0s / 17 MB in release).
+            max_nodes: 50_000,
+            max_ms: None,
+        }
+    }
+}
+
 /// Per-phase wall-clock breakdown (in microseconds) and counters of
-/// the most recent `DfpnSolver::solve()` call (Phase B).
+/// the most recent `DfpnSolver::solve()` call (Phase B / B-2).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SolveTimings {
     pub root_pp_lookup_us: u64,
@@ -263,6 +288,15 @@ pub struct SolveTimings {
     pub pp_root_verify_us: u64,
     pub pp_harvested: usize,
     pub pp_root_rebuilt: bool,
+    pub pp_root_rebuild_nodes: u64,
+    pub pp_root_rebuild_calls: u64,
+    pub pp_root_rebuild_memo_hits: u64,
+    pub pp_root_rebuild_clone_calls: u64,
+    pub pp_root_rebuild_clone_nodes: u64,
+    pub pp_root_rebuild_clone_us: u64,
+    pub pp_root_rebuild_movegen_us: u64,
+    pub pp_root_rebuild_sfen_us: u64,
+    pub pp_root_rebuild_stop: Option<StopReason>,
     pub pv_extract_us: u64,
     pub refine_andor_us: u64,
     pub mudaai_filter_us: u64,
@@ -474,6 +508,17 @@ impl DfpnSolver {
             dominance_hits: 0,
             last_proven_bound: None,
             last_timings: SolveTimings::default(),
+            root_rebuild_budget: RootRebuildBudget {
+                max_nodes: std::env::var("RT_ROOT_REBUILD_NODES")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| RootRebuildBudget::default().max_nodes),
+                max_ms: match std::env::var("RT_ROOT_REBUILD_MS") {
+                    Ok(v) if v.is_empty() || v.eq_ignore_ascii_case("none") => None,
+                    Ok(v) => v.parse().ok(),
+                    Err(_) => RootRebuildBudget::default().max_ms,
+                },
+            },
             ppt: ProofPieces::new(),
         }
     }
@@ -538,6 +583,14 @@ impl DfpnSolver {
 
     pub fn last_timings(&self) -> &SolveTimings {
         &self.last_timings
+    }
+
+    pub fn set_root_rebuild_budget(&mut self, budget: RootRebuildBudget) {
+        self.root_rebuild_budget = budget;
+    }
+
+    pub fn root_rebuild_budget(&self) -> RootRebuildBudget {
+        self.root_rebuild_budget
     }
 
     pub fn set_arena_cap(&mut self, cap: usize) {
@@ -1616,29 +1669,53 @@ impl DfpnSolver {
         // an explicit proven upper bound is known (never substitute a
         // single witness PV length).
         let root_board = self.nodes[0].board.clone();
-        if !self.ppt.has(&root_board, self.attacker_color) && ctl.check_now().is_ok() {
+        if self.root_rebuild_budget.max_nodes > 0
+            && self.root_rebuild_budget.max_ms != Some(0)
+            && !self.ppt.has(&root_board, self.attacker_color)
+            && ctl.check_now().is_ok()
+        {
             if let Ok(ProvenBound::Known(bound)) = self.proven_upper_bound(0, &mut ctl) {
+                let rebuild_deadline = match (deadline, self.root_rebuild_budget.max_ms) {
+                    (Some(d), Some(ms)) => Some(d.min(Instant::now() + Duration::from_millis(ms))),
+                    (None, Some(ms)) => Some(Instant::now() + Duration::from_millis(ms)),
+                    (d, None) => d,
+                };
+                let mut rebuild_ctl = Control::new(
+                    stop_arc.as_deref(),
+                    rebuild_deadline,
+                    Some(self.root_rebuild_budget.max_nodes),
+                );
                 let t_reb = Instant::now();
                 let outcome = build_proof_for_with_control(
                     &root_board,
                     self.attacker_color,
                     bound,
-                    &mut ctl,
+                    &mut rebuild_ctl,
                 );
                 self.last_timings.pp_root_rebuild_us = t_reb.elapsed().as_micros() as u64;
+                self.last_timings.pp_root_rebuild_nodes = outcome.nodes_used;
+                self.last_timings.pp_root_rebuild_calls = outcome.stats.build_calls;
+                self.last_timings.pp_root_rebuild_memo_hits = outcome.stats.memo_hits;
+                self.last_timings.pp_root_rebuild_clone_calls = outcome.stats.clone_calls;
+                self.last_timings.pp_root_rebuild_clone_nodes = outcome.stats.clone_nodes;
+                self.last_timings.pp_root_rebuild_clone_us = outcome.stats.clone_us;
+                self.last_timings.pp_root_rebuild_movegen_us = outcome.stats.movegen_us;
+                self.last_timings.pp_root_rebuild_sfen_us = outcome.stats.sfen_key_us;
+                self.last_timings.pp_root_rebuild_stop = outcome.stop_reason;
                 if let Some(tree) = outcome.proof {
+                    let mut verify_ctl = Control::new(stop_arc.as_deref(), deadline, Some(pool));
                     let t_rver = Instant::now();
                     if matches!(
                         check_proof_for_controlled(
                             &root_board,
                             &tree,
                             self.attacker_color,
-                            &mut ctl,
+                            &mut verify_ctl,
                         ),
                         Ok(true)
                     ) && self
                         .ppt
-                        .insert_controlled(&root_board, tree, self.attacker_color, &mut ctl)
+                        .insert_controlled(&root_board, tree, self.attacker_color, &mut verify_ctl)
                         .is_ok()
                     {
                         self.last_timings.pp_root_rebuilt = true;
