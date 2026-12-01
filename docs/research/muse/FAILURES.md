@@ -196,3 +196,31 @@ asserts its anchor, and surprising behavior is traced
 before it is theorized about. The trace hooks (RT_TRACE)
 and arena/certify debug dumps added for this diagnosis
 are kept as research diagnostics.
+
+## F14 — Cycle 7 cost claim was visits-scoped, read as general
+My Cycle 7 summary claimed Certified's cost was
+"essentially identical" to the complete-graph oracle.
+True for visits and arena; false for wall-clock at
+n=30 density (~9.3x slower, certification overhead).
+First discoverer: adversarial reviewer. Lesson: cost
+claims must name their metric; visits are not time.
+This is why the owner's Cycle 8 directive (measure
+wall time, validation counts, SCC time, memory) matters.
+
+## F15 — refresh_scc partition diff is ID-based and over-fires
+The changed-set compares member sets keyed by Tarjan
+component IDs, which renumber between refreshes; an
+unchanged component can compare as changed, producing
+spurious merge events (11 events on a 14-node graph,
+per the Cycle 7 review). Downstream, spurious events
+trigger validations whose masking accidentally aided
+completeness — so the precise cycle gate (C8-H6)
+"regressed" Unknown 0->1 on mutations by removing
+accidents, not by missing real merges. Fix direction:
+canonical (ID-independent) partition diff, then
+re-baseline every mode that consumes merge events.
+First discoverer: Cycle 7 adversarial reviewer
+(over-inclusion note); impact identified in Cycle 8.
+
+## F16 — Memoized certification: fewer calls, more time (Cycle 8)
+Claim attempted: memoize walk-independent subtree results across one validation round to cut the 43M cert_rec calls on dense graphs. Measured: calls fell to 30M, but validation time ROSE (8.1s -> 22.3s with Vec signature keys; 10.5s with interned u32 keys). Two compounding causes: (1) most subtree results in dense cyclic graphs are walk-DEPENDENT (repetition leaves are everywhere), so the reusable fraction is small; (2) per-call key handling (clone/hash/lookup) is paid on all 30M calls to save a minority. Lesson: for walk-shaped costs, count the DEPENDENT fraction before building reuse machinery; reuse pays only when the independent fraction dominates. Reverted completely (owner rule: ineffective changes are not adopted).

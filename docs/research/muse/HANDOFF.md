@@ -165,3 +165,60 @@ PR作成でサイクルを止めない。節目ではローカルコミットで
   未完の将来候補は NEXT.md 末尾（SFEN化、推定・遅延展開の
   モデル拡張、TCA、C3完全性天井の解消）。
 - PR #8／#9 とも未マージで本人の判断待ち。
+
+## Night run 2026-12-02 (owner instruction via relay)
+
+Autonomous loop continues overnight: Cycle 7 review ->
+Cycle 8 (signature compression) -> Cycle 9 (shogi layer)
+-> Cycle 10 (production integration, feature-flagged PR).
+Night protocol: local commit at each cycle end; pushes
+attempted but never blocking; unpushed items listed here.
+mate_within guard: DONE this evening (see PR #8 comment
+7315587321). Morning summary due in this file and in the
+chat's final report: cycles run, results, rejected
+hypotheses, remaining items.
+
+### Unpushed (night run)
+- (none as of 2026-12-02 ~01:00 JST: night-plan and
+  Cycle 8 partial commits pushed, remote 833ed9e.)
+
+## PR #8 MERGED (2026-12-02, owner approval at HEAD c3cb110)
+
+Merge commit 5cb8e4eecca1ed02144f46a2e887673459c94876;
+main now contains the Cycles 1-7 research foundation.
+Approval scope: research foundation only, NOT production
+adoption. Cycle 7's results remain provisional until its
+adversarial review returns. Owner's Cycle 8 additions:
+remove the scc_exact_solve dependence in certification,
+localize SCC recomputation, validate only affected
+certificates, DAG-ify disproof certificates (ProofDag
+commonality), and measure wall time / validation counts /
+SCC update time / peak memory, not just visits.
+
+## 2026-12-02 Cycle 8 status
+- Local commit ade2ebb, pushed (remote 117e707). Tests: 154 passed.
+- F15 fixed (canonical member-set diff); regression suite tests/cycle8_regression.rs includes the F15 case explicitly.
+- Re-baseline done post-F15 (examples/rebaseline.rs); E7 generation verdict was partly an F15 artifact (see EXPERIMENTS E8 part 3).
+- Profiling: certification walks are 88% of Certified time on dense graphs (43M calls); SCC recompute 0.009%, exact solves ~0. Memoization tried and REVERTED (F16).
+- Adopted: two-phase validation, hd-gate. Flag-only: cone differential (tail benefit only), no-exact. 2x target NOT met (~7-8x remains); the identified route is DAG certification (design in NEXT.md).
+- Adversarial review of Cycle 8 changes: spawned 2026-12-02, verdict pending. Unpushed: none.
+
+## 2026-12-02 Cycle 8 formally complete
+- Adversarial review: all 6 claims survive (27,120 Certified solves, controls 1,928 FN). Recorded in EXPERIMENTS.md E8 review addendum. Reviewer harness: examples/rev8_hunt.rs.
+- Cycle 9 in progress: 9-1 ProofDag comparison done (PROOFDAG_COMPARISON.md), 9-2 pre-measurement done (share potential 99.6% on dense), 9-3 DAG prototype (dag_certify, Req-set fixpoint, cert_dag flag, walk fallback) implemented; three-way comparison + performance evaluation next.
+
+## Autonomous night run 2026-12-02 (coordinator: subagent, branch research/autonomous-c9plus-20261202)
+- Worktree: ~/workspace/shogi/rust-tsume-autonomous, base 442c46e
+  (canonical tree untouched; its untracked examples/dag_eval.rs
+  belongs to the parallel chat and was NOT touched).
+- Commits so far: 2bf0344 (C9 hypotheses pre-registered).
+- Baseline: release test suite at 442c46e = 154 passed / 0
+  failed / 1 ignored (known z010 slow test).
+- C9 structured corpora DONE: GHI 800 / mutations 196 /
+  random14 500 — zero false verdicts in all modes, zero
+  walk-vs-DAG verdict divergences, Unknown unchanged.
+  DAG cuts walk calls -75% on random14 but does not improve
+  wall time on small graphs (fixpoint overhead dominates),
+  as E9 pre-measurement predicted. Dense + hold-out running.
+- prod_audit (C9-H5) running.
+- Unpushed: all commits on this branch (push not yet tried).

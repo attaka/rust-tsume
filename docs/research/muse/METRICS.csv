@@ -32,3 +32,12 @@ date,cycle,experiment,corpus,metric,value,unit,sha,notes
 2026-12-02,C6,incremental-scc,mutations 196,false_nomate,100,graphs,d0ecd49,unsafe = 104; random sweep clean
 2026-12-02,C7,certified-reuse,GHI family 800,false_nomate+unknown,0+0,graphs,8b58e94,visits/arena identical to full-graph SCC oracle
 2026-12-02,C7,certified-reuse,random 1500,unknown,8,graphs,8b58e94,naive incremental FN on GHI family = 400 for contrast
+review-of-C7,adversarial,40000-graphs,0,0,see E7 addendum: soundness survives; wall-clock 9.3x gap at n=30 dense; Unknown gap 27 vs 2 per 1500 at scale
+2026-12-02,C9A,dag-compare-structured,GHI 800 + mutations 196 + random14 500,false verdicts (all modes),0,count,2bf0344,divergences walk vs dag = 0 on all three corpora
+2026-12-02,C9A,dag-compare-random14,500 graphs budget 50k,walk_calls dag-best vs walk-best,14727 vs 59168,count,2bf0344,-75% walk calls; wall not improved on small graphs (dag overhead)
+2026-12-02,C9A,baseline-tests,release full suite at 442c46e,passed,154/154,tests,442c46e,worktree baseline before C9 changes
+2026-12-02,C9A,dag-compare-dense-dev,30 graphs budget 50k,walk_calls dag-best vs walk-best,1535 vs 151255223,count,2bf0344,-99.999%; dag_certified 153051/153205; overflows 0; max antichain 12
+2026-12-02,C9A,dag-compare-dense-dev,30 graphs budget 50k,wall p95 ratio vs oracle dag-best,4.0x (10.32s vs 2.57s),ratio,2bf0344,2x target NOT met; was 8.1x for walk-best; dag_us 23.0s is the new bottleneck
+2026-12-02,C9A,dag-compare-dense-dev,30 graphs budget 50k,false verdicts + divergences,0 + 0,count,2bf0344,unk 3 identical in all modes
+2026-12-02,C10,worklist-fixpoint,dense dev 30 (same-run),dag_us sweep vs worklist,25.28s vs 10.41s,us,HEAD,-59%; certification outcomes identical on all corpora
+2026-12-02,C9A,dag-compare-dense-holdout,30 graphs seeds 100000+ altered params,dag_certified share,215219/215426 (99.90%),count,2bf0344,overflows 0; max antichain 13; FN=FM=0; unk 4 = walk
