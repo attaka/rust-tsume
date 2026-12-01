@@ -337,6 +337,7 @@ fn board_key(board: &Board) -> u64 {
 }
 
 mod frontier_witness;
+mod probe_cache;
 
 /// Bounded AND/OR used for initial estimation under [`Control`].
 /// Returns (pn, dn, mate_line, path_dependent). (0, INF, Some(line))
@@ -351,12 +352,18 @@ fn estimate(
     ctl: &mut Control,
     path: &mut Vec<u64>,
     hints: &mut frontier_witness::FrontierHints,
+    allowance: u64,
 ) -> (u32, u32, Option<Vec<Move>>, bool) {
     if ctl.step().is_err() {
         return (1, 1, None, false);
     }
     if path.contains(&board.hash) {
         return (INF, 0, None, true);
+    }
+    if cfg!(feature = "research-probe-cache") && depth > 0 {
+        if let Some((pn, dn)) = hints.cache.lookup(board, attacker, depth) {
+            return (pn, dn, None, false);
+        }
     }
     if cfg!(feature = "research-frontier-witness") && depth == 0 && hints.has_witness(board, attacker) {
         return (1, 1, None, false);
@@ -376,6 +383,18 @@ fn estimate(
     if depth == 0 {
         return (1, 1, None, false);
     }
+    // Share the local work allowance between siblings. If even one visit
+    // per move is unaffordable, use a positive one-ply width estimate.
+    let mut child_allowance = allowance;
+    if cfg!(feature = "research-adaptive-probes") {
+        let width = moves.len() as u64;
+        if allowance.saturating_sub(1) < width {
+            hints.cache.cuts += 1;
+            let cost = width.min(EST_CLAMP as u64) as u32;
+            return if attacker { (1, cost, None, false) } else { (cost, 1, None, false) };
+        }
+        child_allowance = (allowance - 1) / width;
+    }
     path.push(board.hash);
     let mut path_dep = false;
     let result = if attacker {
@@ -387,7 +406,7 @@ fn estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cpv, cpd) = estimate(&cb, false, depth - 1, ctl, path, hints);
+            let (cpn, cdn, cpv, cpd) = estimate(&cb, false, depth - 1, ctl, path, hints, child_allowance);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 break;
@@ -429,7 +448,7 @@ fn estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cpv, cpd) = estimate(&cb, true, depth - 1, ctl, path, hints);
+            let (cpn, cdn, cpv, cpd) = estimate(&cb, true, depth - 1, ctl, path, hints, child_allowance);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 all_proven = false;
@@ -472,6 +491,9 @@ fn estimate(
         }
     };
     path.pop();
+    if cfg!(feature = "research-probe-cache") && !result.3 && ctl.stop_reason().is_none() {
+        hints.cache.store(board, attacker, depth, result.0, result.1);
+    }
     result
 }
 
@@ -575,6 +597,10 @@ impl DfpnSolver {
 
     pub fn set_proof_only(&mut self, on: bool) {
         self.proof_only = on;
+    }
+
+    pub fn probe_reuse_counts(&self) -> (u64, u64) {
+        (self.frontier.cache.hits, self.frontier.cache.cuts)
     }
 
     pub fn estimate_movegen_counts(&self) -> (u64, u64) {
@@ -1019,7 +1045,7 @@ impl DfpnSolver {
         let mut ctl = Control::new(stop_arc.as_deref(), self.deadline, Some(self.est_budget));
         let mut path = path;
         let t_est = if self.prof { Some(Instant::now()) } else { None };
-        let r = estimate(board, attacker, self.est_depth, &mut ctl, &mut path, &mut self.frontier);
+        let r = estimate(board, attacker, self.est_depth, &mut ctl, &mut path, &mut self.frontier, self.est_budget);
         self.est_nodes += ctl.nodes_used();
         if ctl.is_aborted_externally() {
             self.aborted = true;

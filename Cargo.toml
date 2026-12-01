@@ -8,3 +8,5 @@ opt-level = 3
 
 [features]
 research-frontier-witness = []
+research-probe-cache = ["research-frontier-witness"]
+research-adaptive-probes = ["research-probe-cache"]

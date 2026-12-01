@@ -457,6 +457,8 @@ def main() -> int:
                                 )
                             if "est_generated" in r:
                                 note += f" est_generated={r['est_generated']} frontier_hits={r['frontier_hits']}"
+                            if "cache_hits" in r:
+                                note += f" cache_hits={r['cache_hits']} width_cuts={r['width_cuts']}"
                             row.update({
                                 "verdict": r["verdict"],
                                 "pvlen": r["pvlen"],

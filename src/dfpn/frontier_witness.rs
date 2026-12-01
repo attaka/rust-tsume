@@ -14,6 +14,7 @@ struct Witness {
 #[derive(Default)]
 pub(super) struct FrontierHints {
     last: [Option<Witness>; 2],
+    pub cache: super::probe_cache::ProbeCache,
     pub hits: u64,
     pub generated: u64,
 }
