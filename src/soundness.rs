@@ -350,6 +350,9 @@ pub fn mate_within(graph: &Graph, v: usize, k: u32) -> bool {
 /// most... distances are bounded by `n` for Or-roots in alternating
 /// graphs; `2n` is used as a safe bound for arbitrary kind layouts.
 pub fn reference_solve(graph: &Graph) -> Vec<Option<u32>> {
+    if !graph_shape_ok(graph) {
+        return vec![None; graph.kinds.len()];
+    }
     let n = graph.kinds.len();
     let bound = 2 * n as u32;
     let mut solver = RefSolver {
@@ -381,12 +384,26 @@ pub fn reference_solve(graph: &Graph) -> Vec<Option<u32>> {
 /// it is a non-mate terminal or has a child that is out).
 /// These local conditions are necessary and sufficient for the
 /// assignment to be the least fixed point.
-pub fn check_distances(graph: &Graph, dist: &[Option<u32>]) -> bool {
+/// Shape consistency of a [`Graph`]: the three parallel
+/// arrays must have equal length and every child id must be
+/// in range. Public entry points in this module validate
+/// this first (PR #8 review follow-up): the certificate
+/// checkers return `false` on a malformed graph, and the
+/// solvers degrade to all-`None` / `Unknown` instead of
+/// panicking on out-of-bounds indexing.
+pub fn graph_shape_ok(graph: &Graph) -> bool {
     let n = graph.kinds.len();
-    if dist.len() != n {
+    graph.children.len() == n
+        && graph.mate_leaf.len() == n
+        && graph.children.iter().flatten().all(|&c| c < n)
+}
+
+pub fn check_distances(graph: &Graph, dist: &[Option<u32>]) -> bool {
+    if !graph_shape_ok(graph) {
         return false;
     }
-    if graph.children.iter().flatten().any(|&c| c >= n) {
+    let n = graph.kinds.len();
+    if dist.len() != n {
         return false;
     }
     for v in 0..n {
@@ -459,6 +476,9 @@ pub fn check_distances(graph: &Graph, dist: &[Option<u32>]) -> bool {
 /// arbitrary. Callers needing a global certificate must pair
 /// this with [`check_distances`].
 pub fn check_nomate_region(graph: &Graph, dist: &[Option<u32>], root: usize) -> bool {
+    if !graph_shape_ok(graph) {
+        return false;
+    }
     let n = graph.kinds.len();
     if dist.len() != n || root >= n {
         return false;
@@ -624,7 +644,7 @@ pub fn tarjan_scc(graph: &Graph) -> Vec<usize> {
             self.next_index += 1;
             self.stack.push(v);
             self.on_stack[v] = true;
-            let children = self.graph.children[v].clone();
+            let children = self.graph.children.get(v).cloned().unwrap_or_default();
             for w in children {
                 if w >= self.graph.kinds.len() {
                     continue;
@@ -650,6 +670,9 @@ pub fn tarjan_scc(graph: &Graph) -> Vec<usize> {
         }
     }
     let n = graph.kinds.len();
+    // Malformed shape (children.len() != n): missing rows are
+    // treated as empty so this never panics; callers needing
+    // validation should use graph_shape_ok.
     let mut t = Tarjan {
         graph,
         index: vec![usize::MAX; n],
@@ -676,6 +699,9 @@ pub fn tarjan_scc(graph: &Graph) -> Vec<usize> {
 /// everywhere (tested); it exists to measure the cost of
 /// exact cycle resolution as a recovery mechanism.
 pub fn scc_exact_solve(graph: &Graph) -> Vec<Option<u32>> {
+    if !graph_shape_ok(graph) {
+        return vec![None; graph.kinds.len()];
+    }
     let n = graph.kinds.len();
     let comp = tarjan_scc(graph);
     let ncomp = comp.iter().max().map_or(0, |m| m + 1);
@@ -1116,7 +1142,7 @@ impl<'a> GraphDfpn<'a> {
     /// Solve the root (graph node 0). Returns the verdict and the
     /// number of expansions used.
     pub fn solve_root(&mut self) -> (GVerdict, u64) {
-        if self.graph.kinds.is_empty() {
+        if self.graph.kinds.is_empty() || !graph_shape_ok(self.graph) {
             return (GVerdict::Unknown, 0);
         }
         let root = self.materialize(0, &[]);

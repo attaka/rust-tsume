@@ -978,3 +978,58 @@ fn stale_stopgap_collapses_to_unsafe_on_structured_corpora() {
         "stale stopgap must match the unsafe failure count"
     );
 }
+
+// ---------------------------------------------------------------------------
+// PR #8 review follow-up: Graph shape consistency guard.
+// ---------------------------------------------------------------------------
+
+use rust_tsume::soundness::graph_shape_ok;
+
+fn malformed(children_len: usize, mate_leaf_len: usize) -> rust_tsume::oracle::Graph {
+    let mut g = decode("O>1;A!");
+    g.children.truncate(children_len);
+    while g.children.len() < children_len {
+        g.children.push(vec![]);
+    }
+    g.mate_leaf.truncate(mate_leaf_len);
+    while g.mate_leaf.len() < mate_leaf_len {
+        g.mate_leaf.push(false);
+    }
+    g
+}
+
+#[test]
+fn malformed_graph_shapes_are_rejected_not_panicked() {
+    // children shorter than kinds.
+    let g = malformed(1, 2);
+    assert!(!graph_shape_ok(&g));
+    assert!(!check_distances(&g, &[Some(1), Some(0)]));
+    assert!(!check_nomate_region(&g, &[None, None], 0));
+    assert_eq!(reference_solve(&g), vec![None, None]);
+    assert_eq!(scc_exact_solve(&g), vec![None, None]);
+    let _ = tarjan_scc(&g); // must not panic
+    let cfg = DfpnConfig {
+        budget: 1_000,
+        stopgap: true,
+        share: true,
+    };
+    assert_eq!(
+        GraphDfpn::with_mode(&g, cfg, GMode::SccConditioned)
+            .solve_root()
+            .0,
+        GVerdict::Unknown
+    );
+    // mate_leaf shorter than kinds.
+    let g = malformed(2, 1);
+    assert!(!graph_shape_ok(&g));
+    assert!(!check_distances(&g, &[Some(1), Some(0)]));
+    assert_eq!(reference_solve(&g), vec![None, None]);
+    // children longer than kinds.
+    let g = malformed(3, 2);
+    assert!(!graph_shape_ok(&g));
+    assert!(!check_distances(&g, &[Some(1), Some(0)]));
+    // Well-formed graphs pass.
+    let g = decode("O>1;A!");
+    assert!(graph_shape_ok(&g));
+    assert!(check_distances(&g, &[Some(1), Some(0)]));
+}
