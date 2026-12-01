@@ -162,6 +162,16 @@ struct ProvenLeaf {
     upper_bound: usize,
 }
 
+/// Explicit forced-mate plies upper bound across all defences in a proven
+/// subgraph (Phase A-1 / PR #1 P0). Never fall back to `pv.len()` when
+/// `Unknown`: a single witness PV can be strictly shorter than the full
+/// forced mate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvenBound {
+    Known(usize),
+    Unknown,
+}
+
 pub struct DfpnSolver {
     nodes: Vec<Node>,
     /// Graph index: full position hash -> arena index. Every created
@@ -229,6 +239,9 @@ pub struct DfpnSolver {
     ghi_unsafe: bool,
     /// Disproof-direction hand-dominance pruning (Phase A-5).
     use_dominance: bool,
+    /// Proven forced-mate upper bound of the last `solve()` (None when
+    /// unknown or not a mate).
+    last_proven_bound: Option<usize>,
     /// Proof-pieces cache (証明駒): persists across `solve` calls
     /// on this instance, unlike the per-search state above.
     ppt: ProofPieces,
@@ -417,6 +430,7 @@ impl DfpnSolver {
             hd_unshared: 0,
             ghi_unsafe: false,
             use_dominance: true,
+            last_proven_bound: None,
             ppt: ProofPieces::new(),
         }
     }
@@ -471,6 +485,10 @@ impl DfpnSolver {
         self.last_proof_ms
     }
 
+    pub fn last_proven_upper_bound(&self) -> Option<usize> {
+        self.last_proven_bound
+    }
+
     pub fn set_arena_cap(&mut self, cap: usize) {
         self.arena_cap = cap;
     }
@@ -516,6 +534,7 @@ impl DfpnSolver {
         self.max_depth = 0;
         self.hd_unshared = 0;
         self.aborted = false;
+        self.last_proven_bound = None;
         // The attacker is the side to move at the root; dominance
         // compares hands by this role (review round 2, P1-1).
         self.attacker_color = board.turn;
@@ -536,6 +555,7 @@ impl DfpnSolver {
                 Ok(Some(vp)) if verify_pv(board, &vp.pv) => {
                     self.last_proof_ms = 0;
                     if self.proof_only {
+                        self.last_proven_bound = Some(vp.upper_bound);
                         return DfpnResult::Mate {
                             pv: vp.pv,
                             visits: 0,
@@ -543,7 +563,14 @@ impl DfpnSolver {
                             pv_minimal: false,
                         };
                     }
-                    return self.refine_mate(board, vp.pv, vp.upper_bound, 0, 0);
+                    self.last_proven_bound = Some(vp.upper_bound);
+                    return self.refine_mate(
+                        board,
+                        vp.pv,
+                        ProvenBound::Known(vp.upper_bound),
+                        0,
+                        0,
+                    );
                 }
                 Err(StopReason::Cancelled | StopReason::Deadline) => {
                     self.aborted = true;
@@ -635,10 +662,11 @@ impl DfpnSolver {
             self.populate_proof_pieces();
             match self.extract_pv(root) {
                 Some(pv) if verify_pv(board, &pv) => {
-                    let bound = self
-                        .proven_upper_bound(root)
-                        .unwrap_or(pv.len())
-                        .max(pv.len());
+                    let bound = self.proven_upper_bound(root);
+                    self.last_proven_bound = match bound {
+                        ProvenBound::Known(ub) => Some(ub),
+                        ProvenBound::Unknown => None,
+                    };
                     self.refine_mate(board, pv, bound, visits, nodes)
                 }
                 _ => DfpnResult::Unknown { visits, nodes },
@@ -662,53 +690,50 @@ impl DfpnSolver {
         &mut self,
         board: &Board,
         pv: Vec<Move>,
-        bound: usize,
+        bound: ProvenBound,
         visits: u64,
         nodes: usize,
     ) -> DfpnResult {
-        let mut andor = crate::solver::Solver::new(self.visit_budget);
-        andor.set_exclude_mudaai(false);
-        andor.set_cancellation(self.stop.clone(), self.deadline);
-        match andor.solve(board, bound) {
-            crate::solver::SolveResult::Mate { pv: pv2, .. } => {
+        if let ProvenBound::Known(ub) = bound {
+            let mut andor = crate::solver::Solver::new(self.visit_budget);
+            andor.set_exclude_mudaai(false);
+            andor.set_cancellation(self.stop.clone(), self.deadline);
+            if let crate::solver::SolveResult::Mate { pv: pv2, .. } = andor.solve(board, ub) {
                 let (filtered, removed) = crate::mudaai::filter_pv(board, &pv2);
                 if removed > 0 && crate::mudaai::verify_line_modulo(board, &filtered) {
-                    DfpnResult::Mate {
+                    return DfpnResult::Mate {
                         pv: filtered,
                         visits,
                         nodes,
                         pv_minimal: true,
-                    }
-                } else {
-                    DfpnResult::Mate {
-                        pv: pv2,
-                        visits,
-                        nodes,
-                        pv_minimal: true,
-                    }
+                    };
                 }
+                return DfpnResult::Mate {
+                    pv: pv2,
+                    visits,
+                    nodes,
+                    pv_minimal: true,
+                };
             }
-            _ => {
-                // Refinement failed: fall back to the proven line
-                // with futile-interposition pairs filtered out
-                // (verified modulo mudaai), rather than presenting
-                // a line that still contains them.
-                let (filtered, removed) = crate::mudaai::filter_pv(board, &pv);
-                if removed > 0 && crate::mudaai::verify_line_modulo(board, &filtered) {
-                    DfpnResult::Mate {
-                        pv: filtered,
-                        visits,
-                        nodes,
-                        pv_minimal: false,
-                    }
-                } else {
-                    DfpnResult::Mate {
-                        pv,
-                        visits,
-                        nodes,
-                        pv_minimal: false,
-                    }
-                }
+        }
+        // Either the proven upper bound is unknown or the bounded
+        // refinement did not complete: fall back to the proven witness
+        // line with futile-interposition pairs filtered out, and never
+        // claim `pv_minimal: true`.
+        let (filtered, removed) = crate::mudaai::filter_pv(board, &pv);
+        if removed > 0 && crate::mudaai::verify_line_modulo(board, &filtered) {
+            DfpnResult::Mate {
+                pv: filtered,
+                visits,
+                nodes,
+                pv_minimal: false,
+            }
+        } else {
+            DfpnResult::Mate {
+                pv,
+                visits,
+                nodes,
+                pv_minimal: false,
             }
         }
     }
@@ -1262,9 +1287,11 @@ impl DfpnSolver {
     }
 
     /// Exact proven forced-mate plies upper bound across all defences in
-    /// the proven arena subgraph rooted at `root`. Returns `None` if any
-    /// required defender reply is unexpanded, unproven, or cyclic.
-    fn proven_upper_bound(&self, root: usize) -> Option<usize> {
+    /// the proven arena subgraph rooted at `root`. Returns
+    /// [`ProvenBound::Unknown`] if any required defender reply is
+    /// unexpanded, unproven, or cyclic -- never falls back to a single
+    /// PV length.
+    fn proven_upper_bound(&self, root: usize) -> ProvenBound {
         fn rec(
             solver: &DfpnSolver,
             idx: usize,
@@ -1335,7 +1362,10 @@ impl DfpnSolver {
         }
         let mut memo = HashMap::new();
         let mut visiting = std::collections::HashSet::new();
-        rec(self, root, &mut memo, &mut visiting)
+        match rec(self, root, &mut memo, &mut visiting) {
+            Some(ub) => ProvenBound::Known(ub),
+            None => ProvenBound::Unknown,
+        }
     }
 
     /// After a successful proof, harvest proof trees from the
@@ -1382,16 +1412,12 @@ impl DfpnSolver {
         ctl.absorb_child(&walk_ctl);
         // The root (arena index 0) matters most: if the arena walk
         // could not rebuild its tree (deep subtrees proven through
-        // shared nodes), fall back to the exhaustive builder,
-        // bounded by the proven upper bound (not just a single line's
-        // length).
+        // shared nodes), fall back to the exhaustive builder ONLY when
+        // an explicit proven upper bound is known (never substitute a
+        // single witness PV length).
         let root_board = self.nodes[0].board.clone();
         if !self.ppt.has(&root_board, self.attacker_color) && ctl.check_now().is_ok() {
-            if let Some(line) = self.extract_pv(0) {
-                let bound = self
-                    .proven_upper_bound(0)
-                    .unwrap_or(line.len())
-                    .max(line.len());
+            if let ProvenBound::Known(bound) = self.proven_upper_bound(0) {
                 let outcome = build_proof_for_with_control(
                     &root_board,
                     self.attacker_color,
@@ -1610,7 +1636,7 @@ mod tests {
                 upper_bound: 9,
             },
         );
-        assert_eq!(solver.proven_upper_bound(0), Some(11));
+        assert_eq!(solver.proven_upper_bound(0), ProvenBound::Known(11));
 
         let mut memo = HashMap::new();
         let mut visiting = std::collections::HashSet::new();
@@ -1657,6 +1683,89 @@ mod tests {
                 upper_bound: 1,
             },
         );
-        assert_eq!(solver.proven_upper_bound(0), None);
+        assert_eq!(solver.proven_upper_bound(0), ProvenBound::Unknown);
+    }
+
+    #[test]
+    fn proven_upper_bound_returns_unknown_for_unexpanded_sibling_and_cycles() {
+        let b = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
+        let mut solver = DfpnSolver::new(1000);
+        let mv1 = dummy_move();
+        let mv2 = Move {
+            from: Some(0),
+            to: 2,
+            promote: false,
+            drop_kind: None,
+        };
+        // Defender node with 2 replies: child 1 is proven leaf, child 2 is TT-proven Unexpanded
+        solver.nodes.push(Node {
+            board: b.clone(),
+            attacker: false,
+            pn: 0,
+            dn: INF,
+            state: NodeState::Expanded {
+                moves: vec![mv1, mv2],
+                children: vec![(mv1, 1), (mv2, 2)],
+            },
+            history_dependent: false,
+            estimated: true,
+        });
+        solver.nodes.push(Node {
+            board: b.clone(),
+            attacker: true,
+            pn: 0,
+            dn: INF,
+            state: NodeState::Terminal,
+            history_dependent: false,
+            estimated: true,
+        });
+        solver.proven_leaves.insert(
+            1,
+            ProvenLeaf {
+                pv: vec![mv1],
+                upper_bound: 1,
+            },
+        );
+        solver.nodes.push(Node {
+            board: b,
+            attacker: true,
+            pn: 0,
+            dn: INF,
+            state: NodeState::Unexpanded,
+            history_dependent: false,
+            estimated: true,
+        });
+        assert_eq!(solver.proven_upper_bound(0), ProvenBound::Unknown);
+
+        // Cycle in attacker-defender graph must also yield Unknown
+        solver.nodes[2].state = NodeState::Expanded {
+            moves: vec![mv1],
+            children: vec![(mv1, 0)],
+        };
+        assert_eq!(solver.proven_upper_bound(0), ProvenBound::Unknown);
+    }
+
+    #[test]
+    fn refine_mate_with_unknown_bound_never_claims_minimal_or_uses_pv_len() {
+        let b = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
+        let pv = vec![Move::from_usi("G*1b").unwrap()];
+        let mut solver = DfpnSolver::new(1_000_000);
+        match solver.refine_mate(&b, pv.clone(), ProvenBound::Unknown, 5, 10) {
+            DfpnResult::Mate {
+                pv: out_pv,
+                pv_minimal,
+                ..
+            } => {
+                assert!(!pv_minimal, "Unknown bound must never claim pv_minimal=true");
+                assert_eq!(out_pv, pv);
+            }
+            other => panic!("expected Mate with pv_minimal=false, got {other:?}"),
+        }
+        match solver.refine_mate(&b, pv, ProvenBound::Known(1), 5, 10) {
+            DfpnResult::Mate { pv_minimal, .. } => {
+                assert!(pv_minimal, "Known bound should allow refinement");
+            }
+            other => panic!("expected Mate with pv_minimal=true, got {other:?}"),
+        }
     }
 }
