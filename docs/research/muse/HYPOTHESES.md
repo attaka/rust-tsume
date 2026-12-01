@@ -242,3 +242,52 @@ failure (see EXPERIMENTS E7):
    on its derivation path. Also, the entry under
    certification is read raw; only other entries are read
    through the mask.
+
+## Cycle 8 — history-signature compression
+
+The SCC signature (path ∩ SCC(v)) is the cache key's
+variable part. In a large SCC it can grow to O(|SCC|)
+entries per key — a real memory cost at production scale
+(long tsume problems induce huge SCCs in the position
+graph), and the owner's Cycle 7 directive puts memory
+efficiency on equal footing with soundness.
+
+### C8-H1: Entry-point-only signatures are unsound
+Keeping only the first SCC member on the path (the entry
+point) discards *which* SCC members are blocked as
+repetition targets. Prediction: FalseNoMate returns on
+structured corpora, because two paths entering through
+the same node can block different internal nodes.
+### C8-H2: Bounded signatures with full-history fallback are sound but costly where SCCs are large
+If |signature| > k, keying by the full path instead is
+sound by construction (the fallback key is exact). The
+open question is quantitative: fallback frequency and
+arena growth on large-SCC corpora vs. unbounded SCC keys.
+### C8-H3: Signature length is a first-order cost on large-SCC corpora
+Measured mean/max signature length under SccConditioned
+will be a substantial fraction of SCC size on giant-SCC
+corpora (vs. ~0-2 on the GHI family, whose SCC has 4
+nodes) — i.e., compression matters exactly where the
+complete-graph scheme is otherwise strongest.
+
+### C8-H4: The exact-solve backstop in certification may be redundant
+validate_decided currently requires BOTH agreement with
+scc_exact_solve on the discovered graph AND a certifiable
+derivation. Hypothesis: the derivation check (closure +
+key faithfulness) alone is sufficient, and the exact
+solve — the most expensive part — can be dropped.
+Falsifiable: a CertifiedNoExact FalseNoMate anywhere.
+### C8-H5: Repetition-free entries never need revalidation
+An entry whose derivation contains no repetition leaf
+(history_dependent == false) rests only on terminal facts
+and fully materialized children; adding edges elsewhere
+cannot change its decided value. Hypothesis: skipping
+such entries in validate_decided is sound and removes
+most of the validation work.
+### C8-H6: Most expansions cannot change the SCC partition
+The partition changes only when a newly revealed edge
+closes a cycle. A reachability pre-check (does any new
+child reach back to the expanded node in the discovered
+graph?) can skip the full Tarjan rebuild with zero
+behavior change. Hypothesis: the large majority of
+expansions are skippable.

@@ -165,3 +165,34 @@ PR作成でサイクルを止めない。節目ではローカルコミットで
   未完の将来候補は NEXT.md 末尾（SFEN化、推定・遅延展開の
   モデル拡張、TCA、C3完全性天井の解消）。
 - PR #8／#9 とも未マージで本人の判断待ち。
+
+## Night run 2026-12-02 (owner instruction via relay)
+
+Autonomous loop continues overnight: Cycle 7 review ->
+Cycle 8 (signature compression) -> Cycle 9 (shogi layer)
+-> Cycle 10 (production integration, feature-flagged PR).
+Night protocol: local commit at each cycle end; pushes
+attempted but never blocking; unpushed items listed here.
+mate_within guard: DONE this evening (see PR #8 comment
+7315587321). Morning summary due in this file and in the
+chat's final report: cycles run, results, rejected
+hypotheses, remaining items.
+
+### Unpushed (night run)
+- 9ab19b9 night plan; 768bd9f Cycle 8 partial (signature
+  study, entry-point rejection, cert cost variants,
+  Cycle 7 review records). Push attempted 2026-12-02;
+  see sync json for outcome.
+
+## PR #8 MERGED (2026-12-02, owner approval at HEAD c3cb110)
+
+Merge commit 5cb8e4eecca1ed02144f46a2e887673459c94876;
+main now contains the Cycles 1-7 research foundation.
+Approval scope: research foundation only, NOT production
+adoption. Cycle 7's results remain provisional until its
+adversarial review returns. Owner's Cycle 8 additions:
+remove the scc_exact_solve dependence in certification,
+localize SCC recomputation, validate only affected
+certificates, DAG-ify disproof certificates (ProofDag
+commonality), and measure wall time / validation counts /
+SCC update time / peak memory, not just visits.

@@ -32,3 +32,4 @@ date,cycle,experiment,corpus,metric,value,unit,sha,notes
 2026-12-02,C6,incremental-scc,mutations 196,false_nomate,100,graphs,d0ecd49,unsafe = 104; random sweep clean
 2026-12-02,C7,certified-reuse,GHI family 800,false_nomate+unknown,0+0,graphs,8b58e94,visits/arena identical to full-graph SCC oracle
 2026-12-02,C7,certified-reuse,random 1500,unknown,8,graphs,8b58e94,naive incremental FN on GHI family = 400 for contrast
+review-of-C7,adversarial,40000-graphs,0,0,see E7 addendum: soundness survives; wall-clock 9.3x gap at n=30 dense; Unknown gap 27 vs 2 per 1500 at scale

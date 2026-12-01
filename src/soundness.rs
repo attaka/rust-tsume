@@ -631,6 +631,11 @@ pub enum GMode {
     /// merges SCCs. Whether that naive policy is sound is
     /// exactly the question under test (C6-H1 predicts not).
     SccIncremental,
+    /// SCC conditioning with an entry-point-only signature
+    /// (Cycle 8): the key keeps only the first path node
+    /// belonging to the node's SCC. Predicted unsound by
+    /// C8-H1 (the blocked set inside the SCC is discarded).
+    SccEntryPoint,
     /// Safety baseline for the incremental setting: the
     /// cache key is the node's *entire* path history. Sound
     /// by construction (an entry is only ever read under the
@@ -843,6 +848,33 @@ pub struct GraphDfpn<'a> {
     /// Per-graph-node component version
     /// (SccIncrGeneration mode only).
     versions: Vec<u64>,
+    /// Cycle 8 cost variants for SccIncrCertified.
+    cert_no_exact: bool,
+    /// Cycle 8: skip revalidation of repetition-free entries.
+    cert_hd_gate: bool,
+    /// Cycle 8: skip SCC refresh when no new edge closes a cycle.
+    local_scc: bool,
+    /// validate_decided call count (Cycle 8 stats).
+    pub validations: u64,
+    /// Decided entries that went through certification.
+    pub entries_checked: u64,
+    /// scc_exact_solve calls inside validation.
+    pub exact_solves: u64,
+    /// Full SCC refreshes performed.
+    pub refresh_full: u64,
+    /// SCC refreshes skipped by the cycle gate.
+    pub refresh_skipped: u64,
+    /// Signature length bound for SCC-signature modes
+    /// (0 = unbounded). When a signature exceeds the bound,
+    /// the key falls back to the full path history
+    /// (Cycle 8, C8-H2).
+    sig_bound: usize,
+    /// Largest signature length computed (Cycle 8 stats).
+    pub sig_max: usize,
+    /// Sum of signature lengths computed (Cycle 8 stats).
+    pub sig_total: u64,
+    /// Number of signatures computed (Cycle 8 stats).
+    pub sig_count: u64,
     /// Number of refreshes that changed some component.
     pub merge_events: u64,
     /// Entries masked by invalidation (Generation: bumped
@@ -875,7 +907,7 @@ impl<'a> GraphDfpn<'a> {
 
     pub fn with_mode(graph: &'a Graph, cfg: DfpnConfig, mode: GMode) -> Self {
         let scc = match mode {
-            GMode::SccConditioned => tarjan_scc(graph),
+            GMode::SccConditioned | GMode::SccEntryPoint => tarjan_scc(graph),
             GMode::SccIncremental
             | GMode::SccIncrDropAll
             | GMode::SccIncrGeneration
@@ -894,6 +926,18 @@ impl<'a> GraphDfpn<'a> {
             scc,
             discovered: vec![false; graph.kinds.len()],
             versions: vec![0; graph.kinds.len()],
+            cert_no_exact: false,
+            cert_hd_gate: false,
+            local_scc: false,
+            validations: 0,
+            entries_checked: 0,
+            exact_solves: 0,
+            refresh_full: 0,
+            refresh_skipped: 0,
+            sig_bound: 0,
+            sig_max: 0,
+            sig_total: 0,
+            sig_count: 0,
             merge_events: 0,
             invalidations: 0,
             resets: 0,
@@ -948,6 +992,16 @@ impl<'a> GraphDfpn<'a> {
         if self.mode == GMode::FullHistory {
             return (gid, path.to_vec());
         }
+        if self.mode == GMode::SccEntryPoint {
+            let c = self.scc[gid];
+            let sig: Vec<usize> = path
+                .iter()
+                .copied()
+                .filter(|&p| p < self.scc.len() && self.scc[p] == c)
+                .take(1)
+                .collect();
+            return (gid, sig);
+        }
         if matches!(self.mode, GMode::SccConditioned) || self.is_incremental() {
             let c = self.scc[gid];
             let mut sig: Vec<usize> = path
@@ -957,6 +1011,11 @@ impl<'a> GraphDfpn<'a> {
                 .collect();
             sig.sort_unstable();
             sig.dedup();
+            if self.sig_bound > 0 && sig.len() > self.sig_bound {
+                // Bounded-signature fallback (C8-H2): the
+                // full path is an exact key.
+                return (gid, path.to_vec());
+            }
             (gid, sig)
         } else {
             (gid, Vec::new())
@@ -990,6 +1049,9 @@ impl<'a> GraphDfpn<'a> {
     fn materialize(&mut self, gid: usize, path: &[usize]) -> usize {
         if self.cfg.share {
             let key = self.share_key(gid, path);
+            self.sig_count += 1;
+            self.sig_total += key.1.len() as u64;
+            self.sig_max = self.sig_max.max(key.1.len());
             if let Some(&idx) = self.shared.get(&key) {
                 let polluted = self.arena[idx].history_dependent;
                 if polluted && matches!(self.mode, GMode::Stopgap | GMode::StaleStopgap) {
@@ -1192,7 +1254,13 @@ impl<'a> GraphDfpn<'a> {
     /// with the exact discovered value and have a fully
     /// discovered reachable region.
     fn validate_decided(&mut self) {
-        let dist = scc_exact_solve(&self.discovered_graph());
+        self.validations += 1;
+        let dist = if self.cert_no_exact {
+            None
+        } else {
+            self.exact_solves += 1;
+            Some(scc_exact_solve(&self.discovered_graph()))
+        };
         // Invert the shared map: arena index -> its key
         // signature (entries not in the map get None and are
         // held to the strictest standard).
@@ -1215,10 +1283,24 @@ impl<'a> GraphDfpn<'a> {
                 );
             }
             let g = node.gid;
-            let agrees = if node.pn == 0 {
-                dist[g].is_some()
-            } else {
-                dist[g].is_none()
+            if self.cert_hd_gate && !node.history_dependent {
+                // Repetition-free derivation (C8-H5): rests
+                // only on terminal facts and fully
+                // materialized children; merges elsewhere
+                // cannot change the decided value.
+                self.arena[i].invalid = false;
+                continue;
+            }
+            self.entries_checked += 1;
+            let agrees = match &dist {
+                None => true,
+                Some(dist) => {
+                    if node.pn == 0 {
+                        dist[g].is_some()
+                    } else {
+                        dist[g].is_none()
+                    }
+                }
             };
             let ok = agrees && self.derivation_certifiable(i, sig_of.get(&i).map(|v| &v[..]));
             if ok {
@@ -1234,13 +1316,52 @@ impl<'a> GraphDfpn<'a> {
         self.invalidations += failures;
     }
 
+    /// Whether revealing `gid`'s edges can merge SCCs:
+    /// some child of `gid` is `gid` itself or reaches `gid`
+    /// through already-discovered nodes (Cycle 8, C8-H6).
+    fn closes_cycle(&self, gid: usize) -> bool {
+        for &c in &self.graph.children[gid] {
+            if c == gid {
+                return true;
+            }
+            if !self.discovered[c] {
+                continue;
+            }
+            // DFS from c over discovered nodes.
+            let mut seen = vec![false; self.graph.kinds.len()];
+            let mut stack = vec![c];
+            seen[c] = true;
+            while let Some(v) = stack.pop() {
+                if v == gid {
+                    return true;
+                }
+                if self.discovered[v] {
+                    for &w in &self.graph.children[v] {
+                        if !seen[w] {
+                            seen[w] = true;
+                            stack.push(w);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn expand(&mut self, idx: usize, path: &[usize]) {
         let gid = self.arena[idx].gid;
         if self.is_incremental() && !self.discovered[gid] {
             self.discovered[gid] = true;
-            let changed = self.refresh_scc();
-            if !changed.is_empty() {
-                self.on_merge(&changed);
+            if self.local_scc && !self.closes_cycle(gid) {
+                // No new edge closes a cycle: the SCC
+                // partition is unchanged (C8-H6).
+                self.refresh_skipped += 1;
+            } else {
+                self.refresh_full += 1;
+                let changed = self.refresh_scc();
+                if !changed.is_empty() {
+                    self.on_merge(&changed);
+                }
             }
         }
         let mut full_path: Vec<usize> = path.to_vec();
@@ -1537,6 +1658,24 @@ impl<'a> GraphDfpn<'a> {
 
     /// Solve the root (graph node 0). Returns the verdict and the
     /// number of expansions used.
+    /// Cycle 8 cost-variant switches (SccIncrCertified).
+    pub fn set_cert_no_exact(&mut self, on: bool) {
+        self.cert_no_exact = on;
+    }
+    /// Cycle 8: gate validation on history dependence.
+    pub fn set_cert_hd_gate(&mut self, on: bool) {
+        self.cert_hd_gate = on;
+    }
+    /// Cycle 8: cycle-gated local SCC refresh.
+    pub fn set_local_scc(&mut self, on: bool) {
+        self.local_scc = on;
+    }
+
+    /// Set the signature length bound (Cycle 8); 0 disables.
+    pub fn set_sig_bound(&mut self, bound: usize) {
+        self.sig_bound = bound;
+    }
+
     /// Number of arena entries created (memory proxy).
     pub fn arena_len(&self) -> usize {
         self.arena.len()

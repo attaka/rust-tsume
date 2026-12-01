@@ -196,3 +196,13 @@ asserts its anchor, and surprising behavior is traced
 before it is theorized about. The trace hooks (RT_TRACE)
 and arena/certify debug dumps added for this diagnosis
 are kept as research diagnostics.
+
+## F14 — Cycle 7 cost claim was visits-scoped, read as general
+My Cycle 7 summary claimed Certified's cost was
+"essentially identical" to the complete-graph oracle.
+True for visits and arena; false for wall-clock at
+n=30 density (~9.3x slower, certification overhead).
+First discoverer: adversarial reviewer. Lesson: cost
+claims must name their metric; visits are not time.
+This is why the owner's Cycle 8 directive (measure
+wall time, validation counts, SCC time, memory) matters.

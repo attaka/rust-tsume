@@ -280,3 +280,84 @@ re-certification) FN 0 everywhere but GHI family unk
 (1,1), + re-materialization at materialize/recursion,
 after fixing a silently unapplied patch — see
 FAILURES.md F13) reaches the table above.
+
+## E7 addendum — adversarial review of Cycle 7 (2026-12-02)
+
+Independent review in a copy; the E7 baseline reproduced
+digit-for-digit (all corpora x modes, visits and arena)
+before any attack. ~40,000 additional graphs: children-
+order permutations (5,025), biased-family mutations at
+80x scale (15,760), large/dense random in five configs
+(1,500) plus n=30 dense (30), budget ladder 1k-200k.
+
+SOUNDNESS: no false verdict for SccIncrCertified (or
+DropAll, Generation, FullHistory) anywhere. The naive
+anchor produced FN 273-4,020 on the same corpora, so the
+corpora were live.
+
+CORRECTION 1 (cost): visits/arena parity with the oracle
+does NOT extend to wall-clock at scale. n=30 dense:
+identical visits, Certified 82.5s vs oracle 8.9s (~9.3x)
+for 30 graphs. The overhead is certification-specific
+(per-merge scc_exact_solve + derivation walks over
+~230k-entry arenas), not the incremental machinery.
+This is the primary Cycle 8 target.
+
+CORRECTION 2 (completeness at scale): on larger/denser
+random corpora Certified leaves 27/1,500 Unknown vs the
+oracle's 2/1,500 (worst cfg0: 16 vs 0). Zero gap on all
+structured corpora and at every budget on the original
+corpora.
+
+MECHANISM REFINEMENT (ablations): of the three "necessary"
+mechanisms, only KEY FAITHFULNESS guards soundness —
+removing it gives 80 FalseNoMate on biased mutations
+(witness: O>1,2;A>3,4;A>5,10;O>6,8;O>12;O>7;A>5;A>3,10;
+A>9;A!;O>11;A!;A). The (1,1) masked read and re-
+materialization guard COMPLETENESS only: disabling them
+keeps FN=0 but Unknown goes 0 -> 280 / 0 -> 520 on the
+mutation corpus.
+
+ANGLE (b) CLOSED: disabling the search() repetition
+direct-write for Certified changes nothing (bit-identical
+visits/arena/verdicts on 21k+ graphs); certification
+re-derives every decided value through eff(), so a
+direct-written value survives only with an independent
+certificate. Angle (e) (resurrection via re-certification
+on an incomplete graph): no instance anywhere.
+
+DROPALL NOTE: the review proved the reset trigger
+complete — refresh_scc's member-set comparison is
+over-inclusive (spurious merge events) but can never
+miss a genuine merge.
+
+## E8 (partial) — Cycle 8: signatures (2026-12-02)
+
+Signature sizes on giant-SCC corpora (complete-graph
+SccConditioned, budget 200k): n=30 (mean max-SCC 28.2):
+sig_max 16, sig_mean 2.57, but arena explodes to 36.4M
+entries over 200 graphs — the number of DISTINCT
+signatures is combinatorial even when each is short.
+n=60 (mean max-SCC 56.9): sig_max 31, sig_mean 2.07,
+arena 9.7M over 100 graphs. Full-history keys fragment
+just as much (47.5M / 9.7M). C8-H3 confirmed: key
+fragmentation, not signature length, is the memory cost.
+
+Bounded signatures (C8-H2): bounds 2/4/8 all collapse to
+full-history behavior on n=30 (identical visits/arena) —
+the fallback triggers on the searches that matter, and
+completeness drops (unknown 27 vs 11 unbounded). Sound
+but not useful at these bounds on these corpora.
+
+C8-H1 CONFIRMED — entry-point signatures are UNSOUND.
+On random corpora and the GHI family they matched the
+unbounded scheme exactly (identical visits/arena), but
+the adversarial hunt found 7 FalseNoMate, all mutations
+of the GHI counterexample that add an edge back to the
+root (e.g. node 3 gains child 0; node 13 gains child 0).
+Mechanism: once the root lies on a cycle, the entry
+point is the root for every node in the merged SCC, so
+the signature degenerates to a constant — conditioning
+vanishes exactly where pollution lives. REJECTED as a
+standalone key. (In real position graphs the initial
+position can recur, so this case is not exotic.)
