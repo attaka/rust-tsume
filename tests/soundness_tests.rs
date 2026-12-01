@@ -1080,6 +1080,8 @@ fn incremental_scc_conditioning_is_unsound_on_partial_graphs() {
     );
 }
 
+use rust_tsume::soundness::mate_within;
+
 #[test]
 fn mate_within_rejects_malformed_input_without_panicking() {
     let g = decode("O>1;A!");
