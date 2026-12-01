@@ -179,10 +179,8 @@ chat's final report: cycles run, results, rejected
 hypotheses, remaining items.
 
 ### Unpushed (night run)
-- 9ab19b9 night plan; 768bd9f Cycle 8 partial (signature
-  study, entry-point rejection, cert cost variants,
-  Cycle 7 review records). Push attempted 2026-12-02;
-  see sync json for outcome.
+- (none as of 2026-12-02 ~01:00 JST: night-plan and
+  Cycle 8 partial commits pushed, remote 833ed9e.)
 
 ## PR #8 MERGED (2026-12-02, owner approval at HEAD c3cb110)
 

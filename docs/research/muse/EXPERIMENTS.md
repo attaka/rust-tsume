@@ -361,3 +361,71 @@ the signature degenerates to a constant — conditioning
 vanishes exactly where pollution lives. REJECTED as a
 standalone key. (In real position graphs the initial
 position can recur, so this case is not exotic.)
+
+## E8 (part 2) — certification cost variants (2026-12-02)
+
+cert_cost harness: base Certified vs no-exact (C8-H4),
+hd-gate (C8-H5), local-scc cycle gate (C8-H6), combined.
+GHI family / cx mutations / dense n=30, budget 50k.
+
+Structured corpora: no-exact changes NOTHING anywhere
+(0 exact-solve effect on verdicts; C8-H4 survives these
+corpora, adversarial hunt still owed). hd-gate cuts
+entries checked by ~40% (32,800->19,200 GHI; 7,041->
+4,246 mutations) with zero verdict change. local-scc
+skips 89-91% of refreshes and cuts validations ~4x
+(8,800->2,000 GHI; 2,165->532 mutations) BUT visits rise
+~7-8% and mutations gain one Unknown (0->1): the base
+mode's behavior partly depends on SPURIOUS merge events
+from refresh_scc's ID-based partition diff (the Cycle 7
+reviewer noted the diff is over-inclusive: Tarjan IDs
+renumber between refreshes, so unchanged components
+compare as changed). The cycle gate is precise, so it
+also removes the spurious validations that were masking
+entries and thereby helping completeness. Finding: the
+partition diff must be made canonical (ID-independent)
+and both modes re-baselined before local-scc is judged.
+
+Dense n=30 (the wall-clock corpus): base 26.4s/30 graphs.
+NO variant helps: no-exact 26.3s (only 197 validations —
+exact solves are negligible here), hd-gate 27.6s (nearly
+all decided entries are history-dependent on dense
+graphs, checked 153,549->153,548), local-scc 27.0s
+(cycles close on 162/167 refreshes — nothing to skip).
+The 9.3x gap from the review came from a different
+corpus shape; on this corpus the cost is NOT
+certification — it is search-side (signature-keyed
+hashing, node cloning in aggregate, arena scale).
+CONSEQUENCE: the time gap must be re-measured
+apples-to-apples (same corpus, same budget, per-graph
+median/P95/P99/max) against the SccConditioned oracle
+before any optimization target is meaningful, and the
+owner's differential-validation / validation-reuse
+approaches target the validation walk that dominates
+only on merge-heavy corpora.
+
+## E8 part 3 — profiling decomposition, optimization verdicts, re-baseline (2026-12-02, post-directive)
+
+### Profiling decomposition (owner item 3; dense n=30 slow seeds, Certified base)
+Measured with in-model timers (refresh_us, exact_us, validate_us, cert_rec_calls):
+seed 13 total 8.42s = validation walks 7.38s (88%, 43.1M cert_rec calls for 51k certifications, ~850 calls each) + search ~1.0s (oracle total: 0.99s). SCC recompute: 753us TOTAL over 30 refreshes (0.009%). Exact solves: 346us over 30 calls. Signature cloning: 0 (two-phase). Cache hit rate on dense: 0.175.
+CONCLUSION (measured, not inferred): on dense cyclic graphs the derivation WALK is the only material cost; SCC recompute and exact solves — the Cycle 7 review's suspects — are noise here. On small structured graphs the picture inverts: fixed per-validation overhead dominates (GHI median cert 192us vs oracle 23us).
+
+### Optimization verdicts (owner item 4: independent evaluation; ineffective changes NOT adopted)
+- Two-phase validate_decided (decisions against frozen mask state, applied together): ADOPTED. Removes all signature cloning (460k clones -> 0); soundness argument: masking influence propagates through parent links and dirties ancestors, and solve_root validates to a fixpoint before reading any verdict; a masked entry is only ever READ through eff() as (1,1), i.e. undecided — a one-round delay in masking can cost completeness, never soundness. Empirically: verdicts unchanged on all corpora.
+- hd-gate (skip re-walk for history-independent entries): ADOPTED (default on in cert-best). Checked -40% on structured corpora, verdicts unchanged; no effect on dense (nearly all entries are history-dependent there).
+- no-exact (drop the exact-solve agreement check): verdicts unchanged everywhere measured; time unchanged (exact solve is noise). Kept as a flag; its value is architectural (removes a global recomputation dependency), not speed. Adversarial hunt specifically for a case the exact check would catch: see Cycle 8 review (pending at time of writing).
+- Cone-level differential validation (dirty + ancestor closure): NOT adopted as default. On dense graphs it skips 32-168 of ~51k checks (between validations the search dirties nearly every decided entry's cone); on structured corpora it is roughly neutral; it improves the mutations tail (p99 813us -> 281us, max 8.8ms -> 0.3ms). Kept behind the flag for the tail behavior; the ancestor-closure premise fails when change is everywhere.
+- Memoized certification walks: REJECTED after measurement (F16). Walk calls fell 43M -> 30M but wall time ROSE (validate 8.1s -> 10.5s interned keys; 22s with Vec keys): most subtree results are walk-dependent (not reusable), and per-call key handling cost more than the saved walks. Reverted in full.
+- DAG certification (required-ancestor sets, one bottom-up fixpoint over the arena instead of per-entry tree walks): DESIGNED, not yet implemented — see NEXT.md. This is the only identified route that changes the walk's asymptotics, and it is structurally the same object as Antigravity's ProofDag (certificates as shared DAG nodes with discharged-assumption sets), which answers the owner's Cycle 7 commonality question in the affirmative at the design level.
+
+### Re-baseline (owner item 2; examples/rebaseline.rs; budget 50k; POST-F15 only)
+GHI 800: unsafe FN=400; naive-incr FN=400 (Cycle 6 reproduced post-fix); all sound modes FN=0 FM=0 unk=0. Medians: oracle 23us, cert-base 192us, cert-best 243us (diff overhead exceeds savings on small graphs; cert-best p99 2.4ms vs base 0.47ms — but mutations tail reverses: best p99 281us vs base 813us).
+Mutations 196: cert unk=1 (the F15 regression case, tracked in tests); generation unk=11; stopgap unk=28.
+Random n=14 500: cert unk=9 vs oracle 0; stopgap unk=224; full-history unk=0 but slowest growth.
+Dense n=30 30: ALL sound modes drown on budget-exhausting graphs (oracle p95 1.23s; cert p95 8.9s, ratio ~7.2x at p95; medians are all tens of us because most graphs solve instantly).
+IMPORTANT CORRECTION to E7: generation mode on the GHI family now finishes (unk=0, visits 13,200) — its E7 result (unk 800/800) was substantially an F15 artifact: spurious renumbering merges triggered constant invalidation. E7's generation verdict must be re-read with that caveat. (Its random/dense completeness remains poor.)
+2x TARGET: NOT met (owner criterion). Best ratios: GHI median ~8x, dense p95 ~7x. The remaining gap is the walk; see DAG design.
+
+### Regression suite
+tests/cycle8_regression.rs (6 tests): GHI counterexample under all adopted schemes; the 5 entry-point collision encodings (adopted schemes return Mate, entry-point returns the false NoMate); the Cycle 7 faithfulness witness; mutation-corpus stale-reuse probe under cert-best (196 graphs vs reference); mutated-certificate rejection (>100 mutations); the F15 regression case tracked explicitly (oracle NoMate, Certified Unknown, never Mate).

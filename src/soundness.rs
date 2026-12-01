@@ -594,6 +594,11 @@ struct GNode {
     ver: u64,
     /// Masked by certificate validation (SccIncrCertified).
     invalid: bool,
+    /// Arena entries that list this entry as a child
+    /// (Cycle 8 differential validation). Append-only:
+    /// stale links are safe (over-inclusive ancestors),
+    /// missing links would not be.
+    parents: Vec<usize>,
 }
 
 /// Search strategy variants for the graph df-pn model
@@ -852,6 +857,35 @@ pub struct GraphDfpn<'a> {
     cert_no_exact: bool,
     /// Cycle 8: skip revalidation of repetition-free entries.
     cert_hd_gate: bool,
+    /// Cycle 8: differential validation — at a merge, only
+    /// entries whose graph node can reach the changed
+    /// components are revalidated (C8-H7).
+    cert_diff: bool,
+    /// Arena indices by graph node (Cycle 8).
+    gid_index: Vec<Vec<usize>>,
+    /// Entries whose values/structure changed since the
+    /// last validation (Cycle 8 differential validation).
+    dirty: Vec<usize>,
+    /// Membership flags for `dirty`.
+    in_dirty: Vec<bool>,
+    /// Shared-cache hits in materialize (Cycle 8 stats).
+    pub mat_hits: u64,
+    /// Fresh nodes created through the shared cache.
+    pub mat_news: u64,
+    /// Decided entries skipped by differential validation.
+    pub entries_skipped_diff: u64,
+    /// solve_root validate/search rounds (Certified).
+    pub solve_rounds: u64,
+    /// Accumulated microseconds inside validate_decided.
+    pub validate_us: u128,
+    /// cert_rec call count (Cycle 8 profiling).
+    pub cert_rec_calls: std::cell::Cell<u64>,
+    /// Accumulated microseconds inside refresh_scc.
+    pub refresh_us: u128,
+    /// Accumulated microseconds inside validation exact solves.
+    pub exact_us: u128,
+    /// Signature vectors cloned building sig_of maps.
+    pub sig_cloned: u64,
     /// Cycle 8: skip SCC refresh when no new edge closes a cycle.
     local_scc: bool,
     /// validate_decided call count (Cycle 8 stats).
@@ -928,6 +962,19 @@ impl<'a> GraphDfpn<'a> {
             versions: vec![0; graph.kinds.len()],
             cert_no_exact: false,
             cert_hd_gate: false,
+            cert_diff: false,
+            gid_index: vec![Vec::new(); graph.kinds.len()],
+            dirty: Vec::new(),
+            in_dirty: Vec::new(),
+            mat_hits: 0,
+            mat_news: 0,
+            entries_skipped_diff: 0,
+            solve_rounds: 0,
+            validate_us: 0,
+            cert_rec_calls: std::cell::Cell::new(0),
+            refresh_us: 0,
+            exact_us: 0,
+            sig_cloned: 0,
             local_scc: false,
             validations: 0,
             entries_checked: 0,
@@ -1022,6 +1069,18 @@ impl<'a> GraphDfpn<'a> {
         }
     }
 
+    /// Record that an arena entry's values or structure
+    /// changed since the last validation (Cycle 8).
+    fn mark_dirty(&mut self, idx: usize) {
+        if idx >= self.in_dirty.len() {
+            self.in_dirty.resize(idx + 1, false);
+        }
+        if !self.in_dirty[idx] {
+            self.in_dirty[idx] = true;
+            self.dirty.push(idx);
+        }
+    }
+
     fn fresh_node(&mut self, gid: usize) -> usize {
         let (pn, dn, terminal) = if self.graph.mate_leaf[gid] {
             (0, G_INF, true)
@@ -1039,8 +1098,14 @@ impl<'a> GraphDfpn<'a> {
             history_dependent: false,
             ver,
             invalid: false,
+            parents: Vec::new(),
         });
-        self.arena.len() - 1
+        let idx = self.arena.len() - 1;
+        if gid < self.gid_index.len() {
+            self.gid_index[gid].push(idx);
+        }
+        self.mark_dirty(idx);
+        idx
     }
 
     /// Materialize the arena node for graph node `gid` as a child
@@ -1060,6 +1125,7 @@ impl<'a> GraphDfpn<'a> {
                     return self.fresh_node(gid);
                 }
                 if !self.masked(idx) {
+                    self.mat_hits += 1;
                     return idx;
                 }
                 // Masked entry (stale generation or
@@ -1067,6 +1133,7 @@ impl<'a> GraphDfpn<'a> {
                 // in the map with a fresh node (Cycle 7).
             }
             let idx = self.fresh_node(gid);
+            self.mat_news += 1;
             self.shared.insert(key, idx);
             return idx;
         }
@@ -1099,6 +1166,13 @@ impl<'a> GraphDfpn<'a> {
     /// Recompute SCCs over the discovered subgraph; returns
     /// the graph nodes whose component membership changed.
     fn refresh_scc(&mut self) -> Vec<usize> {
+        let rt = std::time::Instant::now();
+        let out = self.refresh_scc_inner();
+        self.refresh_us += rt.elapsed().as_micros();
+        out
+    }
+
+    fn refresh_scc_inner(&mut self) -> Vec<usize> {
         fn member_sets(scc: &[usize]) -> std::collections::HashMap<usize, Vec<usize>> {
             let mut map: std::collections::HashMap<usize, Vec<usize>> =
                 std::collections::HashMap::new();
@@ -1107,11 +1181,16 @@ impl<'a> GraphDfpn<'a> {
             }
             map
         }
-        let old = member_sets(&self.scc);
-        self.scc = tarjan_scc(&self.discovered_graph());
+        // Canonical diff (F15): compare each node's OWN
+        // member set before and after. Keying the lookup by
+        // the new component ID in the old map (the previous
+        // code) misfires whenever Tarjan renumbers IDs.
+        let new_scc = tarjan_scc(&self.discovered_graph());
+        let old_scc = std::mem::replace(&mut self.scc, new_scc);
+        let old = member_sets(&old_scc);
         let new = member_sets(&self.scc);
         (0..self.scc.len())
-            .filter(|&v| old.get(&self.scc[v]) != new.get(&self.scc[v]))
+            .filter(|&v| old.get(&old_scc[v]) != new.get(&self.scc[v]))
             .collect()
     }
 
@@ -1146,6 +1225,15 @@ impl<'a> GraphDfpn<'a> {
                 }
             }
             GMode::SccIncrCertified => {
+                if self.cert_diff {
+                    let idxs: Vec<usize> = changed
+                        .iter()
+                        .flat_map(|&g| self.gid_index[g].iter().copied())
+                        .collect();
+                    for idx in idxs {
+                        self.mark_dirty(idx);
+                    }
+                }
                 self.validate_decided();
             }
             _ => {}
@@ -1186,6 +1274,7 @@ impl<'a> GraphDfpn<'a> {
         visiting: &mut std::collections::HashSet<usize>,
         raw: bool,
     ) -> bool {
+        self.cert_rec_calls.set(self.cert_rec_calls.get() + 1);
         // The entry under certification is read raw (its
         // stored values are the claim being certified);
         // every other entry is read through eff(), so
@@ -1248,72 +1337,125 @@ impl<'a> GraphDfpn<'a> {
     }
 
     /// Certificate re-validation of decided arena entries
-    /// against the exact solution of the discovered graph
-    /// (SccIncrCertified). Terminals are edge-independent
-    /// and always kept; other decided entries must agree
-    /// with the exact discovered value and have a fully
-    /// discovered reachable region.
+    /// (SccIncrCertified). Two-phase: decisions are computed
+    /// against the pre-round mask state with borrowed
+    /// signatures, then applied; mask changes mark entries
+    /// dirty so dependent ancestors are rechecked next
+    /// round, and solve_root validates to a fixpoint before
+    /// reading any verdict.
     fn validate_decided(&mut self) {
+        let vt = std::time::Instant::now();
         self.validations += 1;
+        // Cone-level differential restriction (C8-H7
+        // refined): a certification outcome depends only on
+        // stored values and mask states inside the entry's
+        // derivation cone. Entries outside the ancestor
+        // closure of everything that changed since the last
+        // validation (the dirty set) keep their previous
+        // outcome — that retention is the validation-result
+        // reuse (C8-H8). Preconditions: parent links are
+        // append-only and complete (stale links only
+        // over-include), every value/structure mutation
+        // marks its entry dirty, and verdicts are read only
+        // after validation reaches a fixpoint.
+        let affected: Option<Vec<bool>> = if self.cert_diff {
+            let seeds = std::mem::take(&mut self.dirty);
+            for &idx in &seeds {
+                if idx < self.in_dirty.len() {
+                    self.in_dirty[idx] = false;
+                }
+            }
+            let mut aff = vec![false; self.arena.len()];
+            let mut stack: Vec<usize> = Vec::new();
+            for &idx in &seeds {
+                if idx < aff.len() && !aff[idx] {
+                    aff[idx] = true;
+                    stack.push(idx);
+                }
+            }
+            while let Some(v) = stack.pop() {
+                for &par in &self.arena[v].parents {
+                    if !aff[par] {
+                        aff[par] = true;
+                        stack.push(par);
+                    }
+                }
+            }
+            Some(aff)
+        } else {
+            None
+        };
         let dist = if self.cert_no_exact {
             None
         } else {
             self.exact_solves += 1;
-            Some(scc_exact_solve(&self.discovered_graph()))
+            let et = std::time::Instant::now();
+            let d = Some(scc_exact_solve(&self.discovered_graph()));
+            self.exact_us += et.elapsed().as_micros();
+            d
         };
-        // Invert the shared map: arena index -> its key
-        // signature (entries not in the map get None and are
-        // held to the strictest standard).
-        let mut sig_of: std::collections::HashMap<usize, Vec<usize>> =
-            std::collections::HashMap::new();
-        for ((_, sig), &idx) in &self.shared {
-            sig_of.insert(idx, sig.clone());
-        }
-        let mut failures = 0u64;
         let trace = std::env::var("RT_TRACE").is_ok();
-        for i in 0..self.arena.len() {
-            let node = &self.arena[i];
-            if node.terminal || (node.pn != 0 && node.dn != 0) {
-                continue;
+        let mut decisions: Vec<(usize, bool)> = Vec::new();
+        {
+            let mut sig_of: std::collections::HashMap<usize, &Vec<usize>> =
+                std::collections::HashMap::new();
+            for ((_, sig), &idx) in &self.shared {
+                sig_of.insert(idx, sig);
             }
-            if trace {
-                eprintln!(
-                    "  validate arena[{i}] gid={} stored=({},{}) invalid={}",
-                    node.gid, node.pn, node.dn, node.invalid
-                );
-            }
-            let g = node.gid;
-            if self.cert_hd_gate && !node.history_dependent {
-                // Repetition-free derivation (C8-H5): rests
-                // only on terminal facts and fully
-                // materialized children; merges elsewhere
-                // cannot change the decided value.
-                self.arena[i].invalid = false;
-                continue;
-            }
-            self.entries_checked += 1;
-            let agrees = match &dist {
-                None => true,
-                Some(dist) => {
-                    if node.pn == 0 {
-                        dist[g].is_some()
-                    } else {
-                        dist[g].is_none()
+            for i in 0..self.arena.len() {
+                let node = &self.arena[i];
+                if node.terminal || (node.pn != 0 && node.dn != 0) {
+                    continue;
+                }
+                if let Some(aff) = &affected {
+                    if !aff[i] {
+                        self.entries_skipped_diff += 1;
+                        continue;
                     }
                 }
-            };
-            let ok = agrees && self.derivation_certifiable(i, sig_of.get(&i).map(|v| &v[..]));
+                if trace {
+                    eprintln!(
+                        "  validate arena[{i}] gid={} stored=({},{}) invalid={}",
+                        node.gid, node.pn, node.dn, node.invalid
+                    );
+                }
+                let g = node.gid;
+                if self.cert_hd_gate && !node.history_dependent {
+                    // Repetition-free derivation (C8-H5).
+                    decisions.push((i, true));
+                    continue;
+                }
+                self.entries_checked += 1;
+                let agrees = match &dist {
+                    None => true,
+                    Some(dist) => {
+                        if node.pn == 0 {
+                            dist[g].is_some()
+                        } else {
+                            dist[g].is_none()
+                        }
+                    }
+                };
+                let ok = agrees
+                    && self.derivation_certifiable(i, sig_of.get(&i).map(|v| &v[..]));
+                decisions.push((i, ok));
+            }
+        }
+        let mut failures = 0u64;
+        for (i, ok) in decisions {
             if ok {
-                // Re-certification: a previously masked entry
-                // whose value has since been re-derived
-                // cleanly becomes usable again.
-                self.arena[i].invalid = false;
+                if self.arena[i].invalid {
+                    self.arena[i].invalid = false;
+                    self.mark_dirty(i);
+                }
             } else if !self.arena[i].invalid {
                 self.arena[i].invalid = true;
                 failures += 1;
+                self.mark_dirty(i);
             }
         }
         self.invalidations += failures;
+        self.validate_us += vt.elapsed().as_micros();
     }
 
     /// Whether revealing `gid`'s edges can merge SCCs:
@@ -1389,22 +1531,35 @@ impl<'a> GraphDfpn<'a> {
                     history_dependent: hd,
                     ver: self.versions.get(cg).copied().unwrap_or(0),
                     invalid: false,
+                    parents: Vec::new(),
                 });
-                kids.push(self.arena.len() - 1);
+                let leaf = self.arena.len() - 1;
+                if cg < self.gid_index.len() {
+                    self.gid_index[cg].push(leaf);
+                }
+                self.mark_dirty(leaf);
+                kids.push(leaf);
             } else {
                 kids.push(self.materialize(cg, &full_path));
             }
         }
-        let node = &mut self.arena[idx];
-        node.children = kids;
-        node.expanded = true;
-        if node.children.is_empty() && !node.terminal {
-            // Or with no checking move, or And with no evasion and
-            // not mated: the attacker fails here, path-independently.
-            node.pn = G_INF;
-            node.dn = 0;
-            node.terminal = true;
+        for &k in &kids {
+            self.arena[k].parents.push(idx);
         }
+        {
+            let node = &mut self.arena[idx];
+            node.children = kids;
+            node.expanded = true;
+            if node.children.is_empty() && !node.terminal {
+                // Or with no checking move, or And with no
+                // evasion and not mated: the attacker fails
+                // here, path-independently.
+                node.pn = G_INF;
+                node.dn = 0;
+                node.terminal = true;
+            }
+        }
+        self.mark_dirty(idx);
     }
 
     fn aggregate(&mut self, idx: usize) {
@@ -1441,11 +1596,15 @@ impl<'a> GraphDfpn<'a> {
             pn = G_INF;
             dn = 0;
         }
+        let changed = node.pn != pn || node.dn != dn || node.history_dependent != hd;
         let cur = &mut self.arena[idx];
         cur.pn = pn;
         cur.dn = dn;
         if self.mode != GMode::StaleStopgap {
             cur.history_dependent = hd;
+        }
+        if changed {
+            self.mark_dirty(idx);
         }
     }
 
@@ -1563,6 +1722,7 @@ impl<'a> GraphDfpn<'a> {
                     let cur = &mut self.arena[idx];
                     cur.pn = pn;
                     cur.dn = dn;
+                    self.mark_dirty(idx);
                     return;
                 }
                 // Record the repetition directly on this node:
@@ -1574,6 +1734,7 @@ impl<'a> GraphDfpn<'a> {
                         cur.dn = 0;
                         cur.pn = G_INF;
                         cur.history_dependent = true;
+                        self.mark_dirty(idx);
                     }
                     NodeKind::Or => {
                         // This child is unusable on this path. If it
@@ -1584,6 +1745,7 @@ impl<'a> GraphDfpn<'a> {
                             cur.dn = 0;
                             cur.pn = G_INF;
                             cur.history_dependent = true;
+                            self.mark_dirty(idx);
                         } else {
                             // Recompute this node's values with the
                             // repeated child priced as a disproof
@@ -1606,6 +1768,7 @@ impl<'a> GraphDfpn<'a> {
                             cur.history_dependent = true;
                             cur.pn = pn;
                             cur.dn = dn;
+                            self.mark_dirty(idx);
                         }
                     }
                 }
@@ -1636,6 +1799,7 @@ impl<'a> GraphDfpn<'a> {
                             *c = fresh;
                         }
                     }
+                    self.arena[fresh].parents.push(idx);
                     best = fresh;
                 }
             }
@@ -1665,6 +1829,10 @@ impl<'a> GraphDfpn<'a> {
     /// Cycle 8: gate validation on history dependence.
     pub fn set_cert_hd_gate(&mut self, on: bool) {
         self.cert_hd_gate = on;
+    }
+    /// Cycle 8: differential validation at merges.
+    pub fn set_cert_diff(&mut self, on: bool) {
+        self.cert_diff = on;
     }
     /// Cycle 8: cycle-gated local SCC refresh.
     pub fn set_local_scc(&mut self, on: bool) {
@@ -1738,6 +1906,7 @@ impl<'a> GraphDfpn<'a> {
                 break;
             }
             let before = self.invalidations;
+            self.solve_rounds = (rounds + 1) as u64;
             self.validate_decided();
             let (rpn, rdn) = self.eff(root);
             rounds += 1;

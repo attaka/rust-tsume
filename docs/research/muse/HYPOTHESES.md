@@ -291,3 +291,42 @@ child reach back to the expanded node in the discovered
 graph?) can skip the full Tarjan rebuild with zero
 behavior change. Hypothesis: the large majority of
 expansions are skippable.
+
+### C8-H7: Differential validation (owner-directed)
+Validate only decided entries whose gid lies in a
+changed component or whose derivation intersects one.
+Safety precondition to document and test: the dependency
+relation (entry -> entries its derivation references)
+must be complete; a missed dependency is a stale
+certificate. Adversarial probe: merges engineered to
+touch a derivation indirectly (through a shared child)
+must still trigger revalidation of the parent.
+### C8-H8: Validation-result reuse (owner-directed)
+Memoize certification outcomes and reuse them while
+nothing in the entry's derivation cone changed.
+Safety precondition: reuse is valid only if every entry
+in the cone is unchanged since certification (values,
+mask state, component membership). Adversarial probe:
+certify, then merge a component inside the cone, then
+confirm the stale result is NOT reused.
+### Owner's Cycle 8 pass criteria (2026-12-02, provisional)
+Zero false verdicts; all Cycles 1-7 counterexamples in
+regression tests; per-graph wall time median/P95/P99/max;
+memory and cache hit rate measured; time gap vs the
+complete-graph oracle within 2x (was ~9x); Unknown rate
+not worsened; deliberate key collisions, invalid
+certificates, and stale validation reuse induced and
+shown to be rejected. Note (owner): ~40k graphs with
+zero false verdicts is strong experimental evidence,
+not a mathematical soundness proof — keep the two
+distinct in all reporting.
+
+## Soundness preconditions per adopted optimization (Cycle 8; stated for future formal verification)
+
+Notation: a "decided" entry claims pn=0 (proof) or dn=0 (disproof). eff(i) is the entry's value as read by others: stored value if valid, else (1,1). A certificate for entry i is a finite derivation tree whose internal nodes are arena entries read via eff (the root read raw), whose leaves are genuine terminals or repetition leaves faithful to (walk, sig(i)).
+
+1. Two-phase validation. PRECONDITION: within one validation pass, mask changes may lag the state they were computed from by one round, PROVIDED (a) every read of another entry goes through eff(), so a not-yet-unmasked stale entry can only be read at its stored (possibly wrong) value by a certification that ALSO re-verifies it structurally in the same pass... precise form: a verdict is only returned by solve_root after a validation pass in which NO mask changed (fixpoint). Under that rule, the final pass's decisions were all computed against exactly the mask state that produces the returned verdict, so the sequential and two-phase outcomes coincide at the fixpoint. Empirically verified; the fixpoint argument is the formal core.
+2. hd-gate. PRECONDITION: entry i has hd(i)=false, defined as: the aggregate computation of i's (pn,dn) never consumed a repetition leaf and no deciding child has hd=true. Claim: i's stored value is then independent of the search path, hence of any SCC merge; re-walking its derivation can only re-derive the same value from path-independent parts. (Aggregate sets hd conservatively: any repetition-leaf child, or any hd child, sets it.)
+3. Differential validation (flag, not default). PRECONDITION: the dirty set is a SUPERSET of entries whose certification inputs changed since their last validation, and revalidation covers the ancestor closure of dirty (via parents lists, which are append-only and therefore over-approximate). If dirty-tracking misses a mutation path, stale reuse is unsound — this is the claim the Cycle 8 adversarial review attacks directly. Parents lists must never shrink while the arena entry lives.
+4. no-exact (flag). PRECONDITION: the derivation walk (finite tree, complete discovery, key faithfulness) alone is a complete certificate checker — i.e., the exact-solve agreement was redundant defense-in-depth. Status: empirically indistinguishable on all corpora; flagged as the least-proven precondition, hence not the default.
+5. Canonical merge diff. PRECONDITION: discovered edges only grow, so SCCs only merge; comparing member sets detects exactly the merges. If edges could be REMOVED (production TT eviction), splits become possible and this precondition fails — production integration must re-examine it.
