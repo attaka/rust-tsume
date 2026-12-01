@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Why an operation stopped before finishing normally.
+///
+/// Note: `MemoryBudget` is currently scaffolding for Phase F-2; actual
+/// arena/RSS enforcement is not yet wired into `DfpnSolver`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     NodeBudget,
@@ -83,7 +86,7 @@ impl<'a> Control<'a> {
                 }
             }
         }
-        if self.nodes_used == 1 || self.nodes_used.is_multiple_of(1024) {
+        if self.nodes_used == 1 || self.nodes_used.is_multiple_of(256) {
             if let Some(d) = self.deadline {
                 if Instant::now() >= d {
                     self.stopped = Some(StopReason::Deadline);

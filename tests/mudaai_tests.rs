@@ -139,3 +139,39 @@ fn verify_line_modulo_rejects_attacker_mate_modulo_by_reverse_check() {
     assert!(!report.line_valid);
     assert!(!report.holds);
 }
+
+#[test]
+fn mudaai_controlled_respects_cancellation_and_deadline() {
+    use rust_tsume::control::{Control, StopReason};
+    use rust_tsume::mudaai::{filter_pv_controlled, verify_line_modulo_controlled};
+    use rust_tsume::piece::Color;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let pv = parse_pv("7e7b+ 6d5d 7f5f P*8g 9h8g P*7f 8g7f L*6e 7f6e");
+
+    let stop = AtomicBool::new(true);
+    let mut ctl_cancel = Control::new(Some(&stop), None, None);
+    assert_eq!(
+        verify_line_modulo_controlled(&board, &pv, Color::Black, &mut ctl_cancel),
+        Err(StopReason::Cancelled)
+    );
+    let mut ctl_cancel2 = Control::new(Some(&stop), None, None);
+    assert_eq!(
+        filter_pv_controlled(&board, &pv, &mut ctl_cancel2),
+        Err(StopReason::Cancelled)
+    );
+
+    let past = Instant::now() - Duration::from_secs(1);
+    let mut ctl_deadline = Control::new(None, Some(past), None);
+    assert_eq!(
+        verify_line_modulo_controlled(&board, &pv, Color::Black, &mut ctl_deadline),
+        Err(StopReason::Deadline)
+    );
+    let mut ctl_deadline2 = Control::new(None, Some(past), None);
+    assert_eq!(
+        filter_pv_controlled(&board, &pv, &mut ctl_deadline2),
+        Err(StopReason::Deadline)
+    );
+}
