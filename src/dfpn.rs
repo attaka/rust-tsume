@@ -24,9 +24,20 @@
 //!   to present, and stamping dn = INF on an unproven node can stall
 //!   the parent's threshold loop.
 //!
+//! **Graph structure** (2026-12-01): the arena is a graph, not a
+//! tree -- one node per distinct position (full Zobrist key, hands
+//! and turn included). A child whose position already has a node
+//! links to that node, so transpositions are searched once and their
+//! values shared by every parent. Cycles can exist in the graph
+//! (positions reachable from each other), so a node on the current
+//! search path is never *descended into* again: it is skipped during
+//! child selection (its stored values still feed the parent's
+//! aggregation as an estimate). Path repetitions still materialise
+//! as separate terminal leaves, exactly as in the tree version.
+//!
 //! Not yet ported from KHO: confluence double-count elimination
-//! (proof/disproof footprints) and graph-exact repetition handling;
-//! repetition is still path-based (see below).
+//! (proof/disproof footprints); repetition is still path-based
+//! (see below).
 //!
 //! OR nodes are the attacker to move (a single mating child proves the
 //! node), AND nodes are the defender to move (every defence must mate).
@@ -120,6 +131,12 @@ struct DomEntry {
 
 pub struct DfpnSolver {
     nodes: Vec<Node>,
+    /// Graph index: full position hash -> arena index. Every created
+    /// node is registered here except path-repetition leaves.
+    index: HashMap<u64, usize>,
+    /// Arena indices on the current recursion stack; never selected
+    /// for descent (cycle guard for the graph structure).
+    on_path: std::collections::HashSet<usize>,
     tt: HashMap<u64, (u32, u32)>,
     dom: HashMap<u64, Vec<DomEntry>>,
     /// Mating lines for nodes proven by the estimation search, used by
@@ -280,6 +297,8 @@ impl DfpnSolver {
     pub fn new(visit_budget: u64) -> DfpnSolver {
         DfpnSolver {
             nodes: Vec::new(),
+            index: HashMap::new(),
+            on_path: std::collections::HashSet::new(),
             tt: HashMap::new(),
             dom: HashMap::new(),
             proof_pv: HashMap::new(),
@@ -327,9 +346,18 @@ impl DfpnSolver {
             state: NodeState::Unexpanded,
             history_dependent: false,
         });
+        self.index.insert(board.hash, 0);
+        let t0 = Instant::now();
         self.dfpn(0, INF, INF);
+        let t_proof = t0.elapsed();
         let visits = self.visits;
         let nodes = self.nodes.len();
+        if std::env::var_os("RT_DFPN_TIMING").is_some() {
+            eprintln!(
+                "timing: proof={:.3}s (visits={visits}, nodes={nodes})",
+                t_proof.as_secs_f64()
+            );
+        }
         if self.aborted {
             return DfpnResult::Unknown { visits, nodes };
         }
@@ -423,7 +451,9 @@ impl DfpnSolver {
         }
         let key = self.nodes[idx].board.hash;
         self.path.push(key);
+        self.on_path.insert(idx);
         self.dfpn_inner(idx, thpn, thdn);
+        self.on_path.remove(&idx);
         self.path.pop();
     }
 
@@ -457,15 +487,34 @@ impl DfpnSolver {
         let parent_board = self.nodes[parent].board.clone();
         let attacker = !self.nodes[parent].attacker;
         let child_board = parent_board.apply(mv);
+        // Graph sharing: a position that already has a node reuses
+        // it (the path-repetition case is handled below, before this
+        // lookup, by the caller-visible order in the checks that
+        // follow: repetition is tested on the board, and an ancestor
+        // found here would already have been caught by it, since the
+        // path holds exactly the ancestors' hashes).
+        if !self.path.contains(&child_board.hash) {
+            if let Some(&existing) = self.index.get(&child_board.hash) {
+                if self.nodes[existing].history_dependent {
+                    self.nodes[parent].history_dependent = true;
+                }
+                return existing;
+            }
+        }
         let cidx = self.nodes.len();
         let (mut pn, mut dn) = (1u32, 1u32);
         let mut terminal = false;
         let mut hist = false;
+        // Path-repetition leaves are per-occurrence terminals and are
+        // not registered in the graph index; every other created node
+        // is registered.
+        let mut register = true;
         if self.path.contains(&child_board.hash) {
             pn = INF;
             dn = 0;
             terminal = true;
             hist = true;
+            register = false;
         } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
             pn = tpn;
             dn = tdn;
@@ -516,6 +565,7 @@ impl DfpnSolver {
                 hist = epd;
             }
         }
+        let child_hash = child_board.hash;
         self.nodes.push(Node {
             board: child_board,
             attacker,
@@ -528,6 +578,9 @@ impl DfpnSolver {
             },
             history_dependent: hist,
         });
+        if register {
+            self.index.insert(child_hash, cidx);
+        }
         if hist {
             self.nodes[parent].history_dependent = true;
         }
@@ -630,6 +683,9 @@ impl DfpnSolver {
                 if self.nodes[c].state == NodeState::Terminal {
                     continue;
                 }
+                if self.on_path.contains(&c) {
+                    continue; // graph cycle guard: never re-enter an ancestor
+                }
                 let k = key(self, c);
                 if k < best_key {
                     best_key = k;
@@ -713,9 +769,20 @@ impl DfpnSolver {
 
     /// Length of the PV below `idx` in a proven tree (attacker minimises,
     /// defender maximises).
-    fn pv_len(&self, idx: usize, memo: &mut HashMap<usize, usize>) -> usize {
+    fn pv_len(
+        &self,
+        idx: usize,
+        memo: &mut HashMap<usize, usize>,
+        visiting: &mut std::collections::HashSet<usize>,
+    ) -> usize {
         if let Some(&v) = memo.get(&idx) {
             return v;
+        }
+        if !visiting.insert(idx) {
+            // Graph cycle in the proof DAG (possible only through
+            // history-dependent proofs): report "avoid" so callers
+            // prefer an acyclic witness.
+            return usize::MAX;
         }
         if let Some(pv) = self.proof_pv.get(&idx) {
             let v = pv.len();
@@ -729,20 +796,21 @@ impl DfpnSolver {
                     children
                         .iter()
                         .filter(|&&(_, c)| self.nodes[c].pn == 0)
-                        .map(|&(_, c)| 1 + self.pv_len(c, memo))
+                        .map(|&(_, c)| 1usize.saturating_add(self.pv_len(c, memo, visiting)))
                         .min()
                         .unwrap_or(0)
                 } else {
                     children
                         .iter()
                         .filter(|&&(_, c)| self.nodes[c].pn == 0)
-                        .map(|&(_, c)| 1 + self.pv_len(c, memo))
+                        .map(|&(_, c)| 1usize.saturating_add(self.pv_len(c, memo, visiting)))
                         .max()
                         .unwrap_or(0)
                 }
             }
             _ => 0,
         };
+        visiting.remove(&idx);
         memo.insert(idx, v);
         v
     }
@@ -750,7 +818,11 @@ impl DfpnSolver {
     fn extract_pv(&mut self, root: usize) -> Option<Vec<Move>> {
         let mut out = Vec::new();
         let mut idx = root;
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
         loop {
+            if !seen.insert(idx) {
+                return None; // proof walk cycled; no presentable line
+            }
             if let Some(pv) = self.proof_pv.get(&idx).cloned() {
                 out.extend(pv);
                 return Some(out);
@@ -764,19 +836,28 @@ impl DfpnSolver {
                 }
             }
             let mut memo = HashMap::new();
+            let mut visiting = std::collections::HashSet::new();
             let node = &self.nodes[idx];
             match &node.state {
                 NodeState::Expanded { children, .. } => {
                     let chosen = if node.attacker {
                         children
                             .iter()
-                            .filter(|&&(_, c)| self.nodes[c].pn == 0)
-                            .min_by_key(|&&(_, c)| self.pv_len(c, &mut memo))
+                            .filter(|&&(_, c)| {
+                                self.nodes[c].pn == 0 && !seen.contains(&c)
+                            })
+                            .min_by_key(|&&(_, c)| {
+                                self.pv_len(c, &mut memo, &mut visiting)
+                            })
                     } else {
                         children
                             .iter()
-                            .filter(|&&(_, c)| self.nodes[c].pn == 0)
-                            .max_by_key(|&&(_, c)| self.pv_len(c, &mut memo))
+                            .filter(|&&(_, c)| {
+                                self.nodes[c].pn == 0 && !seen.contains(&c)
+                            })
+                            .max_by_key(|&&(_, c)| {
+                                self.pv_len(c, &mut memo, &mut visiting)
+                            })
                     };
                     let &(mv, c) = chosen?;
                     out.push(mv);
