@@ -40,7 +40,12 @@ outside the visited region are uninterpreted.
 
 ## Cycle 2 — Structural GHI counterexamples (planned)
 
-### C2-H1: Pollution topology is necessary for unsafe FalseNoMate
+### C2-H1: Pollution topology is necessary for unsafe FalseNoMate — status: supported with refinements (E2)
+Refinements measured in Cycle 2: the polluted set is a cone
+(duplicating one node relocates pollution to the next shared
+node); a further necessary condition is that all alternative
+root branches are truly non-mate (cycle-decoy variants, where
+the polluter branch is genuinely mate, never produce it).
 Claim: the unsafe-sharing model returns FalseNoMate only on
 graphs containing the pollution pattern: a node X that (a) is
 shared, (b) lies on every mate path of some ancestor, and

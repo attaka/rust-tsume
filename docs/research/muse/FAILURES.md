@@ -81,3 +81,35 @@ marked as such.
 - Found by: Cycle 1 adversarial subagent review.
 - Fix: length, root-bounds, and child-range guards in both
   checkers; regression tests added.
+
+## F8 — Biased GHI generator v1 produced no counterexamples (2026-12-01)
+- What: `gen_ghi_biased` v1 (X = Or with a direct mate-leaf
+  child, reached directly by the clean branch) generated
+  800 mate graphs, 0 FalseNoMate.
+- Root cause (structural misreading of the original): in
+  the true counterexample the polluted node 5 has a *single*
+  child and sits under an And node (node 2) that *requires*
+  it; its mate route passes through node 3, which is an
+  ancestor on the polluting path. In v1, X was provable
+  locally via its leaf child regardless of pollution, and
+  no And node required X. Pollution was therefore harmless
+  by construction.
+- Also learned: duplicating node 5 alone does NOT remove
+  the FalseNoMate — the pollution relocates to node 9
+  (still shared). The polluted set is a cone, not a node.
+  Duplicating node 3 (the repetition target) does remove it.
+- Replacement: generator v2 (And-required X, mate route
+  through the polluting path's ancestor).
+
+## F9 — Biased GHI generator v2 was genuinely NoMate (2026-12-01)
+- What: v2 skeleton produced 800 graphs, 0 mate. The only
+  path to the mate leaf ran through the critical And M,
+  while M required X and X's only route looped back through
+  M — a circular dependency with no entry point, so the
+  least fixed point is empty.
+- Root cause: again a misread of the original anatomy. In
+  G*, the mate leaf hangs off the critical And directly
+  (node 2 -> 6 -> 10), and the polluted node's mate route
+  exits the cycle at the repetition target via a branch
+  outside the polluted cone (3 -> 8 -> 11 -> 13).
+- Replacement: v3 mirrors that anatomy exactly (see code).

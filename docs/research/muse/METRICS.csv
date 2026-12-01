@@ -13,3 +13,6 @@ date,cycle,experiment,corpus,metric,value,unit,sha,notes
 2026-12-01,C4,z206-full,z206 Full cold deadline 300s,verdict,unknown,,85bed7c,proof 108946ms then refine_andor 190858ms unfinished rss 283MB
 2026-12-01,C4,z206-disproof41,independent Solver bound 41,verdict,timeout_300s,,85bed7c,no verdict within external 300s timeout
 2026-12-01,C4,z206-strict43,independent Solver bound 43,verdict,timeout_300s,,85bed7c,no verdict within external 300s timeout
+2026-12-01,C2,add-edge-robustness,181 mutations of GHI counterexample,false_nomate_preserved,102/158,mate mutations,9549829,unsafe model
+2026-12-01,C2,biased-gen-v3,800 graphs pads 0..3,false_nomate,400/800,graphs,9549829,exactly the terminal-decoy half
+2026-12-01,C2,duplicate-node5,GHI counterexample,false_nomate,remains,,9549829,pollution relocates to node 9

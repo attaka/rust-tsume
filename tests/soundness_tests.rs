@@ -524,3 +524,128 @@ fn nomate_region_decides_existence_not_greedy_choice() {
     assert!(!check_distances(&bad, &[None]));
     assert!(!check_nomate_region(&bad, &[None], 0));
 }
+
+// ---------------------------------------------------------------------------
+// Cycle 2: structural GHI generation (biased generator v3).
+// ---------------------------------------------------------------------------
+
+use rust_tsume::soundness::{gen_ghi_biased, Mismatch, GHI_COUNTEREXAMPLE};
+
+#[test]
+fn biased_ghi_generator_reproduces_pollution_by_construction() {
+    // Terminal-decoy variants: the polluter branch is a true
+    // dead end, the root depends on the critical And, and the
+    // unsafe model must falsely disprove every instance —
+    // while the stopgap model must never do so.
+    for pad in 0..=3usize {
+        for seed in (0..20u64).step_by(2) {
+            let g = gen_ghi_biased(seed, pad);
+            assert!(
+                reference_solve(&g)[0].is_some(),
+                "pad {pad} seed {seed}: must be mate"
+            );
+            assert_eq!(
+                compare_graph(
+                    &g,
+                    DfpnConfig {
+                        budget: 50_000,
+                        stopgap: false,
+                        share: true
+                    }
+                ),
+                Some(Mismatch::FalseNoMate),
+                "pad {pad} seed {seed}: unsafe model must fall for the pollution"
+            );
+            assert_ne!(
+                compare_graph(
+                    &g,
+                    DfpnConfig {
+                        budget: 50_000,
+                        stopgap: true,
+                        share: true
+                    }
+                ),
+                Some(Mismatch::FalseNoMate),
+                "pad {pad} seed {seed}: stopgap must never falsely disprove"
+            );
+        }
+    }
+    // Cycle-decoy variants: the polluter branch becomes
+    // genuinely mate, the root no longer depends solely on
+    // the critical And, and the unsafe model stays correct.
+    for pad in 0..=3usize {
+        for seed in (1..20u64).step_by(2) {
+            let g = gen_ghi_biased(seed, pad);
+            assert!(reference_solve(&g)[0].is_some());
+            assert_ne!(
+                compare_graph(
+                    &g,
+                    DfpnConfig {
+                        budget: 50_000,
+                        stopgap: false,
+                        share: true
+                    }
+                ),
+                Some(Mismatch::FalseNoMate),
+                "pad {pad} seed {seed}: cycle decoy must not produce FalseNoMate"
+            );
+        }
+    }
+}
+
+#[test]
+fn ghi_counterexample_robustness_profile() {
+    use rust_tsume::soundness::{add_edge_mutations, duplicate_node, remove_edge_mutations};
+    let base = decode(GHI_COUNTEREXAMPLE);
+    // Edge additions mostly preserve the counterexample;
+    // deletions mostly destroy it (measured profile, Cycle 2).
+    let adds = add_edge_mutations(&base);
+    let add_fn = adds
+        .iter()
+        .filter(|g| {
+            reference_solve(g)[0].is_some()
+                && compare_graph(
+                    g,
+                    DfpnConfig {
+                        budget: 50_000,
+                        stopgap: false,
+                        share: true,
+                    },
+                ) == Some(Mismatch::FalseNoMate)
+        })
+        .count();
+    assert!(
+        add_fn >= 80,
+        "add-edge FalseNoMate count {add_fn} below measured profile (~102)"
+    );
+    // Duplicating the repetition target (node 3) separates
+    // the histories and destroys the counterexample;
+    // duplicating the polluted node (5) alone does not —
+    // the pollution relocates to the still-shared node 9.
+    let dup3 = duplicate_node(&base, 3).expect("node 3 has 2 parents");
+    assert_ne!(
+        compare_graph(
+            &dup3,
+            DfpnConfig {
+                budget: 50_000,
+                stopgap: false,
+                share: true
+            }
+        ),
+        Some(Mismatch::FalseNoMate)
+    );
+    let dup5 = duplicate_node(&base, 5).expect("node 5 has 2 parents");
+    assert_eq!(
+        compare_graph(
+            &dup5,
+            DfpnConfig {
+                budget: 50_000,
+                stopgap: false,
+                share: true
+            }
+        ),
+        Some(Mismatch::FalseNoMate),
+        "pollution must relocate to node 9 when only node 5 is duplicated"
+    );
+    let _ = remove_edge_mutations(&base);
+}

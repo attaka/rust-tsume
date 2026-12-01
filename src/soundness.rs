@@ -1091,3 +1091,135 @@ pub fn single_mutations(dist: &[Option<u32>], max_val: u32) -> Vec<Vec<Option<u3
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Cycle 2: structural GHI counterexample generation
+// ---------------------------------------------------------------------------
+
+/// The hand-built GHI counterexample from Cycle 0, as an
+/// encoded graph. Node 5 is the shared, polluted node.
+pub const GHI_COUNTEREXAMPLE: &str =
+    "O>1,2;A>3,4;A>5,6;O>7,8;O>12;O>9;O>10;A>5;A>11;A>3;A!;O>13;A;A!";
+
+/// All single-edge additions: for every ordered pair (u, c)
+/// not already an edge, the graph with edge u -> c added.
+pub fn add_edge_mutations(graph: &Graph) -> Vec<Graph> {
+    let n = graph.kinds.len();
+    let mut out = Vec::new();
+    for u in 0..n {
+        for c in 0..n {
+            if !graph.children[u].contains(&c) {
+                let mut g = graph.clone();
+                g.children[u].push(c);
+                out.push(g);
+            }
+        }
+    }
+    out
+}
+
+/// All single-edge deletions.
+pub fn remove_edge_mutations(graph: &Graph) -> Vec<Graph> {
+    let mut out = Vec::new();
+    for u in 0..graph.kinds.len() {
+        for idx in 0..graph.children[u].len() {
+            let mut g = graph.clone();
+            g.children[u].remove(idx);
+            out.push(g);
+        }
+    }
+    out
+}
+
+/// Split node `v` into two copies with identical kind, mate
+/// flag, and children; parents of `v` are divided between the
+/// copies by `second_half`: parents whose index in the parent
+/// list is >= the split point point at the new node. The root
+/// (node 0) is never re-pointed (it has no parents). Returns
+/// None when `v` has fewer than 2 parents.
+pub fn duplicate_node(graph: &Graph, v: usize) -> Option<Graph> {
+    let n = graph.kinds.len();
+    let parents: Vec<usize> = (0..n).filter(|&u| graph.children[u].contains(&v)).collect();
+    if parents.len() < 2 {
+        return None;
+    }
+    let mut g = graph.clone();
+    g.kinds.push(graph.kinds[v]);
+    g.mate_leaf.push(graph.mate_leaf[v]);
+    g.children.push(graph.children[v].clone());
+    let new_id = n;
+    // Re-point the second half of the parents at the copy.
+    for &p in &parents[parents.len() / 2..] {
+        for c in g.children[p].iter_mut() {
+            if *c == v {
+                *c = new_id;
+            }
+        }
+    }
+    Some(g)
+}
+
+/// Biased generator for the pollution topology, v3
+/// (Cycle 2; v1 = F8, v2 = F9 in FAILURES.md). Mirrors the
+/// anatomy of the known counterexample:
+///   0 Or root -> [1, 2]
+///   1 And (polluter P) -> [3, 4]
+///   2 And (critical M) -> [5, Z]      (requires X and Z)
+///   3 Or (A, repetition target) -> [6, 8]
+///   4 Or (decoy D) -> [12] or [3] (seed bit 0)
+///   5 Or (X, polluted; parents 6 and 2) -> [7]
+///   6 And (Q) -> [5]
+///   7 And (Y) -> [3]                  (X's route loops via A)
+///   8 And (E, A's clean exit) -> [9]
+///   9 And mate leaf
+///   10 Or (Z) -> [11]
+///   11 And mate leaf
+///   12 And terminal (non-mate)
+/// `pad` inserts Or/And pairs (ids from 13) on the edge
+/// from M to Z, lengthening M's clean branch.
+pub fn gen_ghi_biased(seed: u64, pad: usize) -> Graph {
+    let decoy_cycle = seed % 2 == 1;
+    let n = 13 + 2 * pad;
+    let mut kinds = vec![NodeKind::Or; n];
+    let mut mate_leaf = vec![false; n];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    kinds[0] = NodeKind::Or;
+    children[0] = vec![1, 2];
+    kinds[1] = NodeKind::And;
+    children[1] = vec![3, 4];
+    kinds[2] = NodeKind::And;
+    let z_entry = if pad == 0 { 10 } else { 13 };
+    children[2] = vec![5, z_entry];
+    kinds[3] = NodeKind::Or;
+    children[3] = vec![6, 8];
+    kinds[4] = NodeKind::Or;
+    children[4] = if decoy_cycle { vec![3] } else { vec![12] };
+    kinds[5] = NodeKind::Or;
+    children[5] = vec![7];
+    kinds[6] = NodeKind::And;
+    children[6] = vec![5];
+    kinds[7] = NodeKind::And;
+    children[7] = vec![3];
+    kinds[8] = NodeKind::And;
+    children[8] = vec![9];
+    kinds[9] = NodeKind::And;
+    mate_leaf[9] = true;
+    kinds[10] = NodeKind::Or;
+    children[10] = vec![11];
+    kinds[11] = NodeKind::And;
+    mate_leaf[11] = true;
+    kinds[12] = NodeKind::And;
+    for i in 0..pad {
+        let or_node = 13 + 2 * i;
+        let and_node = or_node + 1;
+        kinds[or_node] = NodeKind::Or;
+        kinds[and_node] = NodeKind::And;
+        children[or_node] = vec![and_node];
+        children[and_node] = vec![if i + 1 == pad { 10 } else { or_node + 2 }];
+    }
+    Graph {
+        kinds,
+        children,
+        mate_leaf,
+    }
+}

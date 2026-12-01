@@ -64,3 +64,28 @@ also land in METRICS.csv.
   identical; acceptance on arbitrary assignments grew
   exactly by the previously-missed valid regions (F6 case),
   rejection of malformed input changed from panic to false.
+
+## E2 — Cycle 2: structural GHI generation (2026-12-01)
+
+- Mutation profile of the known counterexample (unsafe
+  model): add-edge 181 mutations -> 158 still mate, 102
+  still FalseNoMate (robust); del-edge 15 -> 8 still mate,
+  2 still FalseNoMate (fragile to deletion). Stopgap model:
+  0 FalseNoMate on all mutation corpora.
+- Duplication: node 3 (repetition target) duplicated ->
+  FalseNoMate gone. Node 5 (polluted node) duplicated ->
+  FalseNoMate REMAINS: pollution relocates to the still
+  shared node 9. The polluted set is a cone, not a node.
+- Biased generator: v1 (F8) and v2 (F9) produced nothing
+  (wrong anatomy; v2 was genuinely NoMate). v3 mirrors the
+  original anatomy: 800 graphs, all mate, exactly 400
+  FalseNoMate = precisely the terminal-decoy half, for all
+  pads 0..=3. When the decoy cycles back to A, the polluter
+  branch is genuinely mate and the phenomenon vanishes.
+- Classification (C2-H1, refined): FalseNoMate requires
+  (i) a shared node whose subtree contains the repetition
+  target, (ii) an And node on the mate path requiring it,
+  (iii) all other root branches truly non-mate.
+- Reproduce: `cargo run --release --example ghi_struct_hunt`,
+  tests `biased_ghi_generator_reproduces_pollution_by_construction`,
+  `ghi_counterexample_robustness_profile`.
