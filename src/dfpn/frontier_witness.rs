@@ -16,6 +16,9 @@ pub(super) struct FrontierHints {
     last: [Option<Witness>; 2],
     pub hits: u64,
     pub generated: u64,
+    pub mode: u8,
+    pub cutoffs: u64,
+    pub refinements: u64,
 }
 
 impl FrontierHints {

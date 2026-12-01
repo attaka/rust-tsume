@@ -394,6 +394,7 @@ fn estimate(
     ctl: &mut Control,
     path: &mut Vec<u64>,
     hints: &mut frontier_witness::FrontierHints,
+    root: bool,
 ) -> (u32, u32, Option<EstWitness>, bool) {
     if ctl.step().is_err() {
         return (1, 1, None, false);
@@ -434,6 +435,8 @@ fn estimate(
         return (1, 1, None, false);
     }
     path.push(board.hash);
+    let width = moves.len();
+    let mut completed = 0usize;
     let mut path_dep = false;
     let result = if attacker {
         let mut pn = INF;
@@ -444,11 +447,12 @@ fn estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cw, cpd) = estimate(&cb, false, depth - 1, keep_proof, ctl, path, hints);
+            let (cpn, cdn, cw, cpd) = estimate(&cb, false, depth - 1, keep_proof, ctl, path, hints, false);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 break;
             }
+            completed += 1;
             if cpn == 0 {
                 let Some(mut w) = cw else {
                     continue;
@@ -477,7 +481,7 @@ fn estimate(
             dn = sat_add(dn, cdn);
         }
         if ctl.stop_reason().is_some() {
-            (1, 1, None, path_dep)
+            truncated_result(root, attacker, width, completed, dn, path_dep, ctl, hints)
         } else {
             match proven {
                 Some(w) => (0, INF, Some(w), path_dep),
@@ -506,12 +510,13 @@ fn estimate(
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cw, cpd) = estimate(&cb, true, depth - 1, keep_proof, ctl, path, hints);
+            let (cpn, cdn, cw, cpd) = estimate(&cb, true, depth - 1, keep_proof, ctl, path, hints, false);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 all_proven = false;
                 break;
             }
+            completed += 1;
             if cdn == 0 {
                 disproven = true;
                 all_proven = false;
@@ -547,7 +552,7 @@ fn estimate(
             }
         }
         if ctl.stop_reason().is_some() {
-            (1, 1, None, path_dep)
+            truncated_result(root, attacker, width, completed, pn, path_dep, ctl, hints)
         } else if disproven {
             (INF, 0, None, path_dep)
         } else if all_proven {
@@ -568,6 +573,19 @@ fn estimate(
     };
     path.pop();
     result
+}
+
+fn truncated_result(root: bool, attacker: bool, width: usize, completed: usize, sum: u32, history: bool, ctl: &Control, hints: &mut frontier_witness::FrontierHints) -> (u32, u32, Option<EstWitness>, bool) {
+    if root && ctl.stop_reason() == Some(crate::control::StopReason::NodeBudget) {
+        if cfg!(feature = "research-truncated-probes") && hints.mode != 0 {
+            let width_value = (width.min(u32::MAX as usize) as u32).clamp(1, EST_CLAMP);
+            let prefix = sat_add(sum, (width - completed).min(u32::MAX as usize) as u32).clamp(1, EST_CLAMP);
+            if hints.mode == 2 && prefix != width_value { hints.refinements += 1; }
+            let value = if hints.mode == 1 { width_value } else { prefix };
+            return if attacker { (1, value, None, history) } else { (value, 1, None, history) };
+        }
+    }
+    (1, 1, None, history)
 }
 
 impl DfpnSolver {
@@ -688,6 +706,16 @@ impl DfpnSolver {
 
     pub fn solve_mode(&self) -> SolveMode {
         self.solve_mode
+    }
+
+    pub fn set_truncated_probe_mode(&mut self, mode: u8) {
+        assert!(mode <= 2, "invalid truncated probe mode");
+        assert!(mode == 0 || cfg!(feature = "research-truncated-probes"), "truncated probe mode requires research-truncated-probes feature");
+        self.frontier.mode = mode;
+    }
+
+    pub fn truncated_probe_counts(&self) -> (u64, u64) {
+        (self.frontier.cutoffs, self.frontier.refinements)
     }
 
     pub fn estimate_movegen_counts(&self) -> (u64, u64) {
@@ -814,7 +842,9 @@ impl DfpnSolver {
         self.last_covering_proof_dag = None;
         self.path.clear();
         self.visits = 0;
+        let mode = self.frontier.mode;
         self.frontier = Default::default();
+        self.frontier.mode = mode;
         self.est_nodes = 0;
         self.max_depth = 0;
         self.hd_unshared = 0;
@@ -1318,7 +1348,11 @@ impl DfpnSolver {
             &mut ctl,
             &mut path,
             &mut self.frontier,
+            true,
         );
+        if ctl.stop_reason() == Some(crate::control::StopReason::NodeBudget) {
+            self.frontier.cutoffs += 1;
+        }
         self.est_nodes += ctl.nodes_used();
         if ctl.is_aborted_externally() {
             self.aborted = true;
@@ -2398,6 +2432,27 @@ impl DfpnSolver {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "research-truncated-probes")]
+    #[test]
+    fn truncated_root_cutoff_uses_completed_prefix_only() {
+        let mut ctl = Control::new(None, None, Some(0));
+        assert!(ctl.step().is_err());
+        let mut hints = frontier_witness::FrontierHints::default();
+        hints.mode = 2;
+        let (p, d, w, h) = truncated_result(true, true, 4, 2, 7, true, &ctl, &mut hints);
+        assert_eq!((p, d, w.is_none(), h), (1, 9, true, true));
+        let (p, d, _, _) = truncated_result(true, false, 4, 2, 7, false, &ctl, &mut hints);
+        assert_eq!((p, d), (9, 1));
+        let (p, d, _, _) = truncated_result(false, true, 4, 2, 7, false, &ctl, &mut hints);
+        assert_eq!((p, d), (1, 1));
+        hints.mode = 1;
+        let (p, d, _, _) = truncated_result(true, false, 4, 2, 7, false, &ctl, &mut hints);
+        assert_eq!((p, d), (4, 1));
+        let ctl = Control::unlimited();
+        let (p, d, _, _) = truncated_result(true, true, 4, 2, 7, false, &ctl, &mut hints);
+        assert_eq!((p, d), (1, 1));
+        assert_eq!(hints.refinements, 2);
+    }
     use super::*;
 
     fn dummy_move() -> Move {

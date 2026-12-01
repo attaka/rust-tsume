@@ -83,6 +83,12 @@ fn main() {
         .unwrap_or(100_000_000);
     let mut solver = DfpnSolver::new(visit_budget);
 
+    let mode = match std::env::var("RT_TRUNCATED_PROBES").as_deref() {
+        Ok("width") => 1, Ok("prefix") => 2, Ok("") | Ok("off") | Err(_) => 0,
+        Ok(_) => panic!("invalid RT_TRUNCATED_PROBES mode"),
+    };
+    solver.set_truncated_probe_mode(mode);
+
     let mut rrb = solver.root_rebuild_budget();
     let mut rrb_overridden = false;
     if let Ok(v) = std::env::var("RT_BENCH_ROOT_REBUILD_NODES") {
@@ -169,8 +175,9 @@ fn main() {
         let pp_hits_delta = solver.proof_pieces_hits() - hits_before;
         let warm_pp_hit = usize::from(pp_hits_delta > 0 && visits == 0);
         let (generated, hits) = solver.estimate_movegen_counts();
+        let (cutoffs, refinements) = solver.truncated_probe_counts();
         println!(
-            "BENCH1\tphase={phase}\test_generated={generated}\tfrontier_hits={hits}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}",
+            "BENCH1\tphase={phase}\ttruncated_cutoffs={cutoffs}\tprefix_refinements={refinements}\test_generated={generated}\tfrontier_hits={hits}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}",
             eff_rrb.max_nodes,
             usize::from(keep_proofs),
             total_ms.saturating_sub(proof_ms),

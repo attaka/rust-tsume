@@ -42,6 +42,8 @@ CONFIGS = {
     "D": {"RT_EST_DEPTH": "2", "RT_EST_BUDGET": "1200", "RT_EST_LAZY": "0"},
     "E": {"RT_EST_DEPTH": "3", "RT_EST_BUDGET": "300", "RT_EST_LAZY": "0"},
     "F": {"RT_EST_DEPTH": "3", "RT_EST_BUDGET": "1200", "RT_EST_LAZY": "0"},
+    "FW": {"RT_EST_DEPTH": "3", "RT_EST_BUDGET": "1200", "RT_EST_LAZY": "0", "RT_TRUNCATED_PROBES": "width"},
+    "FP": {"RT_EST_DEPTH": "3", "RT_EST_BUDGET": "1200", "RT_EST_LAZY": "0", "RT_TRUNCATED_PROBES": "prefix"},
     "G": {"RT_EST_DEPTH": "3", "RT_EST_BUDGET": "1200", "RT_EST_LAZY": "1"},
 }
 
@@ -373,6 +375,7 @@ def main() -> int:
                         continue
 
                     env = dict(os.environ)
+                    env.pop("RT_TRUNCATED_PROBES", None)
                     env.update(cfg)
                     env["RT_BENCH_SFEN"] = sfen
                     env["RT_BENCH_DEADLINE_MS"] = str(max(1, args.timeout * 1000 - 2000))
@@ -465,7 +468,7 @@ def main() -> int:
                                     "(verification+refinement in total_ms/post_ms)"
                                 )
                             if "est_generated" in r:
-                                extra = f"est_generated={r['est_generated']} frontier_hits={r['frontier_hits']}"
+                                extra = f"est_generated={r['est_generated']} frontier_hits={r['frontier_hits']} truncated_cutoffs={r.get('truncated_cutoffs', '')} prefix_refinements={r.get('prefix_refinements', '')}"
                                 note = f"{note}; {extra}" if note else extra
                             row.update({
                                 "verdict": r["verdict"],
