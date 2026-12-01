@@ -47,15 +47,17 @@ python3 bench/run_matrix.py \
   `--visit-budget`（既定 `100000000`）で探索ノード上限を指定できる。
 - `--root-rebuild-nodes`（既定 `50000`、`0` でルート再構築無効化）、
   `--root-rebuild-ms`（既定 `none`、ミリ秒整数で壁時計上限）、
-  `--policy-label` でルート再構築予算ポリシーを比較できる。
+  `--keep-proofs 0|1`（既定 `1`、探索中の推定証明 DAG 保持の ON/OFF）、
+  `--policy-label` で比較ラベルを指定できる。
 
 ### 再開と来歴管理
 
-- 全行・`env.json` に `git_sha` / `git_dirty` / `runner_sha256`（実行バイナリの SHA-256 先頭16桁）を記録する。
+- 全行・`env.json` に `git_sha` / `git_dirty`（`bench/results/` 配下の出力ファイルを除いた作業ツリー汚れ状態）/ `runner_sha256`（実行バイナリの SHA-256 先頭16桁）を記録する。
 - `Popen` で `stdout` を行単位ストリーミング受信し、`cold` / `warm` の各完了時点で直ちに CSV 追記・`flush`・`os.fsync()` を行う。
 - 結果 CSV に既にある
-  `(git_sha, git_dirty, runner_sha256, problem, sfen_hash, config, policy, est_depth, est_budget, est_lazy, proof_only, dominance, visit_budget, timeout_s, mem_limit_mb, root_rebuild_nodes, root_rebuild_ms_cap, cache_phase, rep)`
+  `(git_sha, git_dirty, runner_sha256, problem, sfen_hash, config, policy, est_depth, est_budget, est_lazy, proof_only, dominance, keep_proofs, visit_budget, timeout_s, mem_limit_mb, root_rebuild_nodes, root_rebuild_ms_cap, cache_phase, rep)`
   の組はスキップされる（`--ignore-sha` 時のみ先頭3要素を無視）。中断・タイムアウト行も含め安全に再開できる。
+- `summarize.py` は条件列（`problem, config, policy, proof_only, dominance, keep_proofs, root_rebuild_nodes, root_rebuild_ms_cap, cache_phase`）ごとに集計し、異なる条件の行を混在させない。
 
 ## 推定方式 A〜G の定義
 
@@ -101,7 +103,10 @@ python3 bench/run_matrix.py \
   - `pv_extract_ms`：`extract_pv`＋`verify_pv`＋`proven_upper_bound` 時間
   - `refine_andor_ms`：`refine_mate` 内の `Solver::solve(board, ub)` 最短化再探索時間
   - `mudaai_filter_ms`：`filter_pv_controlled`＋`verify_line_modulo_controlled` 時間
-  - `pp_harvested` / `pp_root_rebuilt`：収穫件数、ルート再構築登録の成否
+  - `pp_harvested` / `pp_root_rebuilt` / `root_extracted_direct`：収穫件数、フォールバック再構築登録の成否、アリーナ直接 DAG 抽出の成否
+  - `proof_dag_nodes` / `proof_dag_bytes` / `est_proofs_stored`：ソルバー証明 DAG と登録済みルート証明 DAG の合計ノード数・推定バイト数・推定保存件数
+  - `warm_pp_hit`：`pp_hits > 0 && visits == 0` となるウォーム再利用ヒットの識別フラグ
+  - `keep_proofs`：`RT_BENCH_KEEP_PROOFS`（`1` / `0`）
 - `wall_s`：ドライバから見たプロセス全体の壁時計（起動・終了処理を含むため `total_ms` より大きい）。
 - `est_nodes` / `est_calls` / `est_time_s`：推定が消費したノード数と、`RT_DFPN_PROFILE` からフェーズ順に1対1対応させた呼び出し回数・推定時間（`visits=0` のキャッシュヒット行は空欄）。
 - `visits` / `nodes` / `max_depth` / `dom_hits` / `pp_hits`：df-pn 探索量、優越枝刈りヒット数、証明駒キャッシュヒット差分。
@@ -168,3 +173,27 @@ python3 bench/run_matrix.py \
 - `z027` / `z147`: `unknown`（58s solver deadline で探索中に打ち切り）
 - `z206`: `unknown`（48,150 ms で df-pn 自体は詰み発見・`proven_bound = 53`、`rebuild_ms = 564.61` で 50k ノード予算打ち切り後、`refine_andor_ms = 9,007.44 ms` 中に 58s deadline 到達）
 - なお、ピーク RSS（`peak_rss_mb`）と `--mem-limit-mb`（Linux `RLIMIT_AS` のみ）については、warm 行は同一プロセスの累積値であり、macOS ではメモリ上限制御は未実装（Phase F-2 対象）。
+
+## Phase C-1 計測結果（`ProofDag`＋証明保持型 df-pn、`bench/results/phase_c1_smoke.csv`）
+
+PR #5（`research-frontier-witness`）マージ後のクリーン状態（`git_dirty=0`、Config F、独立3反復中央値、120s 制限）における計測結果：
+
+| 作品 | ポリシー | `po` | `kp` | phase | `med_total_ms` | `med_proof_ms` | `med_rebuild_ms` | `dag_nodes` (`KB`) | `med_rss_mb` | `direct_rate` | `warm_hit_rate` |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| z076 | `b2_keep0` (前) | 0 | 0 | cold | 476 | 213 | 194.57 | 474 (15.7) | 9.8 | 0/3 | 0/3 |
+| z076 | `c1_keep1` (後) | 0 | 1 | cold | **286** | 212 | **0.00** | 457 (15.6) | **3.9** | **3/3** | 0/3 |
+| z076 | `c1_keep1` (後) | 0 | 1 | warm | **68** | 0 | 0.00 | 231 (8.3) | 3.9 | 0/3 | **3/3** |
+| z076 | `b2_keep0_po` | 1 | 0 | cold | 212 | 212 | 0.00 | 1 (0.0) | 2.7 | 0/3 | 0/3 |
+| z076 | `c1_keep1_po` | 1 | 1 | cold | 213 | 213 | 0.00 | 227 (7.4) | 2.9 | 0/3 | 0/3 |
+| z010 | `b2_keep0` (前) | 0 | 0 | cold | 2,928 | 498 | 616.72 | 1 (0.0) | 29.7 | 0/3 | 0/3 |
+| z010 | `b2_keep0` (前) | 0 | 0 | warm | 2,932 | 498 | 615.45 | 1 (0.0) | 29.8 | 0/3 | 0/3 |
+| z010 | `c1_keep1` (後) | 0 | 1 | cold | **2,316** | 498 | **0.00** | 192 (7.2) | **12.1** | **3/3** | 0/3 |
+| z010 | `c1_keep1` (後) | 0 | 1 | warm | **1,819** | **0** | 0.00 | 79 (3.6) | 12.2 | 0/3 | **3/3** |
+| z010 | `b2_keep0_po` | 1 | 0 | cold | 500 | 500 | 0.00 | 1 (0.0) | 2.9 | 0/3 | 0/3 |
+| z010 | `c1_keep1_po` | 1 | 1 | cold | 498 | 498 | 0.00 | 114 (3.6) | 3.2 | 0/3 | 0/3 |
+
+- `z010` では推定部分証明の DAG 保持により、フォールバック網羅再構築（616.72 ms）が完全ゼロ化し、従来不可だった `z010` の warm 証明駒再利用（`proof_ms=0`、`warm_hit_rate=3/3`）も成立した。
+- `ProofOnly` での `keep_proofs=1` 追加メモリは `z010` で `114` DAG ノード（`3.6 KB`、ピーク RSS `2.9 → 3.2 MB`）、`z076` で `227` DAG ノード（`7.4 KB`、RSS `2.7 → 2.9 MB`）。
+- `--features research-frontier-witness` 併用単発確認（`RT_BENCH_REPEAT=1`, `RT_BENCH_KEEP_PROOFS=1`, Config F）：
+  - `z076`: cold `total_ms=199`（`proof_ms=129`, `frontier_hits=31,767`, `root_extracted_direct=1`, RSS `3.8 MB`）／warm `total_ms=68`（`proof_ms=0`, `warm_pp_hit=1`）
+  - `z010`: cold `total_ms=2,127`（`proof_ms=306`, `frontier_hits=41,887`, `root_extracted_direct=1`, RSS `12.1 MB`）／warm `total_ms=1,830`（`proof_ms=0`, `warm_pp_hit=1`）
