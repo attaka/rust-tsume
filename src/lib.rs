@@ -11,4 +11,5 @@ pub mod proofpieces;
 pub mod sakui;
 pub mod shortest;
 pub mod solver;
+pub mod soundness;
 pub mod usi;

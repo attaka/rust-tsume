@@ -1,0 +1,244 @@
+# Research Hypotheses (Muse workstream)
+
+Status key: `untested` / `testing` / `supported` / `refuted` /
+`rejected (with reason)`. A hypothesis moves only on measured
+evidence recorded in EXPERIMENTS.md; impressions do not count.
+
+## Cycle 1 — Verifier soundness (started 2026-12-01)
+
+### C1-H1: check_distances characterizes the true distances — status: supported (Cycle 1 corpus)
+Claim: for every finite AND/OR graph, the set of assignments
+accepted by `check_distances` is exactly {the true least
+fixed-point distance assignment}.
+- Grounds: local conditions pin mate leaves to 0; Or = 1 + min
+  over in-children; And = 1 + max over children (all in);
+  None-nodes have no in-child (Or) / at least one out-child
+  (And). Around any directed cycle the Some-values would have
+  to strictly increase by 1 per edge and return to the start —
+  impossible — so no spurious cyclic Some-assignment exists.
+- Falsification: exhaustive assignment enumeration on small
+  graphs (n ≤ 5, values None ∪ 0..=2n) and single-node
+  mutation sweeps on larger generated graphs. One accepted
+  non-true assignment refutes the claim.
+- Success criterion: 0 unexpected acceptances across the
+  enumerated + mutated corpora.
+
+### C1-H2: check_nomate_region is sound and complete for roots — status: refuted as stated, refined (F5)
+Original claim (too strong): accepts iff the whole assignment
+is the truth. Refined claim: acceptance implies the root is
+truly NoMate (soundness core), the true assignment is
+accepted iff the root is NoMate (completeness), and entries
+outside the visited region are uninterpreted.
+- Soundness risk: the greedy closure follows one chosen None
+  child per And node; closure conditions are clearly necessary.
+  Sufficiency argument: if the closure completes, the chosen
+  children define a defender strategy whose reachable set is
+  closed and mate-leaf-free, so the attacker never mates.
+- Falsification: exhaustive assignments on small graphs with
+  a None root; mutated certificates over mate roots (any
+  acceptance refutes soundness).
+
+## Cycle 2 — Structural GHI counterexamples (planned)
+
+### C2-H1: Pollution topology is necessary for unsafe FalseNoMate — status: supported with refinements (E2)
+Refinements measured in Cycle 2: the polluted set is a cone
+(duplicating one node relocates pollution to the next shared
+node). CORRECTION (adversarial review, F10): the clause
+"all alternative root branches are truly non-mate" is FALSE
+in general — 70/720 structured FalseNoMate instances have
+two truly-mate root children jointly disproved by one cone,
+and downstream causal nodes may be consumed by Or parents.
+The surviving form is existential: some root-cause node is
+shared, repetition-tainted, and consumed on a mate route,
+and splitting that node removes the FalseNoMate. (In the
+biased family itself the dichotomy still holds exactly:
+FalseNoMate appears precisely when the decoy is terminal,
+because there the second branch is the polluted one.)
+Claim: the unsafe-sharing model returns FalseNoMate only on
+graphs containing the pollution pattern: a node X that (a) is
+shared, (b) lies on every mate path of some ancestor, and
+(c) is first expanded under a path where a repetition through
+X is a leaf, while under another path it is not.
+- Method: systematic mutation/composition of the known
+  14-node counterexample (edge additions/deletions, subtree
+  grafting, node duplication) + a biased generator targeting
+  the pattern; classify all FalseNoMate instances found
+  against the pattern.
+
+## Cycle 3 — Recovering disproofs lost to the GHI stopgap (done, pending adversarial review)
+
+Status (2026-12-01): C3-H1 realized as `scc_exact_solve`
+(exactness vs the reference verified on 2,000+ graphs; it is
+the ceiling, not a search strategy). The winning strategy is
+a refinement of C3-H2: the history signature of a node is
+its current-path intersection with its own SCC
+(`GMode::SccConditioned`). Justification: a repetition leaf
+fires only when a descent closes a cycle, and a cycle lies
+inside one SCC, so ancestors outside the node's SCC cannot
+influence its value. Measured (E3): exact verdicts on all
+2,496 corpus graphs, NoMate confirmation 100% vs the
+stopgap's 31.8%, zero false verdicts, ~1.3x the stopgap's
+visits. C3-H3 (TCA proper) was not implemented; instead a
+simpler sound variant, Pessimistic pricing (repetition leaf
+= Unknown), was measured and is much weaker (36.3% NoMate
+confirmation; 0/800 mate on the GHI family, whose proofs
+must pass through a cycle). TCA remains an open comparison
+point, not a claim.
+
+Baseline (measured, PR #8): stopgap confirms 1,129 / 3,523
+true NoMates (32.0%) on the combined random sweep; unsafe
+confirms 3,514 (99.7%) but with a demonstrated FalseNoMate
+failure mode. Provisional target set by the user: **≥ 90%
+NoMate confirmation with zero false verdicts** on the model
+corpus (random + structural).
+
+### C3-H1: SCC-exact solving recovers most lost disproofs
+Solve strongly connected components bottom-up: inside an SCC,
+compute the exact attractor/reachability fixed point instead
+of treating repetitions as history-dependent; acyclic
+condensation behaves like a DAG. Prediction: confirmation
+rate close to unsafe, false verdicts zero (exactness by
+construction).
+
+### C3-H2: History-conditioned disproof cache
+Cache disproofs keyed by (node, relevant history signature =
+set of ancestors that occur in the node's reachable region).
+Prediction: recovers the subset of cases where pollution is
+confined to few ancestors; weaker than C3-H1 on dense cycles.
+
+### C3-H3: TCA-style threshold control
+On detecting a cycle during expansion, adjust thresholds
+instead of poisoning values. Prediction: improves over the
+stopgap but cannot reach SCC-exact rates on graphs whose
+NoMate proof inherently needs cycle reasoning.
+
+## Cycle 4 — z206 stage-separated benchmark (running)
+
+### C4-H1: The Full-mode failure on z206 is concentrated in
+### post-proof stages, not in mate discovery
+Evidence so far (Codex, old SHA 4b6367b): proof_ms ≈ 48 s of
+an 88 s Unknown outcome; refinement consumed the rest.
+Re-measure at main 85bed7c with stage separation before
+drawing conclusions.
+
+## Standing rules
+
+- A hypothesis is `supported` only with corpus size, seed set,
+  and reproduction command recorded in EXPERIMENTS.md.
+- Timeouts are recorded as timeouts, never as success.
+- Test expectations are never edited to make a run pass;
+  a wrong expectation is itself recorded in FAILURES.md.
+
+## Cycle 5 — The stopgap's load-bearing detail (done; adversarial review passed, claim strengthened to instance-level identity with Unsafe — see E5 addendum)
+
+### C5-H1: Stale history-dependence flags collapse the stopgap to unsafe sharing
+The production stopgap (as modelled) re-propagates
+`history_dependent` from all children at every aggregation.
+GHI.md section 3 documents the residual risk: a node that
+finished aggregating before a child became history-dependent
+keeps its stored values. Modelled as `GMode::StaleStopgap`
+(flags set only by direct repetition events, never
+re-propagated). Prediction: on structured corpora the
+failure profile becomes identical to unsafe sharing.
+Result (E5): confirmed exactly — GHI family 400 FalseNoMate
+(= unsafe), mutations 104 (= unsafe), random corpus decides
+1,499/1,500 like unsafe. The re-propagation is not one
+detail among many; it is the entire protection.
+
+### C5-H2: SCC conditioning is immune to this risk class by construction
+Under `GMode::SccConditioned` the history_dependent flag
+plays no role in sharing keys or in the root verdict, so
+staleness of the flag cannot affect outcomes. (Stated as a
+construction argument, not a separate experiment.)
+
+## Cycle 6 — SCC safety on partially expanded graphs (done, pending adversarial review)
+
+Status (2026-12-02): C6-H1 CONFIRMED decisively, and the
+adversarial review verified the mechanism at the event
+level (insert-empty → merge → re-hit-empty on all 104 FN
+graphs; first-insertion signatures empty in 317/317
+candidate instances). C6-H2 survives only qualified
+(FAILURES.md F12): necessity holds for the pollution
+*cone*, not a single node, and it is not sufficient —
+the false disproof must also be consumed on the deciding
+path (55 correct-despite-merge graphs). The 4 mutation
+graphs where incremental escapes while unsafe fails are
+exactly the contrapositive: an added edge pulls the root
+(or the critical And) into the merged SCC, so the second
+path's signature becomes non-empty and no collision can
+occur. No FalseMate in ~26,000 graphs. The naive
+incremental variant (`GMode::SccIncremental`: SCCs over the
+discovered subgraph, refreshed at each expansion, entries
+never invalidated) reproduces the unsafe failure profile
+on structured corpora: GHI family 400 FalseNoMate (=
+unsafe), mutations 100 (unsafe: 104), random sweep clean.
+Mechanism (empty-signature collision across a merge): the
+polluted node is first cached under an empty signature
+because its SCC has not formed yet — the cycle-closing
+edge is discovered only during the polluting descent
+itself. After the merge, a genuinely disjoint path to the
+same node also computes the empty signature, the stale
+entry is hit, and the path-dependent disproof is believed
+as history-free. C6-H2 (merge must hit an already-cached
+node on a mate path) is the adversarial review's target.
+
+Setting: production search never sees the full graph. A
+node's children become visible only at expansion, so SCCs
+exist only over the *discovered* subgraph and change as
+edges are revealed. A newly discovered edge can merge two
+SCCs; a cache entry keyed (v, P ∩ SCC_old(v)) may then be
+read in a context where SCC_new(v) is larger and the
+signature no longer captures all relevant history.
+
+### C6-H1: Naive incremental SCC conditioning is unsound
+If signatures are computed under the current discovered
+partition but old entries are kept after merges, the
+model will produce FalseNoMate on cyclic corpora where
+the complete-graph SccConditioned is exact.
+### C6-H2: Merge-on-mate-path is necessary
+Every such failure involves an SCC merge that (a) happens
+after a node was cached under the smaller partition and
+(b) enlarges the SCC of a node on the root's mate path.
+Merges elsewhere are harmless.
+
+## Cycle 7 — invalidation strategies (done, pending adversarial review)
+
+Four strategies on the incremental setting, compared in
+E7. Result: **certificate-based selective reuse
+(`SccIncrCertified`) is the winner** — sound on all
+corpora and, on the structured corpora, visits/arena
+statistically identical to the complete-graph SCC oracle
+(GHI family 10,000/12,800 vs 10,000/12,800; mutations
+2,688/3,531 vs 2,672/3,558), because valid proofs survive
+merges and only polluted derivations are re-searched.
+Full-history caching is sound and complete but pays the
+exactness tax on random graphs. Drop-all is sound and
+complete but the most expensive everywhere. Per-node
+generation counters are sound but decide almost nothing
+on structured corpora: version bumps are derivation-
+blind, so they invalidate entries whose derivations never
+touched the changed region, and the search churns
+(64,200 invalidations on the GHI family).
+
+Three implementation lessons, each forced by a measured
+failure (see EXPERIMENTS E7):
+1. Masked entries must read as a fresh node's (1, 1),
+   not (INF, INF): infinitely-hard-both-ways values
+   degenerate df-pn thresholds and starve the proving
+   branch. (1, 1) is verdict-safe because aggregation
+   reaches a decided 0 only through genuinely decided
+   children.
+2. Masking alone cannot restore completeness: a parent's
+   child link freezes the entry's creation-context
+   subtree, repetition leaves included. Masked children
+   must be re-materialized under the current path (in
+   materialize and at the search recursion site) — the
+   model's version of "ignore the stale TT entry and
+   re-search the node in the current tree".
+3. Certification must check key faithfulness, not just
+   the value: a derivation containing a repetition leaf
+   that targets an ancestor outside the entry's signature
+   is not reusable under that key, however correct it was
+   on its derivation path. Also, the entry under
+   certification is read raw; only other entries are read
+   through the mask.
