@@ -58,7 +58,7 @@
 
 use crate::board::{Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
-use crate::piece::Color;
+use crate::piece::{Color, Piece};
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
 use crate::proof::{
     build_proof_for_with_control, check_proof_for_controlled, Proof,
@@ -130,14 +130,16 @@ struct Node {
     estimated: bool,
 }
 
-/// One dominance-index entry: a position's hands and last stored
-/// (pn, dn), filed under the board-only key.
+/// One dominance-index entry: exact board squares, turn, attacker role,
+/// and hands for a disproven (dn = 0) path-independent position, filed
+/// under the board-only key.
 #[derive(Clone)]
 struct DomEntry {
+    squares: [Option<Piece>; 81],
+    turn: Color,
+    attacker: Color,
     atk: [u8; 7],
     def: [u8; 7],
-    pn: u32,
-    dn: u32,
 }
 
 /// Witness data attached to an arena node settled without growing full
@@ -225,6 +227,8 @@ pub struct DfpnSolver {
     /// to reproduce the pre-stopgap behaviour when hunting for GHI
     /// counterexamples against the oracle. Never on in production.
     ghi_unsafe: bool,
+    /// Disproof-direction hand-dominance pruning (Phase A-5).
+    use_dominance: bool,
     /// Proof-pieces cache (証明駒): persists across `solve` calls
     /// on this instance, unlike the per-search state above.
     ppt: ProofPieces,
@@ -412,6 +416,7 @@ impl DfpnSolver {
             last_proof_ms: 0,
             hd_unshared: 0,
             ghi_unsafe: false,
+            use_dominance: true,
             ppt: ProofPieces::new(),
         }
     }
@@ -434,6 +439,11 @@ impl DfpnSolver {
 
     pub fn set_ghi_unsafe_for_testing(&mut self, on: bool) {
         self.ghi_unsafe = on;
+    }
+
+    /// Enable or disable disproof-direction hand-dominance pruning.
+    pub fn set_use_dominance(&mut self, on: bool) {
+        self.use_dominance = on;
     }
 
     /// Configure the initial estimation (depth in plies, node
@@ -728,16 +738,22 @@ impl DfpnSolver {
     }
 
     /// Dominance lookup (disproof direction): true when a stored
-    /// no-mate position with the same board dominates `board` -- the
-    /// attacker holds no more and the defender no less than there.
+    /// no-mate position with the exact same board squares, side to move,
+    /// and attacker role dominates `board` -- the attacker holds no more
+    /// and the defender no less than there.
     fn dom_disproven(&self, board: &Board) -> bool {
+        if !self.use_dominance {
+            return false;
+        }
         let Some(entries) = self.dom.get(&board_key(board)) else {
             return false;
         };
         let atk = board.hand(self.attacker_color);
         let def = board.hand(self.attacker_color.opp());
         entries.iter().any(|e| {
-            e.dn == 0
+            e.squares == board.squares
+                && e.turn == board.turn
+                && e.attacker == self.attacker_color
                 && atk.iter().zip(e.atk.iter()).all(|(c, s)| c <= s)
                 && def.iter().zip(e.def.iter()).all(|(c, s)| c >= s)
         })
@@ -1052,9 +1068,7 @@ impl DfpnSolver {
             let pending = moves_len - children.len();
 
             // Aggregate over created children plus virtuals.
-            let mut pn_n = 0u32;
-            let mut dn_n = 0u32;
-            if attacker {
+            let (pn_n, dn_n) = if attacker {
                 let mut pn_min = if pending > 0 { 1 } else { INF };
                 let mut dn_sum = pending as u32;
                 for &(_, c) in &children {
@@ -1063,8 +1077,7 @@ impl DfpnSolver {
                     }
                     dn_sum = sat_add(dn_sum, self.nodes[c].dn);
                 }
-                pn_n = pn_min;
-                dn_n = dn_sum;
+                (pn_min, dn_sum)
             } else {
                 let mut dn_min = if pending > 0 { 1 } else { INF };
                 let mut pn_sum = pending as u32;
@@ -1074,9 +1087,8 @@ impl DfpnSolver {
                     }
                     pn_sum = sat_add(pn_sum, self.nodes[c].pn);
                 }
-                pn_n = pn_sum;
-                dn_n = dn_min;
-            }
+                (pn_sum, dn_min)
+            };
             self.nodes[idx].pn = pn_n;
             self.nodes[idx].dn = dn_n;
             // History dependence propagates at every aggregation,
@@ -1163,27 +1175,33 @@ impl DfpnSolver {
 
         // Store to the transposition table and the dominance index
         // unless the result depended on the current path (repetition
-        // leaves).
+        // leaves). Only proven disproofs (dn == 0) are filed in `dom`.
         if !self.nodes[idx].history_dependent {
             let board = self.nodes[idx].board.clone();
             let v = (self.nodes[idx].pn, self.nodes[idx].dn);
             self.tt.insert(board.hash, v);
-            let entries = self.dom.entry(board_key(&board)).or_default();
-            let entry = DomEntry {
-                atk: *board.hand(self.attacker_color),
-                def: *board.hand(self.attacker_color.opp()),
-                pn: v.0,
-                dn: v.1,
-            };
-            if let Some(old) = entries
-                .iter_mut()
-                .find(|e| e.atk == entry.atk && e.def == entry.def)
-            {
-                *old = entry;
-            } else if entries.len() < 16 {
-                entries.push(entry);
-            } else if entry.dn == 0 || entry.pn == 0 {
-                entries[0] = entry;
+            if self.use_dominance && v.1 == 0 {
+                let entries = self.dom.entry(board_key(&board)).or_default();
+                let entry = DomEntry {
+                    squares: board.squares,
+                    turn: board.turn,
+                    attacker: self.attacker_color,
+                    atk: *board.hand(self.attacker_color),
+                    def: *board.hand(self.attacker_color.opp()),
+                };
+                if let Some(old) = entries.iter_mut().find(|e| {
+                    e.squares == entry.squares
+                        && e.turn == entry.turn
+                        && e.attacker == entry.attacker
+                        && e.atk == entry.atk
+                        && e.def == entry.def
+                }) {
+                    *old = entry;
+                } else if entries.len() < 16 {
+                    entries.push(entry);
+                } else {
+                    entries[0] = entry;
+                }
             }
         }
     }
