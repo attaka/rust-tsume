@@ -1,0 +1,375 @@
+use crate::piece::{Color, HandKind, Piece, PieceKind};
+
+pub type Square = u8; // 0..=80, sq = rank*9+file, file 0=9筋, rank 0=1段
+
+pub fn file_of(sq: Square) -> i32 {
+    (sq % 9) as i32
+}
+pub fn rank_of(sq: Square) -> i32 {
+    (sq / 9) as i32
+}
+pub fn make_sq(file: i32, rank: i32) -> Option<Square> {
+    if (0..9).contains(&file) && (0..9).contains(&rank) {
+        Some((rank * 9 + file) as Square)
+    } else {
+        None
+    }
+}
+pub fn sq_to_usi(sq: Square) -> String {
+    let file_num = 9 - file_of(sq);
+    let rank_char = (b'a' + rank_of(sq) as u8) as char;
+    format!("{}{}", file_num, rank_char)
+}
+pub fn usi_to_sq(s: &str) -> Option<Square> {
+    let b = s.as_bytes();
+    if b.len() != 2 {
+        return None;
+    }
+    let file_num = (b[0] as char).to_digit(10)? as i32;
+    let rank = (b[1] as i32) - ('a' as i32);
+    make_sq(9 - file_num, rank)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct Move {
+    pub from: Option<Square>,
+    pub to: Square,
+    pub promote: bool,
+    pub drop_kind: Option<PieceKind>,
+}
+impl Move {
+    pub fn from_usi(s: &str) -> Option<Move> {
+        let b = s.as_bytes();
+        if b.len() >= 4 && b[1] == b'*' {
+            let kind = PieceKind::from_sfen_char(b[0] as char)?;
+            let to = usi_to_sq(&s[2..4])?;
+            return Some(Move {
+                from: None,
+                to,
+                promote: false,
+                drop_kind: Some(kind),
+            });
+        }
+        if b.len() == 4 || (b.len() == 5 && b[4] == b'+') {
+            let from = usi_to_sq(&s[0..2])?;
+            let to = usi_to_sq(&s[2..4])?;
+            return Some(Move {
+                from: Some(from),
+                to,
+                promote: b.len() == 5,
+                drop_kind: None,
+            });
+        }
+        None
+    }
+    pub fn to_usi(&self) -> String {
+        match self.from {
+            None => {
+                let k = self.drop_kind.unwrap().sfen_char();
+                format!("{}*{}", k, sq_to_usi(self.to))
+            }
+            Some(f) => {
+                let mut s = format!("{}{}", sq_to_usi(f), sq_to_usi(self.to));
+                if self.promote {
+                    s.push('+');
+                }
+                s
+            }
+        }
+    }
+}
+
+// ---- Zobrist hashing (deterministic, SplitMix64-generated tables) ----
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
+    x ^ (x >> 31)
+}
+const fn build_sq_table() -> [[u64; 81]; 28] {
+    let mut table = [[0u64; 81]; 28];
+    let mut seed = 0x12345678ABCDEF01u64;
+    let mut i = 0;
+    while i < 28 {
+        let mut j = 0;
+        while j < 81 {
+            seed = splitmix64(seed);
+            table[i][j] = seed;
+            j += 1;
+        }
+        i += 1;
+    }
+    table
+}
+const fn build_hand_table() -> [[[u64; 20]; 7]; 2] {
+    let mut table = [[[0u64; 20]; 7]; 2];
+    let mut seed = 0x0FEDCBA987654321u64;
+    let mut c = 0;
+    while c < 2 {
+        let mut k = 0;
+        while k < 7 {
+            let mut n = 0;
+            while n < 20 {
+                seed = splitmix64(seed);
+                table[c][k][n] = seed;
+                n += 1;
+            }
+            k += 1;
+        }
+        c += 1;
+    }
+    table
+}
+pub static Z_SQ: [[u64; 81]; 28] = build_sq_table();
+pub static Z_HAND: [[[u64; 20]; 7]; 2] = build_hand_table();
+pub const Z_TURN: u64 = 0xA0761D6478BD642F;
+
+fn piece_key(piece: Piece, sq: Square) -> u64 {
+    let idx = piece.kind.index() * 2 + (piece.color == Color::White) as usize;
+    Z_SQ[idx][sq as usize]
+}
+fn hand_key(color: Color, hk: HandKind, count: u8) -> u64 {
+    Z_HAND[(color == Color::White) as usize][hk as usize][count as usize]
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Board {
+    pub squares: [Option<Piece>; 81],
+    pub hand_black: [u8; 7],
+    pub hand_white: [u8; 7],
+    pub turn: Color,
+    pub hash: u64,
+}
+
+impl Board {
+    pub fn hand(&self, color: Color) -> &[u8; 7] {
+        match color {
+            Color::Black => &self.hand_black,
+            Color::White => &self.hand_white,
+        }
+    }
+    pub fn hand_mut(&mut self, color: Color) -> &mut [u8; 7] {
+        match color {
+            Color::Black => &mut self.hand_black,
+            Color::White => &mut self.hand_white,
+        }
+    }
+    pub fn king_sq(&self, color: Color) -> Option<Square> {
+        (0..81u8).find(|&sq| {
+            self.squares[sq as usize]
+                == Some(Piece {
+                    kind: PieceKind::King,
+                    color,
+                })
+        })
+    }
+
+    pub fn from_sfen(sfen: &str) -> Result<Board, String> {
+        let parts: Vec<&str> = sfen.split_whitespace().collect();
+        if parts.len() < 3 {
+            return Err(format!("SFEN needs at least 3 fields: {sfen}"));
+        }
+        let mut board = Board {
+            squares: [None; 81],
+            hand_black: [0; 7],
+            hand_white: [0; 7],
+            turn: Color::Black,
+            hash: 0,
+        };
+        let rows: Vec<&str> = parts[0].split('/').collect();
+        if rows.len() != 9 {
+            return Err(format!("SFEN board needs 9 rows: {}", parts[0]));
+        }
+        for (rank, row) in rows.iter().enumerate() {
+            let mut file: i32 = 0;
+            let mut chars = row.chars().peekable();
+            let mut promote_next = false;
+            while let Some(c) = chars.next() {
+                if c == '+' {
+                    promote_next = true;
+                    continue;
+                }
+                if let Some(d) = c.to_digit(10) {
+                    file += d as i32;
+                    continue;
+                }
+                let base = PieceKind::from_sfen_char(c)
+                    .ok_or_else(|| format!("unknown piece char {c}"))?;
+                let kind = if promote_next {
+                    base.promoted().ok_or_else(|| format!("cannot promote {c}"))?
+                } else {
+                    base
+                };
+                promote_next = false;
+                let color = if c.is_ascii_uppercase() {
+                    Color::Black
+                } else {
+                    Color::White
+                };
+                let sq = make_sq(file, rank as i32).ok_or("square out of range")?;
+                board.squares[sq as usize] = Some(Piece { kind, color });
+                file += 1;
+            }
+            if file != 9 {
+                return Err(format!("row {rank} does not sum to 9: {row}"));
+            }
+        }
+        board.turn = match parts[1] {
+            "b" => Color::Black,
+            "w" => Color::White,
+            other => return Err(format!("unknown turn {other}")),
+        };
+        // hands
+        if parts[2] != "-" {
+            let mut count: u32 = 0;
+            for c in parts[2].chars() {
+                if let Some(d) = c.to_digit(10) {
+                    count = count * 10 + d;
+                    continue;
+                }
+                let hk = HandKind::from_piece_char(c)
+                    .ok_or_else(|| format!("unknown hand char {c}"))?;
+                let n = if count == 0 { 1 } else { count };
+                count = 0;
+                let color = if c.is_ascii_uppercase() {
+                    Color::Black
+                } else {
+                    Color::White
+                };
+                board.hand_mut(color)[hk as usize] += n as u8;
+            }
+        }
+        board.hash = board.compute_hash();
+        Ok(board)
+    }
+
+    /// Full Zobrist recomputation; `apply` maintains the same value
+    /// incrementally (a test asserts the two always agree).
+    pub fn compute_hash(&self) -> u64 {
+        let mut h = 0u64;
+        for sq in 0..81u8 {
+            if let Some(p) = self.squares[sq as usize] {
+                h ^= piece_key(p, sq);
+            }
+        }
+        for color in [Color::Black, Color::White] {
+            for hk in HandKind::ALL {
+                h ^= hand_key(color, hk, self.hand(color)[hk as usize]);
+            }
+        }
+        if self.turn == Color::White {
+            h ^= Z_TURN;
+        }
+        h
+    }
+
+    pub fn to_sfen(&self) -> String {
+        let mut out = String::new();
+        for rank in 0..9 {
+            let mut empty = 0;
+            for file in 0..9 {
+                let sq = (rank * 9 + file) as usize;
+                match self.squares[sq] {
+                    None => empty += 1,
+                    Some(p) => {
+                        if empty > 0 {
+                            out.push_str(&empty.to_string());
+                            empty = 0;
+                        }
+                        if p.kind.is_promoted() {
+                            out.push('+');
+                        }
+                        let c = p.kind.sfen_char();
+                        out.push(if p.color == Color::Black {
+                            c
+                        } else {
+                            c.to_ascii_lowercase()
+                        });
+                    }
+                }
+            }
+            if empty > 0 {
+                out.push_str(&empty.to_string());
+            }
+            if rank < 8 {
+                out.push('/');
+            }
+        }
+        out.push_str(match self.turn {
+            Color::Black => " b ",
+            Color::White => " w ",
+        });
+        let mut hand_str = String::new();
+        for color in [Color::Black, Color::White] {
+            for hk in HandKind::ALL {
+                let n = self.hand(color)[hk as usize];
+                if n > 0 {
+                    if n > 1 {
+                        hand_str.push_str(&n.to_string());
+                    }
+                    let c = hk.to_piece_kind().sfen_char();
+                    hand_str.push(if color == Color::Black {
+                        c
+                    } else {
+                        c.to_ascii_lowercase()
+                    });
+                }
+            }
+        }
+        if hand_str.is_empty() {
+            out.push('-');
+        } else {
+            out.push_str(&hand_str);
+        }
+        out.push_str(" 1");
+        out
+    }
+
+    /// Apply a (pseudo-legal or legal) move, returning the new board.
+    /// The Zobrist hash is updated incrementally.
+    pub fn apply(&self, mv: Move) -> Board {
+        let mut b = self.clone();
+        let mover = self.turn;
+        let mut h = b.hash;
+        match mv.from {
+            None => {
+                let kind = mv.drop_kind.unwrap();
+                let hk = kind.as_hand_kind().unwrap();
+                let before = b.hand(mover)[hk as usize];
+                h ^= hand_key(mover, hk, before);
+                b.hand_mut(mover)[hk as usize] -= 1;
+                h ^= hand_key(mover, hk, before - 1);
+                let piece = Piece { kind, color: mover };
+                b.squares[mv.to as usize] = Some(piece);
+                h ^= piece_key(piece, mv.to);
+            }
+            Some(from) => {
+                let mut piece = b.squares[from as usize].take().unwrap();
+                h ^= piece_key(piece, from);
+                if let Some(captured) = b.squares[mv.to as usize] {
+                    h ^= piece_key(captured, mv.to);
+                    if let Some(hk) = captured.kind.as_hand_kind() {
+                        let before = b.hand(mover)[hk as usize];
+                        h ^= hand_key(mover, hk, before);
+                        b.hand_mut(mover)[hk as usize] += 1;
+                        h ^= hand_key(mover, hk, before + 1);
+                    }
+                }
+                if mv.promote {
+                    piece.kind = piece.kind.promoted().unwrap();
+                }
+                b.squares[mv.to as usize] = Some(piece);
+                h ^= piece_key(piece, mv.to);
+            }
+        }
+        b.turn = mover.opp();
+        h ^= Z_TURN;
+        b.hash = h;
+        b
+    }
+
+    /// Position key for repetition detection / memoisation (Zobrist hash).
+    pub fn key(&self) -> u64 {
+        self.hash
+    }
+}

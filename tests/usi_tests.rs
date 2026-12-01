@@ -1,0 +1,231 @@
+use rust_tsume::board::Board;
+use rust_tsume::usi::{
+    apply_setoption, format_bestmove_result, format_mate_result, parse_go, parse_position,
+    solve_mate, GoParams, UsiMateResult, UsiOptions, STARTPOS_SFEN,
+};
+use std::process::{Command, Stdio};
+use std::io::Write;
+
+fn tokens(s: &str) -> Vec<&str> {
+    s.split_whitespace().collect()
+}
+
+#[test]
+fn parse_position_sfen() {
+    let b = parse_position(&tokens(
+        "position sfen 8k/9/8P/9/9/9/9/9/7R1 b G 1",
+    ))
+    .unwrap();
+    assert_eq!(b.to_sfen(), "8k/9/8P/9/9/9/9/9/7R1 b G 1");
+}
+
+#[test]
+fn parse_position_startpos_and_moves() {
+    let start = Board::from_sfen(STARTPOS_SFEN).unwrap();
+    let b = parse_position(&tokens("position startpos moves 7g7f 3c3d")).unwrap();
+    let expected = start.apply(rust_tsume::board::Move::from_usi("7g7f").unwrap());
+    let expected = expected.apply(rust_tsume::board::Move::from_usi("3c3d").unwrap());
+    assert_eq!(b, expected);
+}
+
+#[test]
+fn parse_position_sfen_with_moves_and_bad_move() {
+    let b = parse_position(&tokens(
+        "position sfen 8k/9/8P/9/9/9/9/9/7R1 b G 1 moves G*1b",
+    ))
+    .unwrap();
+    assert_eq!(b.turn, rust_tsume::piece::Color::White);
+    assert!(parse_position(&tokens(
+        "position sfen 8k/9/8P/9/9/9/9/9/7R1 b G 1 moves G*9z"
+    ))
+    .is_err());
+    // Drop of a piece not in hand must be rejected, not panic.
+    assert!(parse_position(&tokens(
+        "position sfen 8k/9/8P/9/9/9/9/9/7R1 b G 1 moves P*1b"
+    ))
+    .is_err());
+}
+
+#[test]
+fn parse_go_variants() {
+    let g = parse_go(&tokens("go mate 10000"));
+    assert!(g.mate);
+    assert_eq!(g.mate_ms, Some(10000));
+    assert!(!g.infinite);
+
+    let g = parse_go(&tokens("go mate infinite"));
+    assert!(g.mate);
+    assert!(g.infinite);
+    assert_eq!(g.mate_ms, None);
+
+    let g = parse_go(&tokens("go depth 7"));
+    assert_eq!(g.depth, Some(7));
+
+    let g = parse_go(&tokens("go nodes 12345"));
+    assert_eq!(g.nodes, Some(12345));
+}
+
+#[test]
+fn setoption_updates() {
+    let mut opts = UsiOptions::default();
+    apply_setoption(&mut opts, &tokens("setoption name UseDFPN value false")).unwrap();
+    assert!(!opts.use_dfpn);
+    apply_setoption(&mut opts, &tokens("setoption name NodeLimit value 42")).unwrap();
+    assert_eq!(opts.node_limit, 42);
+    apply_setoption(&mut opts, &tokens("setoption name MaxPlies value 11")).unwrap();
+    assert_eq!(opts.max_plies, 11);
+    assert!(apply_setoption(&mut opts, &tokens("setoption name Nope value 1")).is_err());
+}
+
+#[test]
+fn solve_mate_in_one_via_usi() {
+    let board = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
+    let go = GoParams {
+        mate: true,
+        mate_ms: Some(10_000),
+        ..Default::default()
+    };
+    let result = solve_mate(&board, &UsiOptions::default(), &go, None);
+    match &result {
+        UsiMateResult::Mate(pv) => assert_eq!(pv.len(), 1),
+        other => panic!("expected mate, got {other:?}"),
+    }
+    assert!(format_mate_result(&result).starts_with("checkmate "));
+    assert!(format_bestmove_result(&result).starts_with("bestmove "));
+}
+
+#[test]
+fn solve_z076_via_usi_is_excl_no_mudaai() {
+    // The USI checkmate line must be the mudaai-excluded 3-move line with no
+    // interposition in it, not the strict 9-ply line.
+    let board = Board::from_sfen(
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+    )
+    .unwrap();
+    let go = GoParams {
+        mate: true,
+        mate_ms: Some(30_000),
+        ..Default::default()
+    };
+    let result = solve_mate(&board, &UsiOptions::default(), &go, None);
+    match &result {
+        UsiMateResult::Mate(pv) => {
+            assert_eq!(pv.len(), 3, "pv: {:?}", pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>());
+            let mut cur = board.clone();
+            for (i, mv) in pv.iter().enumerate() {
+                if i % 2 == 1 {
+                    assert!(
+                        !rust_tsume::mudaai::is_interposition(&cur, *mv),
+                        "checkmate line contains interposition {}",
+                        mv.to_usi()
+                    );
+                }
+                cur = cur.apply(*mv);
+            }
+        }
+        other => panic!("expected mate (mudaai-exclusion), got {other:?}"),
+    }
+    assert!(format_mate_result(&result).starts_with("checkmate 7e7b+"));
+}
+
+#[test]
+fn solve_nomate_via_usi() {
+    // Bare king + one gold in hand: df-pn proves there is no mate.
+    let board = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b G 1").unwrap();
+    let go = GoParams {
+        mate: true,
+        mate_ms: Some(10_000),
+        ..Default::default()
+    };
+    let result = solve_mate(&board, &UsiOptions::default(), &go, None);
+    assert_eq!(result, UsiMateResult::Nomate);
+    assert_eq!(format_mate_result(&result), "checkmate nomate");
+}
+
+#[test]
+fn solve_timeout_when_budget_too_small() {
+    // z076 cannot be solved with a visit budget of 10; the engine must
+    // say timeout, never nomate.
+    let board = Board::from_sfen(
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+    )
+    .unwrap();
+    let mut opts = UsiOptions::default();
+    opts.node_limit = 10;
+    opts.max_plies = 1; // keep the fallback from solving it either
+    let go = GoParams {
+        mate: true,
+        infinite: true,
+        nodes: Some(10),
+        ..Default::default()
+    };
+    let result = solve_mate(&board, &opts, &go, None);
+    assert_eq!(result, UsiMateResult::Timeout);
+    assert_eq!(format_mate_result(&result), "checkmate timeout");
+}
+
+/// End-to-end: launch the binary with no arguments (how a USI GUI
+/// launches it), speak USI, and check the replies.
+#[test]
+fn usi_protocol_end_to_end() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let exe = env!("CARGO_BIN_EXE_rust-tsume");
+    let mut child = Command::new(exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn engine");
+    let (tx, rx) = mpsc::channel::<String>();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "usi").unwrap();
+        writeln!(stdin, "isready").unwrap();
+        writeln!(stdin, "position sfen 8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
+        writeln!(stdin, "go mate 10000").unwrap();
+        stdin.flush().unwrap();
+    }
+    let mut seen = String::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !seen.contains("checkmate") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for checkmate, got:\n{seen}"
+        );
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(line) => {
+                seen.push_str(&line);
+                seen.push('\n');
+            }
+            Err(e) => panic!("engine output ended early ({e}), got:\n{seen}"),
+        }
+    }
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "quit").unwrap();
+        stdin.flush().unwrap();
+    }
+    let _ = child.wait();
+    assert!(seen.contains("id name rust-tsume"), "got:\n{seen}");
+    assert!(seen.contains("usiok"), "got:\n{seen}");
+    assert!(seen.contains("readyok"), "got:\n{seen}");
+    assert!(
+        seen.contains("G*1b") || seen.contains("G*2a"),
+        "got:\n{seen}"
+    );
+}

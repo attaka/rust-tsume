@@ -1,0 +1,233 @@
+//! Futile interposition (mudaai) handling, ported from the approach that
+//! worked for KHO (`script/mudaai_filter.py`): never invent or rewrite a
+//! move, only delete an interposition + its capture (a pair, or a whole
+//! consecutive chain), and only when the shortened line passes a full
+//! independent replay whose final position is strict mate or mate modulo
+//! futile interpositions.
+
+use crate::board::{Board, Move};
+use crate::movegen::{in_check, is_mated, legal_moves};
+use crate::piece::PieceKind;
+use std::collections::{HashMap, HashSet};
+
+pub const MATE_MODULO_NODE_BUDGET: u64 = 50_000;
+
+/// True if `mv` (a legal defence on `board`, defender to move and in check)
+/// blocks a check without moving the king or capturing a piece.
+pub fn is_interposition(board: &Board, mv: Move) -> bool {
+    if !in_check(board, board.turn) {
+        return false;
+    }
+    if let Some(from) = mv.from {
+        if let Some(p) = board.squares[from as usize] {
+            if p.kind == PieceKind::King {
+                return false;
+            }
+        }
+        if board.squares[mv.to as usize].is_some() {
+            return false; // captures the checking piece: a real defence
+        }
+    }
+    true
+}
+
+struct Budget {
+    nodes: u64,
+}
+
+/// True if `board` (defender to move, in check) is mate modulo mudaai:
+/// every legal defence is an interposition that some attacker capture
+/// turns into another mate-modulo position. Budget exhaustion returns
+/// Err, which callers must treat as "not verified", never as mate.
+fn mate_modulo(
+    board: &Board,
+    budget: &mut Budget,
+    depth: usize,
+    memo: &mut HashMap<u64, bool>,
+) -> Result<bool, ()> {
+    budget.nodes += 1;
+    if budget.nodes > MATE_MODULO_NODE_BUDGET {
+        return Err(());
+    }
+    if is_mated(board) {
+        return Ok(true);
+    }
+    if !in_check(board, board.turn) {
+        return Ok(false);
+    }
+    if depth > 40 {
+        return Err(());
+    }
+    let key = board.key();
+    if let Some(&v) = memo.get(&key) {
+        return Ok(v);
+    }
+    let legal = legal_moves(board);
+    if legal.is_empty() {
+        return Ok(true);
+    }
+    // Canonicalise drop interpositions by destination square: the piece
+    // type of a dropped interposition does not change whether it is
+    // futile, so one representative per square is enough.
+    let mut seen_drop_squares = HashSet::new();
+    let mut defenses = Vec::new();
+    for mv in legal {
+        if mv.from.is_none() && is_interposition(board, mv) {
+            if !seen_drop_squares.insert(mv.to) {
+                continue;
+            }
+        }
+        defenses.push(mv);
+    }
+    let mut result = true;
+    for mv in defenses {
+        if !is_interposition(board, mv) {
+            result = false; // a real defence (king move / capture) remains
+            break;
+        }
+        let next = board.apply(mv);
+        let captures: Vec<Move> = legal_moves(&next)
+            .into_iter()
+            .filter(|c| c.from.is_some() && c.to == mv.to)
+            .collect();
+        if captures.is_empty() {
+            result = false; // cannot be captured: an effective interposition
+            break;
+        }
+        let mut futile = false;
+        for cap in captures {
+            let next2 = next.apply(cap);
+            if in_check(&next2, next2.turn)
+                && mate_modulo(&next2, budget, depth + 1, memo)?
+            {
+                futile = true;
+                break;
+            }
+        }
+        if !futile {
+            result = false;
+            break;
+        }
+    }
+    memo.insert(key, result);
+    Ok(result)
+}
+
+/// Replay `pv` from `board`: every move legal, every attacker move gives
+/// check, and the line ends in strict mate or mate modulo mudaai.
+pub fn verify_line_modulo(board: &Board, pv: &[Move]) -> bool {
+    if pv.is_empty() {
+        return false;
+    }
+    let mut cur = board.clone();
+    for (i, mv) in pv.iter().enumerate() {
+        let attacker_turn = i % 2 == 0;
+        let legal = if attacker_turn {
+            crate::movegen::checking_moves(&cur)
+        } else {
+            legal_moves(&cur)
+        };
+        if !legal.contains(mv) {
+            return false;
+        }
+        cur = cur.apply(*mv);
+    }
+    if is_mated(&cur) {
+        return true;
+    }
+    if !in_check(&cur, cur.turn) {
+        return false;
+    }
+    let mut budget = Budget { nodes: 0 };
+    let mut memo = HashMap::new();
+    mate_modulo(&cur, &mut budget, 0, &mut memo).unwrap_or(false)
+}
+
+/// Public wrapper: is this defender-to-move position mate modulo mudaai?
+/// Budget exhaustion counts as "not verified" (false).
+pub fn is_mate_modulo(board: &Board) -> bool {
+    let mut budget = Budget { nodes: 0 };
+    let mut memo = HashMap::new();
+    mate_modulo(board, &mut budget, 0, &mut memo).unwrap_or(false)
+}
+
+/// Indices i where pv[i] is an interposition and pv[i+1] captures it.
+fn pair_starts(board: &Board, pv: &[Move]) -> Vec<usize> {
+    let mut cur = board.clone();
+    let mut starts = Vec::new();
+    for (i, mv) in pv.iter().enumerate() {
+        if i + 1 < pv.len()
+            && is_interposition(&cur, *mv)
+            && pv[i + 1].from.is_some()
+            && pv[i + 1].to == mv.to
+        {
+            starts.push(i);
+        }
+        if !legal_moves(&cur).contains(mv) {
+            return Vec::new();
+        }
+        cur = cur.apply(*mv);
+    }
+    starts
+}
+
+/// Group pair starts into maximal runs spaced exactly 2 plies apart.
+fn chains(starts: &[usize]) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for &s in starts {
+        if let Some(last) = out.last_mut() {
+            if s == *last.last().unwrap() + 2 {
+                last.push(s);
+                continue;
+            }
+        }
+        out.push(vec![s]);
+    }
+    out
+}
+
+/// Delete futile interposition pairs/chains from `pv`, keeping a deletion
+/// only when the shortened line passes `verify_line_modulo`.
+/// Returns (filtered_pv, removed_pair_count).
+pub fn filter_pv(board: &Board, pv: &[Move]) -> (Vec<Move>, usize) {
+    let mut pv: Vec<Move> = pv.to_vec();
+    let mut removed = 0usize;
+    loop {
+        let starts = pair_starts(board, &pv);
+        if starts.is_empty() {
+            break;
+        }
+        let mut accepted = false;
+        for chain in chains(&starts) {
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            if chain.len() > 1 {
+                groups.push(chain.clone());
+            }
+            for s in &chain {
+                groups.push(vec![*s]);
+            }
+            for group in groups {
+                let drop: HashSet<usize> = group.iter().flat_map(|&s| [s, s + 1]).collect();
+                let candidate: Vec<Move> = pv
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !drop.contains(i))
+                    .map(|(_, m)| *m)
+                    .collect();
+                if !candidate.is_empty() && verify_line_modulo(board, &candidate) {
+                    removed += group.len();
+                    pv = candidate;
+                    accepted = true;
+                    break;
+                }
+            }
+            if accepted {
+                break;
+            }
+        }
+        if !accepted {
+            break;
+        }
+    }
+    (pv, removed)
+}

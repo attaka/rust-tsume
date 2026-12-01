@@ -1,0 +1,717 @@
+use crate::board::{Board, Move};
+use crate::movegen::{checking_moves, evasion_moves, is_mated, legal_moves};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SolveResult {
+    Mate { plies: usize, pv: Vec<Move>, nodes: u64 },
+    NoMateWithinDepth { nodes: u64 },
+    Unknown { nodes: u64 },
+}
+
+/// Pack a move into a u32 for memo keys.
+fn move_pack(m: &Move) -> u32 {
+    let from = m.from.map(|s| s as u32).unwrap_or(81);
+    let drop = m.drop_kind.map(|k| k as u32 + 1).unwrap_or(0);
+    (from << 16) | ((m.to as u32) << 8) | (drop << 1) | (m.promote as u32)
+}
+
+/// Outcome of judging one interposition at a defender node.
+enum Inter {
+    /// 無駄合: does not extend the mate; excluded from the PV.
+    Futile,
+    /// 中合: extends the mate; enters the PV with all plies counted.
+    Meaningful(Vec<Move>),
+    /// No response mates: the defender escapes with this move.
+    Escape,
+    /// Search aborted (budget / cancellation).
+    Aborted,
+}
+
+pub struct Solver {
+    pub node_limit: u64,
+    nodes: u64,
+    aborted: bool,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+    /// Mudaai-exclusion mode (無駄合排除), the default since 2026-12-01 at the user's
+    /// direction: the PV never contains a futile interposition. A
+    /// defender node whose defences are all futile interpositions is
+    /// mate (mate modulo mudaai), and an interposition that appears
+    /// alongside real defences is verified futile on a side branch
+    /// (interposition + capture counts as 0 plies) instead of entering
+    /// the PV. Set to false for the mudaai-allowing search (無駄合許容), whose PV
+    /// counts every interposition and its capture.
+    exclude_mudaai: bool,
+    /// v2 futility cache: (defender node key, packed interposition)
+    /// -> the smallest mate length the interposition was proven not
+    /// to exceed. Reusable whenever a later query's yardstick `l0`
+    /// is at least that value.
+    futile_cache: std::collections::HashMap<(u64, u32), usize>,
+    /// Transposition table for the AND/OR search (added with the
+    /// 2026-12-01 optimisation round): proven-mate entries map a
+    /// position key to (PV length, first PV move), enough to rebuild
+    /// the line by walking the table; fail entries map a key to the
+    /// largest `plies_left` for which "no mate within that many
+    /// plies" was fully established. Mate results are concrete lines
+    /// and are cached unconditionally. Fail results are cached only
+    /// when no repetition event occurred anywhere in the subtree
+    /// (tracked by `rep_events`): a fail caused by the current path
+    /// is not a property of the position. Entries are shared across
+    /// the iterative-deepening depths of one `solve` call.
+    mate_memo: std::collections::HashMap<u64, (usize, Option<Move>)>,
+    fail_memo: std::collections::HashMap<u64, usize>,
+    rep_events: u64,
+    use_tt: bool,
+}
+
+impl Solver {
+    pub fn new(node_limit: u64) -> Solver {
+        Solver {
+            node_limit,
+            nodes: 0,
+            aborted: false,
+            stop: None,
+            deadline: None,
+            exclude_mudaai: true,
+            futile_cache: std::collections::HashMap::new(),
+            mate_memo: std::collections::HashMap::new(),
+            fail_memo: std::collections::HashMap::new(),
+            rep_events: 0,
+            use_tt: true,
+        }
+    }
+
+    pub fn set_exclude_mudaai(&mut self, exclude_mudaai: bool) {
+        self.exclude_mudaai = exclude_mudaai;
+    }
+
+    /// Enable/disable the transposition table (diagnostics and
+    /// benchmarks; the table is on by default).
+    pub fn set_use_tt(&mut self, use_tt: bool) {
+        self.use_tt = use_tt;
+    }
+
+    pub fn exclude_mudaai(&self) -> bool {
+        self.exclude_mudaai
+    }
+
+    /// Cooperative cancellation for the USI loop: when `stop` becomes
+    /// true or `deadline` passes, the search aborts and `solve` returns
+    /// `Unknown` (never a false mate / no-mate).
+    pub fn set_cancellation(&mut self, stop: Option<Arc<AtomicBool>>, deadline: Option<Instant>) {
+        self.stop = stop;
+        self.deadline = deadline;
+    }
+
+    fn cancelled(&self) -> bool {
+        if let Some(s) = &self.stop {
+            if s.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
+        if let Some(d) = self.deadline {
+            if Instant::now() >= d {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn tt_fail_hit(&self, key: u64, plies_left: usize) -> bool {
+        self.use_tt
+            && self
+                .fail_memo
+                .get(&key)
+                .map_or(false, |&d| d >= plies_left)
+    }
+
+    fn note_fail(&mut self, key: u64, plies_left: usize, rep_snapshot: u64) {
+        if !self.use_tt || self.aborted || plies_left == 0 {
+            return;
+        }
+        if self.rep_events != rep_snapshot {
+            return; // the fail may have been caused by the current path
+        }
+        let e = self.fail_memo.entry(key).or_insert(plies_left);
+        if plies_left > *e {
+            *e = plies_left;
+        }
+    }
+
+    fn note_mate(&mut self, key: u64, pv: &[Move]) {
+        if !self.use_tt || self.mate_memo.len() >= 2_000_000 {
+            return;
+        }
+        self.mate_memo.insert(key, (pv.len(), pv.first().copied()));
+    }
+
+    /// Rebuild a PV of exactly `len` plies by walking mate entries.
+    fn reconstruct_pv(&self, board: &Board, mut len: usize) -> Option<Vec<Move>> {
+        let mut cur = board.clone();
+        let mut out = Vec::with_capacity(len);
+        while len > 0 {
+            let &(l, mv) = self.mate_memo.get(&cur.key())?;
+            if l != len {
+                return None;
+            }
+            let mv = mv?;
+            out.push(mv);
+            cur = cur.apply(mv);
+            len -= 1;
+        }
+        Some(out)
+    }
+
+    fn tt_mate_pv(&self, board: &Board, plies_left: usize, attacker: bool) -> Option<Vec<Move>> {
+        if !self.use_tt {
+            return None;
+        }
+        let &(len, _) = self.mate_memo.get(&board.key())?;
+        if len == 0 || len > plies_left {
+            return None;
+        }
+        if (len % 2 == 1) != attacker {
+            return None;
+        }
+        self.reconstruct_pv(board, len)
+    }
+
+    pub fn solve(&mut self, board: &Board, max_plies: usize) -> SolveResult {
+        let result = self.run_deepening(board, max_plies);
+        // Safety net: a returned PV is verified independently; if a
+        // transposition-table defect ever produced a bad line, redo
+        // the search once with the table disabled.
+        if let SolveResult::Mate { pv, .. } = &result {
+            let ok = if self.exclude_mudaai {
+                verify_pv_excl(board, pv)
+            } else {
+                verify_pv(board, pv)
+            };
+            if !ok && self.use_tt {
+                self.use_tt = false;
+                let retry = self.run_deepening(board, max_plies);
+                if let SolveResult::Mate { pv: pv2, nodes, .. } = &retry {
+                    let ok2 = if self.exclude_mudaai {
+                        verify_pv_excl(board, pv2)
+                    } else {
+                        verify_pv(board, pv2)
+                    };
+                    if !ok2 {
+                        // Never present an unverified line as mate.
+                        return SolveResult::Unknown { nodes: *nodes };
+                    }
+                }
+                return retry;
+            }
+        }
+        result
+    }
+
+    fn run_deepening(&mut self, board: &Board, max_plies: usize) -> SolveResult {
+        self.mate_memo.clear();
+        self.fail_memo.clear();
+        self.futile_cache.clear();
+        self.rep_events = 0;
+        let mut depth = 1;
+        let mut last_nodes = 0;
+        while depth <= max_plies {
+            self.nodes = 0;
+            self.aborted = false;
+            let mut path = HashSet::new();
+            path.insert(board.key());
+            let found = if self.exclude_mudaai {
+                self.search_excl_attacker(board, depth, &mut path)
+            } else {
+                self.search(board, depth, true, &mut path)
+            };
+            if let Some(pv) = found {
+                return SolveResult::Mate {
+                    plies: pv.len(),
+                    pv,
+                    nodes: self.nodes,
+                };
+            }
+            last_nodes = self.nodes;
+            if self.aborted {
+                return SolveResult::Unknown { nodes: self.nodes };
+            }
+            depth += 2;
+        }
+        SolveResult::NoMateWithinDepth { nodes: last_nodes }
+    }
+
+    fn count_node(&mut self) -> bool {
+        self.nodes += 1;
+        if self.nodes > self.node_limit {
+            self.aborted = true;
+            return false;
+        }
+        if self.nodes % 1024 == 0 && self.cancelled() {
+            self.aborted = true;
+            return false;
+        }
+        true
+    }
+
+    /// Nominal attacker node (OR): a checking move wins if the
+    /// resulting defender node is mate (mudaai-exclusion) within `plies_left - 1`.
+    fn search_excl_attacker(
+        &mut self,
+        board: &Board,
+        plies_left: usize,
+        path: &mut HashSet<u64>,
+    ) -> Option<Vec<Move>> {
+        if !self.count_node() {
+            return None;
+        }
+        if plies_left == 0 {
+            return None;
+        }
+        let key0 = board.key();
+        let rep0 = self.rep_events;
+        if self.tt_fail_hit(key0, plies_left) {
+            return None;
+        }
+        if let Some(pv) = self.tt_mate_pv(board, plies_left, true) {
+            return Some(pv);
+        }
+        for mv in checking_moves(board) {
+            let next = board.apply(mv);
+            let key = next.key();
+            if path.contains(&key) {
+                self.rep_events += 1;
+                continue; // repetition = attacker failure on this branch
+            }
+            path.insert(key);
+            let sub = self.search_excl_defender(&next, plies_left - 1, path);
+            path.remove(&key);
+            if self.aborted {
+                return None;
+            }
+            if let Some(mut pv) = sub {
+                let mut out = vec![mv];
+                out.append(&mut pv);
+                self.note_mate(key0, &out);
+                return Some(out);
+            }
+        }
+        self.note_fail(key0, plies_left, rep0);
+        None
+    }
+
+    /// Mudaai-exclusion defender node (AND), board in check.
+    /// `plies_left` is the number of plies remaining starting with
+    /// the defender's move.
+    ///
+    /// Semantics (v2, 2026-12-01, after the user pointed out that
+    /// meaningful interpositions -- 中合 -- exist): a geometric
+    /// interposition is *not* automatically excluded. For every
+    /// interposition the search computes what it is worth:
+    ///   - futile (無駄合): capturing it (the pair counting as
+    ///     0 plies) still mates within the length the node's real
+    ///     defences already force, or even counting it in full it
+    ///     does not extend that length. Futile interpositions never
+    ///     enter the PV; they are side-proven not to help.
+    ///   - meaningful (中合): it extends the mate beyond the real
+    ///     defences' length. It is then an ordinary defence: it
+    ///     enters the PV together with the attacker's best response,
+    ///     with all plies counted.
+    ///   - escaping: no response mates -- the node is not mate.
+    /// A node whose defences are all futile interpositions ends the
+    /// PV only under the capture-collapsible criterion of
+    /// `mudaai::is_mate_modulo` (the same criterion the independent
+    /// verifier uses), never merely because blocks are ignorable:
+    /// an ignorable block still costs real plies to answer, so
+    /// ending the PV there would understate the length.
+    fn search_excl_defender(
+        &mut self,
+        board: &Board,
+        plies_left: usize,
+        path: &mut HashSet<u64>,
+    ) -> Option<Vec<Move>> {
+        if !self.count_node() {
+            return None;
+        }
+        let key0 = board.key();
+        let rep0 = self.rep_events;
+        if is_mated(board) {
+            self.note_mate(key0, &[]);
+            return Some(Vec::new());
+        }
+        if self.tt_fail_hit(key0, plies_left) {
+            return None;
+        }
+        if self.use_tt {
+            if let Some(&(len, _)) = self.mate_memo.get(&key0) {
+                if len == 0 {
+                    return Some(Vec::new());
+                }
+                if len <= plies_left && len % 2 == 0 {
+                    if let Some(pv) = self.reconstruct_pv(board, len) {
+                        return Some(pv);
+                    }
+                }
+            }
+        }
+        // Direct evasion generation: king moves and captures of the
+        // checking piece are the real defences; moves and drops on
+        // the checking ray are the interpositions. Exactly the legal
+        // moves, partitioned, without filtering the full move list.
+        let (real, inters) = evasion_moves(board);
+        if real.is_empty() && inters.is_empty() {
+            self.note_mate(key0, &[]);
+            return Some(Vec::new());
+        }
+        if real.is_empty() && crate::mudaai::is_mate_modulo(board) {
+            // Mate modulo mudaai costs 0 plies by definition, so it
+            // holds even with no plies left; check it before the
+            // budget guard and before judging blocks one by one.
+            self.note_mate(key0, &[]);
+            return Some(Vec::new());
+        }
+        if plies_left == 0 {
+            self.note_fail(key0, plies_left, rep0);
+            return None;
+        }
+        // Pass 1: real defences. Every one must mate; the PV follows
+        // the longest. L0 is the length the real defences force --
+        // the yardstick for judging interpositions.
+        let mut best: Option<Vec<Move>> = None;
+        let mut best_len = 0usize;
+        for mv in &real {
+            let next = board.apply(*mv);
+            let key = next.key();
+            if path.contains(&key) {
+                self.rep_events += 1;
+                return None; // defender can repeat -> escapes mate
+            }
+            path.insert(key);
+            let sub = self.search_excl_attacker(&next, plies_left - 1, path);
+            path.remove(&key);
+            if self.aborted {
+                return None;
+            }
+            match sub {
+                None => {
+                    self.note_fail(key0, plies_left, rep0);
+                    return None;
+                }
+                Some(mut pv) => {
+                    let mut line = vec![*mv];
+                    line.append(&mut pv);
+                    if line.len() > best_len {
+                        best_len = line.len();
+                        best = Some(line);
+                    }
+                }
+            }
+        }
+        let l0 = best_len;
+        // Pass 2: interpositions, judged one by one.
+        for d in &inters {
+            match self.eval_interposition(board, key0, *d, plies_left, l0, path) {
+                Inter::Futile => {}
+                Inter::Meaningful(pv) => {
+                    if pv.len() > best_len {
+                        best_len = pv.len();
+                        best = Some(pv);
+                    }
+                }
+                Inter::Escape => {
+                    self.note_fail(key0, plies_left, rep0);
+                    return None;
+                }
+                Inter::Aborted => return None,
+            }
+            if self.aborted {
+                return None;
+            }
+        }
+        if best.is_none() {
+            // No real defences and every interposition futile: the
+            // PV may end here only if the position is mate modulo
+            // mudaai under the capture-collapsible criterion.
+            return if crate::mudaai::is_mate_modulo(board) {
+                self.note_mate(key0, &[]);
+                Some(Vec::new())
+            } else {
+                self.note_fail(key0, plies_left, rep0);
+                None
+            };
+        }
+        let pv = best.unwrap_or_default();
+        self.note_mate(key0, &pv);
+        Some(pv)
+    }
+
+    /// Judge one interposition `d` at a defender node whose real
+    /// defences force a mate of length `l0` (0 when there are none).
+    ///
+    /// The sub-searches are bounded by what the judgement needs:
+    /// the collapsed test only asks whether capturing mates within
+    /// `l0`, and the futility probe of the full branch only whether
+    /// it stays within `l0`. The unbounded branch value is computed
+    /// only for an interposition that turns out meaningful.
+    fn eval_interposition(
+        &mut self,
+        board: &Board,
+        node_key: u64,
+        d: Move,
+        plies_left: usize,
+        l0: usize,
+        path: &mut HashSet<u64>,
+    ) -> Inter {
+        if let Some(&v) = self.futile_cache.get(&(node_key, move_pack(&d))) {
+            if v <= l0 {
+                return Inter::Futile;
+            }
+        }
+        let after = board.apply(d);
+        let akey = after.key();
+        if path.contains(&akey) {
+            self.rep_events += 1;
+            return Inter::Escape; // defender repeats -> not mate here
+        }
+        path.insert(akey);
+        // Collapsed test (pair counts as 0 plies), bounded by l0:
+        // some checking capture of the interposed piece leaves a
+        // defender node mating within l0.
+        let probe = l0.min(plies_left);
+        for cap in checking_moves(&after) {
+            if cap.from.is_none() || cap.to != d.to {
+                continue;
+            }
+            let after_cap = after.apply(cap);
+            let ckey = after_cap.key();
+            if path.contains(&ckey) {
+                self.rep_events += 1;
+                continue;
+            }
+            path.insert(ckey);
+            let sub = self.search_excl_defender(&after_cap, probe, path);
+            path.remove(&ckey);
+            if self.aborted {
+                path.remove(&akey);
+                return Inter::Aborted;
+            }
+            if let Some(pv) = sub {
+                self.futile_cache
+                    .insert((node_key, move_pack(&d)), pv.len());
+                path.remove(&akey);
+                return Inter::Futile;
+            }
+        }
+        // Futility probe of the full branch, bounded by l0: some
+        // checking response mates with 2 + length <= l0.
+        if l0 >= 2 {
+            let sub_probe = (l0 - 2).min(plies_left - 2);
+            for r in checking_moves(&after) {
+                let after_r = after.apply(r);
+                let rkey = after_r.key();
+                if path.contains(&rkey) {
+                    self.rep_events += 1;
+                    continue;
+                }
+                path.insert(rkey);
+                let sub = self.search_excl_defender(&after_r, sub_probe, path);
+                path.remove(&rkey);
+                if self.aborted {
+                    path.remove(&akey);
+                    return Inter::Aborted;
+                }
+                if let Some(pv) = sub {
+                    self.futile_cache
+                        .insert((node_key, move_pack(&d)), pv.len() + 2);
+                    path.remove(&akey);
+                    return Inter::Futile;
+                }
+            }
+        }
+        // Full branch at the node's real budget: the attacker
+        // answers with the checking move that mates fastest.
+        let mut best_full: Option<Vec<Move>> = None;
+        if plies_left >= 2 {
+            for r in checking_moves(&after) {
+                let after_r = after.apply(r);
+                let rkey = after_r.key();
+                if path.contains(&rkey) {
+                    self.rep_events += 1;
+                    continue;
+                }
+                path.insert(rkey);
+                let sub = self.search_excl_defender(&after_r, plies_left - 2, path);
+                path.remove(&rkey);
+                if self.aborted {
+                    path.remove(&akey);
+                    return Inter::Aborted;
+                }
+                if let Some(mut subpv) = sub {
+                    let mut line = vec![d, r];
+                    line.append(&mut subpv);
+                    if best_full
+                        .as_ref()
+                        .map_or(true, |b: &Vec<Move>| line.len() < b.len())
+                    {
+                        best_full = Some(line);
+                        if best_full.as_ref().map_or(false, |b| b.len() <= 2) {
+                            break; // cannot do better than block + mate
+                        }
+                    }
+                }
+            }
+        }
+        path.remove(&akey);
+        match best_full {
+            Some(pv) if pv.len() <= l0 => {
+                self.futile_cache.insert((node_key, move_pack(&d)), pv.len());
+                Inter::Futile
+            }
+            Some(pv) => Inter::Meaningful(pv),
+            None => Inter::Escape,
+        }
+    }
+
+    /// AND/OR search. `attacker_turn` is true at OR nodes (checking side),
+    /// false at AND nodes (defending side, currently in check).
+    /// Returns the principal variation from this node if mate is forced
+    /// within `plies_left`, assuming the defender chooses the longest defence.
+    fn search(
+        &mut self,
+        board: &Board,
+        plies_left: usize,
+        attacker_turn: bool,
+        path: &mut HashSet<u64>,
+    ) -> Option<Vec<Move>> {
+        self.nodes += 1;
+        if self.nodes > self.node_limit {
+            self.aborted = true;
+            return None;
+        }
+        if self.nodes % 1024 == 0 && self.cancelled() {
+            self.aborted = true;
+            return None;
+        }
+        let key0 = board.key();
+        let rep0 = self.rep_events;
+        if self.tt_fail_hit(key0, plies_left) {
+            return None;
+        }
+        if let Some(pv) = self.tt_mate_pv(board, plies_left, attacker_turn) {
+            return Some(pv);
+        }
+        if attacker_turn {
+            if plies_left == 0 {
+                return None;
+            }
+            for mv in checking_moves(board) {
+                let next = board.apply(mv);
+                let key = next.key();
+                if path.contains(&key) {
+                    self.rep_events += 1;
+                    continue; // repetition = attacker failure on this branch
+                }
+                if is_mated(&next) {
+                    let out = vec![mv];
+                    self.note_mate(key0, &out);
+                    return Some(out);
+                }
+                if plies_left >= 2 {
+                    path.insert(key);
+                    let sub = self.search(&next, plies_left - 1, false, path);
+                    path.remove(&key);
+                    if self.aborted {
+                        return None;
+                    }
+                    if let Some(mut pv) = sub {
+                        let mut out = vec![mv];
+                        out.append(&mut pv);
+                        self.note_mate(key0, &out);
+                        return Some(out);
+                    }
+                }
+            }
+            self.note_fail(key0, plies_left, rep0);
+            None
+        } else {
+            // Defender node: board is in check by construction.
+            // Direct evasion generation (king moves, captures of the
+            // checker, interpositions) instead of filtering all moves.
+            let (mut evasions, inters) = evasion_moves(board);
+            evasions.extend(inters);
+            if evasions.is_empty() {
+                self.note_mate(key0, &[]);
+                return Some(Vec::new()); // mated
+            }
+            if plies_left == 0 {
+                return None;
+            }
+            // AND node: every evasion must lead to mate. Keep the longest
+            // defence as the principal variation.
+            let mut best: Option<Vec<Move>> = None;
+            for mv in evasions {
+                let next = board.apply(mv);
+                let key = next.key();
+                if path.contains(&key) {
+                    self.rep_events += 1;
+                    return None; // defender can repeat -> escapes mate
+                }
+                path.insert(key);
+                let sub = self.search(&next, plies_left - 1, true, path);
+                path.remove(&key);
+                if self.aborted {
+                    return None;
+                }
+                match sub {
+                    None => {
+                        self.note_fail(key0, plies_left, rep0);
+                        return None; // this evasion escapes
+                    }
+                    Some(mut pv) => {
+                        let mut line = vec![mv];
+                        line.append(&mut pv);
+                        if best.as_ref().map_or(true, |b| line.len() > b.len()) {
+                            best = Some(line);
+                        }
+                    }
+                }
+            }
+            if let Some(pv) = &best {
+                let pv = pv.clone();
+                self.note_mate(key0, &pv);
+            }
+            best
+        }
+    }
+}
+
+/// Independently verify a claimed mate (mudaai-exclusion) line: every attacker
+/// move is a legal checking move, every defender move is legal, and
+/// the final position is strict mate or mate modulo mudaai. This is
+/// the verification for PVs produced in mudaai-exclusion mode.
+pub fn verify_pv_excl(board: &Board, pv: &[Move]) -> bool {
+    crate::mudaai::verify_line_modulo(board, pv)
+}
+
+/// Independently verify a claimed mate line: every attacker move is a
+/// legal checking move, every defender move is legal, and the final
+/// position is mate.
+pub fn verify_pv(board: &Board, pv: &[Move]) -> bool {
+    let mut cur = board.clone();
+    for (i, mv) in pv.iter().enumerate() {
+        let attacker_turn = i % 2 == 0;
+        let legal = if attacker_turn {
+            checking_moves(&cur)
+        } else {
+            legal_moves(&cur)
+        };
+        if !legal.contains(mv) {
+            return false;
+        }
+        cur = cur.apply(*mv);
+    }
+    is_mated(&cur)
+}

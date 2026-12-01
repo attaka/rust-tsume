@@ -1,0 +1,795 @@
+//! df-pn search (v2): proof-number / disproof-number search with
+//! threshold control and a transposition table, developed along the
+//! lines of KomoringHeights' df-pn+ design:
+//!
+//! * **Initial estimation** (KHO: `initial_estimation`): a newly created
+//!   child is not initialised to pn = dn = 1 blindly. A bounded AND/OR
+//!   search (depth [`EST_DEPTH`], node-capped) computes an initial
+//!   (pn, dn) from the frontier shape; when it proves mate it also
+//!   yields the mating line, and when it proves no-mate (exactly, i.e.
+//!   not via a repetition leaf) the child is terminal.
+//! * **Delayed expansion** (KHO: `delayed_move_list` /
+//!   `local_expansion`): children are created in batches of [`BATCH`];
+//!   uncreated children count as virtual pn = dn = 1 in the parent's
+//!   aggregation. This stops the arena blow-up of v1's eager expansion
+//!   on positions where the defender has many drops.
+//! * **Dominance, disproof direction only** (KHO: superiority relations
+//!   after Seo 1999): a transposition index keyed by the board alone
+//!   (hands excluded). If a stored position with the same board is
+//!   proven no-mate, and the new position gives the attacker no more
+//!   hand pieces and the defender no fewer, the new position is also
+//!   no-mate (the refutation strategy transfers move by move, and the
+//!   hand inclusions are preserved under play). The proof direction is
+//!   deliberately not transferred: a dominance-proven mate has no line
+//!   to present, and stamping dn = INF on an unproven node can stall
+//!   the parent's threshold loop.
+//!
+//! Not yet ported from KHO: confluence double-count elimination
+//! (proof/disproof footprints) and graph-exact repetition handling;
+//! repetition is still path-based (see below).
+//!
+//! OR nodes are the attacker to move (a single mating child proves the
+//! node), AND nodes are the defender to move (every defence must mate).
+//!   OR:  pn = min(child pn), dn = sum(child dn)
+//!   AND: pn = sum(child pn), dn = min(child dn)
+//! Root pn = 0 proves mate, root dn = 0 proves no mate. A claimed mate
+//! is always re-checked with the independent `verify_pv` replay, and the
+//! PV is then refined by the exhaustive AND/OR search bounded by the
+//! df-pn line's length, with futile interpositions filtered out at the
+//! final confirmation step (verified modulo mudaai).
+//!
+//! Repetition: a child whose position already occurs on the current
+//! path is a terminal "no mate" leaf (sennichite = attacker failure)
+//! and marks its ancestors history-dependent; history-dependent results
+//! are never written to the transposition table (a simple GHI
+//! avoidance). Estimates that used a repetition leaf are likewise
+//! marked history-dependent.
+
+use crate::board::{Board, Move, Z_SQ, Z_TURN};
+use crate::piece::Color;
+use crate::movegen::{checking_moves, evasion_moves};
+use crate::solver::verify_pv;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub const INF: u32 = 1_000_000_000;
+
+/// Children created per batch by delayed expansion.
+const BATCH: usize = 6;
+/// Depth (plies) and node budget of the initial-estimation search.
+const EST_DEPTH: usize = 3;
+const EST_BUDGET: u64 = 1200;
+/// Estimates are guidance, not facts: clamp them far below INF so an
+/// inconsistent estimate (large dn with pn > 0) can never stall or
+/// fabricate a parent's threshold decision.
+const EST_CLAMP: u32 = 1_000_000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DfpnResult {
+    Mate {
+        pv: Vec<Move>,
+        visits: u64,
+        nodes: usize,
+        /// True when the PV length was confirmed minimal by re-running
+        /// the exhaustive AND/OR search up to that length.
+        pv_minimal: bool,
+    },
+    NoMate {
+        visits: u64,
+        nodes: usize,
+    },
+    Unknown {
+        visits: u64,
+        nodes: usize,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+enum NodeState {
+    Unexpanded,
+    /// All legal moves are known; `children` holds the first
+    /// `children.len()` of them, created so far (delayed expansion).
+    Expanded {
+        moves: Vec<Move>,
+        children: Vec<(Move, usize)>,
+    },
+    Terminal,
+}
+
+#[derive(Clone)]
+struct Node {
+    board: Board,
+    attacker: bool,
+    pn: u32,
+    dn: u32,
+    state: NodeState,
+    history_dependent: bool,
+}
+
+/// One dominance-index entry: a position's hands and last stored
+/// (pn, dn), filed under the board-only key.
+#[derive(Clone)]
+struct DomEntry {
+    atk: [u8; 7],
+    def: [u8; 7],
+    pn: u32,
+    dn: u32,
+}
+
+pub struct DfpnSolver {
+    nodes: Vec<Node>,
+    tt: HashMap<u64, (u32, u32)>,
+    dom: HashMap<u64, Vec<DomEntry>>,
+    /// Mating lines for nodes proven by the estimation search, used by
+    /// PV extraction (the nodes themselves stay unexpanded).
+    proof_pv: HashMap<usize, Vec<Move>>,
+    path: Vec<u64>,
+    visits: u64,
+    visit_budget: u64,
+    arena_cap: usize,
+    aborted: bool,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+}
+
+fn sat_add(a: u32, b: u32) -> u32 {
+    a.saturating_add(b).min(INF)
+}
+
+fn gen_moves(board: &Board, attacker: bool) -> Vec<Move> {
+    if attacker {
+        checking_moves(board)
+    } else {
+        // Defender is in check: direct evasion generation (same set as
+        // legal_moves, far cheaper to build).
+        let (mut real, inters) = evasion_moves(board);
+        real.extend(inters);
+        real
+    }
+}
+
+/// Board-only key (squares + turn, hands excluded) for the dominance
+/// index. Independent of the full Zobrist hash; only needs to be
+/// consistent within this module.
+fn board_key(board: &Board) -> u64 {
+    let mut h = 0u64;
+    for (i, sq) in board.squares.iter().enumerate() {
+        if let Some(p) = sq {
+            h ^= Z_SQ[p.kind.index() * 2 + (p.color == Color::White) as usize][i];
+        }
+    }
+    if board.turn == Color::White {
+        h ^= Z_TURN;
+    }
+    h
+}
+
+/// Bounded AND/OR used for initial estimation. Returns
+/// (pn, dn, mate_line, path_dependent). (0, INF, Some(line)) is an
+/// exact mate proof within `depth`; (INF, 0, None) is exact no-mate
+/// unless `path_dependent` (a repetition leaf contributed). Any other
+/// pair is a frontier estimate, clamped to EST_CLAMP.
+fn estimate(
+    board: &Board,
+    attacker: bool,
+    depth: usize,
+    budget: &mut u64,
+    path: &mut Vec<u64>,
+) -> (u32, u32, Option<Vec<Move>>, bool) {
+    if *budget == 0 {
+        return (1, 1, None, false);
+    }
+    *budget -= 1;
+    if path.contains(&board.hash) {
+        return (INF, 0, None, true);
+    }
+    let moves = gen_moves(board, attacker);
+    if moves.is_empty() {
+        return if attacker {
+            (INF, 0, None, false)
+        } else {
+            (0, INF, Some(Vec::new()), false)
+        };
+    }
+    if depth == 0 {
+        return (1, 1, None, false);
+    }
+    path.push(board.hash);
+    let mut path_dep = false;
+    let result = if attacker {
+        let mut pn = INF;
+        let mut dn = 0u32;
+        let mut proven: Option<Vec<Move>> = None;
+        for mv in moves {
+            let cb = board.apply(mv);
+            let (cpn, cdn, cpv, cpd) = estimate(&cb, false, depth - 1, budget, path);
+            path_dep |= cpd;
+            if cpn == 0 {
+                let mut line = vec![mv];
+                if let Some(mut rest) = cpv {
+                    line.append(&mut rest);
+                }
+                proven = Some(line);
+                break;
+            }
+            if cpn < pn {
+                pn = cpn;
+            }
+            dn = sat_add(dn, cdn);
+        }
+        match proven {
+            Some(line) => (0, INF, Some(line), path_dep),
+            None => (
+                pn.clamp(1, EST_CLAMP),
+                dn.clamp(1, EST_CLAMP),
+                None,
+                path_dep,
+            ),
+        }
+    } else {
+        let mut pn = 0u32;
+        let mut dn = INF;
+        let mut disproven = false;
+        let mut all_proven = true;
+        let mut longest: Option<Vec<Move>> = None;
+        for mv in moves {
+            let cb = board.apply(mv);
+            let (cpn, cdn, cpv, cpd) = estimate(&cb, true, depth - 1, budget, path);
+            path_dep |= cpd;
+            if cdn == 0 {
+                disproven = true;
+                all_proven = false;
+                break;
+            }
+            if cdn < dn {
+                dn = cdn;
+            }
+            pn = sat_add(pn, cpn);
+            if cpn == 0 {
+                let mut line = vec![mv];
+                if let Some(mut rest) = cpv {
+                    line.append(&mut rest);
+                }
+                if longest.as_ref().map_or(true, |l| line.len() > l.len()) {
+                    longest = Some(line);
+                }
+            } else {
+                all_proven = false;
+            }
+        }
+        if disproven {
+            (INF, 0, None, path_dep)
+        } else if all_proven {
+            (0, INF, longest, path_dep)
+        } else {
+            (
+                pn.clamp(1, EST_CLAMP),
+                dn.clamp(1, EST_CLAMP),
+                None,
+                path_dep,
+            )
+        }
+    };
+    path.pop();
+    result
+}
+
+impl DfpnSolver {
+    pub fn new(visit_budget: u64) -> DfpnSolver {
+        DfpnSolver {
+            nodes: Vec::new(),
+            tt: HashMap::new(),
+            dom: HashMap::new(),
+            proof_pv: HashMap::new(),
+            path: Vec::new(),
+            visits: 0,
+            visit_budget,
+            arena_cap: 3_000_000,
+            aborted: false,
+            stop: None,
+            deadline: None,
+        }
+    }
+
+    pub fn set_arena_cap(&mut self, cap: usize) {
+        self.arena_cap = cap;
+    }
+
+    /// Cooperative cancellation, same contract as `Solver`: aborting
+    /// yields `Unknown`, never a false verdict.
+    pub fn set_cancellation(&mut self, stop: Option<Arc<AtomicBool>>, deadline: Option<Instant>) {
+        self.stop = stop;
+        self.deadline = deadline;
+    }
+
+    fn cancelled(&self) -> bool {
+        if let Some(s) = &self.stop {
+            if s.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
+        if let Some(d) = self.deadline {
+            if Instant::now() >= d {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn solve(&mut self, board: &Board) -> DfpnResult {
+        self.nodes.push(Node {
+            board: board.clone(),
+            attacker: true,
+            pn: 1,
+            dn: 1,
+            state: NodeState::Unexpanded,
+            history_dependent: false,
+        });
+        self.dfpn(0, INF, INF);
+        let visits = self.visits;
+        let nodes = self.nodes.len();
+        if self.aborted {
+            return DfpnResult::Unknown { visits, nodes };
+        }
+        let root_pn = self.nodes[0].pn;
+        let root_dn = self.nodes[0].dn;
+        if root_pn == 0 {
+            match self.extract_pv(0) {
+                Some(pv) if verify_pv(board, &pv) => {
+                    // Refine with the exhaustive AND/OR search in
+                    // mudaai-allowing mode, bounded by the df-pn line's
+                    // length, then clean the line at the final
+                    // confirmation step: futile-interposition pairs
+                    // are filtered out and the result verified modulo
+                    // mudaai (2026-12-01, at the user's direction the
+                    // search itself no longer excludes interpositions;
+                    // exclusion happens only here, at the end).
+                    let mut andor = crate::solver::Solver::new(self.visit_budget);
+                    andor.set_exclude_mudaai(false);
+                    andor.set_cancellation(self.stop.clone(), self.deadline);
+                    match andor.solve(board, pv.len()) {
+                        crate::solver::SolveResult::Mate { pv: pv2, .. } => {
+                            let (filtered, removed) =
+                                crate::mudaai::filter_pv(board, &pv2);
+                            if removed > 0
+                                && crate::mudaai::verify_line_modulo(board, &filtered)
+                            {
+                                DfpnResult::Mate {
+                                    pv: filtered,
+                                    visits,
+                                    nodes,
+                                    pv_minimal: true,
+                                }
+                            } else {
+                                DfpnResult::Mate {
+                                    pv: pv2,
+                                    visits,
+                                    nodes,
+                                    pv_minimal: true,
+                                }
+                            }
+                        }
+                        _ => {
+                            // Refinement failed: fall back
+                            // to the mudaai-allowing PV with futile-interposition
+                            // pairs filtered out (verified modulo
+                            // mudaai), rather than presenting a line
+                            // that still contains them.
+                            let (filtered, removed) =
+                                crate::mudaai::filter_pv(board, &pv);
+                            if removed > 0
+                                && crate::mudaai::verify_line_modulo(board, &filtered)
+                            {
+                                DfpnResult::Mate {
+                                    pv: filtered,
+                                    visits,
+                                    nodes,
+                                    pv_minimal: false,
+                                }
+                            } else {
+                                DfpnResult::Mate {
+                                    pv,
+                                    visits,
+                                    nodes,
+                                    pv_minimal: false,
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => DfpnResult::Unknown { visits, nodes },
+            }
+        } else if root_dn == 0 {
+            DfpnResult::NoMate { visits, nodes }
+        } else {
+            DfpnResult::Unknown { visits, nodes }
+        }
+    }
+
+    fn dfpn(&mut self, idx: usize, thpn: u32, thdn: u32) {
+        self.visits += 1;
+        if self.visits > self.visit_budget || self.nodes.len() > self.arena_cap {
+            self.aborted = true;
+            return;
+        }
+        if self.visits % 1024 == 0 && self.cancelled() {
+            self.aborted = true;
+            return;
+        }
+        if self.nodes[idx].state == NodeState::Terminal {
+            return;
+        }
+        let key = self.nodes[idx].board.hash;
+        self.path.push(key);
+        self.dfpn_inner(idx, thpn, thdn);
+        self.path.pop();
+    }
+
+    /// Dominance lookup (disproof direction): true when a stored
+    /// no-mate position with the same board dominates `board` -- the
+    /// attacker holds no more and the defender no less than there.
+    fn dom_disproven(&self, board: &Board) -> bool {
+        let Some(entries) = self.dom.get(&board_key(board)) else {
+            return false;
+        };
+        entries.iter().any(|e| {
+            e.dn == 0
+                && board
+                    .hand_black
+                    .iter()
+                    .zip(e.atk.iter())
+                    .all(|(c, s)| c <= s)
+                && board
+                    .hand_white
+                    .iter()
+                    .zip(e.def.iter())
+                    .all(|(c, s)| c >= s)
+        })
+    }
+
+    /// Create the child node for `mv` played in node `parent`, with
+    /// its initial (pn, dn) from, in order: path repetition, the
+    /// transposition table, dominance (disproof only), and the
+    /// initial-estimation search.
+    fn make_child(&mut self, parent: usize, mv: Move) -> usize {
+        let parent_board = self.nodes[parent].board.clone();
+        let attacker = !self.nodes[parent].attacker;
+        let child_board = parent_board.apply(mv);
+        let cidx = self.nodes.len();
+        let (mut pn, mut dn) = (1u32, 1u32);
+        let mut terminal = false;
+        let mut hist = false;
+        if self.path.contains(&child_board.hash) {
+            pn = INF;
+            dn = 0;
+            terminal = true;
+            hist = true;
+        } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
+            pn = tpn;
+            dn = tdn;
+            if pn == 0 {
+                // Proven by an earlier visit, but this node has no
+                // subtree to extract a line from. Try to recover the
+                // line with the estimation search; if that fails the
+                // node stays unexpanded and PV extraction completes
+                // the proof on demand.
+                let mut budget = EST_BUDGET;
+                let mut path = self.path.clone();
+                let (epn, _, epv, _) =
+                    estimate(&child_board, attacker, EST_DEPTH, &mut budget, &mut path);
+                if epn == 0 {
+                    if let Some(line) = epv {
+                        self.proof_pv.insert(cidx, line);
+                        terminal = true;
+                    }
+                }
+            }
+        } else if self.dom_disproven(&child_board) {
+            pn = INF;
+            dn = 0;
+            terminal = true;
+        } else {
+            let mut budget = EST_BUDGET;
+            let mut path = self.path.clone();
+            let (epn, edn, epv, epd) =
+                estimate(&child_board, attacker, EST_DEPTH, &mut budget, &mut path);
+            if epn == 0 {
+                if let Some(line) = epv {
+                    self.proof_pv.insert(cidx, line);
+                    pn = 0;
+                    dn = INF;
+                    terminal = true;
+                } else {
+                    pn = epn;
+                    dn = edn;
+                }
+                hist = epd;
+            } else if epn == INF && edn == 0 && !epd {
+                pn = INF;
+                dn = 0;
+                terminal = true;
+            } else {
+                pn = epn;
+                dn = edn;
+                hist = epd;
+            }
+        }
+        self.nodes.push(Node {
+            board: child_board,
+            attacker,
+            pn,
+            dn,
+            state: if terminal {
+                NodeState::Terminal
+            } else {
+                NodeState::Unexpanded
+            },
+            history_dependent: hist,
+        });
+        if hist {
+            self.nodes[parent].history_dependent = true;
+        }
+        cidx
+    }
+
+    /// Delayed expansion: create up to `BATCH` further children of
+    /// node `idx`, in move order.
+    fn create_batch(&mut self, idx: usize) {
+        for _ in 0..BATCH {
+            let next = match &self.nodes[idx].state {
+                NodeState::Expanded { moves, children } if children.len() < moves.len() => {
+                    Some(moves[children.len()])
+                }
+                _ => None,
+            };
+            let Some(mv) = next else { break };
+            let cidx = self.make_child(idx, mv);
+            if let NodeState::Expanded { children, .. } = &mut self.nodes[idx].state {
+                children.push((mv, cidx));
+            }
+        }
+    }
+
+    fn dfpn_inner(&mut self, idx: usize, thpn: u32, thdn: u32) {
+        // Expansion: generate the move list, create the first batch.
+        if self.nodes[idx].state == NodeState::Unexpanded {
+            let board = self.nodes[idx].board.clone();
+            let attacker = self.nodes[idx].attacker;
+            let moves = gen_moves(&board, attacker);
+            if moves.is_empty() {
+                if attacker {
+                    self.nodes[idx].pn = INF;
+                    self.nodes[idx].dn = 0;
+                } else {
+                    self.nodes[idx].pn = 0;
+                    self.nodes[idx].dn = INF;
+                }
+                self.nodes[idx].state = NodeState::Terminal;
+                return;
+            }
+            self.nodes[idx].state = NodeState::Expanded {
+                moves,
+                children: Vec::new(),
+            };
+            self.create_batch(idx);
+        }
+
+        // Main loop. Uncreated children count as virtual pn = dn = 1.
+        loop {
+            if self.aborted {
+                return;
+            }
+            let attacker = self.nodes[idx].attacker;
+            let (moves_len, children) = match &self.nodes[idx].state {
+                NodeState::Expanded { moves, children } => (moves.len(), children.clone()),
+                _ => return,
+            };
+            let pending = moves_len - children.len();
+
+            // Aggregate over created children plus virtuals.
+            let mut pn_n = 0u32;
+            let mut dn_n = 0u32;
+            if attacker {
+                let mut pn_min = if pending > 0 { 1 } else { INF };
+                let mut dn_sum = pending as u32;
+                for &(_, c) in &children {
+                    if self.nodes[c].pn < pn_min {
+                        pn_min = self.nodes[c].pn;
+                    }
+                    dn_sum = sat_add(dn_sum, self.nodes[c].dn);
+                }
+                pn_n = pn_min;
+                dn_n = dn_sum;
+            } else {
+                let mut dn_min = if pending > 0 { 1 } else { INF };
+                let mut pn_sum = pending as u32;
+                for &(_, c) in &children {
+                    if self.nodes[c].dn < dn_min {
+                        dn_min = self.nodes[c].dn;
+                    }
+                    pn_sum = sat_add(pn_sum, self.nodes[c].pn);
+                }
+                pn_n = pn_sum;
+                dn_n = dn_min;
+            }
+            self.nodes[idx].pn = pn_n;
+            self.nodes[idx].dn = dn_n;
+            if pn_n >= thpn || dn_n >= thdn {
+                break;
+            }
+
+            // Best expandable child by the selection key (OR: pn,
+            // AND: dn), and the second-smallest key over all created
+            // children and the virtual value.
+            let key = |s: &Self, c: usize| if attacker { s.nodes[c].pn } else { s.nodes[c].dn };
+            let mut best = usize::MAX;
+            let mut best_key = INF;
+            for &(_, c) in &children {
+                if self.nodes[c].state == NodeState::Terminal {
+                    continue;
+                }
+                let k = key(self, c);
+                if k < best_key {
+                    best_key = k;
+                    best = c;
+                }
+            }
+            // While uncreated children pin the node's value (their
+            // virtual 1 is at least as good as every created child),
+            // creating more of them is the productive step.
+            if pending > 0 && (best == usize::MAX || best_key > 1) {
+                self.create_batch(idx);
+                continue;
+            }
+            if best == usize::MAX {
+                break; // nothing expandable and nothing pending
+            }
+            let mut second_val = if pending > 0 { 1 } else { INF };
+            for &(_, c) in &children {
+                if c == best {
+                    continue;
+                }
+                let k = key(self, c);
+                if k < second_val {
+                    second_val = k;
+                }
+            }
+            let (bpn, bdn) = (self.nodes[best].pn, self.nodes[best].dn);
+            let (thpn_c, thdn_c) = if attacker {
+                (
+                    thpn.min(second_val.saturating_add(1).min(INF)),
+                    thdn - dn_n + bdn,
+                )
+            } else {
+                (
+                    thpn - pn_n + bpn,
+                    thdn.min(second_val.saturating_add(1).min(INF)),
+                )
+            };
+            if bpn >= thpn_c || bdn >= thdn_c {
+                // The selected child cannot progress under these
+                // thresholds (possible only while virtual children pin
+                // the aggregates); create more children if any remain.
+                if pending > 0 {
+                    self.create_batch(idx);
+                    continue;
+                }
+                break;
+            }
+            self.dfpn(best, thpn_c, thdn_c);
+            if self.nodes[best].history_dependent {
+                self.nodes[idx].history_dependent = true;
+            }
+        }
+
+        // Store to the transposition table and the dominance index
+        // unless the result depended on the current path (repetition
+        // leaves).
+        if !self.nodes[idx].history_dependent {
+            let board = self.nodes[idx].board.clone();
+            let v = (self.nodes[idx].pn, self.nodes[idx].dn);
+            self.tt.insert(board.hash, v);
+            let entries = self.dom.entry(board_key(&board)).or_default();
+            let entry = DomEntry {
+                atk: board.hand_black,
+                def: board.hand_white,
+                pn: v.0,
+                dn: v.1,
+            };
+            if let Some(old) = entries
+                .iter_mut()
+                .find(|e| e.atk == entry.atk && e.def == entry.def)
+            {
+                *old = entry;
+            } else if entries.len() < 16 {
+                entries.push(entry);
+            } else if entry.dn == 0 || entry.pn == 0 {
+                entries[0] = entry;
+            }
+        }
+    }
+
+    /// Length of the PV below `idx` in a proven tree (attacker minimises,
+    /// defender maximises).
+    fn pv_len(&self, idx: usize, memo: &mut HashMap<usize, usize>) -> usize {
+        if let Some(&v) = memo.get(&idx) {
+            return v;
+        }
+        if let Some(pv) = self.proof_pv.get(&idx) {
+            let v = pv.len();
+            memo.insert(idx, v);
+            return v;
+        }
+        let node = &self.nodes[idx];
+        let v = match &node.state {
+            NodeState::Expanded { children, .. } => {
+                if node.attacker {
+                    children
+                        .iter()
+                        .filter(|&&(_, c)| self.nodes[c].pn == 0)
+                        .map(|&(_, c)| 1 + self.pv_len(c, memo))
+                        .min()
+                        .unwrap_or(0)
+                } else {
+                    children
+                        .iter()
+                        .filter(|&&(_, c)| self.nodes[c].pn == 0)
+                        .map(|&(_, c)| 1 + self.pv_len(c, memo))
+                        .max()
+                        .unwrap_or(0)
+                }
+            }
+            _ => 0,
+        };
+        memo.insert(idx, v);
+        v
+    }
+
+    fn extract_pv(&mut self, root: usize) -> Option<Vec<Move>> {
+        let mut out = Vec::new();
+        let mut idx = root;
+        loop {
+            if let Some(pv) = self.proof_pv.get(&idx).cloned() {
+                out.extend(pv);
+                return Some(out);
+            }
+            if self.nodes[idx].state == NodeState::Unexpanded && self.nodes[idx].pn == 0 {
+                // Proven via a transposition-table value but never
+                // expanded here: complete the proof on demand.
+                self.dfpn(idx, INF, INF);
+                if self.aborted {
+                    return None;
+                }
+            }
+            let mut memo = HashMap::new();
+            let node = &self.nodes[idx];
+            match &node.state {
+                NodeState::Expanded { children, .. } => {
+                    let chosen = if node.attacker {
+                        children
+                            .iter()
+                            .filter(|&&(_, c)| self.nodes[c].pn == 0)
+                            .min_by_key(|&&(_, c)| self.pv_len(c, &mut memo))
+                    } else {
+                        children
+                            .iter()
+                            .filter(|&&(_, c)| self.nodes[c].pn == 0)
+                            .max_by_key(|&&(_, c)| self.pv_len(c, &mut memo))
+                    };
+                    let &(mv, c) = chosen?;
+                    out.push(mv);
+                    idx = c;
+                }
+                NodeState::Terminal => {
+                    if node.attacker {
+                        return None;
+                    }
+                    return Some(out);
+                }
+                NodeState::Unexpanded => return None,
+            }
+        }
+    }
+}
