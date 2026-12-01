@@ -58,10 +58,11 @@
 
 use crate::board::{Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
+use crate::movegen::{checking_moves, evasion_moves, is_mated, legal_moves};
 use crate::piece::{Color, Piece};
-use crate::movegen::{checking_moves, evasion_moves, is_mated};
 use crate::proof::{
-    build_proof_for_with_control, check_proof_for_controlled, Proof,
+    build_proof_dag_for_with_control, check_proof_dag_for_controlled, Proof, ProofDag,
+    ProofDagNode, ProofId,
 };
 use crate::proofpieces::ProofPieces;
 use crate::solver::{verify_pv, verify_pv_for};
@@ -157,9 +158,16 @@ struct DomEntry {
 /// 4. Strict shortest mate length (mudaai-allowing shortest forced mate).
 /// 5. Nominal mate length (modulo mudaai, after `filter_pv`).
 #[derive(Clone)]
+enum LeafProof {
+    Local(ProofId),
+    Cached(Arc<ProofDag>),
+}
+
+#[derive(Clone)]
 struct ProvenLeaf {
     pv: Vec<Move>,
     upper_bound: usize,
+    proof: Option<LeafProof>,
 }
 
 /// Explicit forced-mate plies upper bound across all defences in a proven
@@ -248,6 +256,12 @@ pub struct DfpnSolver {
     last_timings: SolveTimings,
     /// Independent resource cap for root proof-tree fallback rebuilds (Phase B-2).
     root_rebuild_budget: RootRebuildBudget,
+    /// Per-search arena storing subproofs retained from `estimate()` (Phase C-1).
+    proof_dag: ProofDag,
+    /// Retain full subproofs from `estimate()` for zero-re-search root DAG extraction (Phase C-1).
+    keep_proofs: bool,
+    /// Independently verified root `ProofDag` from the last `solve()` (if available).
+    last_proof_dag: Option<Arc<ProofDag>>,
     /// Proof-pieces cache (証明駒): persists across `solve` calls
     /// on this instance, unlike the per-search state above.
     ppt: ProofPieces,
@@ -288,6 +302,10 @@ pub struct SolveTimings {
     pub pp_root_verify_us: u64,
     pub pp_harvested: usize,
     pub pp_root_rebuilt: bool,
+    pub pp_root_extracted_direct: bool,
+    pub proof_dag_nodes: usize,
+    pub proof_dag_bytes: usize,
+    pub est_proofs_stored: usize,
     pub pp_root_rebuild_nodes: u64,
     pub pp_root_rebuild_calls: u64,
     pub pp_root_rebuild_memo_hits: u64,
@@ -335,19 +353,26 @@ fn board_key(board: &Board) -> u64 {
     h
 }
 
+struct EstWitness {
+    pv: Vec<Move>,
+    upper_bound: usize,
+    proof: Option<Proof>,
+}
+
 /// Bounded AND/OR used for initial estimation under [`Control`].
-/// Returns (pn, dn, mate_line, path_dependent). (0, INF, Some(line))
-/// is an exact mate proof within `depth`; (INF, 0, None) is exact
-/// no-mate unless `path_dependent` (a repetition leaf contributed).
-/// Any other pair (or interruption via `ctl`) is a frontier estimate,
-/// clamped to EST_CLAMP.
+/// Returns `(pn, dn, witness, path_dependent)`. `(0, INF, Some(w))`
+/// is an exact mate proof within `depth` (preserving a full [`Proof`]
+/// when `keep_proof` is true); `(INF, 0, None)` is exact no-mate unless
+/// `path_dependent` (a repetition leaf contributed). Any other pair
+/// (or interruption via `ctl`) is a frontier estimate, clamped to EST_CLAMP.
 fn estimate(
     board: &Board,
     attacker: bool,
     depth: usize,
+    keep_proof: bool,
     ctl: &mut Control,
     path: &mut Vec<u64>,
-) -> (u32, u32, Option<Vec<Move>>, bool) {
+) -> (u32, u32, Option<EstWitness>, bool) {
     if ctl.step().is_err() {
         return (1, 1, None, false);
     }
@@ -358,8 +383,19 @@ fn estimate(
     if moves.is_empty() {
         return if attacker {
             (INF, 0, None, false)
+        } else if crate::movegen::in_check(board, board.turn) {
+            (
+                0,
+                INF,
+                Some(EstWitness {
+                    pv: Vec::new(),
+                    upper_bound: 0,
+                    proof: if keep_proof { Some(Proof::Mated) } else { None },
+                }),
+                false,
+            )
         } else {
-            (0, INF, Some(Vec::new()), false)
+            (INF, 0, None, false)
         };
     }
     if depth == 0 {
@@ -370,23 +406,37 @@ fn estimate(
     let result = if attacker {
         let mut pn = INF;
         let mut dn = 0u32;
-        let mut proven: Option<Vec<Move>> = None;
+        let mut proven: Option<EstWitness> = None;
         for mv in moves {
             if ctl.stop_reason().is_some() {
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cpv, cpd) = estimate(&cb, false, depth - 1, ctl, path);
+            let (cpn, cdn, cw, cpd) = estimate(&cb, false, depth - 1, keep_proof, ctl, path);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 break;
             }
             if cpn == 0 {
-                let mut line = vec![mv];
-                if let Some(mut rest) = cpv {
-                    line.append(&mut rest);
-                }
-                proven = Some(line);
+                let Some(mut w) = cw else {
+                    continue;
+                };
+                let mut line = Vec::with_capacity(1 + w.pv.len());
+                line.push(mv);
+                line.append(&mut w.pv);
+                let proof = if keep_proof {
+                    w.proof.map(|child| Proof::Attack {
+                        mv,
+                        child: Box::new(child),
+                    })
+                } else {
+                    None
+                };
+                proven = Some(EstWitness {
+                    pv: line,
+                    upper_bound: 1 + w.upper_bound,
+                    proof,
+                });
                 break;
             }
             if cpn < pn {
@@ -398,7 +448,7 @@ fn estimate(
             (1, 1, None, path_dep)
         } else {
             match proven {
-                Some(line) => (0, INF, Some(line), path_dep),
+                Some(w) => (0, INF, Some(w), path_dep),
                 None => (
                     pn.clamp(1, EST_CLAMP),
                     dn.clamp(1, EST_CLAMP),
@@ -413,12 +463,18 @@ fn estimate(
         let mut disproven = false;
         let mut all_proven = true;
         let mut longest: Option<Vec<Move>> = None;
+        let mut max_ub = 0usize;
+        let mut replies: Option<Vec<(Move, Proof)>> = if keep_proof {
+            Some(Vec::with_capacity(moves.len()))
+        } else {
+            None
+        };
         for mv in moves {
             if ctl.stop_reason().is_some() {
                 break;
             }
             let cb = board.apply(mv);
-            let (cpn, cdn, cpv, cpd) = estimate(&cb, true, depth - 1, ctl, path);
+            let (cpn, cdn, cw, cpd) = estimate(&cb, true, depth - 1, keep_proof, ctl, path);
             path_dep |= cpd;
             if ctl.stop_reason().is_some() {
                 all_proven = false;
@@ -434,12 +490,25 @@ fn estimate(
             }
             pn = sat_add(pn, cpn);
             if cpn == 0 {
-                let mut line = vec![mv];
-                if let Some(mut rest) = cpv {
-                    line.append(&mut rest);
-                }
+                let Some(mut w) = cw else {
+                    all_proven = false;
+                    continue;
+                };
+                let mut line = Vec::with_capacity(1 + w.pv.len());
+                line.push(mv);
+                line.append(&mut w.pv);
                 if longest.as_ref().is_none_or(|l| line.len() > l.len()) {
                     longest = Some(line);
+                }
+                if 1 + w.upper_bound > max_ub {
+                    max_ub = 1 + w.upper_bound;
+                }
+                if let Some(ref mut rep_vec) = replies {
+                    if let Some(sub_proof) = w.proof.take() {
+                        rep_vec.push((mv, sub_proof));
+                    } else {
+                        replies = None;
+                    }
                 }
             } else {
                 all_proven = false;
@@ -450,7 +519,12 @@ fn estimate(
         } else if disproven {
             (INF, 0, None, path_dep)
         } else if all_proven {
-            (0, INF, longest, path_dep)
+            let witness = longest.map(|pv| EstWitness {
+                pv,
+                upper_bound: max_ub,
+                proof: replies.map(|r| Proof::Defend { replies: r }),
+            });
+            (0, INF, witness, path_dep)
         } else {
             (
                 pn.clamp(1, EST_CLAMP),
@@ -519,6 +593,11 @@ impl DfpnSolver {
                     Err(_) => RootRebuildBudget::default().max_ms,
                 },
             },
+            proof_dag: ProofDag::new(),
+            keep_proofs: std::env::var("RT_KEEP_PROOFS")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true),
+            last_proof_dag: None,
             ppt: ProofPieces::new(),
         }
     }
@@ -593,6 +672,18 @@ impl DfpnSolver {
         self.root_rebuild_budget
     }
 
+    pub fn set_keep_proofs(&mut self, on: bool) {
+        self.keep_proofs = on;
+    }
+
+    pub fn keep_proofs(&self) -> bool {
+        self.keep_proofs
+    }
+
+    pub fn last_proof_dag(&self) -> Option<&Arc<ProofDag>> {
+        self.last_proof_dag.as_ref()
+    }
+
     pub fn set_arena_cap(&mut self, cap: usize) {
         self.arena_cap = cap;
     }
@@ -622,6 +713,13 @@ impl DfpnSolver {
         let t_total = Instant::now();
         let res = self.solve_inner(board);
         self.last_timings.total_us = t_total.elapsed().as_micros() as u64;
+        self.last_timings.proof_dag_nodes =
+            self.proof_dag.len() + self.last_proof_dag.as_ref().map_or(0, |d| d.len());
+        self.last_timings.proof_dag_bytes = self.proof_dag.estimated_bytes()
+            + self
+                .last_proof_dag
+                .as_ref()
+                .map_or(0, |d| d.estimated_bytes());
         res
     }
 
@@ -639,6 +737,8 @@ impl DfpnSolver {
         self.tt.clear();
         self.dom.clear();
         self.proven_leaves.clear();
+        self.proof_dag = ProofDag::new();
+        self.last_proof_dag = None;
         self.path.clear();
         self.visits = 0;
         self.est_nodes = 0;
@@ -657,7 +757,7 @@ impl DfpnSolver {
         // The attacker is the side to move at the root; dominance
         // compares hands by this role (review round 2, P1-1).
         self.attacker_color = board.turn;
-        // Proof-pieces reuse: a stored proof tree whose used
+        // Proof-pieces reuse: a stored proof DAG whose used
         // attacker pieces are covered by the current hand, against
         // a defender hand no larger than at proof time, yields a
         // mating line and current-board upper bound for this position.
@@ -670,12 +770,13 @@ impl DfpnSolver {
             );
             let lookup = self
                 .ppt
-                .lookup_controlled(board, self.attacker_color, &mut root_ctl);
+                .lookup_dag_controlled(board, self.attacker_color, &mut root_ctl);
             match lookup {
-                Ok(Some(vp)) if verify_pv(board, &vp.pv) => {
+                Ok(Some((vp, dag))) if verify_pv(board, &vp.pv) => {
                     self.last_timings.root_pp_lookup_us = t_root_pp.elapsed().as_micros() as u64;
                     self.last_proof_ms = 0;
                     self.last_proven_bound = Some(vp.upper_bound);
+                    self.last_proof_dag = Some(dag);
                     if self.proof_only {
                         return DfpnResult::Mate {
                             pv: vp.pv,
@@ -989,6 +1090,45 @@ impl DfpnSolver {
         })
     }
 
+    fn intern_proof(&mut self, proof: &Proof) -> ProofId {
+        fn rec(dag: &mut ProofDag, p: &Proof) -> ProofId {
+            match p {
+                Proof::Mated => ProofDag::MATED_ID,
+                Proof::Attack { mv, child } => {
+                    let c = rec(dag, child);
+                    dag.add_attack(*mv, c)
+                }
+                Proof::Defend { replies } => {
+                    let mut out = Vec::with_capacity(replies.len());
+                    for (mv, sub) in replies {
+                        out.push((*mv, rec(dag, sub)));
+                    }
+                    dag.add_defend(out)
+                }
+            }
+        }
+        rec(&mut self.proof_dag, proof)
+    }
+
+    fn record_estimate_witness(&mut self, idx: usize, witness: EstWitness) {
+        let leaf_proof = if self.keep_proofs {
+            witness.proof.as_ref().map(|p| {
+                self.last_timings.est_proofs_stored += 1;
+                LeafProof::Local(self.intern_proof(p))
+            })
+        } else {
+            None
+        };
+        self.proven_leaves.insert(
+            idx,
+            ProvenLeaf {
+                pv: witness.pv,
+                upper_bound: witness.upper_bound,
+                proof: leaf_proof,
+            },
+        );
+    }
+
     /// Run the initial estimation once, with profiling and node
     /// accounting under `Control`. `path` holds the ancestors of
     /// `board` (excluding `board` itself).
@@ -997,12 +1137,23 @@ impl DfpnSolver {
         board: &Board,
         attacker: bool,
         path: Vec<u64>,
-    ) -> (u32, u32, Option<Vec<Move>>, bool) {
+    ) -> (u32, u32, Option<EstWitness>, bool) {
         let stop_arc = self.stop.clone();
         let mut ctl = Control::new(stop_arc.as_deref(), self.deadline, Some(self.est_budget));
         let mut path = path;
-        let t_est = if self.prof { Some(Instant::now()) } else { None };
-        let r = estimate(board, attacker, self.est_depth, &mut ctl, &mut path);
+        let t_est = if self.prof {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let r = estimate(
+            board,
+            attacker,
+            self.est_depth,
+            self.keep_proofs,
+            &mut ctl,
+            &mut path,
+        );
         self.est_nodes += ctl.nodes_used();
         if ctl.is_aborted_externally() {
             self.aborted = true;
@@ -1015,32 +1166,26 @@ impl DfpnSolver {
     }
 
     /// Interpret an estimation result for node `idx` as
-    /// (pn, dn, terminal, history_dependent). A proven leaf witness is
-    /// stored into `proven_leaves` as a side effect.
+    /// (pn, dn, terminal, history_dependent). A proven leaf witness (and
+    /// its [`ProofId`] when `keep_proofs` is enabled) is stored into
+    /// `proven_leaves` as a side effect.
     fn apply_estimate(
         &mut self,
         idx: usize,
-        r: &(u32, u32, Option<Vec<Move>>, bool),
+        r: (u32, u32, Option<EstWitness>, bool),
     ) -> (u32, u32, bool, bool) {
-        let (epn, edn, epv, epd) = r;
-        if *epn == 0 {
-            if let Some(line) = epv {
-                let n = line.len();
-                self.proven_leaves.insert(
-                    idx,
-                    ProvenLeaf {
-                        pv: line.clone(),
-                        upper_bound: n,
-                    },
-                );
-                return (0, INF, true, *epd);
+        let (epn, edn, ew, epd) = r;
+        if epn == 0 {
+            if let Some(witness) = ew {
+                self.record_estimate_witness(idx, witness);
+                return (0, INF, true, epd);
             }
-            return (*epn, *edn, false, *epd);
+            return (epn, edn, false, epd);
         }
-        if *epn == INF && *edn == 0 && !*epd {
+        if epn == INF && edn == 0 && !epd {
             return (INF, 0, true, false);
         }
-        (*epn, *edn, false, *epd)
+        (epn, edn, false, epd)
     }
 
     /// Create the child node for `mv` played in node `parent`, with
@@ -1050,7 +1195,11 @@ impl DfpnSolver {
     fn make_child(&mut self, parent: usize, mv: Move) -> usize {
         let parent_board = self.nodes[parent].board.clone();
         let attacker = !self.nodes[parent].attacker;
-        let t_app = if self.prof { Some(Instant::now()) } else { None };
+        let t_app = if self.prof {
+            Some(Instant::now())
+        } else {
+            None
+        };
         let child_board = parent_board.apply(mv);
         if let Some(t) = t_app {
             self.t_apply_ns += t.elapsed().as_nanos() as u64;
@@ -1081,19 +1230,18 @@ impl DfpnSolver {
             }
         }
         // Proof-pieces reuse (before TT / dominance / estimation):
-        // a stored proof tree that transfers to this child's exact
-        // position proves it on the spot, with a presentable line.
-        let ppt_line = if self.path.contains(&child_board.hash) {
+        // a stored proof DAG that transfers to this child's exact
+        // position proves it on the spot, preserving its certificate.
+        let ppt_entry = if self.path.contains(&child_board.hash) {
             None
         } else {
-            let mut child_ctl =
-                Control::new(self.stop.as_deref(), self.deadline, Some(100_000));
+            let mut child_ctl = Control::new(self.stop.as_deref(), self.deadline, Some(100_000));
             match self
                 .ppt
-                .lookup_controlled(&child_board, self.attacker_color, &mut child_ctl)
+                .lookup_dag_controlled(&child_board, self.attacker_color, &mut child_ctl)
             {
-                Ok(Some(vp)) if verify_pv_for(&child_board, &vp.pv, self.attacker_color) => {
-                    Some((vp.pv, vp.upper_bound))
+                Ok(Some((vp, dag))) if verify_pv_for(&child_board, &vp.pv, self.attacker_color) => {
+                    Some((vp.pv, vp.upper_bound, dag))
                 }
                 Err(StopReason::Cancelled | StopReason::Deadline) => {
                     self.aborted = true;
@@ -1119,15 +1267,16 @@ impl DfpnSolver {
             terminal = true;
             hist = true;
             register = false;
-        } else if let Some(entry) = ppt_line {
+        } else if let Some((pv, ub, dag)) = ppt_entry {
             pn = 0;
             dn = INF;
             terminal = true;
             self.proven_leaves.insert(
                 cidx,
                 ProvenLeaf {
-                    pv: entry.0,
-                    upper_bound: entry.1,
+                    pv,
+                    upper_bound: ub,
+                    proof: Some(LeafProof::Cached(dag)),
                 },
             );
         } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
@@ -1140,20 +1289,11 @@ impl DfpnSolver {
             } else if pn == 0 {
                 // Proven by an earlier visit, but this node has no
                 // subtree to extract a line from. Try to recover the
-                // line with the estimation search; if that fails the
-                // node stays unexpanded and PV extraction completes
-                // the proof on demand.
+                // line (and subproof when `keep_proofs`) via estimate.
                 let r = self.run_estimate(&child_board, attacker, self.path.clone());
                 if r.0 == 0 {
-                    if let Some(line) = r.2 {
-                        let n = line.len();
-                        self.proven_leaves.insert(
-                            cidx,
-                            ProvenLeaf {
-                                pv: line,
-                                upper_bound: n,
-                            },
-                        );
+                    if let Some(witness) = r.2 {
+                        self.record_estimate_witness(cidx, witness);
                         terminal = true;
                     }
                 }
@@ -1169,7 +1309,7 @@ impl DfpnSolver {
             estimated = false;
         } else {
             let r = self.run_estimate(&child_board, attacker, self.path.clone());
-            let (p2, d2, t2, h2) = self.apply_estimate(cidx, &r);
+            let (p2, d2, t2, h2) = self.apply_estimate(cidx, r);
             pn = p2;
             dn = d2;
             terminal = t2;
@@ -1238,15 +1378,8 @@ impl DfpnSolver {
                     let seed = self.path[..self.path.len().saturating_sub(1)].to_vec();
                     let r = self.run_estimate(&board, attacker, seed);
                     if r.0 == 0 {
-                        if let Some(line) = r.2 {
-                            let n = line.len();
-                            self.proven_leaves.insert(
-                                idx,
-                                ProvenLeaf {
-                                    pv: line,
-                                    upper_bound: n,
-                                },
-                            );
+                        if let Some(witness) = r.2 {
+                            self.record_estimate_witness(idx, witness);
                             self.nodes[idx].state = NodeState::Terminal;
                         }
                     }
@@ -1256,7 +1389,7 @@ impl DfpnSolver {
                 let attacker = self.nodes[idx].attacker;
                 let seed = self.path[..self.path.len().saturating_sub(1)].to_vec();
                 let r = self.run_estimate(&board, attacker, seed);
-                let (pn, dn, terminal, hist) = self.apply_estimate(idx, &r);
+                let (pn, dn, terminal, hist) = self.apply_estimate(idx, r);
                 self.nodes[idx].pn = pn;
                 self.nodes[idx].dn = dn;
                 if hist {
@@ -1273,7 +1406,11 @@ impl DfpnSolver {
         if self.nodes[idx].state == NodeState::Unexpanded {
             let board = self.nodes[idx].board.clone();
             let attacker = self.nodes[idx].attacker;
-            let t_exp = if self.prof { Some(Instant::now()) } else { None };
+            let t_exp = if self.prof {
+                Some(Instant::now())
+            } else {
+                None
+            };
             let moves = gen_moves(&board, attacker);
             if let Some(t) = t_exp {
                 self.t_expand_ns += t.elapsed().as_nanos() as u64;
@@ -1350,7 +1487,13 @@ impl DfpnSolver {
             // Best expandable child by the selection key (OR: pn,
             // AND: dn), and the second-smallest key over all created
             // children and the virtual value.
-            let key = |s: &Self, c: usize| if attacker { s.nodes[c].pn } else { s.nodes[c].dn };
+            let key = |s: &Self, c: usize| {
+                if attacker {
+                    s.nodes[c].pn
+                } else {
+                    s.nodes[c].dn
+                }
+            };
             let mut best = usize::MAX;
             let mut best_key = INF;
             for &(_, c) in &children {
@@ -1534,64 +1677,63 @@ impl DfpnSolver {
             if !visiting.insert(idx) {
                 return Ok(None);
             }
-            let res: Result<Option<usize>, StopReason> = if let Some(leaf) =
-                solver.proven_leaves.get(&idx)
-            {
-                Ok(Some(leaf.upper_bound))
-            } else {
-                let node = &solver.nodes[idx];
-                if node.pn != 0 {
-                    Ok(None)
+            let res: Result<Option<usize>, StopReason> =
+                if let Some(leaf) = solver.proven_leaves.get(&idx) {
+                    Ok(Some(leaf.upper_bound))
                 } else {
-                    match &node.state {
-                        NodeState::Terminal => {
-                            if !node.attacker && is_mated(&node.board) {
-                                Ok(Some(0))
-                            } else {
-                                Ok(None)
-                            }
-                        }
-                        NodeState::Unexpanded => Ok(None),
-                        NodeState::Expanded { moves, children } => {
-                            if node.attacker {
-                                let mut best: Option<usize> = None;
-                                for &(_, c) in children {
-                                    if solver.nodes[c].pn == 0 {
-                                        if let Some(b) = rec(solver, c, memo, visiting, ctl)? {
-                                            let cand = 1usize.saturating_add(b);
-                                            best = Some(best.map_or(cand, |cur| cur.min(cand)));
-                                        }
-                                    }
-                                }
-                                Ok(best)
-                            } else if children.len() != moves.len() {
-                                Ok(None)
-                            } else {
-                                let mut max_b = 0usize;
-                                let mut all_ok = true;
-                                for &(_, c) in children {
-                                    if solver.nodes[c].pn != 0 {
-                                        all_ok = false;
-                                        break;
-                                    }
-                                    let Some(b) = rec(solver, c, memo, visiting, ctl)? else {
-                                        all_ok = false;
-                                        break;
-                                    };
-                                    if b > max_b {
-                                        max_b = b;
-                                    }
-                                }
-                                if all_ok {
-                                    Ok(Some(1usize.saturating_add(max_b)))
+                    let node = &solver.nodes[idx];
+                    if node.pn != 0 {
+                        Ok(None)
+                    } else {
+                        match &node.state {
+                            NodeState::Terminal => {
+                                if !node.attacker && is_mated(&node.board) {
+                                    Ok(Some(0))
                                 } else {
                                     Ok(None)
                                 }
                             }
+                            NodeState::Unexpanded => Ok(None),
+                            NodeState::Expanded { moves, children } => {
+                                if node.attacker {
+                                    let mut best: Option<usize> = None;
+                                    for &(_, c) in children {
+                                        if solver.nodes[c].pn == 0 {
+                                            if let Some(b) = rec(solver, c, memo, visiting, ctl)? {
+                                                let cand = 1usize.saturating_add(b);
+                                                best = Some(best.map_or(cand, |cur| cur.min(cand)));
+                                            }
+                                        }
+                                    }
+                                    Ok(best)
+                                } else if children.len() != moves.len() {
+                                    Ok(None)
+                                } else {
+                                    let mut max_b = 0usize;
+                                    let mut all_ok = true;
+                                    for &(_, c) in children {
+                                        if solver.nodes[c].pn != 0 {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        let Some(b) = rec(solver, c, memo, visiting, ctl)? else {
+                                            all_ok = false;
+                                            break;
+                                        };
+                                        if b > max_b {
+                                            max_b = b;
+                                        }
+                                    }
+                                    if all_ok {
+                                        Ok(Some(1usize.saturating_add(max_b)))
+                                    } else {
+                                        Ok(None)
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-            };
+                };
             visiting.remove(&idx);
             if let Ok(val) = res {
                 memo.insert(idx, val);
@@ -1606,12 +1748,13 @@ impl DfpnSolver {
         }
     }
 
-    /// After a successful proof, harvest proof trees from the
-    /// arena into the proof-pieces cache. A node contributes when
-    /// it is proven (pn = 0), not history-dependent, and fully
-    /// expanded; the extracted tree is validated with the
-    /// independent checker before it is stored, so arena quirks
-    /// can never poison the cache.
+    /// After a successful proof, extract a `ProofDag` directly from the
+    /// arena (reusing retained `estimate()`/`ppt` leaf subproofs) and
+    /// validate it with the independent DAG checker. Root (`idx = 0`)
+    /// is attempted even when `history_dependent` because independent DAG
+    /// validation verifies path-independent soundness; non-root nodes
+    /// still skip `history_dependent` entries. Falls back to the bounded
+    /// exhaustive `ProofDag` builder only when direct extraction fails.
     fn populate_proof_pieces(&mut self) {
         let pool = self.visit_budget.min(2_000_000);
         let stop_arc = self.stop.clone();
@@ -1619,31 +1762,78 @@ impl DfpnSolver {
         let mut ctl = Control::new(stop_arc.as_deref(), deadline, Some(pool));
         let mut walk_ctl = ctl.sub_budget(pool / 2);
         let mut inserted = 0;
-        for idx in 0..self.nodes.len() {
+
+        // First extract root (idx = 0) directly — do NOT skip if
+        // `history_dependent` is set, because independent DAG validation
+        // proves soundness without reliance on path history.
+        let root_board = self.nodes[0].board.clone();
+        if self.nodes[0].pn == 0 && walk_ctl.check_now().is_ok() {
+            let t_ext = Instant::now();
+            let extracted = self.extract_arena_proof_dag(0, &mut walk_ctl);
+            self.last_timings.pp_harvest_extract_us += t_ext.elapsed().as_micros() as u64;
+            if let Ok(Some(dag)) = extracted {
+                let t_ver = Instant::now();
+                let checked = check_proof_dag_for_controlled(
+                    &root_board,
+                    &dag,
+                    self.attacker_color,
+                    &mut walk_ctl,
+                );
+                if matches!(checked, Ok(true)) {
+                    let shared = Arc::new(dag);
+                    if self
+                        .ppt
+                        .insert_dag_controlled(
+                            &root_board,
+                            Arc::clone(&shared),
+                            self.attacker_color,
+                            &mut walk_ctl,
+                        )
+                        .is_ok()
+                    {
+                        self.last_proof_dag = Some(shared);
+                        self.last_timings.pp_root_extracted_direct = true;
+                        inserted += 1;
+                    }
+                }
+                self.last_timings.pp_root_verify_us += t_ver.elapsed().as_micros() as u64;
+            }
+        }
+
+        // Harvest proven non-root internal nodes into proof-pieces cache.
+        for idx in 1..self.nodes.len() {
             if inserted >= 256 || walk_ctl.check_now().is_err() {
                 break;
             }
-            if self.nodes[idx].pn != 0 || self.nodes[idx].history_dependent {
+            if self.nodes[idx].pn != 0
+                || self.nodes[idx].history_dependent
+                || self.ppt.has(&self.nodes[idx].board, self.attacker_color)
+            {
                 continue;
             }
             let t_ext = Instant::now();
-            let extracted = self.extract_arena_proof(idx, 0, &mut walk_ctl);
+            let extracted = self.extract_arena_proof_dag(idx, &mut walk_ctl);
             self.last_timings.pp_harvest_extract_us += t_ext.elapsed().as_micros() as u64;
-            let tree = match extracted {
-                Ok(Some(t)) => t,
+            let dag = match extracted {
+                Ok(Some(d)) => d,
                 Ok(None) => continue,
                 Err(_) => break,
             };
             let board = self.nodes[idx].board.clone();
             let t_ver = Instant::now();
             let checked =
-                check_proof_for_controlled(&board, &tree, self.attacker_color, &mut walk_ctl);
+                check_proof_dag_for_controlled(&board, &dag, self.attacker_color, &mut walk_ctl);
             let mut broke = false;
             match checked {
                 Ok(true) => {
                     if self
                         .ppt
-                        .insert_controlled(&board, tree, self.attacker_color, &mut walk_ctl)
+                        .insert_dag_controlled(
+                            &board,
+                            Arc::new(dag),
+                            self.attacker_color,
+                            &mut walk_ctl,
+                        )
                         .is_err()
                     {
                         broke = true;
@@ -1663,14 +1853,13 @@ impl DfpnSolver {
         }
         self.last_timings.pp_harvested = inserted;
         ctl.absorb_child(&walk_ctl);
-        // The root (arena index 0) matters most: if the arena walk
-        // could not rebuild its tree (deep subtrees proven through
-        // shared nodes), fall back to the exhaustive builder ONLY when
-        // an explicit proven upper bound is known (never substitute a
-        // single witness PV length).
-        let root_board = self.nodes[0].board.clone();
+
+        // Fallback to bounded exhaustive DAG builder ONLY if direct root
+        // extraction did not produce a verified root proof DAG and an
+        // explicit proven upper bound is known.
         if self.root_rebuild_budget.max_nodes > 0
             && self.root_rebuild_budget.max_ms != Some(0)
+            && !self.last_timings.pp_root_extracted_direct
             && !self.ppt.has(&root_board, self.attacker_color)
             && ctl.check_now().is_ok()
         {
@@ -1686,7 +1875,7 @@ impl DfpnSolver {
                     Some(self.root_rebuild_budget.max_nodes),
                 );
                 let t_reb = Instant::now();
-                let outcome = build_proof_for_with_control(
+                let outcome = build_proof_dag_for_with_control(
                     &root_board,
                     self.attacker_color,
                     bound,
@@ -1702,101 +1891,380 @@ impl DfpnSolver {
                 self.last_timings.pp_root_rebuild_movegen_us = outcome.stats.movegen_us;
                 self.last_timings.pp_root_rebuild_sfen_us = outcome.stats.sfen_key_us;
                 self.last_timings.pp_root_rebuild_stop = outcome.stop_reason;
-                if let Some(tree) = outcome.proof {
+                if let Some(dag) = outcome.dag {
                     let mut verify_ctl = Control::new(stop_arc.as_deref(), deadline, Some(pool));
                     let t_rver = Instant::now();
                     if matches!(
-                        check_proof_for_controlled(
+                        check_proof_dag_for_controlled(
                             &root_board,
-                            &tree,
+                            &dag,
                             self.attacker_color,
                             &mut verify_ctl,
                         ),
                         Ok(true)
-                    ) && self
-                        .ppt
-                        .insert_controlled(&root_board, tree, self.attacker_color, &mut verify_ctl)
-                        .is_ok()
-                    {
-                        self.last_timings.pp_root_rebuilt = true;
+                    ) {
+                        let shared = Arc::new(dag);
+                        if self
+                            .ppt
+                            .insert_dag_controlled(
+                                &root_board,
+                                Arc::clone(&shared),
+                                self.attacker_color,
+                                &mut verify_ctl,
+                            )
+                            .is_ok()
+                        {
+                            self.last_proof_dag = Some(shared);
+                            self.last_timings.pp_root_rebuilt = true;
+                        }
                     }
-                    self.last_timings.pp_root_verify_us = t_rver.elapsed().as_micros() as u64;
+                    self.last_timings.pp_root_verify_us += t_rver.elapsed().as_micros() as u64;
                 }
             }
         }
     }
 
-    /// Rebuild a `Proof` tree for a proven arena node from its
-    /// expanded children under a shared [`Control`].
-    fn extract_arena_proof(
+    /// Directly assemble a `ProofDag` rooted at proven arena node `root_idx`
+    /// from expanded arena children and retained `LeafProof` sub-DAGs,
+    /// without running any search or movegen.
+    fn extract_arena_proof_dag(
         &self,
-        idx: usize,
-        depth: usize,
+        root_idx: usize,
         ctl: &mut Control,
-    ) -> Result<Option<Proof>, StopReason> {
-        ctl.step()?;
-        if depth > 400 {
-            return Ok(None);
-        }
-        let node = &self.nodes[idx];
-        if node.pn != 0 {
-            return Ok(None);
-        }
-        match &node.state {
-            NodeState::Terminal | NodeState::Unexpanded => {
-                if !node.attacker && is_mated(&node.board) {
-                    Ok(Some(Proof::Mated))
-                } else if node.pn == 0 {
-                    let Some(leaf) = self.proven_leaves.get(&idx) else {
-                        return Ok(None);
-                    };
-                    if ctl.remaining_budget().unwrap_or(0) == 0 {
-                        return Ok(None);
-                    }
-                    let mut child_ctl = ctl.sub_budget(200_000);
-                    let outcome = build_proof_for_with_control(
-                        &node.board,
-                        self.attacker_color,
-                        leaf.upper_bound,
-                        &mut child_ctl,
-                    );
-                    ctl.absorb_child(&child_ctl);
-                    if let Some(reason) = ctl.stop_reason() {
-                        return Err(reason);
-                    }
-                    Ok(outcome.proof)
-                } else {
-                    Ok(None)
-                }
+    ) -> Result<Option<ProofDag>, StopReason> {
+        fn copy_subdag(
+            src: &ProofDag,
+            src_id: ProofId,
+            out: &mut ProofDag,
+            map: &mut HashMap<ProofId, ProofId>,
+            local_visiting: &mut std::collections::HashSet<ProofId>,
+            ctl: &mut Control,
+        ) -> Result<Option<ProofId>, StopReason> {
+            ctl.step()?;
+            if src_id == ProofDag::MATED_ID {
+                return Ok(Some(ProofDag::MATED_ID));
             }
-            NodeState::Expanded { moves, children } => {
-                if !node.attacker && children.len() != moves.len() {
-                    return Ok(None); // defender node partially expanded: no full tree
+            if let Some(&mapped) = map.get(&src_id) {
+                return Ok(Some(mapped));
+            }
+            if !local_visiting.insert(src_id) {
+                return Ok(None);
+            }
+            let Some(node) = src.nodes.get(src_id.0 as usize) else {
+                local_visiting.remove(&src_id);
+                return Ok(None);
+            };
+            let res = match node {
+                ProofDagNode::Mated => Ok(Some(ProofDag::MATED_ID)),
+                ProofDagNode::Attack { mv, child } => {
+                    match copy_subdag(src, *child, out, map, local_visiting, ctl)? {
+                        Some(mapped_child) => Ok(Some(out.add_attack(*mv, mapped_child))),
+                        None => Ok(None),
+                    }
                 }
-                if node.attacker {
-                    for &(mv, c) in children {
-                        if self.nodes[c].pn == 0 {
-                            let Some(sub) = self.extract_arena_proof(c, depth + 1, ctl)? else {
-                                return Ok(None);
-                            };
-                            return Ok(Some(Proof::Attack {
-                                mv,
-                                child: Box::new(sub),
-                            }));
+                ProofDagNode::Defend { replies } => {
+                    let mut out_replies = Vec::with_capacity(replies.len());
+                    let mut ok = true;
+                    for &(mv, cid) in replies {
+                        match copy_subdag(src, cid, out, map, local_visiting, ctl)? {
+                            Some(mapped_cid) => out_replies.push((mv, mapped_cid)),
+                            None => {
+                                ok = false;
+                                break;
+                            }
                         }
                     }
-                    Ok(None)
-                } else {
-                    let mut replies = Vec::with_capacity(children.len());
-                    for &(mv, c) in children {
-                        let Some(sub) = self.extract_arena_proof(c, depth + 1, ctl)? else {
-                            return Ok(None);
-                        };
-                        replies.push((mv, sub));
+                    if ok {
+                        Ok(Some(out.add_defend(out_replies)))
+                    } else {
+                        Ok(None)
                     }
-                    Ok(Some(Proof::Defend { replies }))
                 }
+            };
+            local_visiting.remove(&src_id);
+            if let Ok(Some(mapped)) = res {
+                map.insert(src_id, mapped);
             }
+            res
+        }
+
+        type SpecializeKey = (ProofId, u64, [u8; 7], [u8; 7], bool);
+
+        fn specialize_cached_subdag(
+            board: &Board,
+            src: &ProofDag,
+            src_id: ProofId,
+            out: &mut ProofDag,
+            map: &mut HashMap<SpecializeKey, ProofId>,
+            local_visiting: &mut std::collections::HashSet<ProofId>,
+            ctl: &mut Control,
+        ) -> Result<Option<ProofId>, StopReason> {
+            ctl.step()?;
+            if src_id == ProofDag::MATED_ID {
+                return Ok(if is_mated(board) {
+                    Some(ProofDag::MATED_ID)
+                } else {
+                    None
+                });
+            }
+            let key: SpecializeKey = (
+                src_id,
+                board.hash,
+                board.hand_black,
+                board.hand_white,
+                board.turn == Color::Black,
+            );
+            if let Some(&mapped) = map.get(&key) {
+                return Ok(Some(mapped));
+            }
+            if !local_visiting.insert(src_id) {
+                return Ok(None);
+            }
+            let Some(node) = src.nodes.get(src_id.0 as usize) else {
+                local_visiting.remove(&src_id);
+                return Ok(None);
+            };
+            let res = match node {
+                ProofDagNode::Mated => Ok(if is_mated(board) {
+                    Some(ProofDag::MATED_ID)
+                } else {
+                    None
+                }),
+                ProofDagNode::Attack { mv, child } => {
+                    if !checking_moves(board).contains(mv) {
+                        Ok(None)
+                    } else {
+                        let next = board.apply(*mv);
+                        match specialize_cached_subdag(
+                            &next,
+                            src,
+                            *child,
+                            out,
+                            map,
+                            local_visiting,
+                            ctl,
+                        )? {
+                            Some(mapped_child) => Ok(Some(out.add_attack(*mv, mapped_child))),
+                            None => Ok(None),
+                        }
+                    }
+                }
+                ProofDagNode::Defend { replies } => {
+                    let legal = legal_moves(board);
+                    if legal.is_empty() {
+                        Ok(if is_mated(board) {
+                            Some(ProofDag::MATED_ID)
+                        } else {
+                            None
+                        })
+                    } else {
+                        let mut out_replies = Vec::with_capacity(legal.len());
+                        let mut ok = true;
+                        for &(mv, cid) in replies {
+                            if !legal.contains(&mv) {
+                                continue;
+                            }
+                            let next = board.apply(mv);
+                            match specialize_cached_subdag(
+                                &next,
+                                src,
+                                cid,
+                                out,
+                                map,
+                                local_visiting,
+                                ctl,
+                            )? {
+                                Some(mapped_cid) => out_replies.push((mv, mapped_cid)),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok && out_replies.len() == legal.len() {
+                            Ok(Some(out.add_defend(out_replies)))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
+            };
+            local_visiting.remove(&src_id);
+            if let Ok(Some(mapped)) = res {
+                map.insert(key, mapped);
+            }
+            res
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn extract_node(
+            solver: &DfpnSolver,
+            idx: usize,
+            depth: usize,
+            out: &mut ProofDag,
+            arena_cache: &mut HashMap<usize, ProofId>,
+            local_dag_map: &mut HashMap<ProofId, ProofId>,
+            visiting: &mut std::collections::HashSet<usize>,
+            ctl: &mut Control,
+        ) -> Result<Option<ProofId>, StopReason> {
+            ctl.step()?;
+            if depth > 400 {
+                return Ok(None);
+            }
+            if let Some(&pid) = arena_cache.get(&idx) {
+                return Ok(Some(pid));
+            }
+            let node = &solver.nodes[idx];
+            if node.pn != 0 {
+                return Ok(None);
+            }
+            if !visiting.insert(idx) {
+                return Ok(None);
+            }
+            let res = match &node.state {
+                NodeState::Terminal | NodeState::Unexpanded => {
+                    if !node.attacker && is_mated(&node.board) {
+                        Ok(Some(ProofDag::MATED_ID))
+                    } else if let Some(leaf) = solver.proven_leaves.get(&idx) {
+                        match &leaf.proof {
+                            Some(LeafProof::Local(pid)) => {
+                                let mut lv = std::collections::HashSet::new();
+                                copy_subdag(
+                                    &solver.proof_dag,
+                                    *pid,
+                                    out,
+                                    local_dag_map,
+                                    &mut lv,
+                                    ctl,
+                                )
+                            }
+                            Some(LeafProof::Cached(dag)) => {
+                                let mut cm = HashMap::new();
+                                let mut lv = std::collections::HashSet::new();
+                                specialize_cached_subdag(
+                                    &node.board,
+                                    dag.as_ref(),
+                                    dag.root,
+                                    out,
+                                    &mut cm,
+                                    &mut lv,
+                                    ctl,
+                                )
+                            }
+                            None => Ok(None),
+                        }
+                    } else if matches!(node.state, NodeState::Unexpanded) {
+                        if let Some(&sib) = solver.index.get(&node.board.hash) {
+                            if sib != idx
+                                && solver.nodes[sib].pn == 0
+                                && solver.nodes[sib].board == node.board
+                                && (!matches!(solver.nodes[sib].state, NodeState::Unexpanded)
+                                    || solver.proven_leaves.contains_key(&sib))
+                            {
+                                extract_node(
+                                    solver,
+                                    sib,
+                                    depth + 1,
+                                    out,
+                                    arena_cache,
+                                    local_dag_map,
+                                    visiting,
+                                    ctl,
+                                )
+                            } else {
+                                Ok(None)
+                            }
+                        } else {
+                            Ok(None)
+                        }
+                    } else {
+                        Ok(None)
+                    }
+                }
+                NodeState::Expanded { moves, children } => {
+                    if !node.attacker && moves.is_empty() && is_mated(&node.board) {
+                        Ok(Some(ProofDag::MATED_ID))
+                    } else if !node.attacker && children.len() != moves.len() {
+                        Ok(None)
+                    } else if node.attacker {
+                        let mut found = None;
+                        for &(mv, c) in children {
+                            if solver.nodes[c].pn == 0 {
+                                if let Some(sub_id) = extract_node(
+                                    solver,
+                                    c,
+                                    depth + 1,
+                                    out,
+                                    arena_cache,
+                                    local_dag_map,
+                                    visiting,
+                                    ctl,
+                                )? {
+                                    found = Some(out.add_attack(mv, sub_id));
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(found)
+                    } else {
+                        let mut replies = Vec::with_capacity(children.len());
+                        let mut ok = true;
+                        for &(mv, c) in children {
+                            if solver.nodes[c].pn != 0 {
+                                ok = false;
+                                break;
+                            }
+                            match extract_node(
+                                solver,
+                                c,
+                                depth + 1,
+                                out,
+                                arena_cache,
+                                local_dag_map,
+                                visiting,
+                                ctl,
+                            )? {
+                                Some(sub_id) => replies.push((mv, sub_id)),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            Ok(Some(out.add_defend(replies)))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
+            };
+            visiting.remove(&idx);
+            if let Ok(Some(pid)) = res {
+                arena_cache.insert(idx, pid);
+            }
+            res
+        }
+
+        let mut out = ProofDag::new();
+        let mut arena_cache = HashMap::new();
+        let mut local_dag_map = HashMap::new();
+        let mut visiting = std::collections::HashSet::new();
+        match extract_node(
+            self,
+            root_idx,
+            0,
+            &mut out,
+            &mut arena_cache,
+            &mut local_dag_map,
+            &mut visiting,
+            ctl,
+        )? {
+            Some(root_pid) => {
+                out.set_root(root_pid);
+                Ok(Some(out))
+            }
+            None => Ok(None),
         }
     }
 
@@ -1929,6 +2397,7 @@ mod tests {
             ProvenLeaf {
                 pv: vec![dummy_move(), dummy_move(), dummy_move()],
                 upper_bound: 9,
+                proof: None,
             },
         );
         let mut ctl = Control::unlimited();
@@ -1943,7 +2412,10 @@ mod tests {
             solver.pv_selection_bound(0, &mut memo, &mut visiting, &mut ctl),
             Ok(11)
         );
-        assert!(visiting.is_empty(), "visiting set must not leak on leaf hit");
+        assert!(
+            visiting.is_empty(),
+            "visiting set must not leak on leaf hit"
+        );
     }
 
     #[test]
@@ -1983,6 +2455,7 @@ mod tests {
             ProvenLeaf {
                 pv: vec![mv1],
                 upper_bound: 1,
+                proof: None,
             },
         );
         let mut ctl = Control::unlimited();
@@ -2030,6 +2503,7 @@ mod tests {
             ProvenLeaf {
                 pv: vec![mv1],
                 upper_bound: 1,
+                proof: None,
             },
         );
         solver.nodes.push(Node {
@@ -2082,7 +2556,10 @@ mod tests {
                 pv_minimal,
                 ..
             } => {
-                assert!(!pv_minimal, "Unknown bound must never claim pv_minimal=true");
+                assert!(
+                    !pv_minimal,
+                    "Unknown bound must never claim pv_minimal=true"
+                );
                 assert_eq!(out_pv, pv);
             }
             other => panic!("expected Mate with pv_minimal=false, got {other:?}"),

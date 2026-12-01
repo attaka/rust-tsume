@@ -10,6 +10,7 @@
 //!   RT_BENCH_PROOF_ONLY        1 = ProofOnly mode (no refinement/filter)
 //!   RT_BENCH_REPEAT            1 = solve twice, second line phase=warm
 //!   RT_BENCH_DOMINANCE         0 = disable dominance pruning (default 1)
+//!   RT_BENCH_KEEP_PROOFS       0 = disable retained estimate proofs (default 1)
 //!   RT_BENCH_VISIT_BUDGET      visit budget per solve (default 100000000)
 //!   RT_BENCH_ROOT_REBUILD_NODES  override root rebuild node budget (`0` disables)
 //!   RT_BENCH_ROOT_REBUILD_MS     override root rebuild time cap in ms (`none` = None)
@@ -128,10 +129,14 @@ fn main() {
     let dominance = std::env::var("RT_BENCH_DOMINANCE")
         .map(|v| v != "0")
         .unwrap_or(true);
+    let keep_proofs = std::env::var("RT_BENCH_KEEP_PROOFS")
+        .map(|v| v != "0")
+        .unwrap_or(true);
 
     let board = Board::from_sfen(&sfen).expect("invalid SFEN");
     solver.set_proof_only(proof_only);
     solver.set_use_dominance(dominance);
+    solver.set_keep_proofs(keep_proofs);
 
     let phases: &[&str] = if repeat { &["cold", "warm"] } else { &["cold"] };
     for phase in phases {
@@ -161,9 +166,12 @@ fn main() {
             | DfpnResult::NoMate { visits, nodes }
             | DfpnResult::Unknown { visits, nodes } => (*visits, *nodes),
         };
+        let pp_hits_delta = solver.proof_pieces_hits() - hits_before;
+        let warm_pp_hit = usize::from(pp_hits_delta > 0 && visits == 0);
         println!(
-            "BENCH1\tphase={phase}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={}\tpeak_rss_kb={}",
+            "BENCH1\tphase={phase}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}",
             eff_rrb.max_nodes,
+            usize::from(keep_proofs),
             total_ms.saturating_sub(proof_ms),
             fmt_ms(timings.root_pp_lookup_us),
             fmt_ms(timings.pp_harvest_extract_us),
@@ -184,10 +192,13 @@ fn main() {
             fmt_ms(timings.mudaai_filter_us),
             timings.pp_harvested,
             usize::from(timings.pp_root_rebuilt),
+            usize::from(timings.pp_root_extracted_direct),
+            timings.proof_dag_nodes,
+            timings.proof_dag_bytes,
+            timings.est_proofs_stored,
             solver.est_nodes(),
             solver.max_depth(),
             solver.dominance_hits(),
-            solver.proof_pieces_hits() - hits_before,
             peak_rss_kb(),
         );
         use std::io::Write;

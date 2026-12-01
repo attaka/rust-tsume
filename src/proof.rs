@@ -23,9 +23,11 @@
 use crate::board::{Board, Move};
 use crate::control::{Control, StopReason};
 use crate::movegen::{checking_moves, in_check, legal_moves};
-use crate::piece::Color;
-use std::collections::HashMap;
+use crate::piece::{Color, HandKind, Piece, PieceKind};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// A strict-mate certificate. Nodes alternate: `Attack` at
@@ -115,9 +117,7 @@ pub fn verify_proof_covering(
     ctl: &mut Control,
 ) -> Result<Option<VerifiedProof>, StopReason> {
     let start_nodes = ctl.nodes_used();
-    let Some((upper_bound, mut rev_pv)) =
-        verify_covering_rec(board, proof, attacker, ctl)?
-    else {
+    let Some((upper_bound, mut rev_pv)) = verify_covering_rec(board, proof, attacker, ctl)? else {
         return Ok(None);
     };
     rev_pv.reverse();
@@ -307,11 +307,7 @@ pub fn build_proof(board: &Board, max_plies: usize) -> Option<Proof> {
 }
 
 /// [`build_proof`] with an explicit internal node budget.
-pub fn build_proof_with_budget(
-    board: &Board,
-    max_plies: usize,
-    budget: u64,
-) -> Option<Proof> {
+pub fn build_proof_with_budget(board: &Board, max_plies: usize, budget: u64) -> Option<Proof> {
     build_proof_for_with_budget(board, board.turn, max_plies, budget)
 }
 
@@ -523,3 +519,695 @@ impl<'a, 'b> Builder<'a, 'b> {
         }
     }
 }
+
+// =========================================================================
+// Arena-based ProofDag representation, checkers, and DAG builder (Phase C-1)
+// =========================================================================
+
+/// Compact node handle inside a [`ProofDag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProofId(pub u32);
+
+/// Node inside an arena-allocated strict-mate proof DAG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofDagNode {
+    /// Defender to move, in check, with no legal move.
+    Mated,
+    /// Attacker plays `mv` (a legal checking move); `child` certifies the reply position.
+    Attack { mv: Move, child: ProofId },
+    /// Defender to move: one sub-certificate handle for every legal defence.
+    Defend { replies: Vec<(Move, ProofId)> },
+}
+
+/// Arena-allocated strict-mate proof DAG (`MATED_ID == ProofId(0)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofDag {
+    pub nodes: Vec<ProofDagNode>,
+    pub root: ProofId,
+}
+
+impl Default for ProofDag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProofDag {
+    pub const MATED_ID: ProofId = ProofId(0);
+
+    pub fn new() -> Self {
+        Self {
+            nodes: vec![ProofDagNode::Mated],
+            root: Self::MATED_ID,
+        }
+    }
+
+    pub fn add_attack(&mut self, mv: Move, child: ProofId) -> ProofId {
+        let id = ProofId(self.nodes.len() as u32);
+        self.nodes.push(ProofDagNode::Attack { mv, child });
+        id
+    }
+
+    pub fn add_defend(&mut self, replies: Vec<(Move, ProofId)>) -> ProofId {
+        let id = ProofId(self.nodes.len() as u32);
+        self.nodes.push(ProofDagNode::Defend { replies });
+        id
+    }
+
+    pub fn set_root(&mut self, root: ProofId) {
+        self.root = root;
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Approximate heap footprint of this DAG in bytes.
+    pub fn estimated_bytes(&self) -> usize {
+        let base = self.nodes.capacity() * std::mem::size_of::<ProofDagNode>();
+        let replies: usize = self
+            .nodes
+            .iter()
+            .map(|n| match n {
+                ProofDagNode::Defend { replies } => {
+                    replies.capacity() * std::mem::size_of::<(Move, ProofId)>()
+                }
+                _ => 0,
+            })
+            .sum();
+        base + replies
+    }
+
+    /// Intern a tree [`Proof`] into a compact [`ProofDag`] preserving `Mated` sharing.
+    pub fn from_proof(proof: &Proof) -> Self {
+        fn rec(dag: &mut ProofDag, p: &Proof) -> ProofId {
+            match p {
+                Proof::Mated => ProofDag::MATED_ID,
+                Proof::Attack { mv, child } => {
+                    let c = rec(dag, child);
+                    dag.add_attack(*mv, c)
+                }
+                Proof::Defend { replies } => {
+                    let mut out = Vec::with_capacity(replies.len());
+                    for (mv, sub) in replies {
+                        out.push((*mv, rec(dag, sub)));
+                    }
+                    dag.add_defend(out)
+                }
+            }
+        }
+        let mut dag = ProofDag::new();
+        let root = rec(&mut dag, proof);
+        dag.set_root(root);
+        dag
+    }
+
+    /// Copy the reachable acyclic sub-DAG rooted at `root` into a standalone `ProofDag`.
+    /// Returns `None` on out-of-bounds `ProofId` references or cycles.
+    pub fn extract_subgraph(&self, root: ProofId) -> Option<ProofDag> {
+        fn copy_rec(
+            src: &ProofDag,
+            id: ProofId,
+            dst: &mut ProofDag,
+            map: &mut HashMap<ProofId, ProofId>,
+            visiting: &mut Vec<bool>,
+        ) -> Option<ProofId> {
+            let idx = id.0 as usize;
+            if idx >= src.nodes.len() || visiting[idx] {
+                return None;
+            }
+            if let Some(&mapped) = map.get(&id) {
+                return Some(mapped);
+            }
+            visiting[idx] = true;
+            let res = match &src.nodes[idx] {
+                ProofDagNode::Mated => Some(ProofDag::MATED_ID),
+                ProofDagNode::Attack { mv, child } => {
+                    let c = copy_rec(src, *child, dst, map, visiting)?;
+                    Some(dst.add_attack(*mv, c))
+                }
+                ProofDagNode::Defend { replies } => {
+                    let mut out = Vec::with_capacity(replies.len());
+                    for (mv, sub) in replies {
+                        out.push((*mv, copy_rec(src, *sub, dst, map, visiting)?));
+                    }
+                    Some(dst.add_defend(out))
+                }
+            };
+            visiting[idx] = false;
+            if let Some(mapped) = res {
+                map.insert(id, mapped);
+            }
+            res
+        }
+
+        let mut dst = ProofDag::new();
+        let mut map = HashMap::new();
+        let mut visiting = vec![false; self.nodes.len()];
+        let new_root = copy_rec(self, root, &mut dst, &mut map, &mut visiting)?;
+        dst.set_root(new_root);
+        Some(dst)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ExactBoardKey {
+    hash: u64,
+    squares: [Option<Piece>; 81],
+    hand_black: [u8; 7],
+    hand_white: [u8; 7],
+    turn: Color,
+}
+
+impl ExactBoardKey {
+    fn from_board(b: &Board) -> Self {
+        Self {
+            hash: b.hash,
+            squares: b.squares,
+            hand_black: b.hand_black,
+            hand_white: b.hand_white,
+            turn: b.turn,
+        }
+    }
+}
+
+impl Hash for ExactBoardKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
+fn check_dag_strict_ctl(
+    board: &Board,
+    id: ProofId,
+    dag: &ProofDag,
+    attacker: Color,
+    visiting: &mut [bool],
+    memo: &mut HashMap<(ProofId, ExactBoardKey), bool>,
+    ctl: &mut Control,
+) -> Result<bool, StopReason> {
+    ctl.step()?;
+    let idx = id.0 as usize;
+    if idx >= dag.nodes.len() || visiting[idx] {
+        return Ok(false);
+    }
+    let key = (id, ExactBoardKey::from_board(board));
+    if let Some(&ok) = memo.get(&key) {
+        return Ok(ok);
+    }
+    visiting[idx] = true;
+    let ok = match &dag.nodes[idx] {
+        ProofDagNode::Mated => Ok(board.turn == attacker.opp()
+            && in_check(board, board.turn)
+            && legal_moves(board).is_empty()),
+        ProofDagNode::Attack { mv, child } => {
+            if board.turn != attacker || !checking_moves(board).contains(mv) {
+                Ok(false)
+            } else {
+                check_dag_strict_ctl(
+                    &board.apply(*mv),
+                    *child,
+                    dag,
+                    attacker,
+                    visiting,
+                    memo,
+                    ctl,
+                )
+            }
+        }
+        ProofDagNode::Defend { replies } => {
+            if board.turn != attacker.opp() {
+                Ok(false)
+            } else {
+                let legal = legal_moves(board);
+                if legal.is_empty() || replies.len() != legal.len() {
+                    Ok(false)
+                } else {
+                    let mut seen: Vec<Move> = Vec::with_capacity(replies.len());
+                    let mut all_ok = true;
+                    for (mv, sub) in replies {
+                        if !legal.contains(mv) || seen.contains(mv) {
+                            all_ok = false;
+                            break;
+                        }
+                        seen.push(*mv);
+                        if !check_dag_strict_ctl(
+                            &board.apply(*mv),
+                            *sub,
+                            dag,
+                            attacker,
+                            visiting,
+                            memo,
+                            ctl,
+                        )? {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    Ok(all_ok)
+                }
+            }
+        }
+    };
+    visiting[idx] = false;
+    if let Ok(v) = ok {
+        memo.insert(key, v);
+    }
+    ok
+}
+
+/// Independent strict certificate verification for [`ProofDag`] under
+/// [`Control`]. Rejects cycles, out-of-bounds `ProofId` references,
+/// illegal moves, missing defences, and duplicate defence replies, while
+/// memoizing `(ProofId, ExactBoardKey)` across confluent nodes.
+pub fn check_proof_dag_for_controlled(
+    board: &Board,
+    dag: &ProofDag,
+    attacker: Color,
+    ctl: &mut Control,
+) -> Result<bool, StopReason> {
+    let mut visiting = vec![false; dag.nodes.len()];
+    let mut memo = HashMap::new();
+    check_dag_strict_ctl(
+        board,
+        dag.root,
+        dag,
+        attacker,
+        &mut visiting,
+        &mut memo,
+        ctl,
+    )
+}
+
+pub fn check_proof_dag(board: &Board, dag: &ProofDag) -> bool {
+    let mut ctl = Control::unlimited();
+    check_proof_dag_for_controlled(board, dag, board.turn, &mut ctl).unwrap_or(false)
+}
+
+pub fn check_proof_dag_for(board: &Board, dag: &ProofDag, attacker: Color) -> bool {
+    let mut ctl = Control::unlimited();
+    check_proof_dag_for_controlled(board, dag, attacker, &mut ctl).unwrap_or(false)
+}
+
+type CoveringMemoVal = Option<(usize, Option<(Move, ProofId)>)>;
+
+fn verify_dag_covering_rec(
+    board: &Board,
+    id: ProofId,
+    dag: &ProofDag,
+    attacker: Color,
+    visiting: &mut [bool],
+    memo: &mut HashMap<(ProofId, ExactBoardKey), CoveringMemoVal>,
+    ctl: &mut Control,
+) -> Result<Option<usize>, StopReason> {
+    ctl.step()?;
+    let idx = id.0 as usize;
+    if idx >= dag.nodes.len() || visiting[idx] {
+        return Ok(None);
+    }
+    let key = (id, ExactBoardKey::from_board(board));
+    if let Some(cached) = memo.get(&key) {
+        return Ok(cached.map(|(ub, _)| ub));
+    }
+    visiting[idx] = true;
+    let computed: Result<CoveringMemoVal, StopReason> = match &dag.nodes[idx] {
+        ProofDagNode::Mated => {
+            if board.turn == attacker.opp()
+                && in_check(board, board.turn)
+                && legal_moves(board).is_empty()
+            {
+                Ok(Some((0, None)))
+            } else {
+                Ok(None)
+            }
+        }
+        ProofDagNode::Attack { mv, child } => {
+            if board.turn != attacker || !checking_moves(board).contains(mv) {
+                Ok(None)
+            } else if let Some(sub_ub) = verify_dag_covering_rec(
+                &board.apply(*mv),
+                *child,
+                dag,
+                attacker,
+                visiting,
+                memo,
+                ctl,
+            )? {
+                Ok(Some((1 + sub_ub, Some((*mv, *child)))))
+            } else {
+                Ok(None)
+            }
+        }
+        ProofDagNode::Defend { replies } => {
+            if board.turn != attacker.opp() {
+                Ok(None)
+            } else {
+                let legal = legal_moves(board);
+                if legal.is_empty() {
+                    if in_check(board, board.turn) {
+                        Ok(Some((0, None)))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    let mut best: Option<(usize, Move, ProofId)> = None;
+                    let mut failed = false;
+                    for mv in legal {
+                        let Some(&(_, sub_id)) = replies.iter().find(|(rm, _)| *rm == mv) else {
+                            failed = true;
+                            break;
+                        };
+                        let Some(sub_ub) = verify_dag_covering_rec(
+                            &board.apply(mv),
+                            sub_id,
+                            dag,
+                            attacker,
+                            visiting,
+                            memo,
+                            ctl,
+                        )?
+                        else {
+                            failed = true;
+                            break;
+                        };
+                        let cand_ub = 1 + sub_ub;
+                        if best.as_ref().is_none_or(|(b_ub, _, _)| cand_ub > *b_ub) {
+                            best = Some((cand_ub, mv, sub_id));
+                        }
+                    }
+                    if failed {
+                        Ok(None)
+                    } else if let Some((b_ub, b_mv, b_id)) = best {
+                        Ok(Some((b_ub, Some((b_mv, b_id)))))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    };
+    visiting[idx] = false;
+    let val = computed?;
+    memo.insert(key, val);
+    Ok(val.map(|(ub, _)| ub))
+}
+
+/// Integrated single-pass covering validation, current-board upper-bound
+/// computation, and longest-line extraction on a [`ProofDag`] (Phase C-1).
+pub fn verify_proof_dag_covering(
+    board: &Board,
+    dag: &ProofDag,
+    attacker: Color,
+    ctl: &mut Control,
+) -> Result<Option<VerifiedProof>, StopReason> {
+    let start_nodes = ctl.nodes_used();
+    let mut visiting = vec![false; dag.nodes.len()];
+    let mut memo: HashMap<(ProofId, ExactBoardKey), CoveringMemoVal> = HashMap::new();
+    let Some(upper_bound) = verify_dag_covering_rec(
+        board,
+        dag.root,
+        dag,
+        attacker,
+        &mut visiting,
+        &mut memo,
+        ctl,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut pv = Vec::with_capacity(upper_bound);
+    let mut cur_board = board.clone();
+    let mut cur_id = dag.root;
+    while pv.len() <= upper_bound {
+        let Some(Some((_, next_step))) = memo.get(&(cur_id, ExactBoardKey::from_board(&cur_board)))
+        else {
+            break;
+        };
+        let Some((mv, next_id)) = next_step else {
+            break;
+        };
+        pv.push(*mv);
+        cur_board = cur_board.apply(*mv);
+        cur_id = *next_id;
+    }
+    Ok(Some(VerifiedProof {
+        upper_bound,
+        pv,
+        visited_nodes: ctl.nodes_used().saturating_sub(start_nodes),
+    }))
+}
+
+fn hand_index(kind: PieceKind) -> Option<usize> {
+    match kind {
+        PieceKind::Pawn => Some(HandKind::Pawn as usize),
+        PieceKind::Lance => Some(HandKind::Lance as usize),
+        PieceKind::Knight => Some(HandKind::Knight as usize),
+        PieceKind::Silver => Some(HandKind::Silver as usize),
+        PieceKind::Gold => Some(HandKind::Gold as usize),
+        PieceKind::Bishop => Some(HandKind::Bishop as usize),
+        PieceKind::Rook => Some(HandKind::Rook as usize),
+        _ => None,
+    }
+}
+
+/// Attacker hand requirement of a [`ProofDag`] (minimum pieces needed in hand
+/// along any path from `board`), rejecting cycles and out-of-bounds references.
+pub fn dag_attacker_hand_requirement_controlled(
+    board: &Board,
+    dag: &ProofDag,
+    attacker: Color,
+    ctl: &mut Control,
+) -> Result<[u8; 7], StopReason> {
+    let start = *board.hand(attacker);
+    let mut need = [0u8; 7];
+    let mut visiting = vec![false; dag.nodes.len()];
+    let mut seen: HashSet<(ProofId, ExactBoardKey)> = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        board: &Board,
+        id: ProofId,
+        dag: &ProofDag,
+        attacker: Color,
+        start: &[u8; 7],
+        need: &mut [u8; 7],
+        visiting: &mut [bool],
+        seen: &mut HashSet<(ProofId, ExactBoardKey)>,
+        ctl: &mut Control,
+    ) -> Result<(), StopReason> {
+        ctl.step()?;
+        let idx = id.0 as usize;
+        if idx >= dag.nodes.len() || visiting[idx] {
+            return Ok(());
+        }
+        let key = (id, ExactBoardKey::from_board(board));
+        if !seen.insert(key) {
+            return Ok(());
+        }
+        visiting[idx] = true;
+        let res = match &dag.nodes[idx] {
+            ProofDagNode::Mated => Ok(()),
+            ProofDagNode::Attack { mv, child } => {
+                if mv.from.is_none() {
+                    if let Some(kind) = mv.drop_kind {
+                        if let Some(i) = hand_index(kind) {
+                            let in_hand = board.hand(attacker)[i] as i32;
+                            let required = (start[i] as i32 - in_hand + 1).max(0) as u8;
+                            if required > need[i] {
+                                need[i] = required;
+                            }
+                        }
+                    }
+                }
+                walk(
+                    &board.apply(*mv),
+                    *child,
+                    dag,
+                    attacker,
+                    start,
+                    need,
+                    visiting,
+                    seen,
+                    ctl,
+                )
+            }
+            ProofDagNode::Defend { replies } => {
+                for (mv, sub) in replies {
+                    walk(
+                        &board.apply(*mv),
+                        *sub,
+                        dag,
+                        attacker,
+                        start,
+                        need,
+                        visiting,
+                        seen,
+                        ctl,
+                    )?;
+                }
+                Ok(())
+            }
+        };
+        visiting[idx] = false;
+        res
+    }
+
+    walk(
+        board,
+        dag.root,
+        dag,
+        attacker,
+        &start,
+        &mut need,
+        &mut visiting,
+        &mut seen,
+        ctl,
+    )?;
+    Ok(need)
+}
+
+/// Outcome of a controlled [`ProofDag`] build (Phase C-1).
+#[derive(Debug)]
+pub struct DagBuildOutcome {
+    pub dag: Option<ProofDag>,
+    pub nodes_used: u64,
+    pub cancelled: bool,
+    pub stop_reason: Option<StopReason>,
+    pub stats: BuildStats,
+}
+
+/// Build an arena-backed [`ProofDag`] directly via bounded AND/OR search
+/// using `ExactBoardKey` (zero `to_sfen()` allocations, zero tree cloning).
+pub fn build_proof_dag_for_with_control(
+    board: &Board,
+    attacker: Color,
+    max_plies: usize,
+    ctl: &mut Control,
+) -> DagBuildOutcome {
+    struct DagBuilder<'a, 'b> {
+        attacker: Color,
+        dag: ProofDag,
+        memo: HashMap<(ExactBoardKey, usize), Option<ProofId>>,
+        ctl: &'a mut Control<'b>,
+        build_calls: u64,
+        memo_hits: u64,
+        movegen_ns: u64,
+        key_ns: u64,
+    }
+
+    impl<'a, 'b> DagBuilder<'a, 'b> {
+        fn build(&mut self, board: &Board, plies_left: usize) -> Option<ProofId> {
+            if self.ctl.step().is_err() {
+                return None;
+            }
+            self.build_calls += 1;
+            let t_k = Instant::now();
+            let key = (ExactBoardKey::from_board(board), plies_left);
+            if let Some(&hit) = self.memo.get(&key) {
+                self.key_ns += t_k.elapsed().as_nanos() as u64;
+                self.memo_hits += 1;
+                return hit;
+            }
+            self.key_ns += t_k.elapsed().as_nanos() as u64;
+            let res = self.build_uncached(board, plies_left);
+            if self.ctl.stop_reason().is_some() {
+                return None;
+            }
+            let t_ins = Instant::now();
+            self.memo.insert(key, res);
+            self.key_ns += t_ins.elapsed().as_nanos() as u64;
+            res
+        }
+
+        fn build_uncached(&mut self, board: &Board, plies_left: usize) -> Option<ProofId> {
+            if board.turn == self.attacker {
+                if plies_left == 0 {
+                    return None;
+                }
+                let t_mg = Instant::now();
+                let checks = checking_moves(board);
+                self.movegen_ns += t_mg.elapsed().as_nanos() as u64;
+                for mv in checks {
+                    let next = board.apply(mv);
+                    if let Some(child) = self.build(&next, plies_left - 1) {
+                        return Some(self.dag.add_attack(mv, child));
+                    }
+                }
+                None
+            } else {
+                let t_mg = Instant::now();
+                let legal = legal_moves(board);
+                if legal.is_empty() {
+                    let mated = in_check(board, board.turn);
+                    self.movegen_ns += t_mg.elapsed().as_nanos() as u64;
+                    return if mated {
+                        Some(ProofDag::MATED_ID)
+                    } else {
+                        None
+                    };
+                }
+                self.movegen_ns += t_mg.elapsed().as_nanos() as u64;
+                if plies_left == 0 {
+                    return None;
+                }
+                let mut replies = Vec::with_capacity(legal.len());
+                for mv in legal {
+                    let next = board.apply(mv);
+                    let sub = self.build(&next, plies_left - 1)?;
+                    replies.push((mv, sub));
+                }
+                Some(self.dag.add_defend(replies))
+            }
+        }
+    }
+
+    let start_nodes = ctl.nodes_used();
+    let mut builder = DagBuilder {
+        attacker,
+        dag: ProofDag::new(),
+        memo: HashMap::new(),
+        ctl,
+        build_calls: 0,
+        memo_hits: 0,
+        movegen_ns: 0,
+        key_ns: 0,
+    };
+    let root_opt = builder.build(board, max_plies);
+    let stop_reason = builder.ctl.stop_reason();
+    let cancelled = matches!(
+        stop_reason,
+        Some(StopReason::Cancelled | StopReason::Deadline)
+    );
+    let nodes_used = builder.ctl.nodes_used().saturating_sub(start_nodes);
+    let stats = BuildStats {
+        build_calls: builder.build_calls,
+        memo_hits: builder.memo_hits,
+        clone_calls: 0,
+        clone_nodes: 0,
+        clone_us: 0,
+        movegen_us: builder.movegen_ns / 1000,
+        sfen_key_us: builder.key_ns / 1000,
+    };
+    let dag = if stop_reason.is_some() {
+        None
+    } else {
+        root_opt.map(|root| {
+            builder.dag.set_root(root);
+            builder.dag
+        })
+    };
+    DagBuildOutcome {
+        dag,
+        nodes_used,
+        cancelled,
+        stop_reason,
+        stats,
+    }
+}
+
+/// Wrap `ProofDag` cleanly for shared storage across caches.
+pub type SharedProofDag = Arc<ProofDag>;

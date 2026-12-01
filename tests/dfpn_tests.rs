@@ -247,7 +247,9 @@ fn dfpn_root_rebuild_budget_records_clone_and_node_stats() {
     let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
 
     // Small budget stops promptly with NodeBudget without losing the mate result
+    // when fallback rebuild runs (`keep_proofs = false`).
     let mut s_small = DfpnSolver::new(2_000_000);
+    s_small.set_keep_proofs(false);
     s_small.set_root_rebuild_budget(RootRebuildBudget {
         max_nodes: 50,
         max_ms: None,
@@ -257,6 +259,7 @@ fn dfpn_root_rebuild_budget_records_clone_and_node_stats() {
             assert_eq!(pv.len(), 3);
             assert!(pv_minimal);
             let t = s_small.last_timings();
+            assert!(!t.pp_root_extracted_direct);
             assert!(t.pp_root_rebuild_nodes >= 50);
             assert!(!t.pp_root_rebuilt);
             assert_eq!(t.pp_root_rebuild_stop, Some(StopReason::NodeBudget));
@@ -266,6 +269,7 @@ fn dfpn_root_rebuild_budget_records_clone_and_node_stats() {
 
     // Ample budget rebuilds root cleanly and populates clone counters
     let mut s_ok = DfpnSolver::new(2_000_000);
+    s_ok.set_keep_proofs(false);
     s_ok.set_root_rebuild_budget(RootRebuildBudget {
         max_nodes: 500_000,
         max_ms: None,
@@ -275,13 +279,94 @@ fn dfpn_root_rebuild_budget_records_clone_and_node_stats() {
             assert_eq!(pv.len(), 3);
             assert!(pv_minimal);
             let t = s_ok.last_timings();
+            assert!(!t.pp_root_extracted_direct);
             assert!(t.pp_root_rebuilt);
             assert!(t.pp_root_rebuild_nodes > 0);
             assert!(t.pp_root_rebuild_calls > 0);
-            assert!(t.pp_root_rebuild_clone_calls > 0);
-            assert!(t.pp_root_rebuild_clone_nodes >= t.pp_root_rebuild_clone_calls);
+            assert!(t.pp_root_rebuild_memo_hits > 0);
+            assert_eq!(t.pp_root_rebuild_clone_calls, 0);
+            assert_eq!(t.pp_root_rebuild_clone_nodes, 0);
             assert_eq!(t.pp_root_rebuild_stop, None);
         }
         other => panic!("expected z076 Mate, got {other:?}"),
     }
+}
+
+#[test]
+fn dfpn_extracts_verified_root_proof_dag_directly_without_fallback_on_z076() {
+    use rust_tsume::dfpn::RootRebuildBudget;
+    use rust_tsume::proof::check_proof_dag;
+
+    let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let mut s = DfpnSolver::new(2_000_000);
+    s.set_root_rebuild_budget(RootRebuildBudget {
+        max_nodes: 0,
+        max_ms: None,
+    });
+    match s.solve(&z076) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert_eq!(pv.len(), 3);
+            assert!(pv_minimal);
+        }
+        other => panic!("expected z076 Mate, got {other:?}"),
+    }
+    let t = s.last_timings();
+    assert!(
+        t.pp_root_extracted_direct,
+        "root ProofDag should extract directly"
+    );
+    assert!(!t.pp_root_rebuilt);
+    assert_eq!(t.pp_root_rebuild_nodes, 0);
+    assert!(t.proof_dag_nodes > 0);
+    assert!(t.proof_dag_bytes > 0);
+    let dag = s.last_proof_dag().expect("last_proof_dag should be stored");
+    assert!(check_proof_dag(&z076, dag));
+
+    // Warm second solve on same solver reuses cached ProofDag with 0 df-pn visits.
+    match s.solve(&z076) {
+        DfpnResult::Mate {
+            pv,
+            visits,
+            pv_minimal,
+            ..
+        } => {
+            assert_eq!(pv.len(), 3);
+            assert!(pv_minimal);
+            assert_eq!(visits, 0);
+            assert!(s.proof_pieces_hits() >= 1);
+        }
+        other => panic!("expected warm z076 Mate, got {other:?}"),
+    }
+}
+
+#[test]
+fn dfpn_extracts_verified_root_proof_dag_directly_on_z010() {
+    use rust_tsume::dfpn::RootRebuildBudget;
+    use rust_tsume::proof::check_proof_dag;
+
+    let z010 =
+        Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1").unwrap();
+    let mut s = DfpnSolver::new(2_000_000);
+    s.set_root_rebuild_budget(RootRebuildBudget {
+        max_nodes: 0,
+        max_ms: None,
+    });
+    match s.solve(&z010) {
+        DfpnResult::Mate { pv, .. } => {
+            assert!(!pv.is_empty());
+        }
+        other => panic!("expected z010 Mate, got {other:?}"),
+    }
+    let t = s.last_timings();
+    assert!(
+        t.pp_root_extracted_direct,
+        "z010 root ProofDag must extract directly without fallback"
+    );
+    assert!(!t.pp_root_rebuilt);
+    assert_eq!(t.pp_root_rebuild_nodes, 0);
+    assert!(t.est_proofs_stored > 0);
+    let dag = s
+        .last_proof_dag()
+        .expect("z010 last_proof_dag should be stored");
+    assert!(check_proof_dag(&z010, dag));
 }
