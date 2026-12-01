@@ -75,3 +75,12 @@ with partially-expanded-graph soundness.
 
 Each cycle: independent adversarial review, mathematical
 basis, counterexamples, measurements, failure records.
+
+## API design note (owner review, 2026-12-02)
+
+Malformed-input handling in the soundness module currently
+degrades to false / None / Unknown. The owner notes a
+Result-typed API would surface malformed input explicitly
+in the long term. Candidate point: the Cycle 10 production
+integration, where the model API meets production types —
+do not churn the research API mid-program without cause.

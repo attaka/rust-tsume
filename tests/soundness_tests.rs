@@ -1079,3 +1079,18 @@ fn incremental_scc_conditioning_is_unsound_on_partial_graphs() {
         "incremental variant must reproduce the unsafe count"
     );
 }
+
+#[test]
+fn mate_within_rejects_malformed_input_without_panicking() {
+    let g = decode("O>1;A!");
+    // Out-of-range node id.
+    assert!(!mate_within(&g, 99, 3));
+    // Well-formed input still answers.
+    assert!(mate_within(&g, 0, 1));
+    assert!(!mate_within(&g, 0, 0));
+    // Malformed shape (children truncated).
+    let mut bad = decode("O>1;A!");
+    bad.children.truncate(1);
+    assert!(!mate_within(&bad, 0, 3));
+    assert!(!mate_within(&bad, 1, 3));
+}

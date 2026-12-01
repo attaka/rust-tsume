@@ -333,6 +333,14 @@ impl<'a> RefSolver<'a> {
 /// when `mate_within(root, d - 2)` (and every smaller bound) is
 /// refuted, not merely when a proof of length `d` exists.
 pub fn mate_within(graph: &Graph, v: usize, k: u32) -> bool {
+    // Guard (PR #8 review follow-up): malformed graph shapes
+    // and out-of-range node ids return false instead of
+    // panicking. Long-term, a Result-typed API would surface
+    // malformed input explicitly rather than as "no mate";
+    // recorded as future work in docs/research/muse/NEXT.md.
+    if !graph_shape_ok(graph) || v >= graph.kinds.len() {
+        return false;
+    }
     let mut solver = RefSolver {
         graph,
         memo: HashMap::new(),
