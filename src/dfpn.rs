@@ -153,6 +153,8 @@ pub struct DfpnSolver {
     /// RT_DFPN_PROFILE env var is set. Measurement only: no search
     /// behaviour depends on them.
     prof: bool,
+    est_depth: usize,
+    est_budget: u64,
     t_estimate_ns: u64,
     t_expand_ns: u64,
     t_apply_ns: u64,
@@ -342,6 +344,14 @@ impl DfpnSolver {
             stop: None,
             deadline: None,
             prof: std::env::var_os("RT_DFPN_PROFILE").is_some(),
+            est_depth: std::env::var("RT_EST_DEPTH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(EST_DEPTH),
+            est_budget: std::env::var("RT_EST_BUDGET")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(EST_BUDGET),
             t_estimate_ns: 0,
             t_expand_ns: 0,
             t_apply_ns: 0,
@@ -673,11 +683,11 @@ impl DfpnSolver {
                 // line with the estimation search; if that fails the
                 // node stays unexpanded and PV extraction completes
                 // the proof on demand.
-                let mut budget = EST_BUDGET;
+                let mut budget = self.est_budget;
                 let mut path = self.path.clone();
                 let t_est = if self.prof { Some(Instant::now()) } else { None };
                 let (epn, _, epv, _) =
-                    estimate(&child_board, attacker, EST_DEPTH, &mut budget, &mut path);
+                    estimate(&child_board, attacker, self.est_depth, &mut budget, &mut path);
                 self.est_nodes += EST_BUDGET - budget;
                 if let Some(t) = t_est {
                     self.t_estimate_ns += t.elapsed().as_nanos() as u64;
@@ -695,11 +705,11 @@ impl DfpnSolver {
             dn = 0;
             terminal = true;
         } else {
-            let mut budget = EST_BUDGET;
+            let mut budget = self.est_budget;
             let mut path = self.path.clone();
             let t_est = if self.prof { Some(Instant::now()) } else { None };
             let (epn, edn, epv, epd) =
-                estimate(&child_board, attacker, EST_DEPTH, &mut budget, &mut path);
+                estimate(&child_board, attacker, self.est_depth, &mut budget, &mut path);
             self.est_nodes += EST_BUDGET - budget;
             if let Some(t) = t_est {
                 self.t_estimate_ns += t.elapsed().as_nanos() as u64;
