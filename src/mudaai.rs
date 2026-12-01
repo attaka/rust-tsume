@@ -6,9 +6,32 @@
 //! futile interpositions.
 
 use crate::board::{Board, Move};
-use crate::movegen::{in_check, is_mated, legal_moves};
+use crate::movegen::{captures_on, evasion_moves, in_check, is_mated, legal_moves};
 use crate::piece::PieceKind;
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+/// Cross-call cache of *proven* `mate_modulo` results. An `Ok`
+/// result is a budget-independent fact about the position (budget
+/// or depth exhaustion returns `Err`, never a verdict), so it may be
+/// shared between calls; the exclusion search asks about the same
+/// terminal positions at many search nodes. Capped: once full,
+/// results simply stop being stored.
+static MATE_MODULO_CACHE: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+const MATE_MODULO_CACHE_CAP: usize = 200_000;
+
+fn mate_modulo_cache_get(key: u64) -> Option<bool> {
+    let guard = MATE_MODULO_CACHE.lock().unwrap();
+    guard.as_ref().and_then(|m| m.get(&key).copied())
+}
+
+fn mate_modulo_cache_put(key: u64, value: bool) {
+    let mut guard = MATE_MODULO_CACHE.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() < MATE_MODULO_CACHE_CAP {
+        map.insert(key, value);
+    }
+}
 
 pub const MATE_MODULO_NODE_BUDGET: u64 = 50_000;
 
@@ -62,8 +85,15 @@ fn mate_modulo(
     if let Some(&v) = memo.get(&key) {
         return Ok(v);
     }
-    let legal = legal_moves(board);
-    if legal.is_empty() {
+    if let Some(v) = mate_modulo_cache_get(key) {
+        return Ok(v);
+    }
+    // Defences of an in-check position, generated directly (the
+    // union of `evasion_moves` is exactly the legal move set here);
+    // filtering the full legal list spent most of its time on drops
+    // to irrelevant squares.
+    let (real, inters) = evasion_moves(board);
+    if real.is_empty() && inters.is_empty() {
         return Ok(true);
     }
     // Every defence is examined, including every piece type of a
@@ -74,7 +104,11 @@ fn mate_modulo(
     // pieces leaves the attacker with different hand pieces -- so
     // the shortcut could declare a position mate-modulo on the
     // strength of one piece type alone. (Review P0-2, 2026-12-01.)
-    let defenses = legal;
+    // Examining every type is affordable because defences and
+    // captures are now generated directly (above and `captures_on`)
+    // and proven results are cached across calls.
+    let mut defenses = real;
+    defenses.extend(inters);
     let mut result = true;
     for mv in defenses {
         if !is_interposition(board, mv) {
@@ -82,10 +116,7 @@ fn mate_modulo(
             break;
         }
         let next = board.apply(mv);
-        let captures: Vec<Move> = legal_moves(&next)
-            .into_iter()
-            .filter(|c| c.from.is_some() && c.to == mv.to)
-            .collect();
+        let captures = captures_on(&next, mv.to);
         if captures.is_empty() {
             result = false; // cannot be captured: an effective interposition
             break;
@@ -106,6 +137,7 @@ fn mate_modulo(
         }
     }
     memo.insert(key, result);
+    mate_modulo_cache_put(key, result);
     Ok(result)
 }
 

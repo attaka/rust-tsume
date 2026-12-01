@@ -455,3 +455,15 @@ KHO（KomoringHeights）の df-pn+ の仕組みのうち3つを `src/dfpn.rs` �
 - z147（7手）：木版・グラフ版とも120秒で unknown（約104kノード）。この作品は合流がほぼ無く、律速は局面数そのものとノード単価（末端推定）だった。グラフ化で悪化はしていない
 
 未移植のまま：合流の二重カウント回避（証明・反証のフットプリント）。共有ノードの pn/dn を複数親で合算する際の二重数えは、現状は値が「見積もり」に留まる範囲では無害だが、厳密化するなら必要になる。
+
+## 外部レビュー対応（2026-12-01、対象スナップショット cb338de のレビュー）
+
+外部の静的レビューで指摘された P0 4件と入力 panic を修正した（こちらで③④と panic は実測でも再現を確認してから着手）。
+
+- **P0-1 sakui 三値化**：`attacker_mates`／`defender_fails` を `Verdict::{Yes, No, Unknown}` に変更。予算切れは Unknown を返し、`AltCheck.unknown_alternatives` として数える。`ok`／`holds` は全代替手が証明済みのときだけ真。Unknown は memo 化しない（予算切れの汚染防止）。mate-modulo 判定側も `is_mate_modulo_checked` で Err（予算切れ）と false を区別する。
+- **P0-2 合駒の駒種省略を廃止**：`mate_modulo` は同一マスへの合駒を駒種ごとに全て調べる。性能は生成方法の変更で確保した：受け側は `evasion_moves` で直接生成し、取る手は `movegen::captures_on` で直接生成する。証明済み結果は呼び出しをまたぐキャッシュ（`MATE_MODULO_CACHE`、Ok 結果は予算に依存しない事実なので共有可）にも入れる。z147 排除探索は 6.8 秒（省略廃止だけだと 120 秒超、最適化後は従来の約 12.4 秒も下回る）。
+- **P0-3 USI の nomate 誤返し修正**：`go depth` 経路と UseDFPN=false 経路で、深さ制限内不詰（`NoMateWithinDepth`）を `checkmate nomate` ではなく `checkmate timeout` と返す。nomate は df-pn の無制限証明のときに限る（従来の設計方針どおり）。
+- **P0-4 DfpnSolver 再利用バグ修正**：`solve()` の冒頭で探索状態（アリーナ・索引・TT・優越索引・証明PV・訪問数）を全てリセットし、ルート位置も固定値 0 ではなく追加位置を使う。再利用時のテストを追加。
+- **入力 panic 対策**：SFEN の持駒数を将棋の駒総数（歩18・香桂銀金4・角飛2）で検証し、範囲外はエラーにする（`20P` で Zobrist 持駒表の範囲外 panic だった）。USI の `position ... moves` は着手を合法手リストと照合してから適用する（玉を成らせる `5i5h+` 等はエラー。従来は `promoted().unwrap()` で panic）。`Move::from_usi` は非 ASCII トークンを弾く。
+
+残件（今回未対応）：pv_minimal の除去後最短性の意味論、証明木（Proof Tree）出力と独立チェッカー、Bitboard 等の性能基盤。ROADMAP.md 側で扱う。

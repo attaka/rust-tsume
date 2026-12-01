@@ -404,6 +404,27 @@ pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
     (real, inter)
 }
 
+/// Legal captures by the side to move of the piece on `target`
+/// (board moves only; drops never capture). Generated directly from
+/// the attackers of `target` instead of filtering the full legal
+/// move list, which is dominated by drops on irrelevant squares.
+pub fn captures_on(board: &Board, target: Square) -> Vec<Move> {
+    let mover = board.turn;
+    let mut out = Vec::new();
+    for sq in attackers_of(board, target, mover) {
+        let piece = board.squares[sq as usize].unwrap();
+        let mut cands = Vec::new();
+        push_move_variants(&mut cands, sq, target, piece);
+        for mv in cands {
+            let next = board.apply(mv);
+            if !in_check(&next, mover) {
+                out.push(mv);
+            }
+        }
+    }
+    out
+}
+
 /// Does the side to move (in check) have any evasion?
 pub fn any_evasion(board: &Board) -> bool {
     let (real, inter) = evasion_moves(board);
