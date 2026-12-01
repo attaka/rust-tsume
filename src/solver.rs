@@ -722,5 +722,8 @@ pub fn verify_pv_for(board: &Board, pv: &[Move], attacker: Color) -> bool {
         }
         cur = cur.apply(*mv);
     }
-    is_mated(&cur)
+    // The mated king must be the defender's: a line that ends with
+    // the *attacker* mated by a reverse check is not a mate line
+    // (Phase 0.1-4).
+    cur.turn == attacker.opp() && is_mated(&cur)
 }

@@ -1,7 +1,8 @@
 use rust_tsume::board::{Board, Move};
 use rust_tsume::movegen::{checking_moves, is_mated, legal_moves};
 use rust_tsume::mudaai::is_interposition;
-use rust_tsume::solver::{verify_pv, verify_pv_excl, SolveResult, Solver};
+use rust_tsume::piece::Color;
+use rust_tsume::solver::{verify_pv, verify_pv_excl, verify_pv_for, SolveResult, Solver};
 
 /// Assert that no defender move in `pv` is an interposition at all:
 /// the mudaai-excluded PV must not contain futile interpositions.
@@ -191,4 +192,25 @@ fn z010_excl_mate_in_19_with_chugai() {
         }
         other => panic!("expected mate (exclusion) in 19, got {other:?}"),
     }
+}
+
+/// Phase 0.1-4 regression: a "mate line" whose last move is the
+/// *defender* mating the attacker's king by a reverse check must
+/// not verify. Position: White king 9a, White rook 2a, Black
+/// bishop 3g, White gold 3h, Black king 1i. The line B-2h+ (check
+/// along the diagonal to 9a), Gx2h leaves the *Black* king mated
+/// (gold covers 1i/1h/2i, rook defends 2h down the file). The old
+/// terminal test `is_mated(cur)` accepted this because it never
+/// asked whose king was mated.
+#[test]
+fn verify_pv_for_rejects_attacker_mated_by_reverse_check() {
+    let board = Board::from_sfen("k6r1/9/9/9/9/9/6B2/6g2/8K b - 1").unwrap();
+    let pv: Vec<Move> = ["3g2h", "3h2h"]
+        .iter()
+        .map(|u| Move::from_usi(u).unwrap())
+        .collect();
+    assert!(
+        !verify_pv_for(&board, &pv, Color::Black),
+        "line ending with the attacker mated must not verify"
+    );
 }
