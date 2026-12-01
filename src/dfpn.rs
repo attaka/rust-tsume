@@ -59,7 +59,7 @@
 use crate::board::{Board, Move, Z_SQ, Z_TURN};
 use crate::piece::Color;
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
-use crate::proof::{check_proof_for, Proof};
+use crate::proof::{build_proof_for_controlled, check_proof_for, check_proof_for_cancellable, Proof};
 use crate::proofpieces::ProofPieces;
 use crate::solver::{verify_pv, verify_pv_for};
 use std::collections::HashMap;
@@ -1205,9 +1205,19 @@ impl DfpnSolver {
             }
             if let Some(tree) = self.extract_arena_proof(idx, 0, &mut budget) {
                 let board = self.nodes[idx].board.clone();
-                if check_proof_for(&board, &tree, self.attacker_color) {
-                    self.ppt.insert(&board, tree, self.attacker_color);
-                    inserted += 1;
+                match check_proof_for_cancellable(
+                    &board,
+                    &tree,
+                    self.attacker_color,
+                    self.stop.as_deref(),
+                    self.deadline,
+                ) {
+                    Some(true) => {
+                        self.ppt.insert(&board, tree, self.attacker_color);
+                        inserted += 1;
+                    }
+                    Some(false) => {}
+                    None => break, // cancelled mid-harvest
                 }
             }
         }
@@ -1222,11 +1232,15 @@ impl DfpnSolver {
             && !self.cancelled()
         {
             if let Some(line) = self.extract_pv(0) {
-                if let Some(tree) = crate::proof::build_proof_with_budget(
+                let outcome = build_proof_for_controlled(
                     &root_board,
+                    self.attacker_color,
                     line.len(),
                     fallback_allowance as u64,
-                ) {
+                    self.stop.as_deref(),
+                    self.deadline,
+                );
+                if let Some(tree) = outcome.proof {
                     if check_proof_for(&root_board, &tree, self.attacker_color) {
                         self.ppt.insert(&root_board, tree, self.attacker_color);
                     }
@@ -1267,12 +1281,21 @@ impl DfpnSolver {
                     if allowance == 0 {
                         return None;
                     }
-                    *budget -= allowance;
-                    crate::proof::build_proof_with_budget(
+                    // Role-explicit rebuild (Phase 0.1-1): this
+                    // node may be defender-to-move, where the
+                    // turn-based builder would certify the wrong
+                    // side. Charge the nodes actually consumed
+                    // (Phase 0.1-3), not the full allowance.
+                    let outcome = build_proof_for_controlled(
                         &node.board,
+                        self.attacker_color,
                         line.len(),
                         allowance as u64,
-                    )
+                        self.stop.as_deref(),
+                        self.deadline,
+                    );
+                    *budget -= outcome.nodes_used.min(allowance as u64) as u32;
+                    outcome.proof
                 } else {
                     None
                 }

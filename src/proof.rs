@@ -24,6 +24,8 @@ use crate::board::{Board, Move};
 use crate::movegen::{checking_moves, in_check, legal_moves};
 use crate::piece::Color;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 /// A strict-mate certificate. Nodes alternate: `Attack` at
 /// attacker-to-move positions, `Defend` / `Mated` at
@@ -53,7 +55,80 @@ pub fn check_proof_for(board: &Board, proof: &Proof, attacker: Color) -> bool {
     check(board, proof, attacker)
 }
 
+/// Cancellation control shared by the checker and the builder
+/// (Phase 0.1-3): a stop flag and a deadline, polled at a fixed
+/// interval of recursive calls rather than only before the start.
+pub struct CancelCtl<'a> {
+    stop: Option<&'a AtomicBool>,
+    deadline: Option<Instant>,
+    calls: u64,
+    cancelled: bool,
+}
+
+impl<'a> CancelCtl<'a> {
+    pub fn new(stop: Option<&'a AtomicBool>, deadline: Option<Instant>) -> CancelCtl<'a> {
+        CancelCtl {
+            stop,
+            deadline,
+            calls: 0,
+            cancelled: false,
+        }
+    }
+
+    /// Poll the stop conditions; call on every recursive step.
+    /// Returns true once cancellation has been requested.
+    fn poll(&mut self) -> bool {
+        if self.cancelled {
+            return true;
+        }
+        self.calls += 1;
+        if self.calls == 1 || self.calls % 1024 == 0 {
+            if let Some(s) = self.stop {
+                if s.load(Ordering::Relaxed) {
+                    self.cancelled = true;
+                }
+            }
+            if let Some(d) = self.deadline {
+                if Instant::now() >= d {
+                    self.cancelled = true;
+                }
+            }
+        }
+        self.cancelled
+    }
+
+    pub fn was_cancelled(&self) -> bool {
+        self.cancelled
+    }
+}
+
+/// Cancellable form of [`check_proof_for`]: returns `None` when
+/// cancellation was requested mid-check, otherwise `Some(valid)`.
+pub fn check_proof_for_cancellable(
+    board: &Board,
+    proof: &Proof,
+    attacker: Color,
+    stop: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> Option<bool> {
+    let mut ctl = CancelCtl::new(stop, deadline);
+    let ok = check_ctl(board, proof, attacker, &mut ctl);
+    if ctl.was_cancelled() {
+        None
+    } else {
+        Some(ok)
+    }
+}
+
 fn check(board: &Board, proof: &Proof, attacker: Color) -> bool {
+    let mut ctl = CancelCtl::new(None, None);
+    check_ctl(board, proof, attacker, &mut ctl)
+}
+
+fn check_ctl(board: &Board, proof: &Proof, attacker: Color, ctl: &mut CancelCtl) -> bool {
+    if ctl.poll() {
+        return false;
+    }
     match proof {
         Proof::Mated => {
             board.turn == attacker.opp()
@@ -67,7 +142,7 @@ fn check(board: &Board, proof: &Proof, attacker: Color) -> bool {
             if !checking_moves(board).contains(mv) {
                 return false;
             }
-            check(&board.apply(*mv), child, attacker)
+            check_ctl(&board.apply(*mv), child, attacker, ctl)
         }
         Proof::Defend { replies } => {
             if board.turn != attacker.opp() {
@@ -87,7 +162,7 @@ fn check(board: &Board, proof: &Proof, attacker: Color) -> bool {
                     return false;
                 }
                 seen.push(*mv);
-                if !check(&board.apply(*mv), sub, attacker) {
+                if !check_ctl(&board.apply(*mv), sub, attacker, ctl) {
                     return false;
                 }
             }
@@ -126,26 +201,83 @@ pub fn build_proof_with_budget(
     max_plies: usize,
     budget: u64,
 ) -> Option<Proof> {
-    let mut builder = Builder {
-        attacker: board.turn,
-        memo: HashMap::new(),
-        budget,
-    };
-    builder.build(board, max_plies)
+    build_proof_for_with_budget(board, board.turn, max_plies, budget)
 }
 
-struct Builder {
+/// Role-explicit builder (Phase 0.1-1): `attacker` is the attacking
+/// colour, stated by the caller. The position may be
+/// defender-to-move (a mid-line node of a search), where taking
+/// the attacker from `board.turn` would build a certificate for
+/// the wrong side.
+pub fn build_proof_for(board: &Board, attacker: Color, max_plies: usize) -> Option<Proof> {
+    build_proof_for_with_budget(board, attacker, max_plies, 4_000_000)
+}
+
+/// [`build_proof_for`] with an explicit internal node budget.
+pub fn build_proof_for_with_budget(
+    board: &Board,
+    attacker: Color,
+    max_plies: usize,
+    budget: u64,
+) -> Option<Proof> {
+    build_proof_for_controlled(board, attacker, max_plies, budget, None, None).proof
+}
+
+/// Outcome of a controlled build: the certificate (if found), the
+/// number of nodes actually consumed (Phase 0.1-3: callers charge
+/// this, not the full allowance), and whether the build stopped
+/// early on cancellation.
+#[derive(Debug)]
+pub struct BuildOutcome {
+    pub proof: Option<Proof>,
+    pub nodes_used: u64,
+    pub cancelled: bool,
+}
+
+/// [`build_proof_for`] with a node budget plus cooperative
+/// cancellation (stop flag and deadline, polled during the
+/// recursion, not only before the start).
+pub fn build_proof_for_controlled(
+    board: &Board,
+    attacker: Color,
+    max_plies: usize,
+    budget: u64,
+    stop: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> BuildOutcome {
+    let mut builder = Builder {
+        attacker,
+        memo: HashMap::new(),
+        budget,
+        ctl: CancelCtl::new(stop, deadline),
+        spent: 0,
+    };
+    let proof = builder.build(board, max_plies);
+    BuildOutcome {
+        proof,
+        nodes_used: builder.spent,
+        cancelled: builder.ctl.was_cancelled(),
+    }
+}
+
+struct Builder<'a> {
     attacker: Color,
     memo: HashMap<(String, usize), Option<Proof>>,
     budget: u64,
+    ctl: CancelCtl<'a>,
+    spent: u64,
 }
 
-impl Builder {
+impl<'a> Builder<'a> {
     fn build(&mut self, board: &Board, plies_left: usize) -> Option<Proof> {
         if self.budget == 0 {
             return None;
         }
         self.budget -= 1;
+        self.spent += 1;
+        if self.ctl.poll() {
+            return None;
+        }
         let key = (board.to_sfen(), plies_left);
         if let Some(hit) = self.memo.get(&key) {
             return hit.clone();
