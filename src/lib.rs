@@ -8,6 +8,7 @@ pub mod oracle;
 pub mod proof;
 pub mod proofpieces;
 pub mod sakui;
+pub mod soundness;
 pub mod piece;
 pub mod solver;
 pub mod usi;
