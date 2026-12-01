@@ -5,12 +5,14 @@ use rust_tsume::board::Board;
 use rust_tsume::control::{Control, StopReason};
 use rust_tsume::piece::Color;
 use rust_tsume::proof::{
-    build_proof, build_proof_for, build_proof_for_controlled, build_proof_for_with_control,
-    check_proof, check_proof_for, check_proof_for_cancellable, clone_proof_controlled, proof_plies,
-    proof_plies_controlled, verify_proof_covering, Proof,
+    build_proof, build_proof_dag_for_with_control, build_proof_for, build_proof_for_controlled,
+    build_proof_for_with_control, check_proof, check_proof_dag, check_proof_for,
+    check_proof_for_cancellable, clone_proof_controlled, proof_plies, proof_plies_controlled,
+    verify_proof_covering, verify_proof_dag_covering, Proof, ProofDag, ProofDagNode, ProofId,
 };
-use rust_tsume::proofpieces::attacker_hand_requirement_controlled;
+use rust_tsume::proofpieces::{attacker_hand_requirement_controlled, ProofPieces};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MATE1: &str = "8k/9/8P/9/9/9/9/9/7R1 b G 1";
@@ -286,4 +288,110 @@ fn build_proof_for_with_control_reports_build_and_clone_stats() {
     assert!(out.stats.clone_calls > 0);
     assert!(out.stats.clone_nodes >= out.stats.clone_calls);
     assert!(out.nodes_used >= out.stats.build_calls + out.stats.clone_nodes);
+}
+
+#[test]
+fn proof_dag_checker_accepts_shared_dag_and_rejects_cycles_oob_and_missing_defences() {
+    let b = Board::from_sfen(Z076).unwrap();
+    let mut ctl = Control::new(None, None, Some(500_000));
+    let out = build_proof_dag_for_with_control(&b, Color::Black, 9, &mut ctl);
+    let dag = out.dag.expect("z076 should produce a ProofDag");
+    assert!(check_proof_dag(&b, &dag));
+
+    // Shared ProofId references (e.g. multiple branches pointing to MATED_ID / memoized nodes)
+    // mean unique arena nodes can be referenced multiple times.
+    let mut refs_to_mated = 0usize;
+    for node in &dag.nodes {
+        match node {
+            ProofDagNode::Attack { child, .. } if *child == ProofDag::MATED_ID => {
+                refs_to_mated += 1;
+            }
+            ProofDagNode::Defend { replies } => {
+                refs_to_mated += replies
+                    .iter()
+                    .filter(|(_, cid)| *cid == ProofDag::MATED_ID)
+                    .count();
+            }
+            _ => {}
+        }
+    }
+    assert!(refs_to_mated >= 2, "expected shared references to MATED_ID");
+
+    // 1. Out-of-bounds ProofId must be rejected cleanly.
+    let mut oob = dag.clone();
+    if let Some(ProofDagNode::Attack { child, .. }) = oob.nodes.get_mut(oob.root.0 as usize) {
+        *child = ProofId(99_999);
+    } else {
+        panic!("expected Attack node at z076 root");
+    }
+    assert!(!check_proof_dag(&b, &oob));
+
+    // 2. Cyclic ProofId pointing back to root must be rejected without overflowing stack.
+    let mut cyclic = dag.clone();
+    let root_id = cyclic.root;
+    if let Some(ProofDagNode::Attack { child, .. }) = cyclic.nodes.get_mut(root_id.0 as usize) {
+        *child = root_id;
+    }
+    assert!(!check_proof_dag(&b, &cyclic));
+
+    // 3. Missing defender evasion on a node reachable from root must be rejected cleanly.
+    let mut missing_def = dag;
+    let mut cur = missing_def.root;
+    let mut target_idx: Option<usize> = None;
+    let mut steps = 0usize;
+    while steps < 100 {
+        steps += 1;
+        match &missing_def.nodes[cur.0 as usize] {
+            ProofDagNode::Attack { child, .. } => cur = *child,
+            ProofDagNode::Defend { replies } => {
+                if replies.len() > 1 {
+                    target_idx = Some(cur.0 as usize);
+                    break;
+                }
+                if let Some((_, next)) = replies.first() {
+                    cur = *next;
+                } else {
+                    break;
+                }
+            }
+            ProofDagNode::Mated => break,
+        }
+    }
+    let idx = target_idx.expect("expected a reachable Defend node with >= 2 replies in z076");
+    if let ProofDagNode::Defend { replies } = &mut missing_def.nodes[idx] {
+        replies.pop();
+    }
+    assert!(!check_proof_dag(&b, &missing_def));
+}
+
+#[test]
+fn build_proof_dag_for_with_control_matches_z076_and_verifies() {
+    let b = Board::from_sfen(Z076).unwrap();
+    let mut ctl = Control::new(None, None, Some(500_000));
+    let out = build_proof_dag_for_with_control(&b, Color::Black, 9, &mut ctl);
+    let dag = out.dag.expect("z076 ProofDag should build");
+    assert!(out.stop_reason.is_none());
+    assert!(out.nodes_used > 0);
+    assert!(check_proof_dag(&b, &dag));
+
+    let mut ver_ctl = Control::unlimited();
+    let verified = verify_proof_dag_covering(&b, &dag, Color::Black, &mut ver_ctl)
+        .unwrap()
+        .expect("z076 ProofDag covering check should succeed");
+    assert_eq!(verified.upper_bound, 9);
+    assert_eq!(verified.pv.len(), 9);
+
+    // Round-trip through ProofPieces DAG cache.
+    let mut ppt = ProofPieces::new();
+    let mut ins_ctl = Control::unlimited();
+    assert!(ppt
+        .insert_dag_controlled(&b, Arc::new(dag), Color::Black, &mut ins_ctl)
+        .unwrap());
+    let mut lkp_ctl = Control::unlimited();
+    let (reused_vp, reused_dag) = ppt
+        .lookup_dag_controlled(&b, Color::Black, &mut lkp_ctl)
+        .unwrap()
+        .expect("z076 ProofDag lookup should hit");
+    assert_eq!(reused_vp.upper_bound, 9);
+    assert!(check_proof_dag(&b, &reused_dag));
 }

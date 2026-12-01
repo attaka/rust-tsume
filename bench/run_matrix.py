@@ -48,7 +48,7 @@ CONFIGS = {
 FIELDS = [
     "run_id", "git_sha", "git_dirty", "runner_sha256", "problem", "sfen_hash",
     "stated", "config", "policy", "rep", "est_depth", "est_budget", "est_lazy",
-    "proof_only", "dominance", "visit_budget", "mem_limit_mb",
+    "proof_only", "dominance", "keep_proofs", "visit_budget", "mem_limit_mb",
     "root_rebuild_nodes", "root_rebuild_ms_cap", "cache_phase", "verdict",
     "pvlen", "proven_bound", "pv_minimal", "proof_ms", "post_ms", "total_ms",
     "wall_s", "root_pp_ms", "harvest_extract_ms", "harvest_verify_ms",
@@ -56,7 +56,9 @@ FIELDS = [
     "rebuild_memo_hits", "rebuild_clone_calls", "rebuild_clone_nodes",
     "rebuild_clone_ms", "rebuild_movegen_ms", "rebuild_sfen_ms",
     "rebuild_stop", "pv_extract_ms", "refine_andor_ms", "mudaai_filter_ms",
-    "pp_harvested", "pp_root_rebuilt", "est_nodes", "est_calls", "est_time_s",
+    "pp_harvested", "pp_root_rebuilt", "root_extracted_direct",
+    "proof_dag_nodes", "proof_dag_bytes", "est_proofs_stored", "warm_pp_hit",
+    "est_nodes", "est_calls", "est_time_s",
     "visits", "nodes", "max_depth", "dom_hits", "pp_hits", "peak_rss_mb",
     "timeout_s", "timed_out", "note",
 ]
@@ -72,7 +74,7 @@ def git_info() -> tuple[str, int]:
         capture_output=True, text=True, check=True,
     ).stdout.strip()
     porcelain = subprocess.run(
-        ["git", "status", "--porcelain"], cwd=REPO,
+        ["git", "status", "--porcelain", "--", ".", ":!bench/results"], cwd=REPO,
         capture_output=True, text=True, check=True,
     ).stdout.strip()
     return sha, (1 if porcelain else 0)
@@ -158,6 +160,7 @@ def environment_record(
         "python": platform.python_version(),
         "visit_budget": args.visit_budget,
         "dominance": args.dominance,
+        "keep_proofs": args.keep_proofs,
         "timeout_s_per_solve": args.timeout,
         "mem_limit_mb": args.mem_limit_mb,
         "policy": args.policy_label,
@@ -184,6 +187,7 @@ def resume_key_from_row(row: dict, ignore_sha: bool) -> tuple:
         str(row.get("est_lazy", "")),
         str(row.get("proof_only", "")),
         str(row.get("dominance", "1")),
+        str(row.get("keep_proofs", "1")),
         str(row.get("visit_budget", "100000000")),
         str(row.get("timeout_s", "")),
         str(row.get("mem_limit_mb", "")),
@@ -246,6 +250,7 @@ def build_base_row(
         "est_lazy": cfg["RT_EST_LAZY"],
         "proof_only": int(args.proof_only),
         "dominance": args.dominance,
+        "keep_proofs": args.keep_proofs,
         "visit_budget": args.visit_budget,
         "mem_limit_mb": "" if args.mem_limit_mb is None else args.mem_limit_mb,
         "root_rebuild_nodes": rrb_nodes,
@@ -275,6 +280,8 @@ def main() -> int:
                     help="also record the warm (proof-pieces reuse) solve")
     ap.add_argument("--proof-only", action="store_true")
     ap.add_argument("--dominance", choices=["0", "1"], default="1")
+    ap.add_argument("--keep-proofs", choices=["0", "1"], default="1",
+                    help="retain estimate() ProofDag leaves for direct extraction (default 1)")
     ap.add_argument("--visit-budget", type=int, default=100_000_000)
     ap.add_argument("--reps", type=int, default=1,
                     help="independent cold repetitions per (problem, config)")
@@ -348,6 +355,7 @@ def main() -> int:
                             cfg["RT_EST_LAZY"],
                             str(int(args.proof_only)),
                             args.dominance,
+                            args.keep_proofs,
                             str(args.visit_budget),
                             str(args.timeout),
                             mem_str,
@@ -371,6 +379,7 @@ def main() -> int:
                     env["RT_BENCH_PROOF_ONLY"] = "1" if args.proof_only else "0"
                     env["RT_BENCH_REPEAT"] = "1" if args.repeat else "0"
                     env["RT_BENCH_DOMINANCE"] = args.dominance
+                    env["RT_BENCH_KEEP_PROOFS"] = args.keep_proofs
                     env["RT_BENCH_VISIT_BUDGET"] = str(args.visit_budget)
                     if args.root_rebuild_nodes is not None:
                         env["RT_BENCH_ROOT_REBUILD_NODES"] = str(args.root_rebuild_nodes)
@@ -456,7 +465,8 @@ def main() -> int:
                                     "(verification+refinement in total_ms/post_ms)"
                                 )
                             if "est_generated" in r:
-                                note += f" est_generated={r['est_generated']} frontier_hits={r['frontier_hits']}"
+                                extra = f"est_generated={r['est_generated']} frontier_hits={r['frontier_hits']}"
+                                note = f"{note}; {extra}" if note else extra
                             row.update({
                                 "verdict": r["verdict"],
                                 "pvlen": r["pvlen"],
@@ -485,6 +495,11 @@ def main() -> int:
                                 "mudaai_filter_ms": r["mudaai_filter_ms"],
                                 "pp_harvested": r["pp_harvested"],
                                 "pp_root_rebuilt": r["pp_root_rebuilt"],
+                                "root_extracted_direct": r.get("root_extracted_direct", ""),
+                                "proof_dag_nodes": r.get("proof_dag_nodes", ""),
+                                "proof_dag_bytes": r.get("proof_dag_bytes", ""),
+                                "est_proofs_stored": r.get("est_proofs_stored", ""),
+                                "warm_pp_hit": r.get("warm_pp_hit", ""),
                                 "est_nodes": r["est_nodes"],
                                 "est_calls": prof.get("est_calls", ""),
                                 "est_time_s": prof.get("est_time_s", ""),

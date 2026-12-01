@@ -35,31 +35,44 @@ def main() -> int:
                     row.get("config", ""),
                     row.get("policy", "default"),
                     row.get("proof_only", "0"),
+                    row.get("dominance", "1"),
+                    row.get("keep_proofs", "1"),
+                    row.get("root_rebuild_nodes", ""),
+                    row.get("root_rebuild_ms_cap", ""),
                     row.get("cache_phase", ""),
                 )
                 groups[key].append(row)
 
     headers = [
-        "problem", "cfg", "policy", "po", "phase", "n", "verdict",
+        "problem", "cfg", "policy", "po", "kp", "rrb", "phase", "n", "verdict",
         "med_total_ms", "min..max_total_ms", "med_proof_ms", "med_post_ms",
-        "med_rebuild_ms", "med_clone_ms", "med_clone_nodes",
-        "med_andor_ms", "med_rss_mb", "rebuilt_rate",
+        "med_rebuild_ms", "med_andor_ms", "med_dag_nodes", "med_dag_kb",
+        "med_rss_mb", "direct_rate", "rebuilt_rate", "warm_hit_rate",
     ]
     print("| " + " | ".join(headers) + " |")
-    print("|" + "|".join(["---"] * 7 + ["---:"] * (len(headers) - 7)) + "|")
+    print("|" + "|".join(["---"] * 9 + ["---:"] * (len(headers) - 9)) + "|")
+
+    def rate(rows: list[dict], col: str) -> str:
+        vals = [int(r[col]) for r in rows if r.get(col, "") != ""]
+        return f"{sum(vals)}/{len(vals)}" if vals else "-"
 
     for key, rows in sorted(groups.items()):
-        problem, cfg, policy, po, phase = key
+        problem, cfg, policy, po, _dom, kp, rrb, _rrb_ms, phase = key
         verdicts = "/".join(sorted({r.get("verdict", "") for r in rows}))
         mm = minmax_float([r.get("total_ms", "") for r in rows])
         mm_str = "-" if mm is None else f"{mm[0]:.0f}..{mm[1]:.0f}"
-        rebuilt_vals = [int(r["pp_root_rebuilt"]) for r in rows if r.get("pp_root_rebuilt", "") != ""]
-        rebuilt_rate = f"{sum(rebuilt_vals)}/{len(rebuilt_vals)}" if rebuilt_vals else "-"
+        dag_kb_vals = [
+            f"{float(r['proof_dag_bytes']) / 1024.0:.2f}"
+            for r in rows
+            if r.get("proof_dag_bytes", "") != ""
+        ]
         cols = [
             problem,
             cfg,
             policy,
             po,
+            kp,
+            rrb or "-",
             phase,
             str(len(rows)),
             verdicts,
@@ -68,11 +81,13 @@ def main() -> int:
             fmt_med([r.get("proof_ms", "") for r in rows], 0),
             fmt_med([r.get("post_ms", "") for r in rows], 0),
             fmt_med([r.get("root_rebuild_ms", "") for r in rows], 2),
-            fmt_med([r.get("rebuild_clone_ms", "") for r in rows], 2),
-            fmt_med([r.get("rebuild_clone_nodes", "") for r in rows], 0),
             fmt_med([r.get("refine_andor_ms", "") for r in rows], 2),
+            fmt_med([r.get("proof_dag_nodes", "") for r in rows], 0),
+            fmt_med(dag_kb_vals, 1),
             fmt_med([r.get("peak_rss_mb", "") for r in rows], 1),
-            rebuilt_rate,
+            rate(rows, "root_extracted_direct"),
+            rate(rows, "pp_root_rebuilt"),
+            rate(rows, "warm_pp_hit"),
         ]
         print("| " + " | ".join(cols) + " |")
     return 0
