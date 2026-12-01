@@ -61,10 +61,14 @@ use crate::control::{Control, StopReason};
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
 use crate::piece::{Color, Piece};
 use crate::proof::{
-    build_proof_dag_for_with_control, check_proof_dag_for_controlled,
-    specialize_proof_dag_for_controlled, Proof, ProofDag, ProofDagNode, ProofId,
+    build_proof_dag_for_with_control, check_proof_dag_for_controlled, copy_subdag_into,
+    specialize_proof_dag_for_controlled, Proof, ProofDag, ProofId,
 };
 use crate::proofpieces::ProofPieces;
+use crate::shortest::{
+    minimize_strict_mate_with_bounds, MinimizationPolicy, SharedBounds, ShortestOutcome,
+    ShortestStats,
+};
 use crate::solver::{verify_pv, verify_pv_for};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -281,6 +285,10 @@ pub struct DfpnSolver {
     /// `last_proof_dag` on fresh solves, or the original covering DAG
     /// on `ProofPieces` cache hits when the defender hand shrank).
     last_covering_proof_dag: Option<Arc<ProofDag>>,
+    /// Strategy for post-proof shortest-mate confirmation (Phase S).
+    minimization_policy: MinimizationPolicy,
+    /// Statistics from the most recent Phase S minimization call (if run).
+    last_shortest_stats: Option<ShortestStats>,
     /// Proof-pieces cache (証明駒): persists across `solve` calls
     /// on this instance, unlike the per-search state above.
     ppt: ProofPieces,
@@ -344,7 +352,7 @@ fn sat_add(a: u32, b: u32) -> u32 {
     a.saturating_add(b).min(INF)
 }
 
-fn gen_moves(board: &Board, attacker: bool) -> Vec<Move> {
+pub(crate) fn gen_moves(board: &Board, attacker: bool) -> Vec<Move> {
     if attacker {
         checking_moves(board)
     } else {
@@ -378,7 +386,7 @@ struct EstWitness {
     proof: Option<Proof>,
 }
 
-mod frontier_witness;
+pub(crate) mod frontier_witness;
 
 /// Bounded AND/OR used for initial estimation under [`Control`].
 /// Returns `(pn, dn, witness, path_dependent)`. `(0, INF, Some(w))`
@@ -632,6 +640,8 @@ impl DfpnSolver {
                 .unwrap_or(true),
             last_proof_dag: None,
             last_covering_proof_dag: None,
+            minimization_policy: MinimizationPolicy::ProofDagGuided,
+            last_shortest_stats: None,
             ppt: ProofPieces::new(),
         }
     }
@@ -751,6 +761,18 @@ impl DfpnSolver {
         self.visit_budget = budget;
     }
 
+    pub fn set_minimization_policy(&mut self, policy: MinimizationPolicy) {
+        self.minimization_policy = policy;
+    }
+
+    pub fn minimization_policy(&self) -> MinimizationPolicy {
+        self.minimization_policy
+    }
+
+    pub fn last_shortest_stats(&self) -> Option<&ShortestStats> {
+        self.last_shortest_stats.as_ref()
+    }
+
     /// Cooperative cancellation, same contract as `Solver`: aborting
     /// yields `Unknown`, never a false verdict.
     pub fn set_cancellation(&mut self, stop: Option<Arc<AtomicBool>>, deadline: Option<Instant>) {
@@ -812,6 +834,7 @@ impl DfpnSolver {
         self.proof_dag = ProofDag::new();
         self.last_proof_dag = None;
         self.last_covering_proof_dag = None;
+        self.last_shortest_stats = None;
         self.path.clear();
         self.visits = 0;
         self.frontier = Default::default();
@@ -1101,6 +1124,49 @@ impl DfpnSolver {
     /// out and the result verified modulo mudaai (2026-12-01, at
     /// the user's direction the search itself no longer excludes
     /// interpositions; exclusion happens only here, at the end).
+    fn finish_with_mudaai(
+        &mut self,
+        board: &Board,
+        line: Vec<Move>,
+        pv_minimal: bool,
+        visits: u64,
+        nodes: usize,
+        post_ctl: &mut Control,
+    ) -> DfpnResult {
+        let t_mudaai = Instant::now();
+        let Ok((filtered, removed)) = crate::mudaai::filter_pv_controlled(board, &line, post_ctl)
+        else {
+            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+            return DfpnResult::Unknown { visits, nodes };
+        };
+        if removed > 0 {
+            let verified = crate::mudaai::verify_line_modulo_controlled(
+                board, &filtered, board.turn, post_ctl,
+            );
+            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+            match verified {
+                Ok(true) => {
+                    return DfpnResult::Mate {
+                        pv: filtered,
+                        visits,
+                        nodes,
+                        pv_minimal,
+                    };
+                }
+                Ok(false) => {}
+                Err(_) => return DfpnResult::Unknown { visits, nodes },
+            }
+        } else {
+            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+        }
+        DfpnResult::Mate {
+            pv: line,
+            visits,
+            nodes,
+            pv_minimal,
+        }
+    }
+
     fn refine_mate(
         &mut self,
         board: &Board,
@@ -1114,98 +1180,136 @@ impl DfpnSolver {
         if post_ctl.check_now().is_err() {
             return DfpnResult::Unknown { visits, nodes };
         }
+        let mut fallback_pv = pv;
         if let ProvenBound::Known(ub) = bound {
-            let mut andor = crate::solver::Solver::new(self.visit_budget);
-            andor.set_exclude_mudaai(false);
-            andor.set_cancellation(self.stop.clone(), self.deadline);
-            let t_andor = Instant::now();
-            let andor_res = andor.solve(board, ub);
-            self.last_timings.refine_andor_us = t_andor.elapsed().as_micros() as u64;
-            match andor_res {
-                crate::solver::SolveResult::Mate { pv: pv2, .. } => {
-                    let t_mudaai = Instant::now();
-                    let Ok((filtered, removed)) =
-                        crate::mudaai::filter_pv_controlled(board, &pv2, &mut post_ctl)
-                    else {
-                        self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-                        return DfpnResult::Unknown { visits, nodes };
-                    };
-                    if removed > 0 {
-                        let verified = crate::mudaai::verify_line_modulo_controlled(
-                            board,
-                            &filtered,
-                            board.turn,
-                            &mut post_ctl,
-                        );
-                        self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-                        match verified {
-                            Ok(true) => {
-                                return DfpnResult::Mate {
-                                    pv: filtered,
-                                    visits,
-                                    nodes,
-                                    pv_minimal: true,
-                                };
-                            }
-                            Ok(false) => {}
-                            Err(_) => return DfpnResult::Unknown { visits, nodes },
+            match self.minimization_policy {
+                MinimizationPolicy::LegacyAndOr => {
+                    let mut andor = crate::solver::Solver::new(self.visit_budget);
+                    andor.set_exclude_mudaai(false);
+                    andor.set_cancellation(self.stop.clone(), self.deadline);
+                    let t_andor = Instant::now();
+                    let andor_res = andor.solve(board, ub);
+                    self.last_timings.refine_andor_us = t_andor.elapsed().as_micros() as u64;
+                    match andor_res {
+                        crate::solver::SolveResult::Mate { pv: pv2, .. } => {
+                            return self.finish_with_mudaai(
+                                board,
+                                pv2,
+                                true,
+                                visits,
+                                nodes,
+                                &mut post_ctl,
+                            );
                         }
-                    } else {
-                        self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+                        crate::solver::SolveResult::Unknown { .. }
+                            if post_ctl.check_now().is_err() =>
+                        {
+                            return DfpnResult::Unknown { visits, nodes };
+                        }
+                        _ => {}
                     }
-                    return DfpnResult::Mate {
-                        pv: pv2,
-                        visits,
-                        nodes,
-                        pv_minimal: true,
-                    };
                 }
-                crate::solver::SolveResult::Unknown { .. } if post_ctl.check_now().is_err() => {
-                    return DfpnResult::Unknown { visits, nodes };
+                MinimizationPolicy::KhBoundedDfpn | MinimizationPolicy::ProofDagGuided => {
+                    let mut bounds = SharedBounds::new(self.use_dominance);
+                    for n in &self.nodes {
+                        if n.dn == 0 && !n.history_dependent {
+                            bounds.record_unbounded_disproof(&n.board, self.attacker_color);
+                        }
+                    }
+                    for e in self.dom.values().flatten() {
+                        bounds.seed_dom_unbounded(e.squares, e.turn, e.attacker, e.atk, e.def);
+                    }
+                    let mut min_ctl =
+                        Control::new(stop_arc.as_deref(), self.deadline, Some(self.visit_budget));
+                    let t_min = Instant::now();
+                    let initial_proof = self.last_proof_dag.clone();
+                    let outcome = minimize_strict_mate_with_bounds(
+                        board,
+                        self.attacker_color,
+                        ub,
+                        initial_proof.as_ref(),
+                        &mut bounds,
+                        self.minimization_policy,
+                        &mut min_ctl,
+                    );
+                    self.last_timings.refine_andor_us = t_min.elapsed().as_micros() as u64;
+                    match outcome {
+                        ShortestOutcome::ExactMinimal {
+                            strict_plies,
+                            pv: pv2,
+                            proof_dag,
+                            stats,
+                        } => {
+                            self.last_shortest_stats = Some(stats);
+                            // Preserve cache-hit strict vs covering separation &
+                            // proof-phase bound on warm PPT hits (visits == 0).
+                            if visits > 0 && strict_plies < ub {
+                                self.last_proven_bound = Some(strict_plies);
+                                self.last_covering_proof_dag = Some(Arc::clone(&proof_dag));
+                                self.last_proof_dag = Some(Arc::clone(&proof_dag));
+                                let _ = self.ppt.insert_dag_controlled(
+                                    board,
+                                    proof_dag,
+                                    self.attacker_color,
+                                    &mut post_ctl,
+                                );
+                            } else if self.last_proof_dag.is_none() {
+                                self.last_proof_dag = Some(Arc::clone(&proof_dag));
+                                if self.last_covering_proof_dag.is_none() {
+                                    self.last_covering_proof_dag = Some(Arc::clone(&proof_dag));
+                                }
+                            }
+                            return self.finish_with_mudaai(
+                                board,
+                                pv2,
+                                true,
+                                visits,
+                                nodes,
+                                &mut post_ctl,
+                            );
+                        }
+                        ShortestOutcome::Incomplete {
+                            best_plies,
+                            best_pv,
+                            best_proof,
+                            stop_reason,
+                            stats,
+                        } => {
+                            self.last_shortest_stats = Some(stats);
+                            if matches!(
+                                stop_reason,
+                                Some(StopReason::Cancelled | StopReason::Deadline)
+                            ) || post_ctl.check_now().is_err()
+                            {
+                                self.aborted = true;
+                                return DfpnResult::Unknown { visits, nodes };
+                            }
+                            if let Some(bp) = best_proof {
+                                if visits > 0 && best_plies < ub {
+                                    self.last_proven_bound = Some(best_plies);
+                                    self.last_covering_proof_dag = Some(Arc::clone(&bp));
+                                    self.last_proof_dag = Some(Arc::clone(&bp));
+                                    let _ = self.ppt.insert_dag_controlled(
+                                        board,
+                                        bp,
+                                        self.attacker_color,
+                                        &mut post_ctl,
+                                    );
+                                }
+                            }
+                            if let Some(pv2) = best_pv {
+                                fallback_pv = pv2;
+                            }
+                        }
+                    }
                 }
-                _ => {}
             }
         }
         // Either the proven upper bound is unknown or the bounded
         // refinement did not complete: fall back to the proven witness
         // line with futile-interposition pairs filtered out, and never
         // claim `pv_minimal: true`.
-        let t_mudaai = Instant::now();
-        let Ok((filtered, removed)) =
-            crate::mudaai::filter_pv_controlled(board, &pv, &mut post_ctl)
-        else {
-            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-            return DfpnResult::Unknown { visits, nodes };
-        };
-        if removed > 0 {
-            let verified = crate::mudaai::verify_line_modulo_controlled(
-                board,
-                &filtered,
-                board.turn,
-                &mut post_ctl,
-            );
-            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-            match verified {
-                Ok(true) => {
-                    return DfpnResult::Mate {
-                        pv: filtered,
-                        visits,
-                        nodes,
-                        pv_minimal: false,
-                    };
-                }
-                Ok(false) => {}
-                Err(_) => return DfpnResult::Unknown { visits, nodes },
-            }
-        } else {
-            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-        }
-        DfpnResult::Mate {
-            pv,
-            visits,
-            nodes,
-            pv_minimal: false,
-        }
+        self.finish_with_mudaai(board, fallback_pv, false, visits, nodes, &mut post_ctl)
     }
 
     fn dfpn(&mut self, idx: usize, thpn: u32, thdn: u32) {
@@ -2094,62 +2198,6 @@ impl DfpnSolver {
         root_idx: usize,
         ctl: &mut Control,
     ) -> Result<Option<ProofDag>, StopReason> {
-        fn copy_subdag(
-            src: &ProofDag,
-            src_id: ProofId,
-            out: &mut ProofDag,
-            map: &mut HashMap<ProofId, ProofId>,
-            local_visiting: &mut std::collections::HashSet<ProofId>,
-            ctl: &mut Control,
-        ) -> Result<Option<ProofId>, StopReason> {
-            ctl.step()?;
-            if src_id == ProofDag::MATED_ID {
-                return Ok(Some(ProofDag::MATED_ID));
-            }
-            if let Some(&mapped) = map.get(&src_id) {
-                return Ok(Some(mapped));
-            }
-            if !local_visiting.insert(src_id) {
-                return Ok(None);
-            }
-            let Some(node) = src.nodes.get(src_id.0 as usize) else {
-                local_visiting.remove(&src_id);
-                return Ok(None);
-            };
-            let res = match node {
-                ProofDagNode::Mated => Ok(Some(ProofDag::MATED_ID)),
-                ProofDagNode::Attack { mv, child } => {
-                    match copy_subdag(src, *child, out, map, local_visiting, ctl)? {
-                        Some(mapped_child) => Ok(Some(out.add_attack(*mv, mapped_child))),
-                        None => Ok(None),
-                    }
-                }
-                ProofDagNode::Defend { replies } => {
-                    let mut out_replies = Vec::with_capacity(replies.len());
-                    let mut ok = true;
-                    for &(mv, cid) in replies {
-                        match copy_subdag(src, cid, out, map, local_visiting, ctl)? {
-                            Some(mapped_cid) => out_replies.push((mv, mapped_cid)),
-                            None => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok {
-                        Ok(Some(out.add_defend(out_replies)))
-                    } else {
-                        Ok(None)
-                    }
-                }
-            };
-            local_visiting.remove(&src_id);
-            if let Ok(Some(mapped)) = res {
-                map.insert(src_id, mapped);
-            }
-            res
-        }
-
         #[allow(clippy::too_many_arguments)]
         fn extract_node(
             solver: &DfpnSolver,
@@ -2183,7 +2231,7 @@ impl DfpnSolver {
                         match &leaf.proof {
                             Some(LeafProof::Local(pid)) => {
                                 let mut lv = std::collections::HashSet::new();
-                                copy_subdag(
+                                copy_subdag_into(
                                     &solver.proof_dag,
                                     *pid,
                                     out,
@@ -2202,7 +2250,9 @@ impl DfpnSolver {
                                     Some(spec) => {
                                         let mut cm = HashMap::new();
                                         let mut lv = std::collections::HashSet::new();
-                                        copy_subdag(&spec, spec.root, out, &mut cm, &mut lv, ctl)
+                                        copy_subdag_into(
+                                            &spec, spec.root, out, &mut cm, &mut lv, ctl,
+                                        )
                                     }
                                     None => Ok(None),
                                 }
