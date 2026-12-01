@@ -221,3 +221,8 @@ SCC update time / peak memory, not just visits.
 - Cycle 10: design study committed (CYCLE10_DESIGN.md — certified disproof sharing, staged, flag-gated; coordinate with agy E-3 DisproofPieces via Issue #7 before building). prod_audit done (E10): no false verdicts on 179 oracle-decided positions, unsafe GHI failure not reproduced at the shogi layer in this corpus; corpus limitation recorded.
 - Rejected this night: verification memoization (F16, slower); entry-point signatures (C8-H1, 7 FalseNoMate); bounded-signature fallback (C8-H2, collapses to full-history); cone-granular diff as default (kept as flag); dag-best extras (no gain beyond DAG+worklist).
 - Remaining: push the 5 unpushed local commits (approval-gated); Cycle 10 Stage 1 (needs Issue #7 coordination + owner scope approval for production changes); persistent incremental Req if the graph line continues; z206 stage-1 strict shortest proof still open.
+
+## 2026-12-02 P0 reconciliation done
+- Both parallel lines preserved: autonomous 0c059da, review-c9 1b0356c, this line cb17922. Common ancestor 442c46e.
+- RECONCILIATION.md: design differences (threshold, term_open, pop caps, sweep retention, methodology) + head-to-head (worklists equivalent within noise; verdicts identical everywhere).
+- Owner approved Cycles 9/10 results; production integration NOT approved. Priorities P1-P5 set by the owner (resumable prod_audit; fwd900/back900 n=26 cliff; Cycle 11 = persistent fixpoint per Theorem C; theory; independent review).
