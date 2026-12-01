@@ -89,3 +89,31 @@ fn dfpn_proof_only_skips_refinement() {
     // without growing the df-pn path.
     assert!(s.max_depth() > 0);
 }
+
+#[test]
+fn dfpn_mid_run_cancellation_returns_unknown_never_nomate() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Bare king + rook is a hard cyclic/no-mate graph that runs long enough
+    // for a background thread to cancel mid-search.
+    let b = Board::from_sfen("9/9/9/9/4k4/9/9/9/4R4 b - 1").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        stop2.store(true, Ordering::Relaxed);
+    });
+    let mut s = DfpnSolver::new(10_000_000);
+    s.set_proof_only(true);
+    s.set_cancellation(Some(stop), None);
+    let result = s.solve(&b);
+    let _ = handle.join();
+    match result {
+        DfpnResult::Unknown { visits, .. } => {
+            assert!(visits > 0, "cancellation should happen mid-search");
+        }
+        other => panic!("mid-run cancellation must yield Unknown, got {other:?}"),
+    }
+}

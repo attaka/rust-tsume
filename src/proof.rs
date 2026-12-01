@@ -21,10 +21,11 @@
 //! consume later.
 
 use crate::board::{Board, Move};
+use crate::control::{Control, StopReason};
 use crate::movegen::{checking_moves, in_check, legal_moves};
 use crate::piece::Color;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 /// A strict-mate certificate. Nodes alternate: `Attack` at
@@ -55,51 +56,27 @@ pub fn check_proof_for(board: &Board, proof: &Proof, attacker: Color) -> bool {
     check(board, proof, attacker)
 }
 
-/// Cancellation control shared by the checker and the builder
-/// (Phase 0.1-3): a stop flag and a deadline, polled at a fixed
-/// interval of recursive calls rather than only before the start.
-pub struct CancelCtl<'a> {
-    stop: Option<&'a AtomicBool>,
-    deadline: Option<Instant>,
-    calls: u64,
-    cancelled: bool,
+/// Result of integrated single-pass covering validation (Phase A-2):
+/// verifies covering soundness under the *current* board, computes the
+/// exact current-board forced-mate plies upper bound, and extracts a
+/// longest mating line for the current hands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedProof {
+    pub upper_bound: usize,
+    pub pv: Vec<Move>,
+    pub visited_nodes: u64,
 }
 
-impl<'a> CancelCtl<'a> {
-    pub fn new(stop: Option<&'a AtomicBool>, deadline: Option<Instant>) -> CancelCtl<'a> {
-        CancelCtl {
-            stop,
-            deadline,
-            calls: 0,
-            cancelled: false,
-        }
-    }
-
-    /// Poll the stop conditions; call on every recursive step.
-    /// Returns true once cancellation has been requested.
-    fn poll(&mut self) -> bool {
-        if self.cancelled {
-            return true;
-        }
-        self.calls += 1;
-        if self.calls == 1 || self.calls % 1024 == 0 {
-            if let Some(s) = self.stop {
-                if s.load(Ordering::Relaxed) {
-                    self.cancelled = true;
-                }
-            }
-            if let Some(d) = self.deadline {
-                if Instant::now() >= d {
-                    self.cancelled = true;
-                }
-            }
-        }
-        self.cancelled
-    }
-
-    pub fn was_cancelled(&self) -> bool {
-        self.cancelled
-    }
+/// Strict certificate validation under an explicit [`Control`] context.
+/// Returns `Err(reason)` if budget/deadline/cancellation interrupted the
+/// check before completion.
+pub fn check_proof_for_controlled(
+    board: &Board,
+    proof: &Proof,
+    attacker: Color,
+    ctl: &mut Control,
+) -> Result<bool, StopReason> {
+    check_strict_ctl(board, proof, attacker, ctl)
 }
 
 /// Cancellable form of [`check_proof_for`]: returns `None` when
@@ -111,126 +88,203 @@ pub fn check_proof_for_cancellable(
     stop: Option<&AtomicBool>,
     deadline: Option<Instant>,
 ) -> Option<bool> {
-    let mut ctl = CancelCtl::new(stop, deadline);
-    let ok = check_ctl(board, proof, attacker, &mut ctl, false);
-    if ctl.was_cancelled() {
-        None
-    } else {
-        Some(ok)
-    }
+    let mut ctl = Control::new(stop, deadline, None);
+    check_proof_for_controlled(board, proof, attacker, &mut ctl).ok()
 }
 
 fn check(board: &Board, proof: &Proof, attacker: Color) -> bool {
-    let mut ctl = CancelCtl::new(None, None);
-    check_ctl(board, proof, attacker, &mut ctl, false)
+    let mut ctl = Control::unlimited();
+    check_strict_ctl(board, proof, attacker, &mut ctl).unwrap_or(false)
+}
+
+/// Integrated single-pass covering validation, current-board upper-bound
+/// computation, and longest-line extraction (Phase A-2).
+///
+/// At every `Defend` node, every *currently legal* defence must have a
+/// stored sub-certificate; stored replies that are illegal on the current
+/// board are skipped. A `Defend` node whose current legal set is empty
+/// passes when the defender is in check (mated without a move, bound 0).
+/// Every attacker move and `Mated` leaf is verified against the current
+/// board. Returns `Ok(None)` if the proof does not cover the current
+/// position, `Ok(Some(VerifiedProof))` when valid, or `Err(StopReason)`
+/// if interrupted by `ctl`.
+pub fn verify_proof_covering(
+    board: &Board,
+    proof: &Proof,
+    attacker: Color,
+    ctl: &mut Control,
+) -> Result<Option<VerifiedProof>, StopReason> {
+    let start_nodes = ctl.nodes_used();
+    let Some((upper_bound, mut rev_pv)) =
+        verify_covering_rec(board, proof, attacker, ctl)?
+    else {
+        return Ok(None);
+    };
+    rev_pv.reverse();
+    Ok(Some(VerifiedProof {
+        upper_bound,
+        pv: rev_pv,
+        visited_nodes: ctl.nodes_used().saturating_sub(start_nodes),
+    }))
+}
+
+fn verify_covering_rec(
+    board: &Board,
+    proof: &Proof,
+    attacker: Color,
+    ctl: &mut Control,
+) -> Result<Option<(usize, Vec<Move>)>, StopReason> {
+    ctl.step()?;
+    match proof {
+        Proof::Mated => {
+            if board.turn == attacker.opp()
+                && in_check(board, board.turn)
+                && legal_moves(board).is_empty()
+            {
+                Ok(Some((0, Vec::new())))
+            } else {
+                Ok(None)
+            }
+        }
+        Proof::Attack { mv, child } => {
+            if board.turn != attacker || !checking_moves(board).contains(mv) {
+                return Ok(None);
+            }
+            let Some((sub_ub, mut rev_pv)) =
+                verify_covering_rec(&board.apply(*mv), child, attacker, ctl)?
+            else {
+                return Ok(None);
+            };
+            rev_pv.push(*mv);
+            Ok(Some((1 + sub_ub, rev_pv)))
+        }
+        Proof::Defend { replies } => {
+            if board.turn != attacker.opp() {
+                return Ok(None);
+            }
+            let legal = legal_moves(board);
+            if legal.is_empty() {
+                return if in_check(board, board.turn) {
+                    Ok(Some((0, Vec::new())))
+                } else {
+                    Ok(None)
+                };
+            }
+            let mut best: Option<(usize, Move, Vec<Move>)> = None;
+            for mv in legal {
+                let Some((_, sub)) = replies.iter().find(|(rm, _)| *rm == mv) else {
+                    return Ok(None);
+                };
+                let Some((sub_ub, sub_rev_pv)) =
+                    verify_covering_rec(&board.apply(mv), sub, attacker, ctl)?
+                else {
+                    return Ok(None);
+                };
+                let cand_ub = 1 + sub_ub;
+                if best.as_ref().is_none_or(|(b_ub, _, _)| cand_ub > *b_ub) {
+                    best = Some((cand_ub, mv, sub_rev_pv));
+                }
+            }
+            let Some((best_ub, best_mv, mut best_rev_pv)) = best else {
+                return Ok(None);
+            };
+            best_rev_pv.push(best_mv);
+            Ok(Some((best_ub, best_rev_pv)))
+        }
+    }
 }
 
 /// Covering validation (Phase 0.1-5): like [`check_proof_for`],
 /// but a `Defend` node passes when every *currently legal*
-/// defence has a stored sub-certificate -- stored replies that
-/// are illegal at this board (for example interpositions the
-/// defender can no longer drop) are skipped, not verified. A
-/// `Defend` node whose current legal set is empty passes when
-/// the defender is in check (mated without a move). Attacker
-/// moves and `Mated` leaves are verified against the current
-/// board exactly as in the strict checker, so a stored move
-/// whose legality changed -- notably a pawn drop that became
-/// uchifuzume -- still fails.
-///
-/// Soundness: reuse sites establish that the board squares are
-/// identical and the defender's hand is component-wise no larger
-/// than at proof time; along any stored line both hands evolve
-/// identically, so at every node the current legal defences are
-/// a subset of the defences the tree was built against.
+/// defence has a stored sub-certificate.
 pub fn check_proof_covering(board: &Board, proof: &Proof, attacker: Color) -> bool {
-    let mut ctl = CancelCtl::new(None, None);
-    check_ctl(board, proof, attacker, &mut ctl, true)
+    let mut ctl = Control::unlimited();
+    matches!(
+        verify_proof_covering(board, proof, attacker, &mut ctl),
+        Ok(Some(_))
+    )
 }
 
-fn check_ctl(
+fn check_strict_ctl(
     board: &Board,
     proof: &Proof,
     attacker: Color,
-    ctl: &mut CancelCtl,
-    covering: bool,
-) -> bool {
-    if ctl.poll() {
-        return false;
-    }
+    ctl: &mut Control,
+) -> Result<bool, StopReason> {
+    ctl.step()?;
     match proof {
-        Proof::Mated => {
-            board.turn == attacker.opp()
-                && in_check(board, board.turn)
-                && legal_moves(board).is_empty()
-        }
+        Proof::Mated => Ok(board.turn == attacker.opp()
+            && in_check(board, board.turn)
+            && legal_moves(board).is_empty()),
         Proof::Attack { mv, child } => {
-            if board.turn != attacker {
-                return false;
+            if board.turn != attacker || !checking_moves(board).contains(mv) {
+                return Ok(false);
             }
-            if !checking_moves(board).contains(mv) {
-                return false;
-            }
-            check_ctl(&board.apply(*mv), child, attacker, ctl, covering)
+            check_strict_ctl(&board.apply(*mv), child, attacker, ctl)
         }
         Proof::Defend { replies } => {
             if board.turn != attacker.opp() {
-                return false;
+                return Ok(false);
             }
             let legal = legal_moves(board);
-            if covering {
-                if legal.is_empty() {
-                    // No defence exists now: sound only as a mate.
-                    return in_check(board, board.turn);
-                }
-                // Every current legal defence must be covered by
-                // a stored reply whose sub-certificate verifies.
-                // (With duplicate stored replies the first match
-                // decides; failure is conservative.)
-                for mv in &legal {
-                    let Some((_, sub)) = replies.iter().find(|(rm, _)| rm == mv) else {
-                        return false;
-                    };
-                    if !check_ctl(&board.apply(*mv), sub, attacker, ctl, true) {
-                        return false;
-                    }
-                }
-                return true;
-            }
             if legal.is_empty() || replies.len() != legal.len() {
-                return false;
+                return Ok(false);
             }
-            // Every legal defence must be present exactly once, and
-            // each sub-certificate must verify. (Move equality is on
-            // the full move data, and positions are re-derived by
-            // applying moves to the actual board.)
             let mut seen: Vec<Move> = Vec::with_capacity(replies.len());
             for (mv, sub) in replies {
                 if !legal.contains(mv) || seen.contains(mv) {
-                    return false;
+                    return Ok(false);
                 }
                 seen.push(*mv);
-                if !check_ctl(&board.apply(*mv), sub, attacker, ctl, false) {
-                    return false;
+                if !check_strict_ctl(&board.apply(*mv), sub, attacker, ctl)? {
+                    return Ok(false);
                 }
             }
-            true
+            Ok(true)
+        }
+    }
+}
+
+/// Clone a proof tree under [`Control`] so large tree copies respect
+/// budgets and cancellation (Phase A-4).
+pub fn clone_proof_controlled(proof: &Proof, ctl: &mut Control) -> Result<Proof, StopReason> {
+    ctl.step()?;
+    match proof {
+        Proof::Mated => Ok(Proof::Mated),
+        Proof::Attack { mv, child } => Ok(Proof::Attack {
+            mv: *mv,
+            child: Box::new(clone_proof_controlled(child, ctl)?),
+        }),
+        Proof::Defend { replies } => {
+            let mut out = Vec::with_capacity(replies.len());
+            for (mv, sub) in replies {
+                out.push((*mv, clone_proof_controlled(sub, ctl)?));
+            }
+            Ok(Proof::Defend { replies: out })
+        }
+    }
+}
+
+/// Number of plies (moves) in the longest certified line under [`Control`].
+pub fn proof_plies_controlled(proof: &Proof, ctl: &mut Control) -> Result<usize, StopReason> {
+    ctl.step()?;
+    match proof {
+        Proof::Mated => Ok(0),
+        Proof::Attack { child, .. } => Ok(1 + proof_plies_controlled(child, ctl)?),
+        Proof::Defend { replies } => {
+            let mut max_sub = 0usize;
+            for (_, sub) in replies {
+                max_sub = max_sub.max(proof_plies_controlled(sub, ctl)?);
+            }
+            Ok(1 + max_sub)
         }
     }
 }
 
 /// Number of plies (moves) in the longest certified line.
 pub fn proof_plies(proof: &Proof) -> usize {
-    match proof {
-        Proof::Mated => 0,
-        Proof::Attack { child, .. } => 1 + proof_plies(child),
-        Proof::Defend { replies } => {
-            1 + replies
-                .iter()
-                .map(|(_, sub)| proof_plies(sub))
-                .max()
-                .unwrap_or(0)
-        }
-    }
+    let mut ctl = Control::unlimited();
+    proof_plies_controlled(proof, &mut ctl).unwrap_or(0)
 }
 
 /// Build a certificate by exhaustive search, bounded by
@@ -271,14 +325,42 @@ pub fn build_proof_for_with_budget(
 }
 
 /// Outcome of a controlled build: the certificate (if found), the
-/// number of nodes actually consumed (Phase 0.1-3: callers charge
-/// this, not the full allowance), and whether the build stopped
-/// early on cancellation.
+/// number of nodes actually consumed, whether the build stopped on
+/// external cancellation/deadline, and the exact [`StopReason`] if any.
 #[derive(Debug)]
 pub struct BuildOutcome {
     pub proof: Option<Proof>,
     pub nodes_used: u64,
     pub cancelled: bool,
+    pub stop_reason: Option<StopReason>,
+}
+
+/// [`build_proof_for`] under an explicit shared [`Control`] context
+/// (Phase A-4).
+pub fn build_proof_for_with_control(
+    board: &Board,
+    attacker: Color,
+    max_plies: usize,
+    ctl: &mut Control,
+) -> BuildOutcome {
+    let start_nodes = ctl.nodes_used();
+    let mut builder = Builder {
+        attacker,
+        memo: HashMap::new(),
+        ctl,
+    };
+    let proof = builder.build(board, max_plies);
+    let stop_reason = builder.ctl.stop_reason();
+    let cancelled = matches!(
+        stop_reason,
+        Some(StopReason::Cancelled | StopReason::Deadline)
+    );
+    BuildOutcome {
+        proof: if stop_reason.is_some() { None } else { proof },
+        nodes_used: builder.ctl.nodes_used().saturating_sub(start_nodes),
+        cancelled,
+        stop_reason,
+    }
 }
 
 /// [`build_proof_for`] with a node budget plus cooperative
@@ -292,45 +374,44 @@ pub fn build_proof_for_controlled(
     stop: Option<&AtomicBool>,
     deadline: Option<Instant>,
 ) -> BuildOutcome {
-    let mut builder = Builder {
-        attacker,
-        memo: HashMap::new(),
-        budget,
-        ctl: CancelCtl::new(stop, deadline),
-        spent: 0,
-    };
-    let proof = builder.build(board, max_plies);
-    BuildOutcome {
-        proof,
-        nodes_used: builder.spent,
-        cancelled: builder.ctl.was_cancelled(),
-    }
+    let mut ctl = Control::new(stop, deadline, Some(budget));
+    build_proof_for_with_control(board, attacker, max_plies, &mut ctl)
 }
 
-struct Builder<'a> {
+struct Builder<'a, 'b> {
     attacker: Color,
     memo: HashMap<(String, usize), Option<Proof>>,
-    budget: u64,
-    ctl: CancelCtl<'a>,
-    spent: u64,
+    ctl: &'a mut Control<'b>,
 }
 
-impl<'a> Builder<'a> {
+impl<'a, 'b> Builder<'a, 'b> {
     fn build(&mut self, board: &Board, plies_left: usize) -> Option<Proof> {
-        if self.budget == 0 {
-            return None;
-        }
-        self.budget -= 1;
-        self.spent += 1;
-        if self.ctl.poll() {
+        if self.ctl.step().is_err() {
             return None;
         }
         let key = (board.to_sfen(), plies_left);
         if let Some(hit) = self.memo.get(&key) {
-            return hit.clone();
+            return match hit {
+                Some(p) => clone_proof_controlled(p, self.ctl).ok(),
+                None => None,
+            };
         }
         let result = self.build_uncached(board, plies_left);
-        self.memo.insert(key, result.clone());
+        if self.ctl.stop_reason().is_some() {
+            return None;
+        }
+        match &result {
+            Some(p) => {
+                if let Ok(cloned) = clone_proof_controlled(p, self.ctl) {
+                    self.memo.insert(key, Some(cloned));
+                } else {
+                    return None;
+                }
+            }
+            None => {
+                self.memo.insert(key, None);
+            }
+        }
         result
     }
 

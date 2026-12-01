@@ -57,9 +57,12 @@
 //! marked history-dependent.
 
 use crate::board::{Board, Move, Z_SQ, Z_TURN};
+use crate::control::{Control, StopReason};
 use crate::piece::Color;
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
-use crate::proof::{build_proof_for_controlled, check_proof_for, check_proof_for_cancellable, Proof};
+use crate::proof::{
+    build_proof_for_with_control, check_proof_for_controlled, Proof,
+};
 use crate::proofpieces::ProofPieces;
 use crate::solver::{verify_pv, verify_pv_for};
 use std::collections::HashMap;
@@ -495,32 +498,38 @@ impl DfpnSolver {
         // Proof-pieces reuse: a stored proof tree whose used
         // attacker pieces are covered by the current hand, against
         // a defender hand no larger than at proof time, yields a
-        // mating line for this exact position.
-        if let Some((line, tree_plies)) = self.ppt.lookup(board, self.attacker_color) {
-            if verify_pv(board, &line) {
-                self.last_proof_ms = 0;
-                if self.proof_only {
-                    return DfpnResult::Mate {
-                        pv: line,
+        // mating line and current-board upper bound for this position.
+        {
+            let mut root_ctl = Control::new(
+                self.stop.as_deref(),
+                self.deadline,
+                Some(self.visit_budget.min(500_000)),
+            );
+            match self
+                .ppt
+                .lookup_controlled(board, self.attacker_color, &mut root_ctl)
+            {
+                Ok(Some(vp)) if verify_pv(board, &vp.pv) => {
+                    self.last_proof_ms = 0;
+                    if self.proof_only {
+                        return DfpnResult::Mate {
+                            pv: vp.pv,
+                            visits: 0,
+                            nodes: 0,
+                            pv_minimal: false,
+                        };
+                    }
+                    return self.refine_mate(board, vp.pv, vp.upper_bound, 0, 0);
+                }
+                Err(StopReason::Cancelled | StopReason::Deadline) => {
+                    self.aborted = true;
+                    self.last_proof_ms = 0;
+                    return DfpnResult::Unknown {
                         visits: 0,
                         nodes: 0,
-                        pv_minimal: false,
                     };
                 }
-                // Normal mode: the cached proof settles the verdict,
-                // but the presented line goes through the same
-                // refinement as a fresh proof (shortest re-search +
-                // mudaai filtering). Proof reuse and line generation
-                // are separate concerns -- returning the raw
-                // extracted line here made the same position report
-                // different lengths on its first and second solve
-                // (review round 3, P1). The refinement bound is the
-                // tree's longest line, not the extracted line's
-                // length: the extracted line follows one defence and
-                // can be shorter than the position's strict mate
-                // length, which would make the bounded re-search
-                // fail on a valid proof (plan 0-4).
-                return self.refine_mate(board, line, tree_plies, 0, 0);
+                _ => {}
             }
         }
         let root = self.nodes.len();
@@ -804,14 +813,21 @@ impl DfpnSolver {
         let ppt_line = if self.path.contains(&child_board.hash) {
             None
         } else {
-            // The line may start with a defender move (the child is
-            // a defender-to-move node whose stored tree starts with
-            // a Defend node), so verify it role-explicitly -- the
-            // attacker-start `verify_pv` would reject every such
-            // line on parity alone (plan 0-2).
-            self.ppt
-                .lookup(&child_board, self.attacker_color)
-                .filter(|(line, _)| verify_pv_for(&child_board, line, self.attacker_color))
+            let mut child_ctl =
+                Control::new(self.stop.as_deref(), self.deadline, Some(100_000));
+            match self
+                .ppt
+                .lookup_controlled(&child_board, self.attacker_color, &mut child_ctl)
+            {
+                Ok(Some(vp)) if verify_pv_for(&child_board, &vp.pv, self.attacker_color) => {
+                    Some((vp.pv, vp.upper_bound))
+                }
+                Err(StopReason::Cancelled | StopReason::Deadline) => {
+                    self.aborted = true;
+                    None
+                }
+                _ => None,
+            }
         };
         let cidx = self.nodes.len();
         let (mut pn, mut dn) = (1u32, 1u32);
@@ -1186,71 +1202,67 @@ impl DfpnSolver {
     /// independent checker before it is stored, so arena quirks
     /// can never poison the cache.
     fn populate_proof_pieces(&mut self) {
-        // One shared budget pool for the whole harvest, integrated
-        // with the search's own limits (review round 3, P1): the
-        // arena walk, the per-node exhaustive rebuilds and the root
-        // fallback all draw from it, and cancellation / deadline
-        // stop the harvest. The exhaustive builders do not report
-        // their node usage, so each builder call is charged its
-        // full allowance. The walk is capped at half the pool so it
-        // cannot starve the root fallback -- the root entry is the
-        // one reuse depends on most, and an early version of this
-        // split let the walk drain the whole pool and silently
-        // dropped the root (caught by the z076 reuse test).
-        let pool: u32 = self.visit_budget.min(2_000_000) as u32;
-        let walk_cap = pool / 2;
-        let mut budget: u32 = walk_cap;
+        let pool = self.visit_budget.min(2_000_000);
+        let stop_arc = self.stop.clone();
+        let deadline = self.deadline;
+        let mut ctl = Control::new(stop_arc.as_deref(), deadline, Some(pool));
+        let mut walk_ctl = ctl.sub_budget(pool / 2);
         let mut inserted = 0;
         for idx in 0..self.nodes.len() {
-            if inserted >= 256 || budget == 0 {
-                break;
-            }
-            if idx % 32 == 0 && self.cancelled() {
+            if inserted >= 256 || walk_ctl.check_now().is_err() {
                 break;
             }
             if self.nodes[idx].pn != 0 || self.nodes[idx].history_dependent {
                 continue;
             }
-            if let Some(tree) = self.extract_arena_proof(idx, 0, &mut budget) {
-                let board = self.nodes[idx].board.clone();
-                match check_proof_for_cancellable(
-                    &board,
-                    &tree,
-                    self.attacker_color,
-                    self.stop.as_deref(),
-                    self.deadline,
-                ) {
-                    Some(true) => {
-                        self.ppt.insert(&board, tree, self.attacker_color);
-                        inserted += 1;
+            let tree = match self.extract_arena_proof(idx, 0, &mut walk_ctl) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            let board = self.nodes[idx].board.clone();
+            match check_proof_for_controlled(&board, &tree, self.attacker_color, &mut walk_ctl) {
+                Ok(true) => {
+                    if self
+                        .ppt
+                        .insert_controlled(&board, tree, self.attacker_color, &mut walk_ctl)
+                        .is_err()
+                    {
+                        break;
                     }
-                    Some(false) => {}
-                    None => break, // cancelled mid-harvest
+                    inserted += 1;
                 }
+                Ok(false) => {}
+                Err(_) => break,
             }
         }
+        ctl.absorb_child(&walk_ctl);
         // The root (arena index 0) matters most: if the arena walk
         // could not rebuild its tree (deep subtrees proven through
         // shared nodes), fall back to the exhaustive builder,
         // bounded by the df-pn line's length.
         let root_board = self.nodes[0].board.clone();
-        let fallback_allowance = pool - (walk_cap - budget);
-        if !self.ppt.has(&root_board, self.attacker_color)
-            && fallback_allowance > 0
-            && !self.cancelled()
-        {
+        if !self.ppt.has(&root_board, self.attacker_color) && ctl.check_now().is_ok() {
             if let Some(line) = self.extract_pv(0) {
-                let outcome = build_proof_for_controlled(
+                let outcome = build_proof_for_with_control(
                     &root_board,
                     self.attacker_color,
                     line.len(),
-                    fallback_allowance as u64,
-                    self.stop.as_deref(),
-                    self.deadline,
+                    &mut ctl,
                 );
                 if let Some(tree) = outcome.proof {
-                    if check_proof_for(&root_board, &tree, self.attacker_color) {
-                        self.ppt.insert(&root_board, tree, self.attacker_color);
+                    if let Ok(true) = check_proof_for_controlled(
+                        &root_board,
+                        &tree,
+                        self.attacker_color,
+                        &mut ctl,
+                    ) {
+                        let _ = self.ppt.insert_controlled(
+                            &root_board,
+                            tree,
+                            self.attacker_color,
+                            &mut ctl,
+                        );
                     }
                 }
             }
@@ -1258,80 +1270,74 @@ impl DfpnSolver {
     }
 
     /// Rebuild a `Proof` tree for a proven arena node from its
-    /// expanded children. Terminal nodes proven by an estimation
-    /// line have no tree in the arena and yield `None`.
+    /// expanded children under a shared [`Control`].
     fn extract_arena_proof(
         &self,
         idx: usize,
         depth: usize,
-        budget: &mut u32,
-    ) -> Option<Proof> {
-        if depth > 400 || *budget == 0 {
-            return None;
+        ctl: &mut Control,
+    ) -> Result<Option<Proof>, StopReason> {
+        ctl.step()?;
+        if depth > 400 {
+            return Ok(None);
         }
-        *budget -= 1;
         let node = &self.nodes[idx];
         if node.pn != 0 {
-            return None;
+            return Ok(None);
         }
         match &node.state {
             NodeState::Terminal | NodeState::Unexpanded => {
                 if !node.attacker && is_mated(&node.board) {
-                    Some(Proof::Mated)
+                    Ok(Some(Proof::Mated))
                 } else if node.pn == 0 {
-                    // Proven by an estimation line or a TT hit: the
-                    // arena holds a line, not a tree. Rebuild the
-                    // tree for this (small) subtree with the
-                    // exhaustive builder, bounded by the stored
-                    // proof's plies bound -- not by the extracted
-                    // line's length, which follows one defence and
-                    // can be shorter (Phase 0.1-2).
-                    let (_line, bound) = self.proof_pv.get(&idx)?;
-                    let allowance = (*budget).min(200_000);
-                    if allowance == 0 {
-                        return None;
+                    let Some((_line, bound)) = self.proof_pv.get(&idx) else {
+                        return Ok(None);
+                    };
+                    if ctl.remaining_budget().unwrap_or(0) == 0 {
+                        return Ok(None);
                     }
-                    // Role-explicit rebuild (Phase 0.1-1): this
-                    // node may be defender-to-move, where the
-                    // turn-based builder would certify the wrong
-                    // side. Charge the nodes actually consumed
-                    // (Phase 0.1-3), not the full allowance.
-                    let outcome = build_proof_for_controlled(
+                    let mut child_ctl = ctl.sub_budget(200_000);
+                    let outcome = build_proof_for_with_control(
                         &node.board,
                         self.attacker_color,
                         *bound,
-                        allowance as u64,
-                        self.stop.as_deref(),
-                        self.deadline,
+                        &mut child_ctl,
                     );
-                    *budget -= outcome.nodes_used.min(allowance as u64) as u32;
-                    outcome.proof
+                    ctl.absorb_child(&child_ctl);
+                    if let Some(reason) = ctl.stop_reason() {
+                        return Err(reason);
+                    }
+                    Ok(outcome.proof)
                 } else {
-                    None
+                    Ok(None)
                 }
             }
             NodeState::Expanded { moves, children } => {
                 if !node.attacker && children.len() != moves.len() {
-                    return None; // defender node partially expanded: no full tree
+                    return Ok(None); // defender node partially expanded: no full tree
                 }
                 if node.attacker {
                     for &(mv, c) in children {
                         if self.nodes[c].pn == 0 {
-                            let sub = self.extract_arena_proof(c, depth + 1, budget)?;
-                            return Some(Proof::Attack {
+                            let Some(sub) = self.extract_arena_proof(c, depth + 1, ctl)? else {
+                                return Ok(None);
+                            };
+                            return Ok(Some(Proof::Attack {
                                 mv,
                                 child: Box::new(sub),
-                            });
+                            }));
                         }
                     }
-                    None
+                    Ok(None)
                 } else {
                     let mut replies = Vec::with_capacity(children.len());
                     for &(mv, c) in children {
-                        let sub = self.extract_arena_proof(c, depth + 1, budget)?;
+                        let Some(sub) = self.extract_arena_proof(c, depth + 1, ctl)? else {
+                            return Ok(None);
+                        };
                         replies.push((mv, sub));
                     }
-                    Some(Proof::Defend { replies })
+                    Ok(Some(Proof::Defend { replies }))
                 }
             }
         }
