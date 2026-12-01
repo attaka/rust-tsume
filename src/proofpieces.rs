@@ -31,7 +31,7 @@
 use crate::board::{Board, Move};
 use crate::movegen::{checking_moves, in_check, legal_moves};
 use crate::piece::{Color, PieceKind};
-use crate::proof::{check_proof_for, proof_plies, Proof};
+use crate::proof::{check_proof_covering, proof_plies, Proof};
 use std::collections::HashMap;
 
 fn hand_index(kind: PieceKind) -> Option<usize> {
@@ -155,6 +155,16 @@ fn extract_line(board: &Board, proof: &Proof, attacker: Color) -> Option<Vec<Mov
                 if board.turn != attacker.opp() {
                     return false;
                 }
+                // Under a shrunken defender hand a Defend node can
+                // have no legal reply left at all: the defender is
+                // mated without moving, and the line ends here
+                // (mirrors the covering checker's rule).
+                {
+                    let legal0 = legal_moves(board);
+                    if legal0.is_empty() {
+                        return in_check(board, board.turn);
+                    }
+                }
                 // The extracted line is the proof's longest line:
                 // try the defender's replies longest-subtree first
                 // (Phase 0.1-2). Taking the first legal reply made
@@ -272,24 +282,22 @@ impl ProofPieces {
         {
             return None;
         }
-        // Soundness of reuse (plan 0-3): the hand-dominance
-        // conditions above do NOT by themselves guarantee that the
-        // stored tree still proves a forced mate at this position.
-        // A smaller defender hand can remove the only escape that
-        // kept an attacker pawn drop from being uchifuzume (an
-        // illegal pawn-drop mate), and in sou-gyoku positions a
-        // changed hand can change the legal-reply set in ways the
-        // subset argument does not capture. Legality of one mating
-        // line is not a proof of forced mate. So validate the
-        // *whole tree* against the current position with the
-        // independent checker -- every current legal defence must
-        // be covered, and every attacker move must be a legal
-        // checking move now -- and only then extract a line. A
-        // tree that does not validate is simply not reused; the
-        // caller searches instead. (Refining this into conditions
-        // under which full validation can be skipped is future
-        // work.)
-        if !check_proof_for(board, &entry.proof, attacker) {
+        // Soundness of reuse (plan 0-3, refined by Phase 0.1-5):
+        // the hand-dominance conditions above do NOT by themselves
+        // guarantee that the stored tree still proves a forced
+        // mate at this position, so validate the *whole tree*
+        // against the current position before extracting a line.
+        // The validation is the covering checker: at every Defend
+        // node, every *current* legal defence must have a stored
+        // sub-certificate (the subset argument in proof.rs shows
+        // the current defences are a subset of the stored ones
+        // when the defender's hand shrank), stored replies that
+        // are illegal now are skipped, and every attacker move
+        // must be a legal checking move *now* -- which is where a
+        // pawn drop that became uchifuzume is caught. A tree that
+        // does not validate is simply not reused; the caller
+        // searches instead.
+        if !check_proof_covering(board, &entry.proof, attacker) {
             return None;
         }
         let line = extract_line(board, &entry.proof, entry.attacker)?;

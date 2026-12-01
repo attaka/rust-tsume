@@ -112,7 +112,7 @@ pub fn check_proof_for_cancellable(
     deadline: Option<Instant>,
 ) -> Option<bool> {
     let mut ctl = CancelCtl::new(stop, deadline);
-    let ok = check_ctl(board, proof, attacker, &mut ctl);
+    let ok = check_ctl(board, proof, attacker, &mut ctl, false);
     if ctl.was_cancelled() {
         None
     } else {
@@ -122,10 +122,38 @@ pub fn check_proof_for_cancellable(
 
 fn check(board: &Board, proof: &Proof, attacker: Color) -> bool {
     let mut ctl = CancelCtl::new(None, None);
-    check_ctl(board, proof, attacker, &mut ctl)
+    check_ctl(board, proof, attacker, &mut ctl, false)
 }
 
-fn check_ctl(board: &Board, proof: &Proof, attacker: Color, ctl: &mut CancelCtl) -> bool {
+/// Covering validation (Phase 0.1-5): like [`check_proof_for`],
+/// but a `Defend` node passes when every *currently legal*
+/// defence has a stored sub-certificate -- stored replies that
+/// are illegal at this board (for example interpositions the
+/// defender can no longer drop) are skipped, not verified. A
+/// `Defend` node whose current legal set is empty passes when
+/// the defender is in check (mated without a move). Attacker
+/// moves and `Mated` leaves are verified against the current
+/// board exactly as in the strict checker, so a stored move
+/// whose legality changed -- notably a pawn drop that became
+/// uchifuzume -- still fails.
+///
+/// Soundness: reuse sites establish that the board squares are
+/// identical and the defender's hand is component-wise no larger
+/// than at proof time; along any stored line both hands evolve
+/// identically, so at every node the current legal defences are
+/// a subset of the defences the tree was built against.
+pub fn check_proof_covering(board: &Board, proof: &Proof, attacker: Color) -> bool {
+    let mut ctl = CancelCtl::new(None, None);
+    check_ctl(board, proof, attacker, &mut ctl, true)
+}
+
+fn check_ctl(
+    board: &Board,
+    proof: &Proof,
+    attacker: Color,
+    ctl: &mut CancelCtl,
+    covering: bool,
+) -> bool {
     if ctl.poll() {
         return false;
     }
@@ -142,13 +170,32 @@ fn check_ctl(board: &Board, proof: &Proof, attacker: Color, ctl: &mut CancelCtl)
             if !checking_moves(board).contains(mv) {
                 return false;
             }
-            check_ctl(&board.apply(*mv), child, attacker, ctl)
+            check_ctl(&board.apply(*mv), child, attacker, ctl, covering)
         }
         Proof::Defend { replies } => {
             if board.turn != attacker.opp() {
                 return false;
             }
             let legal = legal_moves(board);
+            if covering {
+                if legal.is_empty() {
+                    // No defence exists now: sound only as a mate.
+                    return in_check(board, board.turn);
+                }
+                // Every current legal defence must be covered by
+                // a stored reply whose sub-certificate verifies.
+                // (With duplicate stored replies the first match
+                // decides; failure is conservative.)
+                for mv in &legal {
+                    let Some((_, sub)) = replies.iter().find(|(rm, _)| rm == mv) else {
+                        return false;
+                    };
+                    if !check_ctl(&board.apply(*mv), sub, attacker, ctl, true) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             if legal.is_empty() || replies.len() != legal.len() {
                 return false;
             }
@@ -162,7 +209,7 @@ fn check_ctl(board: &Board, proof: &Proof, attacker: Color, ctl: &mut CancelCtl)
                     return false;
                 }
                 seen.push(*mv);
-                if !check_ctl(&board.apply(*mv), sub, attacker, ctl) {
+                if !check_ctl(&board.apply(*mv), sub, attacker, ctl, false) {
                     return false;
                 }
             }

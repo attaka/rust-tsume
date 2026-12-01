@@ -278,14 +278,6 @@ fn proof_pieces_incomplete_tree_not_reused() {
 /// the stored tree no longer validates there (its subtrees rely
 /// on a second interposition), so reuse is refused and the caller
 /// falls back to search.
-#[test]
-fn proof_pieces_unvalidatable_tree_not_reused() {
-    let board = Board::from_sfen(W2).unwrap();
-    let mut pp = ProofPieces::new();
-    pp.insert(&board, w2_tree(), Color::Black);
-    let smaller = Board::from_sfen("4k4/3P1P3/3S1S3/9/4R4/9/9/9/9 w p 1").unwrap();
-    assert!(pp.lookup(&smaller, Color::Black).is_none());
-}
 
 /// Phase 0.1-2: the line extracted on reuse is the stored tree's
 /// longest line (the defender's longest replies), not whichever
@@ -309,4 +301,79 @@ fn proof_pieces_lookup_extracts_the_longest_line() {
         bound,
         "extracted line must be the tree's longest line"
     );
+}
+
+/// Phase 0.1-5: reuse under a *shrunken* defender hand. (This
+/// scenario replaces the plan 0-3 test
+/// `proof_pieces_unvalidatable_tree_not_reused`, which asserted
+/// no reuse here; 0.1-5's covering validation supersedes it.)
+/// The W2
+/// tree was built with two white pawns in hand; with only one,
+/// the second-level interpositions are illegal and the strict
+/// checker rejects the tree (reply counts differ) -- but every
+/// currently legal defence is still covered, so the covering
+/// validation accepts and reuse succeeds.
+#[test]
+fn proof_pieces_reuse_with_shrunken_defender_hand() {
+    use rust_tsume::piece::Color;
+    use rust_tsume::proof::{check_proof_covering, check_proof_for};
+    use rust_tsume::solver::verify_pv_for;
+    let board = Board::from_sfen(W2).unwrap();
+    let shrunk = Board::from_sfen("4k4/3P1P3/3S1S3/9/4R4/9/9/9/9 w p 1").unwrap();
+    let tree = w2_tree();
+    assert!(
+        !check_proof_for(&shrunk, &tree, Color::Black),
+        "strict checker must reject the shrunken-hand tree"
+    );
+    assert!(check_proof_covering(&shrunk, &tree, Color::Black));
+    let mut pp = ProofPieces::new();
+    pp.insert(&board, tree, Color::Black);
+    let (line, bound) = pp
+        .lookup(&shrunk, Color::Black)
+        .expect("covering reuse must succeed under a shrunken defender hand");
+    assert_eq!(bound, 4);
+    assert!(
+        verify_pv_for(&shrunk, &line, Color::Black),
+        "extracted line must verify at the shrunken position: {line:?}"
+    );
+}
+
+/// Phase 0.1-5: covering validation still verifies attacker
+/// moves against the current board -- a stored pawn drop that is
+/// uchifuzume here must not validate, and the entry must not be
+/// reused.
+#[test]
+fn covering_validation_rejects_uchifuzume_attack() {
+    use rust_tsume::piece::{Color, PieceKind};
+    use rust_tsume::proof::{check_proof_covering, Proof};
+    // White king 1a, black bishop 5f, rook 2i, black pawn in hand:
+    // P*1b would be mate but is uchifuzume (illegal).
+    let board = Board::from_sfen("8k/9/9/9/9/4B4/9/9/7R1 b P 1").unwrap();
+    let tree = Proof::Attack {
+        mv: mv(None, 17, Some(PieceKind::Pawn)), // P*1b (1b = index 17)
+        child: Box::new(Proof::Mated),
+    };
+    assert!(!check_proof_covering(&board, &tree, Color::Black));
+    let mut pp = ProofPieces::new();
+    pp.insert(&board, tree, Color::Black);
+    assert!(pp.lookup(&board, Color::Black).is_none());
+}
+
+/// Phase 0.1-5: a tree that leaves a currently legal defence
+/// uncovered fails covering validation too.
+#[test]
+fn covering_validation_rejects_uncovered_defence() {
+    use rust_tsume::piece::{Color, PieceKind};
+    use rust_tsume::proof::{check_proof_covering, Proof};
+    let board = Board::from_sfen(W2).unwrap();
+    let incomplete = Proof::Defend {
+        replies: vec![(
+            mv(None, 13, Some(PieceKind::Pawn)),
+            Proof::Attack {
+                mv: mv(Some(40), 13, None),
+                child: Box::new(Proof::Mated),
+            },
+        )],
+    };
+    assert!(!check_proof_covering(&board, &incomplete, Color::Black));
 }
