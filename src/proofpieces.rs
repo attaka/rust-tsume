@@ -47,36 +47,57 @@ fn hand_index(kind: PieceKind) -> Option<usize> {
     }
 }
 
-/// Attacker hand pieces dropped anywhere in the proof tree, by
-/// hand-kind index.
-pub fn attacker_drops_used(proof: &Proof) -> [u8; 7] {
-    let mut used = [0u8; 7];
-    fn walk(p: &Proof, used: &mut [u8; 7]) {
+/// The attacker hand requirement of a proof tree, by hand-kind
+/// index: for each kind, the largest number of pieces that must be
+/// in hand at once along any single line of the tree, computed by
+/// simulating the boards along the walk (drops consume, captures
+/// replenish). This is the exact per-line requirement -- summing
+/// drops over all branches would overstate it, since branches are
+/// alternatives, not a sequence.
+pub fn attacker_hand_requirement(board: &Board, proof: &Proof) -> [u8; 7] {
+    let attacker = board.turn;
+    let start = *board.hand(attacker);
+    let mut need = [0u8; 7];
+    fn walk(
+        board: &Board,
+        p: &Proof,
+        attacker: Color,
+        start: &[u8; 7],
+        need: &mut [u8; 7],
+    ) {
         match p {
             Proof::Mated => {}
             Proof::Attack { mv, child } => {
                 if mv.from.is_none() {
                     if let Some(kind) = mv.drop_kind {
                         if let Some(i) = hand_index(kind) {
-                            used[i] += 1;
+                            // Pieces of this kind consumed net along
+                            // the path so far, plus this drop.
+                            let in_hand = board.hand(attacker)[i];
+                            let required = start[i] - in_hand + 1;
+                            if required > need[i] {
+                                need[i] = required;
+                            }
                         }
                     }
                 }
-                walk(child, used);
+                walk(&board.apply(*mv), child, attacker, start, need);
             }
             Proof::Defend { replies } => {
-                for (_, sub) in replies {
-                    walk(sub, used);
+                for (mv, sub) in replies {
+                    walk(&board.apply(*mv), sub, attacker, start, need);
                 }
             }
         }
     }
-    walk(proof, &mut used);
-    used
+    walk(board, proof, attacker, &start, &mut need);
+    need
 }
 
 struct Entry {
     proof: Proof,
+    /// Per-kind attacker hand requirement (see
+    /// [`attacker_hand_requirement`]).
     atk_used: [u8; 7],
     def_hand: [u8; 7],
     attacker: Color,
@@ -169,11 +190,17 @@ impl ProofPieces {
         self.hits
     }
 
+    /// Whether any entry exists for `board`'s squares and turn
+    /// (regardless of whether its hand conditions transfer).
+    pub fn has(&self, board: &Board) -> bool {
+        self.map.contains_key(&key(board))
+    }
+
     /// Record a proof tree for `board`'s position.
     pub fn insert(&mut self, board: &Board, proof: Proof) {
         let attacker = board.turn;
         let entry = Entry {
-            atk_used: attacker_drops_used(&proof),
+            atk_used: attacker_hand_requirement(board, &proof),
             def_hand: *board.hand(attacker.opp()),
             proof,
             attacker,

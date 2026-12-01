@@ -46,6 +46,13 @@ pub fn check_proof(board: &Board, proof: &Proof) -> bool {
     check(board, proof, board.turn)
 }
 
+/// Verify a certificate for a mid-line position whose side to
+/// move may be the defender, with the attacker colour given
+/// explicitly (used when harvesting trees from a search arena).
+pub fn check_proof_for(board: &Board, proof: &Proof, attacker: Color) -> bool {
+    check(board, proof, attacker)
+}
+
 fn check(board: &Board, proof: &Proof, attacker: Color) -> bool {
     match proof {
         Proof::Mated => {
@@ -110,10 +117,19 @@ pub fn proof_plies(proof: &Proof) -> usize {
 /// prove no-mate (SEMANTICS.md section 8: that would need a
 /// no-mate certificate, not yet implemented).
 pub fn build_proof(board: &Board, max_plies: usize) -> Option<Proof> {
+    build_proof_with_budget(board, max_plies, 4_000_000)
+}
+
+/// [`build_proof`] with an explicit internal node budget.
+pub fn build_proof_with_budget(
+    board: &Board,
+    max_plies: usize,
+    budget: u64,
+) -> Option<Proof> {
     let mut builder = Builder {
         attacker: board.turn,
         memo: HashMap::new(),
-        budget: 4_000_000,
+        budget,
     };
     builder.build(board, max_plies)
 }

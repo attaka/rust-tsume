@@ -64,32 +64,41 @@ fn main() {
                         continue;
                     }
                     let s = sfen(k, (slider, (file, rank)), hand);
-                    let b = Board::from_sfen(&s).unwrap();
-                    let (ov, _) = oracle_solve(&b, 60_000);
-                    let d = match ov {
-                        OracleVerdict::Mate(d) => d,
-                        _ => {
-                            skipped += 1;
+                    // Cheap filter first: only an unsafe NoMate can
+                    // be a GHI counterexample. (Distance differences
+                    // are not reported: proof-only df-pn does not
+                    // promise a shortest line.)
+                    if !matches!(dfpn(&s, true), DfpnResult::NoMate { .. }) {
+                        continue;
+                    }
+                    // A safe-mode Mate is already a counterexample:
+                    // safe proofs are sound, so the unsafe NoMate
+                    // flipped a real mate.
+                    match dfpn(&s, false) {
+                        DfpnResult::Mate { .. } => {
+                            found += 1;
+                            println!("GHI-COUNTEREXAMPLE: {s} unsafe=NoMate safe=Mate");
                             continue;
                         }
-                    };
-                    checked += 1;
-                    match dfpn(&s, true) {
-                        DfpnResult::NoMate { .. } => {
-                            found += 1;
-                            println!("GHI-COUNTEREXAMPLE: {s} oracle=Mate({d}) unsafe=NoMate safe={:?}",
-                                match dfpn(&s, false) {
-                                    DfpnResult::Mate { .. } => "Mate",
-                                    DfpnResult::NoMate { .. } => "NoMate",
-                                    DfpnResult::Unknown { .. } => "Unknown",
-                                });
-                        }
-                        DfpnResult::Mate { pv, .. } => {
-                            if pv.len() as u32 != d {
-                                println!("DISTANCE-DIFF: {s} oracle={d} unsafe pv={}", pv.len());
-                            }
-                        }
+                        DfpnResult::NoMate { .. } => continue,
                         DfpnResult::Unknown { .. } => {}
+                    }
+                    // Unresolved: the stopgap distrusted the
+                    // disproof. Ask the oracle with a large cap.
+                    let b = Board::from_sfen(&s).unwrap();
+                    let (ov, _) = oracle_solve(&b, 3_000_000);
+                    match ov {
+                        OracleVerdict::Mate(d) => {
+                            checked += 1;
+                            found += 1;
+                            println!("GHI-COUNTEREXAMPLE: {s} oracle=Mate({d}) unsafe=NoMate safe=Unknown");
+                        }
+                        OracleVerdict::NoMate => {
+                            checked += 1;
+                        }
+                        OracleVerdict::Unknown => {
+                            skipped += 1;
+                        }
                     }
                 }
             }

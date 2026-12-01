@@ -71,8 +71,11 @@ fn proof_pieces_reuse_z076_second_solve_is_free() {
     match solve(&mut s, Z076) {
         DfpnResult::Mate { visits, pv, .. } => {
             assert_eq!(visits, 0);
-            // The stored tree is the strict proof: 9 plies.
-            assert_eq!(pv.len(), 9);
+            // A line extracted from the stored strict proof tree:
+            // a genuine mating line of at most the strict 9 plies
+            // (extraction picks the first available defence, which
+            // may mate sooner than the longest branch).
+            assert!(!pv.is_empty() && pv.len() <= 9);
         }
         other => panic!("expected cached mate, got {other:?}"),
     }

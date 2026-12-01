@@ -59,7 +59,7 @@
 use crate::board::{Board, Move, Z_SQ, Z_TURN};
 use crate::piece::Color;
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
-use crate::proof::{check_proof, Proof};
+use crate::proof::{check_proof_for, Proof};
 use crate::proofpieces::ProofPieces;
 use crate::solver::verify_pv;
 use std::collections::HashMap;
@@ -1162,9 +1162,27 @@ impl DfpnSolver {
             }
             if let Some(tree) = self.extract_arena_proof(idx, 0, &mut budget) {
                 let board = self.nodes[idx].board.clone();
-                if check_proof(&board, &tree) {
+                if check_proof_for(&board, &tree, self.attacker_color) {
                     self.ppt.insert(&board, tree);
                     inserted += 1;
+                }
+            }
+        }
+        // The root (arena index 0) matters most: if the arena walk
+        // could not rebuild its tree (deep subtrees proven through
+        // shared nodes), fall back to the exhaustive builder,
+        // bounded by the df-pn line's length.
+        let root_board = self.nodes[0].board.clone();
+        if !self.ppt.has(&root_board) {
+            if let Some(line) = self.extract_pv(0) {
+                if let Some(tree) = crate::proof::build_proof_with_budget(
+                    &root_board,
+                    line.len(),
+                    4_000_000,
+                ) {
+                    if check_proof_for(&root_board, &tree, self.attacker_color) {
+                        self.ppt.insert(&root_board, tree);
+                    }
                 }
             }
         }
@@ -1188,16 +1206,28 @@ impl DfpnSolver {
             return None;
         }
         match &node.state {
-            NodeState::Terminal => {
+            NodeState::Terminal | NodeState::Unexpanded => {
                 if !node.attacker && is_mated(&node.board) {
                     Some(Proof::Mated)
+                } else if node.pn == 0 {
+                    // Proven by an estimation line or a TT hit: the
+                    // arena holds a line, not a tree. Rebuild the
+                    // tree for this (small) subtree with the
+                    // exhaustive builder, bounded by the line's
+                    // length.
+                    let line = self.proof_pv.get(&idx)?;
+                    crate::proof::build_proof_with_budget(
+                        &node.board,
+                        line.len(),
+                        200_000,
+                    )
                 } else {
                     None
                 }
             }
             NodeState::Expanded { moves, children } => {
-                if children.len() != moves.len() {
-                    return None; // partially expanded: no full tree
+                if !node.attacker && children.len() != moves.len() {
+                    return None; // defender node partially expanded: no full tree
                 }
                 if node.attacker {
                     for &(mv, c) in children {
@@ -1219,7 +1249,6 @@ impl DfpnSolver {
                     Some(Proof::Defend { replies })
                 }
             }
-            NodeState::Unexpanded => None,
         }
     }
 
