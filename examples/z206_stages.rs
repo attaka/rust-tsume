@@ -147,6 +147,13 @@ fn main() {
             let board2 = board.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
+                // Self-test hook (PR #9 review follow-up):
+                // RT_STAGE_TEST_PANIC=1 makes the worker die
+                // abnormally so the thread_error path can be
+                // exercised on demand.
+                if std::env::var("RT_STAGE_TEST_PANIC").is_ok() {
+                    panic!("deliberate test panic in solver worker");
+                }
                 let mut solver = Solver::new(u64::MAX);
                 solver.set_exclude_mudaai(false);
                 let r = solver.solve(&board2, bound);
@@ -155,13 +162,25 @@ fn main() {
             let t0 = Instant::now();
             let result = match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
                 Ok(r) => r,
-                Err(_) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     println!(
                         "Z206STAGE\tstage={stage}\tbound={bound}\tverdict=timeout\ttotal_ms={}\tpeak_rss_kb={}",
                         t0.elapsed().as_millis(),
                         peak_rss_kb()
                     );
                     return;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    // The worker thread died abnormally (e.g.
+                    // panicked) without sending a result. This
+                    // is NOT a timeout: report it distinctly
+                    // and exit non-zero (PR #9 review follow-up).
+                    println!(
+                        "Z206STAGE\tstage={stage}\tbound={bound}\tverdict=thread_error\ttotal_ms={}\tpeak_rss_kb={}",
+                        t0.elapsed().as_millis(),
+                        peak_rss_kb()
+                    );
+                    std::process::exit(2);
                 }
             };
             let total_ms = t0.elapsed().as_millis();
