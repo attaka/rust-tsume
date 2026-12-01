@@ -649,3 +649,332 @@ fn ghi_counterexample_robustness_profile() {
     );
     let _ = remove_edge_mutations(&base);
 }
+
+// ---------------------------------------------------------------------------
+// Cycle 3: SCC machinery (correctness gate for recovery work).
+// ---------------------------------------------------------------------------
+
+use rust_tsume::soundness::{scc_exact_solve, tarjan_scc};
+
+#[test]
+fn scc_exact_solve_matches_reference_everywhere() {
+    use rust_tsume::soundness::GenConfig;
+    let cfgs = [
+        GenConfig {
+            nodes: 9,
+            alternating: true,
+            forward_edge_permille: 300,
+            back_edge_permille: 0,
+            mate_leaf_permille: 160,
+            duplicate_edges: false,
+        },
+        GenConfig {
+            nodes: 9,
+            alternating: true,
+            forward_edge_permille: 260,
+            back_edge_permille: 120,
+            mate_leaf_permille: 140,
+            duplicate_edges: false,
+        },
+        GenConfig {
+            nodes: 9,
+            alternating: true,
+            forward_edge_permille: 420,
+            back_edge_permille: 160,
+            mate_leaf_permille: 120,
+            duplicate_edges: false,
+        },
+        GenConfig {
+            nodes: 9,
+            alternating: false,
+            forward_edge_permille: 300,
+            back_edge_permille: 150,
+            mate_leaf_permille: 180,
+            duplicate_edges: true,
+        },
+        GenConfig {
+            nodes: 12,
+            alternating: true,
+            forward_edge_permille: 200,
+            back_edge_permille: 300,
+            mate_leaf_permille: 100,
+            duplicate_edges: false,
+        },
+    ];
+    for (ci, cfg) in cfgs.iter().enumerate() {
+        for seed in 0..400u64 {
+            let g = gen_graph(seed, cfg);
+            assert_eq!(
+                scc_exact_solve(&g),
+                reference_solve(&g),
+                "cfg {ci} seed {seed}: SCC exact solver disagrees with reference"
+            );
+        }
+    }
+    // Biased GHI family too.
+    for pad in 0..=3usize {
+        for seed in 0..20u64 {
+            let g = gen_ghi_biased(seed, pad);
+            assert_eq!(scc_exact_solve(&g), reference_solve(&g));
+        }
+    }
+}
+
+#[test]
+fn tarjan_scc_groups_cycle_members() {
+    let g = decode(GHI_COUNTEREXAMPLE);
+    let comp = tarjan_scc(&g);
+    // 3, 5, 7, 9 form the cycle of the counterexample.
+    assert_eq!(comp[3], comp[5]);
+    assert_eq!(comp[5], comp[7]);
+    assert_eq!(comp[7], comp[9]);
+    // Node 10 (mate leaf) is its own component.
+    assert_ne!(comp[10], comp[3]);
+}
+
+// ---------------------------------------------------------------------------
+// Cycle 3: disproof-recovery strategies.
+// ---------------------------------------------------------------------------
+
+use rust_tsume::soundness::GMode;
+
+fn verdict_of(g: &rust_tsume::oracle::Graph, mode: GMode) -> GVerdict {
+    let cfg = DfpnConfig {
+        budget: 50_000,
+        stopgap: mode == GMode::Stopgap,
+        share: true,
+    };
+    GraphDfpn::with_mode(g, cfg, mode).solve_root().0
+}
+
+#[test]
+fn scc_conditioned_sharing_is_exact_on_corpora() {
+    // Random sweep (5 configs x 200 seeds): the SCC-keyed
+    // cache must reproduce the exact verdict on every graph
+    // within budget — no false verdicts, no unknowns.
+    let cfgs = [
+        GenConfig {
+            nodes: 9,
+            alternating: true,
+            forward_edge_permille: 300,
+            back_edge_permille: 0,
+            mate_leaf_permille: 160,
+            duplicate_edges: false,
+        },
+        GenConfig {
+            nodes: 9,
+            alternating: true,
+            forward_edge_permille: 260,
+            back_edge_permille: 120,
+            mate_leaf_permille: 140,
+            duplicate_edges: false,
+        },
+        GenConfig {
+            nodes: 9,
+            alternating: true,
+            forward_edge_permille: 420,
+            back_edge_permille: 160,
+            mate_leaf_permille: 120,
+            duplicate_edges: false,
+        },
+        GenConfig {
+            nodes: 9,
+            alternating: false,
+            forward_edge_permille: 300,
+            back_edge_permille: 150,
+            mate_leaf_permille: 180,
+            duplicate_edges: true,
+        },
+        GenConfig {
+            nodes: 12,
+            alternating: true,
+            forward_edge_permille: 200,
+            back_edge_permille: 300,
+            mate_leaf_permille: 100,
+            duplicate_edges: false,
+        },
+    ];
+    for (ci, cfg) in cfgs.iter().enumerate() {
+        for seed in 0..200u64 {
+            let g = gen_graph(seed, cfg);
+            let truth = reference_solve(&g)[0];
+            let v = verdict_of(&g, GMode::SccConditioned);
+            match truth {
+                Some(_) => assert_eq!(v, GVerdict::Mate, "cfg {ci} seed {seed}: must confirm mate"),
+                None => assert_eq!(
+                    v,
+                    GVerdict::NoMate,
+                    "cfg {ci} seed {seed}: must confirm nomate"
+                ),
+            }
+        }
+    }
+    // Biased GHI family: unsafe sharing falsely disproves
+    // half of these; SCC conditioning must decide all.
+    for pad in 0..=3usize {
+        for seed in 0..200u64 {
+            let g = gen_ghi_biased(seed, pad);
+            assert_eq!(verdict_of(&g, GMode::SccConditioned), GVerdict::Mate);
+        }
+    }
+    // Mutations of the counterexample.
+    use rust_tsume::soundness::{add_edge_mutations, remove_edge_mutations};
+    let base = decode(GHI_COUNTEREXAMPLE);
+    let mut corpus = add_edge_mutations(&base);
+    corpus.extend(remove_edge_mutations(&base));
+    for g in &corpus {
+        let truth = reference_solve(g)[0];
+        let v = verdict_of(g, GMode::SccConditioned);
+        match truth {
+            Some(_) => assert_eq!(v, GVerdict::Mate),
+            None => assert_eq!(v, GVerdict::NoMate),
+        }
+    }
+}
+
+#[test]
+fn pessimistic_mode_never_falsely_decides() {
+    // Soundness of the pessimistic pricing: verdicts may be
+    // Unknown, but never wrong, on the random sweep.
+    let cfg = GenConfig {
+        nodes: 9,
+        alternating: true,
+        forward_edge_permille: 260,
+        back_edge_permille: 120,
+        mate_leaf_permille: 140,
+        duplicate_edges: false,
+    };
+    for seed in 0..300u64 {
+        let g = gen_graph(seed, &cfg);
+        let truth = reference_solve(&g)[0];
+        match (verdict_of(&g, GMode::Pessimistic), truth) {
+            (GVerdict::Mate, None) => panic!("seed {seed}: false mate"),
+            (GVerdict::NoMate, Some(_)) => panic!("seed {seed}: false nomate"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn false_nomate_can_kill_two_mate_root_branches() {
+    // Adversarial review of Cycle 2 (F10): the original
+    // classification claimed all alternative root branches
+    // are truly non-mate. These three single-edge additions
+    // to biased graphs have BOTH root children truly mate,
+    // yet the unsafe model falsely disproves the root: one
+    // pollution cone poisons both branches jointly. The
+    // stopgap model stays correct on all three.
+    let cases = [
+        "O>1,2;A>3,4;A>5,13;O>6,8;O>12,7;O>7;A>5;A>3;A>9;A!;O>11;A!;A;O>14;A>15;O>16;A>10",
+        "O>1,2;A>3,4;A>5,13;O>6,8;O>12,5;O>7;A>5;A>3;A>9;A!;O>11;A!;A;O>14;A>15;O>16;A>17;O>18;A>10",
+        "O>1,2;A>3,4;A>5,13;O>6,8;O>12,7;O>7;A>5;A>3;A>9;A!;O>11;A!;A;O>14;A>15;O>16;A>17;O>18;A>10",
+    ];
+    for enc in cases {
+        let g = decode(enc);
+        let truth = reference_solve(&g);
+        assert!(
+            truth[0].is_some() && truth[1].is_some() && truth[2].is_some(),
+            "{enc}: both root children must be truly mate"
+        );
+        assert_eq!(
+            compare_graph(
+                &g,
+                DfpnConfig {
+                    budget: 50_000,
+                    stopgap: false,
+                    share: true
+                }
+            ),
+            Some(Mismatch::FalseNoMate),
+            "{enc}: unsafe model must falsely disprove"
+        );
+        assert_eq!(
+            compare_graph(
+                &g,
+                DfpnConfig {
+                    budget: 50_000,
+                    stopgap: true,
+                    share: true
+                }
+            ),
+            None,
+            "{enc}: stopgap model must stay correct"
+        );
+    }
+}
+
+#[test]
+fn scc_conditioned_known_completeness_ceiling() {
+    // Adversarial review of Cycle 3 (F11): soundness held on
+    // ~72k graphs, but this dense non-alternating graph
+    // (20 nodes, duplicate edges) is a hard completeness
+    // ceiling for the model: the search freezes at the
+    // model's step cap (visits 146,557) and no budget
+    // increase decides it. The verdict is Unknown — never
+    // wrong — on a truly-NoMate root. If a future model
+    // change decides this graph, update this test and F11
+    // deliberately; do not let the change pass silently.
+    let enc = "O>0,3,8,12,14,18;A>0,1,2,5,5,15;O>2,4,5,6,10,17;O>0,1,2,9,10,13,13,19;O>2,3,4,9,11,15,17,17;A>3,7,10;O>0,1,3,4,5,6,17,18,18;O>1,2,3,5,6,7,14,15,16;O>0,1,2,3,4,7,8,9,11,12,13,19;O>0,1,2,3,4,6,8,9,11,13,18;O>0,3,7,8,17;A>1,2,4,5,7,8,9,10,11,19;O>1,4,5,7,9,10,11,12,18;A>0,1,5,6,10,13,14,16,18;A>1,2,4,5,9,10,11,12,19;O>0,1,2,3,4,5,9,10,11,12,14,15;O>5,6,7,10,13,15,16;O>1,3,6,9,12,13,14,15,17;O>1,2,3,4,6,7,8,9,10,12,13,14,15,16,18;O>0,3,4,5,6,7,8,12,13,14,15,17,18,19";
+    let g = decode(enc);
+    assert_eq!(reference_solve(&g)[0], None, "root must be truly NoMate");
+    let cfg = DfpnConfig {
+        budget: 1_000_000,
+        stopgap: false,
+        share: true,
+    };
+    let (v, visits) = GraphDfpn::with_mode(&g, cfg, GMode::SccConditioned).solve_root();
+    assert_eq!(v, GVerdict::Unknown);
+    assert_eq!(visits, 146_557, "step-cap freeze point (F11)");
+}
+
+// ---------------------------------------------------------------------------
+// Cycle 5: stale history-dependence flags (GHI.md section 3).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stale_stopgap_collapses_to_unsafe_on_structured_corpora() {
+    // With aggregation-time re-propagation of the
+    // history_dependent flag removed (StaleStopgap), the
+    // stopgap's protection collapses entirely on the
+    // structured corpora: exactly the unsafe model's
+    // failure counts (400 FalseNoMate on the GHI family,
+    // 104 on the mutation corpus). The base counterexample
+    // is decided wrongly too.
+    let base = decode(GHI_COUNTEREXAMPLE);
+    let cfg = DfpnConfig {
+        budget: 50_000,
+        stopgap: true,
+        share: true,
+    };
+    assert_eq!(
+        GraphDfpn::with_mode(&base, cfg, GMode::StaleStopgap)
+            .solve_root()
+            .0,
+        GVerdict::NoMate,
+        "stale stopgap must falsely disprove the counterexample"
+    );
+    assert_eq!(
+        GraphDfpn::with_mode(&base, cfg, GMode::Stopgap)
+            .solve_root()
+            .0,
+        GVerdict::Mate,
+        "fresh stopgap must stay correct"
+    );
+    let mut fn_count = 0u32;
+    for pad in 0..=3usize {
+        for seed in 0..200u64 {
+            let g = gen_ghi_biased(seed, pad);
+            if GraphDfpn::with_mode(&g, cfg, GMode::StaleStopgap)
+                .solve_root()
+                .0
+                == GVerdict::NoMate
+            {
+                fn_count += 1;
+            }
+        }
+    }
+    assert_eq!(
+        fn_count, 400,
+        "stale stopgap must match the unsafe failure count"
+    );
+}

@@ -564,6 +564,173 @@ struct GNode {
     history_dependent: bool,
 }
 
+/// Search strategy variants for the graph df-pn model
+/// (Cycle 3: recovering disproofs lost to the GHI stopgap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GMode {
+    /// Production stopgap: history-dependent nodes are not
+    /// shared, and a history-dependent root disproof is
+    /// reported as Unknown.
+    Stopgap,
+    /// Naive sharing: all stored values trusted (unsound
+    /// under GHI; the upper-bound reference).
+    Unsafe,
+    /// Repetition leaves are priced as Unknown (pn = dn =
+    /// INF) instead of disproofs. Any definite verdict then
+    /// rests on a repetition-free proof tree, which is a
+    /// genuine proof; cycles simply fail to decide.
+    Pessimistic,
+    /// Production stopgap with *stale* history-dependence
+    /// flags: `history_dependent` is set only by direct
+    /// repetition events at expansion/selection time and is
+    /// NOT re-propagated from children at aggregation time.
+    /// This models the residual risk documented in GHI.md
+    /// section 3: a node that finished aggregating before a
+    /// child became history-dependent keeps the values (and
+    /// the clean flag) it had.
+    StaleStopgap,
+    /// Sharing keyed by (node, path history restricted to
+    /// the node's own SCC). Path dependence can only arise
+    /// inside an SCC (a repetition closes a cycle, and a
+    /// cycle lies within one SCC), so values are reused
+    /// only under histories that agree on everything that
+    /// can matter. Root disproofs are trusted (that is the
+    /// claim under test).
+    SccConditioned,
+}
+
+/// Strongly connected components via Tarjan's algorithm.
+/// Returns the component id of every node; ids are assigned
+/// in reverse topological order of the condensation
+/// (a component's successors always have smaller ids...
+/// concretely: components are numbered in the order their
+/// roots finish, which is a valid reverse topological
+/// order for processing sinks first).
+pub fn tarjan_scc(graph: &Graph) -> Vec<usize> {
+    struct Tarjan<'a> {
+        graph: &'a Graph,
+        index: Vec<usize>,
+        low: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        comp: Vec<usize>,
+        next_index: usize,
+        next_comp: usize,
+    }
+    impl Tarjan<'_> {
+        fn strongconnect(&mut self, v: usize) {
+            self.index[v] = self.next_index;
+            self.low[v] = self.next_index;
+            self.next_index += 1;
+            self.stack.push(v);
+            self.on_stack[v] = true;
+            let children = self.graph.children[v].clone();
+            for w in children {
+                if w >= self.graph.kinds.len() {
+                    continue;
+                }
+                if self.index[w] == usize::MAX {
+                    self.strongconnect(w);
+                    self.low[v] = self.low[v].min(self.low[w]);
+                } else if self.on_stack[w] {
+                    self.low[v] = self.low[v].min(self.index[w]);
+                }
+            }
+            if self.low[v] == self.index[v] {
+                loop {
+                    let w = self.stack.pop().unwrap();
+                    self.on_stack[w] = false;
+                    self.comp[w] = self.next_comp;
+                    if w == v {
+                        break;
+                    }
+                }
+                self.next_comp += 1;
+            }
+        }
+    }
+    let n = graph.kinds.len();
+    let mut t = Tarjan {
+        graph,
+        index: vec![usize::MAX; n],
+        low: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        comp: vec![usize::MAX; n],
+        next_index: 0,
+        next_comp: 0,
+    };
+    for v in 0..n {
+        if t.index[v] == usize::MAX {
+            t.strongconnect(v);
+        }
+    }
+    t.comp
+}
+
+/// Exact solver organised by SCCs: components are processed
+/// in Tarjan completion order (successors first), and each
+/// component's distances are computed by attractor iteration
+/// using already-final values for exits and iterating inside
+/// the component. Must agree with [`reference_solve`]
+/// everywhere (tested); it exists to measure the cost of
+/// exact cycle resolution as a recovery mechanism.
+pub fn scc_exact_solve(graph: &Graph) -> Vec<Option<u32>> {
+    let n = graph.kinds.len();
+    let comp = tarjan_scc(graph);
+    let ncomp = comp.iter().max().map_or(0, |m| m + 1);
+    let mut dist: Vec<Option<u32>> = vec![None; n];
+    for v in 0..n {
+        if graph.mate_leaf[v] {
+            dist[v] = Some(0);
+        }
+    }
+    // Tarjan ids: a component's successors have *larger* or
+    // smaller ids? Roots finish in reverse topological order:
+    // the first completed component is a sink. Ids therefore
+    // increase away from sinks; process ids ascending.
+    for c in 0..ncomp {
+        let members: Vec<usize> = (0..n).filter(|&v| comp[v] == c).collect();
+        // Attractor iteration inside the component.
+        loop {
+            let mut changed = false;
+            for &v in &members {
+                if graph.mate_leaf[v] {
+                    continue;
+                }
+                let cand = match graph.kinds[v] {
+                    NodeKind::Or => graph.children[v]
+                        .iter()
+                        .filter_map(|&ch| dist[ch])
+                        .min()
+                        .map(|m| m + 1),
+                    NodeKind::And => {
+                        if graph.children[v].is_empty() {
+                            None
+                        } else if graph.children[v].iter().all(|&ch| dist[ch].is_some()) {
+                            graph.children[v]
+                                .iter()
+                                .filter_map(|&ch| dist[ch])
+                                .max()
+                                .map(|m| m + 1)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if cand != dist[v] && (dist[v].is_none() || cand < dist[v]) {
+                    dist[v] = cand;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    dist
+}
+
 /// Depth-first proof-number search over an abstract AND/OR graph,
 /// re-creating the production solver's structural decisions:
 ///
@@ -587,8 +754,11 @@ struct GNode {
 pub struct GraphDfpn<'a> {
     graph: &'a Graph,
     cfg: DfpnConfig,
+    mode: GMode,
+    /// SCC id per graph node (SccConditioned mode only).
+    scc: Vec<usize>,
     arena: Vec<GNode>,
-    shared: HashMap<usize, usize>,
+    shared: HashMap<(usize, Vec<usize>), usize>,
     visits: u64,
     /// Global search-step counter (loop iterations across all
     /// recursive calls). Classic df-pn progress arguments rely on
@@ -602,15 +772,50 @@ pub struct GraphDfpn<'a> {
 
 impl<'a> GraphDfpn<'a> {
     pub fn new(graph: &'a Graph, cfg: DfpnConfig) -> Self {
+        let mode = if cfg.stopgap {
+            GMode::Stopgap
+        } else {
+            GMode::Unsafe
+        };
+        Self::with_mode(graph, cfg, mode)
+    }
+
+    pub fn with_mode(graph: &'a Graph, cfg: DfpnConfig, mode: GMode) -> Self {
+        let scc = if mode == GMode::SccConditioned {
+            tarjan_scc(graph)
+        } else {
+            Vec::new()
+        };
         Self {
             graph,
             cfg,
+            mode,
+            scc,
             arena: Vec::new(),
             shared: HashMap::new(),
             visits: 0,
             steps: 0,
             step_cap: 300_000,
             unshared_copies: 0,
+        }
+    }
+
+    /// Sharing key for `gid` reached under `path`: the graph
+    /// node plus, in SccConditioned mode, the sorted set of
+    /// path nodes belonging to gid's own SCC.
+    fn share_key(&self, gid: usize, path: &[usize]) -> (usize, Vec<usize>) {
+        if self.mode == GMode::SccConditioned {
+            let c = self.scc[gid];
+            let mut sig: Vec<usize> = path
+                .iter()
+                .copied()
+                .filter(|&p| p < self.scc.len() && self.scc[p] == c)
+                .collect();
+            sig.sort_unstable();
+            sig.dedup();
+            (gid, sig)
+        } else {
+            (gid, Vec::new())
         }
     }
 
@@ -637,22 +842,21 @@ impl<'a> GraphDfpn<'a> {
     /// inclusive of the parent).
     fn materialize(&mut self, gid: usize, path: &[usize]) -> usize {
         if self.cfg.share {
-            if let Some(&idx) = self.shared.get(&gid) {
+            let key = self.share_key(gid, path);
+            if let Some(&idx) = self.shared.get(&key) {
                 let polluted = self.arena[idx].history_dependent;
-                if !(polluted && self.cfg.stopgap) {
+                if !(polluted && matches!(self.mode, GMode::Stopgap | GMode::StaleStopgap)) {
                     return idx;
                 }
                 // Stopgap: do not share a history-dependent node.
                 self.unshared_copies += 1;
                 return self.fresh_node(gid);
             }
+            let idx = self.fresh_node(gid);
+            self.shared.insert(key, idx);
+            return idx;
         }
-        let _ = path;
-        let idx = self.fresh_node(gid);
-        if self.cfg.share {
-            self.shared.insert(gid, idx);
-        }
-        idx
+        self.fresh_node(gid)
     }
 
     fn expand(&mut self, idx: usize, path: &[usize]) {
@@ -663,15 +867,23 @@ impl<'a> GraphDfpn<'a> {
         let mut kids = Vec::with_capacity(gchildren.len());
         for cg in gchildren {
             if full_path.contains(&cg) {
-                // Repetition leaf: disproven, history-dependent.
+                // Repetition leaf. Default: disproven and
+                // history-dependent. Pessimistic mode prices it
+                // as Unknown instead, so no verdict can rest
+                // on it.
+                let (dn, hd) = if self.mode == GMode::Pessimistic {
+                    (G_INF, false)
+                } else {
+                    (0, true)
+                };
                 self.arena.push(GNode {
                     gid: cg,
                     pn: G_INF,
-                    dn: 0,
+                    dn,
                     expanded: true,
                     terminal: true,
                     children: Vec::new(),
-                    history_dependent: true,
+                    history_dependent: hd,
                 });
                 kids.push(self.arena.len() - 1);
             } else {
@@ -727,7 +939,9 @@ impl<'a> GraphDfpn<'a> {
         let cur = &mut self.arena[idx];
         cur.pn = pn;
         cur.dn = dn;
-        cur.history_dependent = hd;
+        if self.mode != GMode::StaleStopgap {
+            cur.history_dependent = hd;
+        }
     }
 
     fn search(&mut self, idx: usize, pn_t: u32, dn_t: u32, path: &mut Vec<usize>) {
@@ -801,6 +1015,38 @@ impl<'a> GraphDfpn<'a> {
             // values, by aggregating with an override.
             let best_gid = self.arena[best].gid;
             if best_gid == node.gid || path.contains(&best_gid) {
+                if self.mode == GMode::Pessimistic {
+                    // Price the repeated child as Unknown
+                    // (INF, INF) and recompute without any
+                    // history dependence; the search then
+                    // simply cannot use this edge on this path.
+                    let (mut pn, mut dn) = match kind {
+                        NodeKind::Or => (G_INF, 0u32),
+                        NodeKind::And => (0u32, G_INF),
+                    };
+                    for &c in &node.children {
+                        let ch = &self.arena[c];
+                        let (cp, cd) = if c == best {
+                            (G_INF, G_INF)
+                        } else {
+                            (ch.pn, ch.dn)
+                        };
+                        match kind {
+                            NodeKind::Or => {
+                                pn = pn.min(cp);
+                                dn = dn.saturating_add(cd).min(G_INF);
+                            }
+                            NodeKind::And => {
+                                pn = pn.saturating_add(cp).min(G_INF);
+                                dn = dn.min(cd);
+                            }
+                        }
+                    }
+                    let cur = &mut self.arena[idx];
+                    cur.pn = pn;
+                    cur.dn = dn;
+                    return;
+                }
                 // Record the repetition directly on this node:
                 // for Or it can never prove the node; for And it
                 // disproves the node along this path.
@@ -882,7 +1128,7 @@ impl<'a> GraphDfpn<'a> {
         let verdict = if node.pn == 0 {
             GVerdict::Mate
         } else if node.dn == 0 {
-            if node.history_dependent && self.cfg.stopgap {
+            if node.history_dependent && matches!(self.mode, GMode::Stopgap | GMode::StaleStopgap) {
                 GVerdict::Unknown
             } else {
                 GVerdict::NoMate

@@ -89,3 +89,102 @@ also land in METRICS.csv.
 - Reproduce: `cargo run --release --example ghi_struct_hunt`,
   tests `biased_ghi_generator_reproduces_pollution_by_construction`,
   `ghi_counterexample_robustness_profile`.
+
+## E3 — Cycle 3: disproof-recovery comparison (2026-12-01)
+
+Strategies (all `GraphDfpn::with_mode`, budget 50,000,
+shared arena): Stopgap (production), Unsafe (naive sharing),
+Pessimistic (repetition leaf priced Unknown), SccConditioned
+(cache key = node + path∩SCC(node)). Reproduce:
+`cargo run --release --example recovery_compare`.
+
+- Random sweep (5 configs x 300 seeds, 1,500 graphs;
+  441 mate / 1,059 nomate):
+  Stopgap nomate 337/1059 (31.8%), false 0, visits 7,935.
+  Unsafe nomate 1058/1059 (99.9%), false 0 *on this corpus*,
+  visits 6,732.
+  Pessimistic mate 438/441, nomate 384/1059 (36.3%),
+  false 0, visits 7,469.
+  SccConditioned mate 441/441, nomate 1059/1059 (100%),
+  false 0, unknown 0, visits 10,493.
+- Biased GHI family (800 graphs, all mate):
+  Unsafe produces 400 FalseNoMate. SccConditioned decides
+  800/800 correctly. Pessimistic decides 0/800 (Unknown):
+  these mate proofs must pass through a cycle, and pricing
+  the repeated edge as Unknown blocks the one-ply unrolling
+  descent entirely.
+- Mutations of the counterexample (196 graphs):
+  Stopgap nomate 2/30 (6.7%). Unsafe 104 FalseNoMate.
+  SccConditioned exact on all 196.
+- `scc_exact_solve` (Tarjan + per-SCC attractor iteration)
+  agrees with `reference_solve` on 2,000 random graphs plus
+  the GHI family (test gate). It is the exact ceiling; the
+  search-level result above is the contribution.
+- Target check: >=90% NoMate confirmation with zero false
+  verdicts — met by SccConditioned on all corpora tried.
+  Adversarial review is running before this is called
+  established (larger graphs, interleaved SCCs, budget
+  variation, Tarjan cross-check).
+
+## E2 addendum — adversarial review of Cycle 2 (2026-12-01)
+
+- Claims 2 and 3 survive extended attacks: biased family
+  pads 0..=24 both parities with zero deviations; stopgap
+  FalseNoMate = 0 across 17,445 graphs (mutation corpora
+  incl. kind flips, mate-flag toggles, double mutations,
+  plus 12,000 random); duplication profile confirmed on
+  the counterexample and the biased family.
+- Claim 1 partially broken (F10): 70/720 FalseNoMate
+  instances in the mutation corpora have two truly-mate
+  root children. Three minimal instances reproduced
+  locally and pinned as regression tests. Root-cause-node
+  form of the pattern held in all 724 instances.
+- Random hunting (30,000 graphs, 10 configs, incl.
+  And-root graphs the generator cannot produce) found no
+  FalseNoMate outside the structured topology; the 4 found
+  in And-root graphs all conform to the corrected pattern.
+- Budget robustness: the counterexample and biased pad 0
+  give identical verdicts at budgets 1k/5k/50k/500k.
+
+## E3 addendum — adversarial review of Cycle 3 (2026-12-01)
+
+- Soundness of SccConditioned: zero false verdicts across
+  ~72,300 graphs / ~1.08M runs, including a 15-point budget
+  ladder (0..50,000), shuffled children (exploration-order
+  attack), dense tiny graphs (edge rates up to 950 permille),
+  a layered-SCC generator, and 4,198 mutations/walks around
+  the GHI counterexample. The suspected signature-drift hole
+  (key fixed at materialization, node later entered under a
+  different live path) was specifically targeted and did
+  not break.
+- Completeness is scoped (F11): exact on alternating
+  (shogi-like) configs through n=30; dense non-alternating
+  duplicate-edge configs degrade to Unknown on true-NoMate
+  roots from ~n=20 at budget 50k (most resolve at 200k).
+  One hard ceiling at the model's step cap is pinned.
+- Machinery: tarjan_scc vs naive SCC 2,400 graphs, 0
+  mismatches; scc_exact_solve vs reference at n up to 40,
+  0 disagreements.
+
+## E5 — Cycle 5: stale-flag stopgap (2026-12-01)
+
+Reproduce: `cargo run --release --example stale_hunt`
+(budget 50,000, corpora as in E3).
+
+- Random sweep (1,500): Stopgap false 0, decided 778,
+  unknown 722. StaleStopgap false 0 *on this corpus*,
+  decided 1,499, unknown 1 — the unsafe profile.
+- GHI family (800): Stopgap false 0. StaleStopgap
+  FalseNoMate 400 — identical to Unsafe.
+- Mutations (196): Stopgap false 0. StaleStopgap
+  FalseNoMate 104 — identical to Unsafe.
+- Reading: the aggregation-time re-propagation of the
+  history_dependence flag is the stopgap's entire
+  protection in this model. Any production consumption
+  path that reads a node's values from before its flag
+  update (the GHI.md section 3 residual window) inherits
+  the full unsafe failure profile, not a diluted one.
+  This is a model result about a documented production
+  risk window; whether the production solver has a live
+  instance of the window is a separate question for the
+  shogi layer (not tested here).

@@ -16,8 +16,10 @@ what runs next.
    mutate and compose the known 14-node counterexample;
    biased generator for the pollution topology; classify
    all FalseNoMate instances (C2-H1).
-4. **Cycle 3**: disproof-recovery comparison on the model —
-   SCC-exact (C3-H1), history-conditioned disproof cache
+4. **Cycle 3**: DONE (pending adversarial review) —
+   SccConditioned sharing reached 100% NoMate confirmation
+   with zero false verdicts on all corpora (E3). Former
+   plan: SCC-exact (C3-H1), history-conditioned disproof cache
    (C3-H2), TCA-style threshold control (C3-H3). Target:
    ≥ 90% NoMate confirmation, zero false verdicts, on the
    random + structural corpora.
@@ -31,3 +33,13 @@ what runs next.
 - PR #8 awaits the user's merge decision (fixes approved
   2026-12-01 23:10 JST). Cycles continue on stacked branches
   meanwhile; no merge by the agent.
+
+Cycle 5 (done, pending adversarial review): the stale-flag
+experiment (C5-H1) — removing aggregation-time flag
+re-propagation collapses the stopgap to the unsafe failure
+profile exactly (E5). Remaining candidate work after the
+five cycles: SFEN-ization of the pollution topology at the
+shogi layer; initial-estimation / delayed-expansion model
+extensions; TCA proper (C3-H3, still untested); the
+Cycle 3 completeness ceiling (step-cap freeze) as a model
+termination question.

@@ -43,9 +43,17 @@ outside the visited region are uninterpreted.
 ### C2-H1: Pollution topology is necessary for unsafe FalseNoMate — status: supported with refinements (E2)
 Refinements measured in Cycle 2: the polluted set is a cone
 (duplicating one node relocates pollution to the next shared
-node); a further necessary condition is that all alternative
-root branches are truly non-mate (cycle-decoy variants, where
-the polluter branch is genuinely mate, never produce it).
+node). CORRECTION (adversarial review, F10): the clause
+"all alternative root branches are truly non-mate" is FALSE
+in general — 70/720 structured FalseNoMate instances have
+two truly-mate root children jointly disproved by one cone,
+and downstream causal nodes may be consumed by Or parents.
+The surviving form is existential: some root-cause node is
+shared, repetition-tainted, and consumed on a mate route,
+and splitting that node removes the FalseNoMate. (In the
+biased family itself the dichotomy still holds exactly:
+FalseNoMate appears precisely when the decoy is terminal,
+because there the second branch is the polluted one.)
 Claim: the unsafe-sharing model returns FalseNoMate only on
 graphs containing the pollution pattern: a node X that (a) is
 shared, (b) lies on every mate path of some ancestor, and
@@ -57,7 +65,25 @@ X is a leaf, while under another path it is not.
   the pattern; classify all FalseNoMate instances found
   against the pattern.
 
-## Cycle 3 — Recovering disproofs lost to the GHI stopgap (planned)
+## Cycle 3 — Recovering disproofs lost to the GHI stopgap (done, pending adversarial review)
+
+Status (2026-12-01): C3-H1 realized as `scc_exact_solve`
+(exactness vs the reference verified on 2,000+ graphs; it is
+the ceiling, not a search strategy). The winning strategy is
+a refinement of C3-H2: the history signature of a node is
+its current-path intersection with its own SCC
+(`GMode::SccConditioned`). Justification: a repetition leaf
+fires only when a descent closes a cycle, and a cycle lies
+inside one SCC, so ancestors outside the node's SCC cannot
+influence its value. Measured (E3): exact verdicts on all
+2,496 corpus graphs, NoMate confirmation 100% vs the
+stopgap's 31.8%, zero false verdicts, ~1.3x the stopgap's
+visits. C3-H3 (TCA proper) was not implemented; instead a
+simpler sound variant, Pessimistic pricing (repetition leaf
+= Unknown), was measured and is much weaker (36.3% NoMate
+confirmation; 0/800 mate on the GHI family, whose proofs
+must pass through a cycle). TCA remains an open comparison
+point, not a claim.
 
 Baseline (measured, PR #8): stopgap confirms 1,129 / 3,523
 true NoMates (32.0%) on the combined random sweep; unsafe
@@ -102,3 +128,25 @@ drawing conclusions.
 - Timeouts are recorded as timeouts, never as success.
 - Test expectations are never edited to make a run pass;
   a wrong expectation is itself recorded in FAILURES.md.
+
+## Cycle 5 — The stopgap's load-bearing detail (done, pending adversarial review)
+
+### C5-H1: Stale history-dependence flags collapse the stopgap to unsafe sharing
+The production stopgap (as modelled) re-propagates
+`history_dependent` from all children at every aggregation.
+GHI.md section 3 documents the residual risk: a node that
+finished aggregating before a child became history-dependent
+keeps its stored values. Modelled as `GMode::StaleStopgap`
+(flags set only by direct repetition events, never
+re-propagated). Prediction: on structured corpora the
+failure profile becomes identical to unsafe sharing.
+Result (E5): confirmed exactly — GHI family 400 FalseNoMate
+(= unsafe), mutations 104 (= unsafe), random corpus decides
+1,499/1,500 like unsafe. The re-propagation is not one
+detail among many; it is the entire protection.
+
+### C5-H2: SCC conditioning is immune to this risk class by construction
+Under `GMode::SccConditioned` the history_dependent flag
+plays no role in sharing keys or in the root verdict, so
+staleness of the flag cannot affect outcomes. (Stated as a
+construction argument, not a separate experiment.)

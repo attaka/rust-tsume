@@ -113,3 +113,52 @@ marked as such.
   exits the cycle at the repetition target via a branch
   outside the polluted cone (3 -> 8 -> 11 -> 13).
 - Replacement: v3 mirrors that anatomy exactly (see code).
+
+## F10 — C2-H1 classification overgeneralized (2026-12-01, adversarial review)
+- What: Cycle 2's classification claimed FalseNoMate
+  requires all alternative root branches to be truly
+  non-mate. The adversarial reviewer found 70/720 (9.7%)
+  FalseNoMate instances in the mutation corpora where the
+  Or root has TWO truly-mate children, jointly disproved
+  by one pollution cone. Three minimal instances are
+  pinned as regression tests
+  (`false_nomate_can_kill_two_mate_root_branches`).
+- Secondary deviation: downstream causal polluted nodes
+  can be consumed by Or parents (dn summation) rather than
+  "required by an And node"; the And-requirement holds
+  only for the root-cause node.
+- What survives: in all 724 FalseNoMate instances examined
+  there is a root-cause polluted node that is shared,
+  repetition-tainted, and consumed on a mate route;
+  splitting it removes the FalseNoMate. Claims 2 (biased
+  family dichotomy, extended to pads 0..24) and 3
+  (duplication profile) survived extended attacks,
+  including 17,445 graphs with zero stopgap FalseNoMate.
+- Fix: C2-H1 reworded existentially over the root-cause
+  node; the root-branch clause is dropped.
+
+## F11 — Cycle 3 completeness claim needed scoping (2026-12-01, adversarial review)
+- What: E3 reported SccConditioned as exact on all corpora
+  tried — true for those corpora, but the adversarial
+  review found the completeness boundary beyond them:
+  Unknowns (never wrong verdicts) appear on true-NoMate
+  roots in dense non-alternating duplicate-edge configs
+  from ~20 nodes (up to 39% at n=30, budget 50k). The
+  shogi-like alternating configs stayed complete through
+  n=30. Most gaps close at budget 200k.
+- Hard ceiling: one 20-node graph freezes at the model's
+  300,000-step cap (visits 146,557 at budgets 200k and 1M
+  alike); budget cannot fix it. This ceiling is a property
+  of the model's step cap / no-progress guard, not of SCC
+  conditioning itself; the production engine's termination
+  machinery differs. Pinned as
+  `scc_conditioned_known_completeness_ceiling`.
+- Soundness itself survived ~72,300 graphs / ~1.08M runs
+  (budget ladder 0..50,000, shuffled children, layered
+  SCCs, mutation walks): zero false verdicts. Tarjan and
+  scc_exact_solve cross-validated clean (2,400 graphs
+  each, the latter up to n=40).
+- Fix: claims reworded — soundness as established within
+  the tested scope; completeness scoped to alternating
+  graphs (all tested sizes) and dense graphs up to ~16-20
+  nodes at budget 50k.
