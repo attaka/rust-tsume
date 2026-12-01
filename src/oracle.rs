@@ -1,44 +1,33 @@
-//! Least-fixed-point oracle (Phase 0-B, 2026-12-01).
+//! Least-fixed-point oracle v2 (Phase 0-B + Phase E-1).
 //!
-//! An independent reference solver used to validate the df-pn
-//! search. It knows nothing about proof numbers, thresholds or
-//! graph sharing: it enumerates the game graph of a position and
-//! computes the set W of positions from which the attacker forces
-//! mate, by the least fixed point
+//! An independent reference solver used to validate the df-pn search.
+//! It knows nothing about proof numbers, thresholds, or search
+//! heuristics: it enumerates the reachable game graph incrementally
+//! and computes the set W of positions from which the attacker forces
+//! mate, via the least fixed point:
 //!
 //! ```text
 //! W_0     = { defender-to-move positions that are mated }
 //! W_{n+1} = W_n ∪ Pre_OR(W_n) ∪ Pre_AND(W_n)
 //! ```
 //!
-//! where an OR (attacker) node joins when at least one legal child
-//! is in W, and an AND (defender) node joins when every legal child
-//! is in W. A position that never joins W is one from which the
-//! defender avoids mate forever -- by escaping, or by cycling.
-//! That is exactly the engine's repetition model (a repeated
-//! position counts as an attacker failure), stated without any
-//! path: on a finite closed graph, "avoids mate forever" and
-//! "every attacking line eventually repeats or escapes" coincide.
-//!
-//! The iteration index at which a node joins W is its exact mate
-//! distance in plies.
-//!
-//! Two layers:
-//! * [`solve_graph`] works on an abstract AND/OR graph, so the
-//!   fixed-point machinery itself is testable on hand-built graphs
-//!   (cycles, confluence, escapes) with no shogi rules involved.
-//! * [`oracle_solve`] enumerates a shogi position's graph (using
-//!   only the move-generation rules) and applies the same solver.
-//!   Sharing only the rules -- not the search -- is what separates
-//!   "is the search correct" from "are the rules correct".
-//!
-//! The oracle is a test instrument, not a production solver: it
-//! enumerates the whole reachable graph and gives up (`Unknown`)
-//! past a node cap.
+//! Phase E-1 upgrades both layers:
+//! * [`solve_graph`] uses reverse-edge BFS backward propagation in
+//!   `O(V + E)` time instead of iterative full-graph relaxation sweeps,
+//!   and supports explicit unexpanded frontier masks via
+//!   [`solve_graph_with_frontier`]. The original relaxation loop is
+//!   retained as [`solve_graph_reference`] for differential testing.
+//! * [`oracle_solve`] expands the shogi graph incrementally across
+//!   deepening plies using exact zero-allocation board keys
+//!   (`ExactKey`, comparing full squares, hands, and turn rather than
+//!   Zobrist hashes alone) and direct evasion generation, eliminating
+//!   redundant re-enumeration and `to_sfen()` string overhead.
 
-use crate::board::Board;
-use crate::movegen::{checking_moves, in_check, legal_moves};
-use std::collections::HashMap;
+use crate::board::{Board, Move};
+use crate::movegen::{checking_moves, evasion_moves, in_check, legal_moves};
+use crate::piece::{Color, Piece};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 
 /// Node kind in an abstract AND/OR graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,10 +48,10 @@ pub struct Graph {
     pub mate_leaf: Vec<bool>,
 }
 
-/// Least fixed point of the mate set W. Returns, per node, the
-/// exact mate distance in plies for nodes in W, or `None` for
-/// nodes from which the defender avoids mate forever.
-pub fn solve_graph(graph: &Graph) -> Vec<Option<u32>> {
+/// Least fixed point of W using the original iterative relaxation loop
+/// (`solve_graph` v1). Kept as an independent differential-test oracle
+/// for [`solve_graph`].
+pub fn solve_graph_reference(graph: &Graph) -> Vec<Option<u32>> {
     let n = graph.kinds.len();
     let mut dist: Vec<Option<u32>> = vec![None; n];
     for i in 0..n {
@@ -70,20 +59,11 @@ pub fn solve_graph(graph: &Graph) -> Vec<Option<u32>> {
             dist[i] = Some(0);
         }
     }
-    // Relaxation to the least fixed point. A node's candidate is
-    // recomputed on every sweep and *replaces* the stored distance
-    // whenever it is smaller: a long path may be discovered before
-    // a short one (the outcome must not depend on node order), and
-    // only allowing decreases makes the stored values converge to
-    // the true shortest distances. Distances are positive integers
-    // that only ever decrease or appear, and the graph is finite,
-    // so this terminates. (Test-scale graphs; no efficiency
-    // claims.)
     loop {
         let mut changed = false;
         for i in 0..n {
             if graph.mate_leaf[i] {
-                continue; // seeded at 0; final by definition
+                continue;
             }
             let cand = match graph.kinds[i] {
                 NodeKind::Or => graph.children[i]
@@ -123,6 +103,89 @@ pub fn solve_graph(graph: &Graph) -> Vec<Option<u32>> {
     }
 }
 
+/// Core `O(V + E)` reverse-edge BFS least-fixed-point solver on graph
+/// slices, treating any node `i` with `frontier.get(i) == Some(&true)`
+/// as an unexpanded frontier leaf (unproven).
+fn solve_slices(
+    kinds: &[NodeKind],
+    children: &[Vec<usize>],
+    mate_leaf: &[bool],
+    frontier: &[bool],
+) -> Vec<Option<u32>> {
+    let n = kinds.len();
+    let mut dist: Vec<Option<u32>> = vec![None; n];
+    if n == 0 {
+        return dist;
+    }
+
+    let is_frontier = |i: usize| frontier.get(i).copied().unwrap_or(false);
+    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut remaining: Vec<usize> = vec![0; n];
+    let mut seen_stamp: Vec<u32> = vec![0; n];
+
+    for p in 0..n {
+        if mate_leaf[p] || is_frontier(p) {
+            continue;
+        }
+        // Stamp deduplicates parallel/duplicate edges (p -> c) per parent p
+        // in O(deg(p)) without per-node hash sets.
+        let stamp = (p + 1) as u32;
+        for &c in &children[p] {
+            if seen_stamp[c] != stamp {
+                seen_stamp[c] = stamp;
+                parents[c].push(p);
+                remaining[p] += 1;
+            }
+        }
+    }
+
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for i in 0..n {
+        if mate_leaf[i] && !is_frontier(i) {
+            dist[i] = Some(0);
+            queue.push_back(i);
+        }
+    }
+
+    while let Some(v) = queue.pop_front() {
+        let dv = dist[v].expect("queued node must have distance");
+        for &p in &parents[v] {
+            if dist[p].is_some() {
+                continue;
+            }
+            match kinds[p] {
+                NodeKind::Or => {
+                    dist[p] = Some(dv + 1);
+                    queue.push_back(p);
+                }
+                NodeKind::And => {
+                    remaining[p] -= 1;
+                    if remaining[p] == 0 {
+                        dist[p] = Some(dv + 1);
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+    }
+
+    dist
+}
+
+/// Least fixed point of the mate set W in `O(V + E)` time, respecting
+/// an explicit unexpanded `frontier` mask (`frontier[i] == true` marks
+/// unexpanded nodes whose true subgame has not been enumerated yet).
+pub fn solve_graph_with_frontier(graph: &Graph, frontier: &[bool]) -> Vec<Option<u32>> {
+    solve_slices(&graph.kinds, &graph.children, &graph.mate_leaf, frontier)
+}
+
+/// Least fixed point of the mate set W in `O(V + E)` time. Returns,
+/// per node, the exact mate distance in plies for nodes in W, or `None`
+/// for nodes from which the defender avoids mate forever.
+pub fn solve_graph(graph: &Graph) -> Vec<Option<u32>> {
+    solve_slices(&graph.kinds, &graph.children, &graph.mate_leaf, &[])
+}
+
 /// Oracle verdict for a shogi position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OracleVerdict {
@@ -134,24 +197,50 @@ pub enum OracleVerdict {
     Unknown,
 }
 
-/// Enumerate the tsume graph of `board` (attacker = side to move)
-/// and solve it exactly. Returns the verdict and the number of
-/// enumerated positions (or the cap, when `Unknown`).
+#[derive(Clone, PartialEq, Eq)]
+struct ExactKey {
+    hash: u64,
+    squares: [Option<Piece>; 81],
+    hand_black: [u8; 7],
+    hand_white: [u8; 7],
+    turn: Color,
+}
+
+impl ExactKey {
+    fn from_board(b: &Board) -> Self {
+        Self {
+            hash: b.hash,
+            squares: b.squares,
+            hand_black: b.hand_black,
+            hand_white: b.hand_white,
+            turn: b.turn,
+        }
+    }
+}
+
+impl Hash for ExactKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
 struct GraphBuilder {
-    attacker: crate::piece::Color,
-    index: HashMap<String, usize>,
+    attacker: Color,
+    index: HashMap<ExactKey, usize>,
     boards: Vec<Board>,
     kinds: Vec<NodeKind>,
     children: Vec<Vec<usize>>,
     mate_leaf: Vec<bool>,
     depth: Vec<u32>,
+    is_frontier: Vec<bool>,
+    cached_moves: Vec<Option<Vec<Move>>>,
 }
 
 impl GraphBuilder {
-    fn push(&mut self, b: &Board, depth: u32) -> usize {
-        let key = b.to_sfen();
+    fn push(&mut self, b: &Board, depth: u32) -> (usize, bool) {
+        let key = ExactKey::from_board(b);
         if let Some(&i) = self.index.get(&key) {
-            return i;
+            return (i, false);
         }
         let i = self.boards.len();
         self.index.insert(key, i);
@@ -164,13 +253,27 @@ impl GraphBuilder {
         self.children.push(Vec::new());
         self.mate_leaf.push(false);
         self.depth.push(depth);
-        i
+        self.is_frontier.push(true);
+        self.cached_moves.push(None);
+        (i, true)
     }
 }
 
-/// Enumerate the graph out to `max_depth` plies. Returns the graph
-/// and whether it closed (no frontier node was left unexpanded).
-fn enumerate(board: &Board, max_depth: u32, cap: usize) -> Option<(Graph, bool)> {
+fn gen_oracle_moves(b: &Board, attacker: Color) -> Vec<Move> {
+    if b.turn == attacker {
+        checking_moves(b)
+    } else if in_check(b, b.turn) {
+        let (mut real, inters) = evasion_moves(b);
+        real.extend(inters);
+        real
+    } else {
+        legal_moves(b)
+    }
+}
+
+/// Enumerate the tsume graph of `board` incrementally (attacker = side
+/// to move) and solve it exactly via `O(V + E)` backward propagation.
+pub fn oracle_solve(board: &Board, cap: usize) -> (OracleVerdict, usize) {
     let mut gb = GraphBuilder {
         attacker: board.turn,
         index: HashMap::new(),
@@ -179,72 +282,70 @@ fn enumerate(board: &Board, max_depth: u32, cap: usize) -> Option<(Graph, bool)>
         children: Vec::new(),
         mate_leaf: Vec::new(),
         depth: Vec::new(),
+        is_frontier: Vec::new(),
+        cached_moves: Vec::new(),
     };
     gb.push(board, 0);
-    let mut closed = true;
-    let mut head = 0;
-    while head < gb.boards.len() {
-        if gb.boards.len() > cap {
-            return None;
-        }
-        let b = gb.boards[head].clone();
-        let d = gb.depth[head];
-        let moves = if b.turn == gb.attacker {
-            checking_moves(&b)
-        } else {
-            legal_moves(&b)
-        };
-        if b.turn != gb.attacker && moves.is_empty() {
-            // Defender to move with no legal move: mated when in
-            // check (the only way an AND node arises), a dead end
-            // otherwise -- either way it has no children.
-            gb.mate_leaf[head] = in_check(&b, b.turn);
-            head += 1;
-            continue;
-        }
-        if d >= max_depth {
-            closed = false;
-            head += 1;
-            continue;
-        }
-        let mut cs = Vec::with_capacity(moves.len());
-        for mv in moves {
-            let next = b.apply(mv);
-            cs.push(gb.push(&next, d + 1));
-        }
-        gb.children[head] = cs;
-        head += 1;
+    if gb.boards.len() > cap {
+        return (OracleVerdict::Unknown, cap);
     }
-    Some((
-        Graph {
-            kinds: gb.kinds,
-            children: gb.children,
-            mate_leaf: gb.mate_leaf,
-        },
-        closed,
-    ))
-}
 
-pub fn oracle_solve(board: &Board, cap: usize) -> (OracleVerdict, usize) {
-    // Depth-bounded fixed point, deepening by 2 plies (a mate
-    // distance from an attacker root is always odd). A mate found
-    // at any bound is exact: a shorter one would have closed at a
-    // smaller bound. If the graph closes before the bound, the
-    // verdict -- mate or no-mate -- is exact for the full game.
-    // Only the node cap makes the oracle give up.
+    let mut frontier: VecDeque<usize> = VecDeque::new();
+    frontier.push_back(0);
     let mut max_depth = 1u32;
+
     loop {
-        let Some((graph, closed)) = enumerate(board, max_depth, cap) else {
-            return (OracleVerdict::Unknown, cap);
-        };
-        let n = graph.kinds.len();
-        let dist = solve_graph(&graph);
+        let mut next_frontier: VecDeque<usize> = VecDeque::new();
+        while let Some(u) = frontier.pop_front() {
+            if gb.boards.len() > cap {
+                return (OracleVerdict::Unknown, cap);
+            }
+            let d = gb.depth[u];
+            let is_defender = gb.boards[u].turn != gb.attacker;
+            let moves = gb.cached_moves[u]
+                .take()
+                .unwrap_or_else(|| gen_oracle_moves(&gb.boards[u], gb.attacker));
+            if is_defender && moves.is_empty() {
+                // Defender to move with no legal move: mated when in check,
+                // dead-end otherwise -- either way terminal with no children.
+                gb.mate_leaf[u] = in_check(&gb.boards[u], gb.boards[u].turn);
+                gb.is_frontier[u] = false;
+                continue;
+            }
+            if d >= max_depth {
+                gb.cached_moves[u] = Some(moves);
+                gb.is_frontier[u] = true;
+                next_frontier.push_back(u);
+                continue;
+            }
+            gb.is_frontier[u] = false;
+            let mut cs = Vec::with_capacity(moves.len());
+            for mv in moves {
+                let next = gb.boards[u].apply(mv);
+                let (c, inserted) = gb.push(&next, d + 1);
+                cs.push(c);
+                if inserted {
+                    if gb.boards.len() > cap {
+                        return (OracleVerdict::Unknown, cap);
+                    }
+                    frontier.push_back(c);
+                }
+            }
+            gb.children[u] = cs;
+        }
+
+        let closed = next_frontier.is_empty();
+        let n = gb.kinds.len();
+        let dist = solve_slices(&gb.kinds, &gb.children, &gb.mate_leaf, &gb.is_frontier);
         if let Some(d) = dist[0] {
-            return (OracleVerdict::Mate(d), n);
+            if closed || d <= max_depth {
+                return (OracleVerdict::Mate(d), n);
+            }
         }
         if closed {
             return (OracleVerdict::NoMate, n);
         }
+        frontier = next_frontier;
         max_depth += 2;
     }
 }
