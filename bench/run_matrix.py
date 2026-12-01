@@ -106,6 +106,7 @@ def sysctl_value(key: str) -> str:
 
 def query_effective_rrb(args) -> tuple[str, str]:
     env = dict(os.environ)
+    env.pop("RT_TRUNCATED_PROBES", None)
     env["RT_BENCH_PRINT_DEFAULTS"] = "1"
     env["RT_BENCH_VISIT_BUDGET"] = str(args.visit_budget)
     if args.root_rebuild_nodes is not None:
