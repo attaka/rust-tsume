@@ -1,0 +1,4 @@
+problem	reported_upper_bound	first_move_constraint	independent_check
+z027	11	-	unverified nodes=250001 stop=Some(NodeBudget)
+z027	11	S*3b	accepted bound=11 nodes=198953
+z010	19	3h4g	unverified nodes=250001 stop=Some(NodeBudget)

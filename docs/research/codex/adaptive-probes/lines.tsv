@@ -1,0 +1,3 @@
+problem	generated_usi	reference_usi	match
+z076	7e7b+ 6d5d 7f5f	7e7b+ 9d9g 7f7c	False
+z027	S*3b 4a3b 3a2b+ 3b4c 1c3c 4c5d 3c5c 5d5c R*6c 5c5d G*5e	S*3b 4a3b 3a2b+ 3b4c 1c3c+ 2a3c R*4e 3c4e B*5b 5c5b G*4d	False
