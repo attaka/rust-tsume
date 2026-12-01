@@ -77,18 +77,19 @@ mod tests {
             &board,
             true,
             2,
+            false,
             &mut Control::unlimited(),
             &mut path,
             &mut hints,
             10,
         );
-        assert_eq!(r, (INF, 0, None, true));
+        assert!(matches!(r, (INF, 0, None, true)));
         path.clear();
         let stop = AtomicBool::new(true);
         let mut ctl = Control::new(Some(&stop), None, None);
-        let r = estimate(&board, true, 2, &mut ctl, &mut path, &mut hints, 10);
+        let r = estimate(&board, true, 2, false, &mut ctl, &mut path, &mut hints, 10);
         assert_eq!(ctl.stop_reason(), Some(StopReason::Cancelled));
-        assert_eq!(r, (1, 1, None, false));
+        assert!(matches!(r, (1, 1, None, false)));
         assert_eq!(hints.cache.hits, 0);
     }
 
@@ -110,6 +111,7 @@ mod tests {
                 &board,
                 true,
                 3,
+                false,
                 &mut ctl,
                 &mut Vec::new(),
                 &mut hints,

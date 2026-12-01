@@ -1,38 +1,35 @@
-//! Proof pieces (証明駒) cache (LONG_MATE_ROADMAP L2-2, first
-//! half: the proof direction).
+//! Proof pieces (証明駒) cache (LONG_MATE_ROADMAP L2-2, upgraded
+//! to [`Arc<ProofDag>`] and zero-allocation exact role keys in Phase C-1).
 //!
 //! Idea: a mate proof for a position rarely uses every piece the
-//! attacker holds. If the full proof tree is known, record the
+//! attacker holds. If the full proof DAG is known, record the
 //! attacker hand pieces it actually drops (`atk_used`) and the
 //! defender's hand at the proven position (`def_hand`). The same
-//! board (identical squares and side to move) is then proven again
-//! whenever
+//! board (identical squares, turn, and attacker role) is then proven
+//! again whenever
 //!
 //! * the attacker's current hand covers `atk_used` (extra pieces
 //!   are harmless: the attacker is never forced to use them), and
 //! * the defender's current hand is component-wise at most
 //!   `def_hand` (the defender's legal replies now are a subset of
-//!   the replies the tree covers: board moves are unchanged, drops
+//!   the replies the DAG covers: board moves are unchanged, drops
 //!   are a subset).
 //!
-//! Reuse extracts one mating line from the stored tree under the
-//! *current* board, following replies that are legal now, and the
-//! caller re-verifies the line. The tree is a finite, path-free
-//! object, so reuse has no GHI exposure.
-//!
-//! The disproof direction (反証駒) is deliberately not implemented
-//! here: a bounded "no mate within N plies" search does NOT yield
-//! a reusable disproof -- the defender's escape must work against
-//! an unbounded attacker. A sound disproof-pieces entry needs an
-//! unbounded defender strategy (a graph strategy, as extracted
-//! from the oracle's fixed point), not a depth-bounded tree. See
-//! DESIGN.md / LONG_MATE_ROADMAP.md L2-2 notes.
+//! Reuse validates covering soundness under the *current* board via
+//! [`verify_proof_dag_covering`], computes the current-board upper
+//! bound, and extracts a longest mating line. The DAG is a finite,
+//! cycle-free certificate, so reuse has no GHI exposure.
 
-use crate::board::{Board, Move};
+use crate::board::{Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
-use crate::piece::{Color, PieceKind};
-use crate::proof::{verify_proof_covering, Proof, VerifiedProof};
+use crate::piece::{Color, Piece, PieceKind};
+use crate::proof::{
+    dag_attacker_hand_requirement_controlled, verify_proof_dag_covering, Proof, ProofDag,
+    VerifiedProof,
+};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 fn hand_index(kind: PieceKind) -> Option<usize> {
     match kind {
@@ -77,15 +74,6 @@ pub fn attacker_hand_requirement_controlled(
                 if mv.from.is_none() {
                     if let Some(kind) = mv.drop_kind {
                         if let Some(i) = hand_index(kind) {
-                            // Pieces of this kind consumed net along
-                            // the path so far, plus this drop. The
-                            // hand can exceed the start when captures
-                            // along the path replenished it (the drop
-                            // is then fueled by a capture, not by the
-                            // initial hand, and the requirement is 0):
-                            // compute in i32 and clamp -- the old u8
-                            // subtraction underflowed here (review
-                            // round 3, P0).
                             let in_hand = board.hand(attacker)[i] as i32;
                             let required = (start[i] as i32 - in_hand + 1).max(0) as u8;
                             if required > need[i] {
@@ -114,40 +102,61 @@ pub fn attacker_hand_requirement(board: &Board, proof: &Proof, attacker: Color) 
     attacker_hand_requirement_controlled(board, proof, attacker, &mut ctl).unwrap_or([0u8; 7])
 }
 
+#[derive(Clone)]
 struct Entry {
-    proof: Proof,
-    /// Per-kind attacker hand requirement (see
-    /// [`attacker_hand_requirement`]).
+    dag: Arc<ProofDag>,
+    /// Per-kind attacker hand requirement.
     atk_used: [u8; 7],
     def_hand: [u8; 7],
     attacker: Color,
 }
 
-/// Cache key: the position with both hands emptied, plus the
-/// attacker. Two positions that differ only in hands share a key;
-/// the entry's conditions decide whether the proof transfers. The
-/// attacker is part of the key (plan 0-2): the same squares and
-/// turn can be harvested under either attacker (sou-gyoku), and
-/// their entries must not overwrite each other.
-fn key(board: &Board, attacker: Color) -> String {
-    let mut b = board.clone();
-    b.hand_black = [0; 7];
-    b.hand_white = [0; 7];
-    let mut s = b.to_sfen();
-    s.push_str(match attacker {
-        Color::Black => "#atk-b",
-        Color::White => "#atk-w",
-    });
-    s
+/// Exact hand-erased key: `(squares, turn, attacker)` paired with a fast
+/// board-only Zobrist digest (zero `to_sfen()` String allocations).
+#[derive(Clone, PartialEq, Eq)]
+struct BoardRoleKey {
+    digest: u64,
+    squares: [Option<Piece>; 81],
+    turn: Color,
+    attacker: Color,
 }
 
+impl BoardRoleKey {
+    fn from_board(board: &Board, attacker: Color) -> Self {
+        let mut h = if board.turn == Color::White {
+            Z_TURN
+        } else {
+            0
+        };
+        if attacker == Color::White {
+            h ^= 0x517C_C1B7_2722_0A95;
+        }
+        for (i, sq) in board.squares.iter().enumerate() {
+            if let Some(p) = sq {
+                h ^= Z_SQ[p.kind.index() * 2 + (p.color == Color::White) as usize][i];
+            }
+        }
+        Self {
+            digest: h,
+            squares: board.squares,
+            turn: board.turn,
+            attacker,
+        }
+    }
+}
+
+impl Hash for BoardRoleKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.digest.hash(state);
+    }
+}
 
 /// The proof-pieces cache. Owned by the solver (ROADMAP D-2's
 /// direction: no global statics), persists across `solve` calls on
 /// the same instance, and can be cleared explicitly.
 #[derive(Default)]
 pub struct ProofPieces {
-    map: HashMap<String, Entry>,
+    map: HashMap<BoardRoleKey, Entry>,
     hits: u64,
 }
 
@@ -176,7 +185,28 @@ impl ProofPieces {
     /// under `attacker` (regardless of whether its hand conditions
     /// transfer).
     pub fn has(&self, board: &Board, attacker: Color) -> bool {
-        self.map.contains_key(&key(board, attacker))
+        self.map
+            .contains_key(&BoardRoleKey::from_board(board, attacker))
+    }
+
+    /// Record a proof DAG for `board`'s position under [`Control`].
+    pub fn insert_dag_controlled(
+        &mut self,
+        board: &Board,
+        dag: Arc<ProofDag>,
+        attacker: Color,
+        ctl: &mut Control,
+    ) -> Result<bool, StopReason> {
+        let atk_used = dag_attacker_hand_requirement_controlled(board, &dag, attacker, ctl)?;
+        let entry = Entry {
+            atk_used,
+            def_hand: *board.hand(attacker.opp()),
+            dag,
+            attacker,
+        };
+        self.map
+            .insert(BoardRoleKey::from_board(board, attacker), entry);
+        Ok(true)
     }
 
     /// Record a proof tree for `board`'s position under [`Control`].
@@ -187,41 +217,27 @@ impl ProofPieces {
         attacker: Color,
         ctl: &mut Control,
     ) -> Result<bool, StopReason> {
-        let atk_used = attacker_hand_requirement_controlled(board, &proof, attacker, ctl)?;
-        let entry = Entry {
-            atk_used,
-            def_hand: *board.hand(attacker.opp()),
-            proof,
-            attacker,
-        };
-        self.map.insert(key(board, attacker), entry);
-        Ok(true)
+        let dag = Arc::new(ProofDag::from_proof(&proof));
+        self.insert_dag_controlled(board, dag, attacker, ctl)
     }
 
-    /// Record a proof tree for `board`'s position. `attacker` is
-    /// the attacking side of the search that produced the tree,
-    /// stated explicitly: harvested nodes include defender-to-move
-    /// positions, where `board.turn` is the *defender* -- taking
-    /// the roles from `board.turn` swapped the hand conditions of
-    /// those entries (review round 3, P1).
+    /// Record a proof tree for `board`'s position.
     pub fn insert(&mut self, board: &Board, proof: Proof, attacker: Color) {
         let mut ctl = Control::unlimited();
         let _ = self.insert_controlled(board, proof, attacker, &mut ctl);
     }
 
-    /// Single-pass controlled lookup (Phase A-2 / A-4): checks role and
-    /// hand dominance, then calls [`verify_proof_covering`] once to
-    /// validate covering soundness, compute the current-board
-    /// `upper_bound`, and extract a longest mating line for the current
-    /// hands.
-    pub fn lookup_controlled(
+    /// Single-pass controlled DAG lookup: checks role and hand dominance,
+    /// validates covering soundness via [`verify_proof_dag_covering`], and
+    /// returns both the [`VerifiedProof`] and the stored [`Arc<ProofDag>`].
+    pub fn lookup_dag_controlled(
         &mut self,
         board: &Board,
         attacker: Color,
         ctl: &mut Control,
-    ) -> Result<Option<VerifiedProof>, StopReason> {
+    ) -> Result<Option<(VerifiedProof, Arc<ProofDag>)>, StopReason> {
         ctl.check_now()?;
-        let Some(entry) = self.map.get(&key(board, attacker)) else {
+        let Some(entry) = self.map.get(&BoardRoleKey::from_board(board, attacker)) else {
             return Ok(None);
         };
         if entry.attacker != attacker {
@@ -245,11 +261,23 @@ impl ProofPieces {
         {
             return Ok(None);
         }
-        let Some(verified) = verify_proof_covering(board, &entry.proof, attacker, ctl)? else {
+        let Some(verified) = verify_proof_dag_covering(board, &entry.dag, attacker, ctl)? else {
             return Ok(None);
         };
         self.hits += 1;
-        Ok(Some(verified))
+        Ok(Some((verified, Arc::clone(&entry.dag))))
+    }
+
+    /// Single-pass controlled lookup returning [`VerifiedProof`].
+    pub fn lookup_controlled(
+        &mut self,
+        board: &Board,
+        attacker: Color,
+        ctl: &mut Control,
+    ) -> Result<Option<VerifiedProof>, StopReason> {
+        Ok(self
+            .lookup_dag_controlled(board, attacker, ctl)?
+            .map(|(vp, _)| vp))
     }
 
     /// Unbounded wrapper around [`Self::lookup_controlled`], returning
