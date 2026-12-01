@@ -331,11 +331,72 @@ fn proof_pieces_reuse_with_shrunken_defender_hand() {
     let (line, bound) = pp
         .lookup(&shrunk, Color::Black)
         .expect("covering reuse must succeed under a shrunken defender hand");
-    assert_eq!(bound, 4);
+    // Phase A-2: with only 1 pawn in hand, every legal reply at `shrunk`
+    // ends in 2 plies (no second-level interposition remains), so the
+    // integrated covering verifier reports the current-board upper bound
+    // (2), not the stale stored bound (4).
+    assert_eq!(bound, 2);
+    assert_eq!(line.len(), 2);
     assert!(
         verify_pv_for(&shrunk, &line, Color::Black),
         "extracted line must verify at the shrunken position: {line:?}"
     );
+}
+
+/// Phase A-2: when a shrunken defender hand changes which defence is
+/// longest, `verify_proof_covering` / `lookup` must recompute the
+/// current-board upper bound and pick the newly longest line.
+#[test]
+fn covering_verification_updates_longest_line_when_hand_shrinks() {
+    use rust_tsume::movegen::legal_moves;
+    use rust_tsume::piece::Color;
+    use rust_tsume::proof::{build_proof_for, check_proof_for, proof_plies};
+    use rust_tsume::solver::verify_pv_for;
+
+    // White king 5i, Black dragon 5f (in check), White knights 6e/6f,
+    // White pawn 5a (blocks P*5g/P*5h by nifu), Black silvers 3f/2f/6i,
+    // Black bishop 2g, Black gold 7i, Black knight 4i, Black rooks 1g/1i.
+    // With 2p in hand, K5i4h answered by 1g1h is 6 plies (P*2h -> 1h2h -> P*3h -> 2h3h),
+    // while 6e5g is 4 plies (5f5g -> 6f5h -> 5g5h). With 0p in hand, K5i4h drops
+    // to 2 plies while 6e5g stays 4 plies.
+    let with_2p = Board::from_sfen("K3p4/9/9/9/3n5/3n+R1SS1/7BR/9/2GSkN2R w 2p 1").unwrap();
+    let no_p = Board::from_sfen("K3p4/9/9/9/3n5/3n+R1SS1/7BR/9/2GSkN2R w - 1").unwrap();
+    let r_1g1h = Move::from_usi("1g1h").unwrap();
+    let mut replies = Vec::new();
+    for mv in legal_moves(&with_2p) {
+        let next = with_2p.apply(mv);
+        let sub = if mv.to_usi() == "5i4h" {
+            let after_check = next.apply(r_1g1h);
+            Proof::Attack {
+                mv: r_1g1h,
+                child: Box::new(
+                    build_proof_for(&after_check, Color::Black, 4)
+                        .expect("4-ply mate after 1g1h"),
+                ),
+            }
+        } else {
+            build_proof_for(&next, Color::Black, 5).expect("<=5-ply proof for other reply")
+        };
+        replies.push((mv, sub));
+    }
+    let tree = Proof::Defend { replies };
+    assert!(check_proof_for(&with_2p, &tree, Color::Black));
+    assert_eq!(proof_plies(&tree), 6);
+
+    let mut pp = ProofPieces::new();
+    pp.insert(&with_2p, tree, Color::Black);
+
+    let (line_2p, bound_2p) = pp.lookup(&with_2p, Color::Black).expect("reuse at with_2p");
+    assert_eq!(bound_2p, 6);
+    assert_eq!(line_2p.len(), 6);
+    assert_eq!(line_2p[0].to_usi(), "5i4h");
+    assert!(verify_pv_for(&with_2p, &line_2p, Color::Black));
+
+    let (line_0p, bound_0p) = pp.lookup(&no_p, Color::Black).expect("reuse at no_p");
+    assert_eq!(bound_0p, 4);
+    assert_eq!(line_0p.len(), 4);
+    assert_ne!(line_0p[0].to_usi(), "5i4h");
+    assert!(verify_pv_for(&no_p, &line_0p, Color::Black));
 }
 
 /// Phase 0.1-5: covering validation still verifies attacker

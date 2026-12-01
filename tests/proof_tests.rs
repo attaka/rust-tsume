@@ -2,11 +2,14 @@
 //! (Phase 0-D): build, verify, and tamper.
 
 use rust_tsume::board::Board;
+use rust_tsume::control::{Control, StopReason};
 use rust_tsume::piece::Color;
 use rust_tsume::proof::{
-    build_proof, build_proof_for, build_proof_for_controlled, check_proof, check_proof_for,
-    check_proof_for_cancellable, proof_plies, Proof,
+    build_proof, build_proof_for, build_proof_for_controlled, build_proof_for_with_control,
+    check_proof, check_proof_for, check_proof_for_cancellable, clone_proof_controlled,
+    proof_plies, proof_plies_controlled, verify_proof_covering, Proof,
 };
+use rust_tsume::proofpieces::attacker_hand_requirement_controlled;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -177,4 +180,98 @@ fn check_proof_cancellable_reports_cancellation() {
         check_proof_for_cancellable(&b, &proof, Color::Black, Some(&stop), None),
         Some(true)
     );
+}
+
+#[test]
+fn control_distinguishes_stop_reasons_across_proof_operations() {
+    let b = Board::from_sfen(Z076).unwrap();
+    let proof = build_proof(&b, 9).unwrap();
+
+    // NodeBudget vs Cancelled vs Deadline on verify_proof_covering
+    let mut ctl_budget = Control::new(None, None, Some(3));
+    assert_eq!(
+        verify_proof_covering(&b, &proof, Color::Black, &mut ctl_budget),
+        Err(StopReason::NodeBudget)
+    );
+
+    let stop = AtomicBool::new(true);
+    let mut ctl_cancel = Control::new(Some(&stop), None, None);
+    assert_eq!(
+        verify_proof_covering(&b, &proof, Color::Black, &mut ctl_cancel),
+        Err(StopReason::Cancelled)
+    );
+
+    let past = Instant::now() - Duration::from_secs(1);
+    let mut ctl_deadline = Control::new(None, Some(past), None);
+    assert_eq!(
+        verify_proof_covering(&b, &proof, Color::Black, &mut ctl_deadline),
+        Err(StopReason::Deadline)
+    );
+
+    // clone_proof_controlled, proof_plies_controlled, attacker_hand_requirement_controlled
+    let mut ctl_clone = Control::new(None, None, Some(2));
+    assert_eq!(
+        clone_proof_controlled(&proof, &mut ctl_clone),
+        Err(StopReason::NodeBudget)
+    );
+
+    let mut ctl_plies = Control::new(None, None, Some(2));
+    assert_eq!(
+        proof_plies_controlled(&proof, &mut ctl_plies),
+        Err(StopReason::NodeBudget)
+    );
+
+    let mut ctl_hand = Control::new(None, None, Some(2));
+    assert_eq!(
+        attacker_hand_requirement_controlled(&b, &proof, Color::Black, &mut ctl_hand),
+        Err(StopReason::NodeBudget)
+    );
+
+    // Normal unlimited verification succeeds with upper_bound == 9
+    let mut ctl_ok = Control::unlimited();
+    let verified = verify_proof_covering(&b, &proof, Color::Black, &mut ctl_ok)
+        .unwrap()
+        .expect("z076 verifies");
+    assert_eq!(verified.upper_bound, 9);
+    assert_eq!(verified.pv.len(), 9);
+    assert!(verified.visited_nodes > 0);
+
+    // build_proof_for_with_control distinguishes NodeBudget (not cancelled) vs failure
+    let mut ctl_build_budget = Control::new(None, None, Some(5));
+    let out_budget = build_proof_for_with_control(&b, Color::Black, 9, &mut ctl_build_budget);
+    assert!(out_budget.proof.is_none());
+    assert!(!out_budget.cancelled);
+    assert_eq!(out_budget.stop_reason, Some(StopReason::NodeBudget));
+    assert!(out_budget.nodes_used > 1);
+
+    let mut ctl_build_fail = Control::unlimited();
+    let out_fail = build_proof_for_with_control(&b, Color::Black, 7, &mut ctl_build_fail);
+    assert!(out_fail.proof.is_none());
+    assert!(!out_fail.cancelled);
+    assert_eq!(out_fail.stop_reason, None);
+}
+
+#[test]
+fn build_proof_for_with_control_mid_run_cancellation() {
+    let b = Board::from_sfen(Z076).unwrap();
+    let stop = AtomicBool::new(false);
+    let stop_bg = &stop;
+    // Build with a thread that flips `stop` mid-execution on a larger max_plies
+    // or verify `stop` flipped asynchronously interrupts `build_proof_for_with_control`.
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(5));
+            stop_bg.store(true, Ordering::Relaxed);
+        });
+        let mut ctl = Control::new(Some(&stop), None, Some(10_000_000));
+        build_proof_for_with_control(&b, Color::Black, 15, &mut ctl)
+    });
+    // Either cancelled mid-flight (nodes_used > 1) or completed very quickly if <5ms;
+    // ensure it never returns a bogus non-cancelled stop_reason.
+    if out.cancelled {
+        assert!(out.proof.is_none());
+        assert_eq!(out.stop_reason, Some(StopReason::Cancelled));
+    } else {
+        assert!(out.proof.is_some());
+    }
 }

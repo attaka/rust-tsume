@@ -89,3 +89,70 @@ fn dfpn_proof_only_skips_refinement() {
     // without growing the df-pn path.
     assert!(s.max_depth() > 0);
 }
+
+#[test]
+fn dfpn_mid_run_cancellation_returns_unknown_never_nomate() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Bare king + rook is a hard cyclic/no-mate graph that runs long enough
+    // for a background thread to cancel mid-search.
+    let b = Board::from_sfen("9/9/9/9/4k4/9/9/9/4R4 b - 1").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        stop2.store(true, Ordering::Relaxed);
+    });
+    let mut s = DfpnSolver::new(10_000_000);
+    s.set_proof_only(true);
+    s.set_cancellation(Some(stop), None);
+    let result = s.solve(&b);
+    let _ = handle.join();
+    match result {
+        DfpnResult::Unknown { visits, .. } => {
+            assert!(visits > 0, "cancellation should happen mid-search");
+        }
+        other => panic!("mid-run cancellation must yield Unknown, got {other:?}"),
+    }
+}
+
+#[test]
+fn dfpn_expired_and_short_deadlines_stop_promptly_including_estimate() {
+    use std::time::{Duration, Instant};
+
+    let b = Board::from_sfen("9/9/9/9/4k4/9/9/9/4R4 b - 1").unwrap();
+
+    // Already-expired deadline must abort on the very first visit/estimate step
+    let mut s_expired = DfpnSolver::new(10_000_000);
+    s_expired.set_proof_only(true);
+    s_expired.set_cancellation(None, Some(Instant::now() - Duration::from_secs(1)));
+    match s_expired.solve(&b) {
+        DfpnResult::Unknown { visits, .. } => {
+            assert!(visits <= 1, "expired deadline did too many visits: {visits}");
+            assert!(
+                s_expired.est_nodes() <= 1,
+                "expired deadline must not run full estimate: {}",
+                s_expired.est_nodes()
+            );
+        }
+        other => panic!("expired deadline must yield Unknown, got {other:?}"),
+    }
+
+    // Short deadline on a hard position must terminate promptly, not overrun in estimate()
+    let mut s_short = DfpnSolver::new(10_000_000);
+    s_short.set_proof_only(true);
+    s_short.set_cancellation(None, Some(Instant::now() + Duration::from_millis(30)));
+    let t0 = Instant::now();
+    let res = s_short.solve(&b);
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(res, DfpnResult::Unknown { .. }),
+        "short deadline should yield Unknown, got {res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "short deadline overran: {elapsed:?}"
+    );
+}
