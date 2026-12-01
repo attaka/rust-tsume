@@ -4,6 +4,15 @@ This file preserves architectural invariants, mathematical proofs, known pitfall
 
 ---
 
+## 0. Integrated Research Mission & Solve Success Contract
+
+- **Ultimate Goal**: Solve modern complete long-mate tsume-shogi works **according to the composer's sakui** (near-term milestone: 「驚愕の曠野」 59 moves, scaling to 100–200+ moves), competing with and surpassing KHO / shtsume under fair, controlled benchmarks. No problem-specific hardcoding.
+- **Six-Level Definition of Solve Success**: Track separately (1) forced mate found, (2) complete proof covering all legal defences, (3) independent checker verification, (4) strict shortest plies, (5) nominal plies modulo futile interpositions (`mudaai`), and (6) sakui match (distinguishing valid alternate lines from wrong answers). Never conflate single-PV legality checks (`verify_pv`) with complete forced-mate certification (`check_proof_for` / `ProofDag` checker).
+- **Experiment & Efficiency Discipline**: Before each experiment, state hypothesis, expected effect, success criteria, and early-stopping criteria (~3 failed attempts on the same approach -> reassess). Avoid large aimless parameter sweeps and stale/dirty benchmarks. Always distinguish estimates from measured data.
+- **10-Point PR Report Checklist**: (1) Problem solved, (2) Algorithm & design rationale, (3) Soundness basis, (4) Before/after benchmarks, (5) Newly solved problems, (6) Nominal length & sakui match status, (7) Test/Clippy results, (8) Open residuals, (9) Commit SHAs & PR URL, (10) Next research task.
+
+---
+
 ## 1. Non-Negotiable Invariants
 
 1. **Three-Valued Soundness (`Mate` / `NoMate` / `Unknown`)**
@@ -66,7 +75,7 @@ If component-wise `atk(P_new) <= atk(P_old)` and `def(P_new) >= def(P_old)`:
 
 - Merged `origin/main` (`010ccde`) (`c5ebfc0`), replaced `pv.len()` bound fallbacks with explicit `ProvenBound::{Known, Unknown}` (`4eeb4cf`), wired `Control` through `mudaai`, `estimate`, `extract_pv`, and `proven_upper_bound` (`cb47b40`), and added `dominance_hits()`, non-vacuous oracle checks, and the Theorem 2 GHI caveat (`c9fb63b`).
 - **Open Residuals tracked across Phase B–F**:
-  1. **Same-position oracle check for dominance pruning (`tests/dominance_tests.rs`)**: `dominance_actually_prunes_during_search` triggers `dominance_hits >= 2` on `8k/7P1/7L1/9/9/9/9/9/9 b GP 1` while verifying bounded oracle agreement on separate corner positions; verify `oracle_solve` agreement on the *exact* pruning position once Oracle v2 (`O(V+E)`, Phase E-1) is available.
+  1. **Same-position oracle check for dominance pruning (`tests/dominance_tests.rs`)**: Tested open (`8k/7P1/7L1/9/9/9/9/9/9 b GP 1`, `hits=2`, `oracle=Unknown` at `200k`) and sealed (`5lg1k/5l1P1/5l1L1/5lppp/9/9/9/9/9 b GP 1`, `hits=4`, `oracle=Unknown` at `50k`) pruning positions with Oracle v2: positions rich enough to trigger `dom_disproven` expand full reachable game graphs beyond practical BFS enumeration caps due to captures/drops, so `NoMate` dominance pruning will be directly certified once path-independent `DisproofPieces` / disproof certificates (`Phase C-2` / `E-3`) are built. Meanwhile `dominance_tests.rs` continues checking both pruning hits (`hits >= 2`) and bounded `oracle_solve` differential agreement across all closed sub-families.
   2. **`ProofOnly` proven upper bound**: On fresh `ProofOnly` mates in `src/dfpn.rs`, populate `last_proven_bound` alongside `SolveTimings` (addressed in Phase B).
   3. **Single-PV vs Full Forced-Mate Verification**: Continue separating single-line verification (`verify_pv`) from complete proof verification (`check_proof_for` / `proven_upper_bound`).
   4. **GHI & Real Memory Enforcement**: Keep GHI (`Phase E-3`) and actual `StopReason::MemoryBudget` arena/RSS enforcement (`Phase F-2`) tracked as open soundness/resource items.
@@ -88,9 +97,11 @@ If component-wise `atk(P_new) <= atk(P_old)` and `def(P_new) >= def(P_old)`:
    - Hardened `run_matrix.py` / `examples/bench_one.rs` with `git_sha`/`git_dirty`/`runner_sha256` provenance, full-config resume keys, streaming row-by-row `flush`+`os.fsync()`, and `BuildStats` rebuild internal instrumentation.
    - Identified that `z010`'s 29.46s `root_rebuild_ms` (`legacy_2m`) was dominated by `rebuild_movegen_ms = 27,232 ms` (92.4%) and `rebuild_sfen_ms = 1,818 ms` (6.2%, 317.3 MB RSS), while `rebuild_clone_ms` was `5.02 ms` (<0.02%).
    - Decoupled `RootRebuildBudget` and set deterministic default `{ max_nodes: 50_000, max_ms: None }` (retains `z076` warm reuse even in debug builds & across CPU speeds, cutting `z010` from **31,804 ms -> 2,912 ms (`~10.9x` speedup)** and RSS from **317.3 MB -> 17.3 MB (`94.5%` reduction)**; `z206` under 60s proves in df-pn at 48.15s with capped `564.61 ms` rebuild before timing out inside `refine_andor_ms`).
-2. **Phase E-1**: `oracle.rs` v2 backward-propagation (`O(V + E)`) verified against existing `solve_graph` on random cyclic/confluent AND/OR graphs, plus same-position oracle verification for `dominance_actually_prunes_during_search`.
-3. **Phase C-1**: Arena-based `ProofDag` (`ProofId = u32`, `ProofNode`) eliminating exponential `Proof` tree representation/key overhead in `Builder` and `ProofPieces`, with cycle-rejecting & shared-memoized verifier.
-4. **Phase C-2 / C-3 / C-4**: Direct arena-to-DAG proof extraction (replacing `build_proof_for` fallback), in-search `ProofPieces` registration, Pareto frontier management per board, and safe USI solver reuse across `go` calls.
-5. **Phase D**: Adaptive estimation strategies benchmarked against fixed depth-3 (`est_matrix.csv` showed depth-3 estimation slashes arena nodes/RSS on `z177` but triples wall time).
-6. **Phase E-2..E-6**: Abstract AND/OR graph testbed for `df-pn`, full GHI solution (Kishimoto-Müller 2004 vs KHO `RepetitionTable`), confluence double-counting elimination, TCA, sound disproof pieces.
-7. **Phase F & G**: Fixed-capacity TT, Arena GC under 256MB–2GB RSS caps, unified `MateStrict`/`MateModulo` semantics, and Lean 4 proof export.
+   - **Minor Phase B-2 Follow-ups** (fix when next modifying benchmark tooling; do not run standalone re-sweeps): (a) `phase_b2_core.csv` recorded `git_dirty=1` due to an earlier CSV update in the working tree, (b) distinguish warm cache hits from cold root-rebuild success in reporting/summaries, (c) prevent `summarize.py` from merging rows with different conditions (`timeout_s`, `visit_budget`, `root_rebuild_*`, `git_sha`).
+2. **Phase E-1 (Current)**: `oracle.rs` v2 reverse-edge `O(V + E)` backward-propagation + incremental exact-key enumeration, differential-tested against `solve_graph_reference` on random cyclic/confluent AND/OR graphs, plus same-position oracle verification for `dominance_actually_prunes_during_search`.
+3. **Phase C-1**: Proof-preserving df-pn & arena `ProofDag` (`ProofId`) retaining in-search proofs (at OR/AND nodes, estimation, and direct arena-to-DAG conversion) plus an independent cycle/coverage DAG checker, eliminating 92.4%-movegen re-search fallback (`build_proof_for`).
+4. **Phase C-2**: In-search `ProofPieces` / path-independent `DisproofPieces` registration & reuse, hand requirement calculation, and Pareto candidate management per board (plus safe USI solver reuse).
+5. **Phase S (Equal Priority to Long-Mate Solving)**: Sakui derivation & proof-guided shortest-mate search using proven DAG/bounds and depth-bounded df-pn to eliminate independent full AND/OR re-search (`z206`'s post-proof timeout), cleanly separating strict vs nominal optimal strategies, komaamari, non-uniqueness, double-king, reverse check, uchifuzume, and repetition.
+6. **Phase E-2 / E-3**: Abstract AND/OR graph differential testbed, confluence double-counting avoidance, full GHI separation (comparing Kishimoto–Müller 2004, KHO `RepetitionTable`, TCA, SNDA).
+7. **Phase D**: Adaptive estimation & move ordering (targeting >99% estimation cost on `z027` / `z147` / `z206`) evaluated via small focused experiments, using predictions strictly for ordering/budgeting, never replacing proof.
+8. **Phase F & R**: Fixed-capacity TT, `ProofDag` GC, real `StopReason::MemoryBudget` enforcement, parallel portfolio with shared verified proofs, and long-mate shuko techniques (uma/ryu-nokogiri, kemuri-dume, oizume, hand conversion, macro repetition verification).
