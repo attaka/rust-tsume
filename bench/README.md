@@ -48,7 +48,10 @@ python3 bench/run_matrix.py \
 - `--root-rebuild-nodes`（既定 `50000`、`0` でルート再構築無効化）、
   `--root-rebuild-ms`（既定 `none`、ミリ秒整数で壁時計上限）、
   `--keep-proofs 0|1`（既定 `1`、探索中の推定証明 DAG 保持の ON/OFF）、
+  `--min-policy guided,kh,legacy`（既定 `guided`、最短化手法：`ProofDagGuided` / `KhBoundedDfpn` / 旧 AND/OR `Solver::solve`）、
   `--policy-label` で比較ラベルを指定できる。
+- `bench_one` 単独実行時は `RT_BENCH_SOLVE_MODE=full|proof_only|proof_dag_only`、
+  `RT_BENCH_MIN_POLICY=guided|kh|legacy`、`RT_BENCH_PRINT_PV=1`（生 PV と無駄合除去済み PV 出力）を利用できる。
 
 ### 再開と来歴管理
 
@@ -197,3 +200,25 @@ PR #5（`research-frontier-witness`）マージ後のクリーン状態（`git_d
 - `--features research-frontier-witness` 併用単発確認（`RT_BENCH_REPEAT=1`, `RT_BENCH_KEEP_PROOFS=1`, Config F）：
   - `z076`: cold `total_ms=199`（`proof_ms=129`, `frontier_hits=31,767`, `root_extracted_direct=1`, RSS `3.8 MB`）／warm `total_ms=68`（`proof_ms=0`, `warm_pp_hit=1`）
   - `z010`: cold `total_ms=2,127`（`proof_ms=306`, `frontier_hits=41,887`, `root_extracted_direct=1`, RSS `12.1 MB`）／warm `total_ms=1,830`（`proof_ms=0`, `warm_pp_hit=1`）
+
+## Phase S 計測結果（手数制限付き df-pn+ 最短化と `ProofDag` 誘導、`bench/results/phase_s_ablation.csv`）
+
+KomoringHeights v1.1.0+ 型の手数制限付き df-pn+（`rem = best_plies - 2`、有限／無制限反証分離、GHI `rep_deps` 検査）と `ProofDag` 内部シード・指し手順序付け（`guided` vs `kh` vs `legacy`）のクリーン計測（Config F, `git_dirty=0`, timeout 120s, release）：
+
+| 作品 | 構成 | `min_policy` | phase | `verdict` (`pvlen`/`bound`) | `total_ms` | `proof_ms` | `refine_andor_ms` | `min_iters` | `min_visits` | `proof_hits` | `disproof_hits` | `peak_rss_mb` |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| z076 (3 reps) | default | `legacy` | cold / warm | `mate` (3 / 9) | 281 / 70 | 211 / 0 | 64.51 / 64.10 | - | - | - | - | 4.0 / 4.1 |
+| z076 (3 reps) | default | `kh` | cold / warm | `mate` (3 / 9) | 341 / 130 | 211 / 0 | 124.22 / 124.44 | 1 | 72 | - | 5 / 0 | 4.0 / 4.1 |
+| z076 (3 reps) | default | `guided` | cold / warm | `mate` (3 / 9) | 342 / 131 | 211 / 0 | 125.06 / 125.27 | 1 | 72 | - | 5 / 0 | 4.3 / 4.5 |
+| z010 (3 reps) | default | `legacy` | cold / warm | `mate` (19 / 19) | 2,335 / 1,832 | 498 / 0 | 1,828.53 / 1,827.73 | - | - | - | - | 12.1 / 12.2 |
+| z010 (3 reps) | default | `kh` | cold / warm | `mate` (19 / 19) | 1,351 / 854 | 500 / 0 | 844.73 / 849.80 | 1 | 2,415 / 2,417 | - | 43 / 26 | 9.1 / 9.2 |
+| z010 (3 reps) | default | **`guided`** | cold / warm | `mate` (19 / 19) | **1,262 / 770** | 496 / 0 | **759.48 / 765.65** | 1 | 2,367 / 2,359 | - | 44 / 26 | **8.2 / 8.5** |
+| z206 | default | `kh` | cold | `unknown` (-1 / 53) | 118,003 | 48,158 | 69,743.36 | 2 | 103,785 | 79 | 5,369 | 109.5 |
+| z206 | default | **`guided`** | cold | **`mate` (43 / 49, min=1)** | **116,667** | 48,323 | **68,234.21** | 2 | 120,126 | **177** | 4,279 | 138.7 |
+| z206 | frontier-witness | `kh` | cold | `mate` (43 / 49, min=1) | 105,934 | 29,927 | 75,900.10 | 2 | 175,083 | 79 | 6,418 | 158.1 |
+| z206 | **frontier-witness** | **`guided`** | cold | **`mate` (43 / 49, min=1)** | **80,638** | **29,798** | **50,731.31** | 2 | **120,126** | **177** | **4,279** | 155.1 |
+
+- **`z206`（43手・厳密49手）の従来壁を突破**: 従来の全再探索（`legacy`）は 90s / 300s でも最短化未完だったが、`guided` は default 有効化なしで 116.67s で完全最短化（`kh` は 118s で未完）、`--features research-frontier-witness` 併用時は **`80.64s`**（`kh` の `105.93s` に対し最短化時間 `-33.2%`・探索訪数 `-31.4%`）で完全最短証明を達成した。
+- **作意照合（`z206` `FILTERED_PV` len=43, `verified=1`, `removed=0`）**: `tests/mudaai_tests.rs:40` の 43 手作意手順と比較し、42/43 手が完全一致（11手目のみ `9h9b` vs `9h9b+`、同手数で即座に `9a9b` と取られる成／不成の非一意性）。
+- **`okamura-2004`（59手・驚き盤面）120s 境界プローブ**（`frontier-witness`, `ProofDagOnly`, 118s 制限）:
+  - `verdict=unknown`, `proof_ms=118,000`, `visits=26,605`, `nodes=85,982`, `max_depth=16`, `est_nodes=81,226,301`, `est_generated=36,225,373`, `frontier_hits=44,941,386`, `est_proofs_stored=4,365`, `proof_dag_nodes=15,799`（489,360 B）, RSS `27.8 MB`（大容量持駒の末端推定が主律速）。
