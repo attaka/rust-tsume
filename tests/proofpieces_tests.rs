@@ -66,17 +66,221 @@ fn proof_pieces_blocked_by_larger_defender_hand() {
 #[test]
 fn proof_pieces_reuse_z076_second_solve_is_free() {
     let mut s = DfpnSolver::new(10_000_000);
-    assert!(matches!(solve(&mut s, Z076), DfpnResult::Mate { .. }));
+    let first_len = match solve(&mut s, Z076) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert!(pv_minimal, "fresh solve refines its line");
+            pv.len()
+        }
+        other => panic!("expected mate, got {other:?}"),
+    };
     assert!(s.proof_pieces_len() > 0);
     match solve(&mut s, Z076) {
-        DfpnResult::Mate { visits, pv, .. } => {
+        DfpnResult::Mate {
+            visits,
+            pv,
+            pv_minimal,
+            ..
+        } => {
             assert_eq!(visits, 0);
-            // A line extracted from the stored strict proof tree:
-            // a genuine mating line of at most the strict 9 plies
-            // (extraction picks the first available defence, which
-            // may mate sooner than the longest branch).
-            assert!(!pv.is_empty() && pv.len() <= 9);
+            // Plan 0-4: a cache hit goes through the same line
+            // refinement as a fresh proof, so the second solve
+            // reports the same length and minimality as the first
+            // (previously it returned the raw extracted line --
+            // whatever defence extraction happened to pick first --
+            // with pv_minimal = false).
+            assert_eq!(pv.len(), first_len);
+            assert!(pv_minimal);
         }
         other => panic!("expected cached mate, got {other:?}"),
     }
+}
+
+// ---- Plan Phase 0 regression tests (2026-12-01) ----
+
+use rust_tsume::board::Move;
+use rust_tsume::piece::{Color, PieceKind};
+use rust_tsume::proof::Proof;
+use rust_tsume::proofpieces::{attacker_hand_requirement, ProofPieces};
+
+fn mv(from: Option<u8>, to: u8, drop: Option<PieceKind>) -> Move {
+    Move {
+        from,
+        to,
+        promote: false,
+        drop_kind: drop,
+    }
+}
+
+/// Plan 0-1 (P0): the hand-requirement computation must not
+/// underflow when captures along the line replenish the attacker's
+/// hand beyond the starting count. Black rook on 5e captures two
+/// white golds (5f, 5g) and then drops a gold: at the drop the hand
+/// holds 2 golds against a start of 0, so the requirement for gold
+/// is 0 -- the old u8 computation `start - in_hand + 1` panicked in
+/// debug builds and wrapped to 255 in release builds.
+#[test]
+fn hand_requirement_capture_replenished_drop() {
+    let board = Board::from_sfen("4k4/9/9/9/4R4/4g4/4g4/9/9 b - 1").unwrap();
+    // Squares: sq = rank * 9 + file_index (file_index 0 = 9筋).
+    let cap1 = mv(Some(40), 49, None); // R 5e -> 5f xG
+    let king1 = mv(Some(4), 3, None); // K 5a -> 6a (walk filler)
+    let cap2 = mv(Some(49), 58, None); // R 5f -> 5g xG
+    let king2 = mv(Some(3), 4, None); // K back
+    let drop = mv(None, 31, Some(PieceKind::Gold)); // G*5d
+    let proof = Proof::Attack {
+        mv: cap1,
+        child: Box::new(Proof::Defend {
+            replies: vec![(
+                king1,
+                Proof::Attack {
+                    mv: cap2,
+                    child: Box::new(Proof::Defend {
+                        replies: vec![(
+                            king2,
+                            Proof::Attack {
+                                mv: drop,
+                                child: Box::new(Proof::Mated),
+                            },
+                        )],
+                    }),
+                },
+            )],
+        }),
+    };
+    let need = attacker_hand_requirement(&board, &proof, Color::Black);
+    assert_eq!(need, [0u8; 7], "captured golds fuel the drop");
+}
+
+/// Plan 0-1: a drop out of the initial hand requires exactly that
+/// piece.
+#[test]
+fn hand_requirement_initial_hand_drop() {
+    let board = Board::from_sfen("4k4/9/9/9/9/9/9/9/9 b G 1").unwrap();
+    let proof = Proof::Attack {
+        mv: mv(None, 3, Some(PieceKind::Gold)),
+        child: Box::new(Proof::Mated),
+    };
+    let need = attacker_hand_requirement(&board, &proof, Color::Black);
+    assert_eq!(need[4], 1, "gold index 4");
+    assert_eq!(need.iter().sum::<u8>(), 1);
+}
+
+/// Defender-to-move position where Black (the attacker) mates by
+/// capturing interposed pawns. White king 5a, black pawns 6b/4b,
+/// black silvers 6c/4c, black rook 5e; White to move holds pawns.
+/// White's only legal replies are pawn interpositions on the rook
+/// file (5b, 5c, 5d); every interposition is captured with mate
+/// (possibly after one further interposition).
+const W2: &str = "4k4/3P1P3/3S1S3/9/4R4/9/9/9/9 w 2p 1";
+
+fn w2_tree() -> Proof {
+    let drop = |to: u8| mv(None, to, Some(PieceKind::Pawn));
+    let rx = |from: u8, to: u8| mv(Some(from), to, None);
+    // Squares: 5b = 13, 5c = 22, 5d = 31, rook starts on 5e = 40.
+    Proof::Defend {
+        replies: vec![
+            (
+                drop(13),
+                Proof::Attack {
+                    mv: rx(40, 13),
+                    child: Box::new(Proof::Mated),
+                },
+            ),
+            (
+                drop(22),
+                Proof::Attack {
+                    mv: rx(40, 22),
+                    child: Box::new(Proof::Defend {
+                        replies: vec![(
+                            drop(13),
+                            Proof::Attack {
+                                mv: rx(22, 13),
+                                child: Box::new(Proof::Mated),
+                            },
+                        )],
+                    }),
+                },
+            ),
+            (
+                drop(31),
+                Proof::Attack {
+                    mv: rx(40, 31),
+                    child: Box::new(Proof::Defend {
+                        replies: vec![
+                            (
+                                drop(22),
+                                Proof::Attack {
+                                    mv: rx(31, 22),
+                                    child: Box::new(Proof::Mated),
+                                },
+                            ),
+                            (
+                                drop(13),
+                                Proof::Attack {
+                                    mv: rx(31, 13),
+                                    child: Box::new(Proof::Mated),
+                                },
+                            ),
+                        ],
+                    }),
+                },
+            ),
+        ],
+    }
+}
+
+/// Plan 0-2: entries are recorded and looked up under an explicit
+/// attacker, including for defender-to-move positions. A lookup
+/// under the other colour must never hit, and a larger defender
+/// hand blocks transfer.
+#[test]
+fn proof_pieces_defender_node_roles() {
+    let board = Board::from_sfen(W2).unwrap();
+    let mut pp = ProofPieces::new();
+    pp.insert(&board, w2_tree(), Color::Black);
+    let (line, plies) = pp
+        .lookup(&board, Color::Black)
+        .expect("tree validates and transfers under Black attacker");
+    assert_eq!(line.len(), 2);
+    // The tree's longest line goes through both interpositions.
+    assert_eq!(plies, 4);
+    assert!(pp.lookup(&board, Color::White).is_none());
+    let bigger = Board::from_sfen("4k4/3P1P3/3S1S3/9/4R4/9/9/9/9 w 3p 1").unwrap();
+    assert!(pp.lookup(&bigger, Color::Black).is_none());
+}
+
+/// Plan 0-3: a tree that does not cover every current legal
+/// defence must not be reused, even though a mating line through
+/// it exists. Here the tree covers only the 5b interposition of
+/// the three legal pawn drops.
+#[test]
+fn proof_pieces_incomplete_tree_not_reused() {
+    let board = Board::from_sfen(W2).unwrap();
+    let incomplete = Proof::Defend {
+        replies: vec![(
+            mv(None, 13, Some(PieceKind::Pawn)),
+            Proof::Attack {
+                mv: mv(Some(40), 13, None),
+                child: Box::new(Proof::Mated),
+            },
+        )],
+    };
+    let mut pp = ProofPieces::new();
+    pp.insert(&board, incomplete, Color::Black);
+    assert!(pp.lookup(&board, Color::Black).is_none());
+}
+
+/// Plan 0-3: the dominance conditions alone would transfer the
+/// W2 proof to the same position with a *smaller* defender hand
+/// (1 pawn instead of 2) -- one extracted line does mate -- but
+/// the stored tree no longer validates there (its subtrees rely
+/// on a second interposition), so reuse is refused and the caller
+/// falls back to search.
+#[test]
+fn proof_pieces_unvalidatable_tree_not_reused() {
+    let board = Board::from_sfen(W2).unwrap();
+    let mut pp = ProofPieces::new();
+    pp.insert(&board, w2_tree(), Color::Black);
+    let smaller = Board::from_sfen("4k4/3P1P3/3S1S3/9/4R4/9/9/9/9 w p 1").unwrap();
+    assert!(pp.lookup(&smaller, Color::Black).is_none());
 }

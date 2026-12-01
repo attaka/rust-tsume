@@ -1,5 +1,6 @@
 use crate::board::{Board, Move};
 use crate::movegen::{checking_moves, evasion_moves, is_mated, legal_moves};
+use crate::piece::Color;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -698,12 +699,20 @@ pub fn verify_pv_excl(board: &Board, pv: &[Move]) -> bool {
 
 /// Independently verify a claimed mate line: every attacker move is a
 /// legal checking move, every defender move is legal, and the final
-/// position is mate.
+/// position is mate. The attacker is the side to move at `board`.
 pub fn verify_pv(board: &Board, pv: &[Move]) -> bool {
+    verify_pv_for(board, pv, board.turn)
+}
+
+/// Role-explicit form of [`verify_pv`] (plan 0-2): `attacker` is the
+/// attacking colour, which need not be the side to move -- a line can
+/// start at a defender-to-move position. Whether a move counts as an
+/// attacking move is decided by the actual side to move at each step,
+/// not by index parity.
+pub fn verify_pv_for(board: &Board, pv: &[Move], attacker: Color) -> bool {
     let mut cur = board.clone();
-    for (i, mv) in pv.iter().enumerate() {
-        let attacker_turn = i % 2 == 0;
-        let legal = if attacker_turn {
+    for mv in pv {
+        let legal = if cur.turn == attacker {
             checking_moves(&cur)
         } else {
             legal_moves(&cur)

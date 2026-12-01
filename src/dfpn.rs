@@ -61,7 +61,7 @@ use crate::piece::Color;
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
 use crate::proof::{check_proof_for, Proof};
 use crate::proofpieces::ProofPieces;
-use crate::solver::verify_pv;
+use crate::solver::{verify_pv, verify_pv_for};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -490,15 +490,31 @@ impl DfpnSolver {
         // attacker pieces are covered by the current hand, against
         // a defender hand no larger than at proof time, yields a
         // mating line for this exact position.
-        if let Some(line) = self.ppt.lookup(board) {
+        if let Some((line, tree_plies)) = self.ppt.lookup(board, self.attacker_color) {
             if verify_pv(board, &line) {
                 self.last_proof_ms = 0;
-                return DfpnResult::Mate {
-                    pv: line,
-                    visits: 0,
-                    nodes: 0,
-                    pv_minimal: false,
-                };
+                if self.proof_only {
+                    return DfpnResult::Mate {
+                        pv: line,
+                        visits: 0,
+                        nodes: 0,
+                        pv_minimal: false,
+                    };
+                }
+                // Normal mode: the cached proof settles the verdict,
+                // but the presented line goes through the same
+                // refinement as a fresh proof (shortest re-search +
+                // mudaai filtering). Proof reuse and line generation
+                // are separate concerns -- returning the raw
+                // extracted line here made the same position report
+                // different lengths on its first and second solve
+                // (review round 3, P1). The refinement bound is the
+                // tree's longest line, not the extracted line's
+                // length: the extracted line follows one defence and
+                // can be shorter than the position's strict mate
+                // length, which would make the bounded re-search
+                // fail on a valid proof (plan 0-4).
+                return self.refine_mate(board, line, tree_plies, 0, 0);
             }
         }
         let root = self.nodes.len();
@@ -580,66 +596,8 @@ impl DfpnSolver {
             self.populate_proof_pieces();
             match self.extract_pv(root) {
                 Some(pv) if verify_pv(board, &pv) => {
-                    // Refine with the exhaustive AND/OR search in
-                    // mudaai-allowing mode, bounded by the df-pn line's
-                    // length, then clean the line at the final
-                    // confirmation step: futile-interposition pairs
-                    // are filtered out and the result verified modulo
-                    // mudaai (2026-12-01, at the user's direction the
-                    // search itself no longer excludes interpositions;
-                    // exclusion happens only here, at the end).
-                    let mut andor = crate::solver::Solver::new(self.visit_budget);
-                    andor.set_exclude_mudaai(false);
-                    andor.set_cancellation(self.stop.clone(), self.deadline);
-                    match andor.solve(board, pv.len()) {
-                        crate::solver::SolveResult::Mate { pv: pv2, .. } => {
-                            let (filtered, removed) =
-                                crate::mudaai::filter_pv(board, &pv2);
-                            if removed > 0
-                                && crate::mudaai::verify_line_modulo(board, &filtered)
-                            {
-                                DfpnResult::Mate {
-                                    pv: filtered,
-                                    visits,
-                                    nodes,
-                                    pv_minimal: true,
-                                }
-                            } else {
-                                DfpnResult::Mate {
-                                    pv: pv2,
-                                    visits,
-                                    nodes,
-                                    pv_minimal: true,
-                                }
-                            }
-                        }
-                        _ => {
-                            // Refinement failed: fall back
-                            // to the mudaai-allowing PV with futile-interposition
-                            // pairs filtered out (verified modulo
-                            // mudaai), rather than presenting a line
-                            // that still contains them.
-                            let (filtered, removed) =
-                                crate::mudaai::filter_pv(board, &pv);
-                            if removed > 0
-                                && crate::mudaai::verify_line_modulo(board, &filtered)
-                            {
-                                DfpnResult::Mate {
-                                    pv: filtered,
-                                    visits,
-                                    nodes,
-                                    pv_minimal: false,
-                                }
-                            } else {
-                                DfpnResult::Mate {
-                                    pv,
-                                    visits,
-                                    nodes,
-                                    pv_minimal: false,
-                                }
-                            }
-                        }
-                    }
+                    let bound = pv.len();
+                    self.refine_mate(board, pv, bound, visits, nodes)
                 }
                 _ => DfpnResult::Unknown { visits, nodes },
             }
@@ -647,6 +605,69 @@ impl DfpnSolver {
             DfpnResult::NoMate { visits, nodes }
         } else {
             DfpnResult::Unknown { visits, nodes }
+        }
+    }
+
+    /// Post-proof line refinement, shared by the fresh-proof path
+    /// and the proof-pieces cache-hit path: refine with the
+    /// exhaustive AND/OR search in mudaai-allowing mode, bounded by
+    /// the proven line's length, then clean the line at the final
+    /// confirmation step -- futile-interposition pairs are filtered
+    /// out and the result verified modulo mudaai (2026-12-01, at
+    /// the user's direction the search itself no longer excludes
+    /// interpositions; exclusion happens only here, at the end).
+    fn refine_mate(
+        &mut self,
+        board: &Board,
+        pv: Vec<Move>,
+        bound: usize,
+        visits: u64,
+        nodes: usize,
+    ) -> DfpnResult {
+        let mut andor = crate::solver::Solver::new(self.visit_budget);
+        andor.set_exclude_mudaai(false);
+        andor.set_cancellation(self.stop.clone(), self.deadline);
+        match andor.solve(board, bound) {
+            crate::solver::SolveResult::Mate { pv: pv2, .. } => {
+                let (filtered, removed) = crate::mudaai::filter_pv(board, &pv2);
+                if removed > 0 && crate::mudaai::verify_line_modulo(board, &filtered) {
+                    DfpnResult::Mate {
+                        pv: filtered,
+                        visits,
+                        nodes,
+                        pv_minimal: true,
+                    }
+                } else {
+                    DfpnResult::Mate {
+                        pv: pv2,
+                        visits,
+                        nodes,
+                        pv_minimal: true,
+                    }
+                }
+            }
+            _ => {
+                // Refinement failed: fall back to the proven line
+                // with futile-interposition pairs filtered out
+                // (verified modulo mudaai), rather than presenting
+                // a line that still contains them.
+                let (filtered, removed) = crate::mudaai::filter_pv(board, &pv);
+                if removed > 0 && crate::mudaai::verify_line_modulo(board, &filtered) {
+                    DfpnResult::Mate {
+                        pv: filtered,
+                        visits,
+                        nodes,
+                        pv_minimal: false,
+                    }
+                } else {
+                    DfpnResult::Mate {
+                        pv,
+                        visits,
+                        nodes,
+                        pv_minimal: false,
+                    }
+                }
+            }
         }
     }
 
@@ -776,9 +797,15 @@ impl DfpnSolver {
         let ppt_line = if self.path.contains(&child_board.hash) {
             None
         } else {
+            // The line may start with a defender move (the child is
+            // a defender-to-move node whose stored tree starts with
+            // a Defend node), so verify it role-explicitly -- the
+            // attacker-start `verify_pv` would reject every such
+            // line on parity alone (plan 0-2).
             self.ppt
-                .lookup(&child_board)
-                .filter(|line| verify_pv(&child_board, line))
+                .lookup(&child_board, self.attacker_color)
+                .map(|(line, _tree_plies)| line)
+                .filter(|line| verify_pv_for(&child_board, line, self.attacker_color))
         };
         let cidx = self.nodes.len();
         let (mut pn, mut dn) = (1u32, 1u32);
@@ -1151,10 +1178,26 @@ impl DfpnSolver {
     /// independent checker before it is stored, so arena quirks
     /// can never poison the cache.
     fn populate_proof_pieces(&mut self) {
-        let mut budget: u32 = 200_000;
+        // One shared budget pool for the whole harvest, integrated
+        // with the search's own limits (review round 3, P1): the
+        // arena walk, the per-node exhaustive rebuilds and the root
+        // fallback all draw from it, and cancellation / deadline
+        // stop the harvest. The exhaustive builders do not report
+        // their node usage, so each builder call is charged its
+        // full allowance. The walk is capped at half the pool so it
+        // cannot starve the root fallback -- the root entry is the
+        // one reuse depends on most, and an early version of this
+        // split let the walk drain the whole pool and silently
+        // dropped the root (caught by the z076 reuse test).
+        let pool: u32 = self.visit_budget.min(2_000_000) as u32;
+        let walk_cap = pool / 2;
+        let mut budget: u32 = walk_cap;
         let mut inserted = 0;
         for idx in 0..self.nodes.len() {
             if inserted >= 256 || budget == 0 {
+                break;
+            }
+            if idx % 32 == 0 && self.cancelled() {
                 break;
             }
             if self.nodes[idx].pn != 0 || self.nodes[idx].history_dependent {
@@ -1163,7 +1206,7 @@ impl DfpnSolver {
             if let Some(tree) = self.extract_arena_proof(idx, 0, &mut budget) {
                 let board = self.nodes[idx].board.clone();
                 if check_proof_for(&board, &tree, self.attacker_color) {
-                    self.ppt.insert(&board, tree);
+                    self.ppt.insert(&board, tree, self.attacker_color);
                     inserted += 1;
                 }
             }
@@ -1173,15 +1216,19 @@ impl DfpnSolver {
         // shared nodes), fall back to the exhaustive builder,
         // bounded by the df-pn line's length.
         let root_board = self.nodes[0].board.clone();
-        if !self.ppt.has(&root_board) {
+        let fallback_allowance = pool - (walk_cap - budget);
+        if !self.ppt.has(&root_board, self.attacker_color)
+            && fallback_allowance > 0
+            && !self.cancelled()
+        {
             if let Some(line) = self.extract_pv(0) {
                 if let Some(tree) = crate::proof::build_proof_with_budget(
                     &root_board,
                     line.len(),
-                    4_000_000,
+                    fallback_allowance as u64,
                 ) {
                     if check_proof_for(&root_board, &tree, self.attacker_color) {
-                        self.ppt.insert(&root_board, tree);
+                        self.ppt.insert(&root_board, tree, self.attacker_color);
                     }
                 }
             }
@@ -1216,10 +1263,15 @@ impl DfpnSolver {
                     // exhaustive builder, bounded by the line's
                     // length.
                     let line = self.proof_pv.get(&idx)?;
+                    let allowance = (*budget).min(200_000);
+                    if allowance == 0 {
+                        return None;
+                    }
+                    *budget -= allowance;
                     crate::proof::build_proof_with_budget(
                         &node.board,
                         line.len(),
-                        200_000,
+                        allowance as u64,
                     )
                 } else {
                     None

@@ -31,7 +31,7 @@
 use crate::board::{Board, Move};
 use crate::movegen::{checking_moves, in_check, legal_moves};
 use crate::piece::{Color, PieceKind};
-use crate::proof::Proof;
+use crate::proof::{check_proof_for, proof_plies, Proof};
 use std::collections::HashMap;
 
 fn hand_index(kind: PieceKind) -> Option<usize> {
@@ -54,8 +54,7 @@ fn hand_index(kind: PieceKind) -> Option<usize> {
 /// replenish). This is the exact per-line requirement -- summing
 /// drops over all branches would overstate it, since branches are
 /// alternatives, not a sequence.
-pub fn attacker_hand_requirement(board: &Board, proof: &Proof) -> [u8; 7] {
-    let attacker = board.turn;
+pub fn attacker_hand_requirement(board: &Board, proof: &Proof, attacker: Color) -> [u8; 7] {
     let start = *board.hand(attacker);
     let mut need = [0u8; 7];
     fn walk(
@@ -72,9 +71,16 @@ pub fn attacker_hand_requirement(board: &Board, proof: &Proof) -> [u8; 7] {
                     if let Some(kind) = mv.drop_kind {
                         if let Some(i) = hand_index(kind) {
                             // Pieces of this kind consumed net along
-                            // the path so far, plus this drop.
-                            let in_hand = board.hand(attacker)[i];
-                            let required = start[i] - in_hand + 1;
+                            // the path so far, plus this drop. The
+                            // hand can exceed the start when captures
+                            // along the path replenished it (the drop
+                            // is then fueled by a capture, not by the
+                            // initial hand, and the requirement is 0):
+                            // compute in i32 and clamp -- the old u8
+                            // subtraction underflowed here (review
+                            // round 3, P0).
+                            let in_hand = board.hand(attacker)[i] as i32;
+                            let required = (start[i] as i32 - in_hand + 1).max(0) as u8;
                             if required > need[i] {
                                 need[i] = required;
                             }
@@ -103,14 +109,22 @@ struct Entry {
     attacker: Color,
 }
 
-/// Cache key: the position with both hands emptied. Two positions
-/// that differ only in hands share a key; the entry's conditions
-/// decide whether the proof transfers.
-fn key(board: &Board) -> String {
+/// Cache key: the position with both hands emptied, plus the
+/// attacker. Two positions that differ only in hands share a key;
+/// the entry's conditions decide whether the proof transfers. The
+/// attacker is part of the key (plan 0-2): the same squares and
+/// turn can be harvested under either attacker (sou-gyoku), and
+/// their entries must not overwrite each other.
+fn key(board: &Board, attacker: Color) -> String {
     let mut b = board.clone();
     b.hand_black = [0; 7];
     b.hand_white = [0; 7];
-    b.to_sfen()
+    let mut s = b.to_sfen();
+    s.push_str(match attacker {
+        Color::Black => "#atk-b",
+        Color::White => "#atk-w",
+    });
+    s
 }
 
 /// Extract one mating line from `proof` under the current `board`,
@@ -191,31 +205,47 @@ impl ProofPieces {
     }
 
     /// Whether any entry exists for `board`'s squares and turn
-    /// (regardless of whether its hand conditions transfer).
-    pub fn has(&self, board: &Board) -> bool {
-        self.map.contains_key(&key(board))
+    /// under `attacker` (regardless of whether its hand conditions
+    /// transfer).
+    pub fn has(&self, board: &Board, attacker: Color) -> bool {
+        self.map.contains_key(&key(board, attacker))
     }
 
-    /// Record a proof tree for `board`'s position.
-    pub fn insert(&mut self, board: &Board, proof: Proof) {
-        let attacker = board.turn;
+    /// Record a proof tree for `board`'s position. `attacker` is
+    /// the attacking side of the search that produced the tree,
+    /// stated explicitly: harvested nodes include defender-to-move
+    /// positions, where `board.turn` is the *defender* -- taking
+    /// the roles from `board.turn` swapped the hand conditions of
+    /// those entries (review round 3, P1).
+    pub fn insert(&mut self, board: &Board, proof: Proof, attacker: Color) {
         let entry = Entry {
-            atk_used: attacker_hand_requirement(board, &proof),
+            atk_used: attacker_hand_requirement(board, &proof, attacker),
             def_hand: *board.hand(attacker.opp()),
             proof,
             attacker,
         };
-        self.map.insert(key(board), entry);
+        self.map.insert(key(board, attacker), entry);
     }
 
     /// If a stored proof transfers to `board`, return a mating
-    /// line valid under `board`'s current hands.
-    pub fn lookup(&mut self, board: &Board) -> Option<Vec<Move>> {
-        let entry = self.map.get(&key(board))?;
-        if entry.attacker != board.turn {
+    /// line valid under `board`'s current hands, together with the
+    /// stored tree's longest line in plies. The two differ: the
+    /// extracted line follows the first available defence, while
+    /// the tree's longest line is the strict bound the proof
+    /// guarantees -- callers that re-run a bounded shortest search
+    /// must use the latter as the bound, or the search correctly
+    /// reports "no mate" within the shorter line's length even
+    /// though the proof is valid (plan 0-4: the length of one
+    /// extracted line and the strict length of the position are
+    /// different quantities). `attacker` is the attacking side of
+    /// the current search; entries recorded under a different
+    /// attacker never transfer.
+    pub fn lookup(&mut self, board: &Board, attacker: Color) -> Option<(Vec<Move>, usize)> {
+        let entry = self.map.get(&key(board, attacker))?;
+        if entry.attacker != attacker {
             return None;
         }
-        let atk_hand = board.hand(board.turn);
+        let atk_hand = board.hand(attacker);
         if entry
             .atk_used
             .iter()
@@ -224,7 +254,7 @@ impl ProofPieces {
         {
             return None;
         }
-        let def_hand = board.hand(board.turn.opp());
+        let def_hand = board.hand(attacker.opp());
         if entry
             .def_hand
             .iter()
@@ -233,8 +263,29 @@ impl ProofPieces {
         {
             return None;
         }
+        // Soundness of reuse (plan 0-3): the hand-dominance
+        // conditions above do NOT by themselves guarantee that the
+        // stored tree still proves a forced mate at this position.
+        // A smaller defender hand can remove the only escape that
+        // kept an attacker pawn drop from being uchifuzume (an
+        // illegal pawn-drop mate), and in sou-gyoku positions a
+        // changed hand can change the legal-reply set in ways the
+        // subset argument does not capture. Legality of one mating
+        // line is not a proof of forced mate. So validate the
+        // *whole tree* against the current position with the
+        // independent checker -- every current legal defence must
+        // be covered, and every attacker move must be a legal
+        // checking move now -- and only then extract a line. A
+        // tree that does not validate is simply not reused; the
+        // caller searches instead. (Refining this into conditions
+        // under which full validation can be skipped is future
+        // work.)
+        if !check_proof_for(board, &entry.proof, attacker) {
+            return None;
+        }
         let line = extract_line(board, &entry.proof, entry.attacker)?;
+        let plies = proof_plies(&entry.proof);
         self.hits += 1;
-        Some(line)
+        Some((line, plies))
     }
 }
