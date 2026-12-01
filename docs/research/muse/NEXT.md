@@ -15,3 +15,8 @@ for each entry j and want in {pn, dn}, compute Req_w(j) = an antichain of minima
 - Result-typed API for mate_within / public graph entry points (owner's long-term note; evaluate at Cycle 10).
 - TCA comparison (from Cycle 3) still unrun.
 - z206 exact-43 stage remains open (Stage separation showed the failure is in exact-shortest refinement, not mate discovery).
+
+## Cycle 10 (opened 2026-12-02)
+- Design: docs/research/muse/CYCLE10_DESIGN.md (certified disproof sharing, staged, flag-gated). Coordinate with agy's DisproofPieces (E-3) via Issue #7 before building — duplicate-work risk.
+- prod_audit (production stopgap vs unsafe vs exact oracle on ~1,900 generated positions) running; results to EXPERIMENTS when complete.
+- Persistent incremental Req (graph model) remains the identified next step for the 2x-vs-oracle target if the owner wants the graph line continued.

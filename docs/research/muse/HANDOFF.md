@@ -194,3 +194,30 @@ localize SCC recomputation, validate only affected
 certificates, DAG-ify disproof certificates (ProofDag
 commonality), and measure wall time / validation counts /
 SCC update time / peak memory, not just visits.
+
+## 2026-12-02 Cycle 8 status
+- Local commit ade2ebb, pushed (remote 117e707). Tests: 154 passed.
+- F15 fixed (canonical member-set diff); regression suite tests/cycle8_regression.rs includes the F15 case explicitly.
+- Re-baseline done post-F15 (examples/rebaseline.rs); E7 generation verdict was partly an F15 artifact (see EXPERIMENTS E8 part 3).
+- Profiling: certification walks are 88% of Certified time on dense graphs (43M calls); SCC recompute 0.009%, exact solves ~0. Memoization tried and REVERTED (F16).
+- Adopted: two-phase validation, hd-gate. Flag-only: cone differential (tail benefit only), no-exact. 2x target NOT met (~7-8x remains); the identified route is DAG certification (design in NEXT.md).
+- Adversarial review of Cycle 8 changes: spawned 2026-12-02, verdict pending. Unpushed: none.
+
+## 2026-12-02 Cycle 8 formally complete
+- Adversarial review: all 6 claims survive (27,120 Certified solves, controls 1,928 FN). Recorded in EXPERIMENTS.md E8 review addendum. Reviewer harness: examples/rev8_hunt.rs.
+- Cycle 9 in progress: 9-1 ProofDag comparison done (PROOFDAG_COMPARISON.md), 9-2 pre-measurement done (share potential 99.6% on dense), 9-3 DAG prototype (dag_certify, Req-set fixpoint, cert_dag flag, walk fallback) implemented; three-way comparison + performance evaluation next.
+
+## 2026-12-02 Cycle 9 status
+- DAG verifier (dag_certify, cert_dag flag): implemented, worklist fixpoint, adaptive threshold. Three-way equivalence exact on all corpora; dense p95 3.7x faster than walk verifier; 157 tests pass (incl. tests/cycle9_dag_regression.rs).
+- 2x-vs-oracle target NOT met (dense ~2.2-2.5x); next step = persistent incremental Req (see EXPERIMENTS E9 part 4).
+- Adversarial review of the DAG verifier: spawned 2026-12-02 (rev9 brief: genuineness invariant, cyclic proofs, history conditions, same-round mask interaction, worklist staleness, threshold edge). Verdict pending — Cycle 9 formal completion waits on it.
+- prod_audit (production solver position audit) is the bridge to Cycle 10; run next.
+- PUSHED 2026-12-02 morning on the owner's instruction: night commits 15ae8fd (Cycle 9 DAG verifier), 92ec788 (Cycle 9 review fixes), 75e5430 (Cycle 10 design) and follow-ups, via snapshot push. — snapshot push timed out on egress approval while the owner is asleep. Push when approval is available; do not treat as pushed. Previous remote head: 117e707.
+- Cycle 9 adversarial review: ALL 7 CLAIMS SURVIVE (~1.7M engaged DAG certifications, 0 false, 0 disagreements). Findings F1 (vacuous regression suite — fixed, engagement now asserted; recorded as F17), F2 (cap branches untested — fixed via test-only overrides), F3 (base-case order — fixed). 160 tests pass. Cycle 9 formally complete except the 2x-vs-oracle target, which remains unmet and is recorded as such.
+
+## 2026-12-02 night-run summary (Cycles 8-10)
+- Cycle 8: FORMALLY COMPLETE. Adversarial review: all 6 claims survive. 2x-vs-oracle target unmet (recorded).
+- Cycle 9: COMPLETE except the 2x target. Req-set DAG verifier built (dag_certify), three-way equivalence exact, dense p95 3.7x vs walk verifier; adversarial review all 7 claims survive (~1.7M engaged certifications); review findings F1/F2/F3 fixed (F17 recorded); 160 tests pass. PROOFDAG_COMPARISON.md records the agy照合; no duplicate implementation of agy's mate-side ProofDag.
+- Cycle 10: design study committed (CYCLE10_DESIGN.md — certified disproof sharing, staged, flag-gated; coordinate with agy E-3 DisproofPieces via Issue #7 before building). prod_audit done (E10): no false verdicts on 179 oracle-decided positions, unsafe GHI failure not reproduced at the shogi layer in this corpus; corpus limitation recorded.
+- Rejected this night: verification memoization (F16, slower); entry-point signatures (C8-H1, 7 FalseNoMate); bounded-signature fallback (C8-H2, collapses to full-history); cone-granular diff as default (kept as flag); dag-best extras (no gain beyond DAG+worklist).
+- Remaining: push the 5 unpushed local commits (approval-gated); Cycle 10 Stage 1 (needs Issue #7 coordination + owner scope approval for production changes); persistent incremental Req if the graph line continues; z206 stage-1 strict shortest proof still open.
