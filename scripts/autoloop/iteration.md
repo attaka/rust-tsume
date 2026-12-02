@@ -4,6 +4,7 @@ iteration is done. Do not ask the user anything.
 
 ## Read first
 
+- `MISSION.md` (canonical research mission; say which goal 1–8 the task advances)
 - `AUTOLOOP.md` (rules, backlog, state)
 - `AGENTS.md` (non-negotiable invariants: three-valued soundness, no false
   Mate/NoMate, PR workflow)
@@ -44,5 +45,7 @@ iteration is done. Do not ask the user anything.
 
 ## PR body
 
-Include: the task id, hypothesis, what changed, soundness argument, gate
-results, the measured numbers, and open residuals. Keep it short.
+Include: the task id, the `MISSION.md` goal it advances (1–8), hypothesis, what
+changed, soundness argument, gate results, the measured numbers, and open
+residuals. Keep it short. Label measurement, proof, hypothesis, and
+interpretation separately; never present an unproven result as proven.
