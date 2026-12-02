@@ -16,6 +16,7 @@ use crate::movegen::{
 };
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 use crate::proof::{ExactBoardKey, ProofDag, ProofId};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -266,6 +267,10 @@ struct TtTable {
     mask: usize,
     generation: u8,
     stored_entries: usize,
+    hits: Cell<u64>,
+    misses: Cell<u64>,
+    stores: Cell<u64>,
+    replacements: Cell<u64>,
 }
 
 impl TtTable {
@@ -291,6 +296,10 @@ impl TtTable {
             mask: num_clusters - 1,
             generation: 0,
             stored_entries: 0,
+            hits: Cell::new(0),
+            misses: Cell::new(0),
+            stores: Cell::new(0),
+            replacements: Cell::new(0),
         }
     }
 
@@ -302,6 +311,23 @@ impl TtTable {
             }
         }
         self.stored_entries = 0;
+        self.hits.set(0);
+        self.misses.set(0);
+        self.stores.set(0);
+        self.replacements.set(0);
+    }
+
+    fn hits(&self) -> u64 {
+        self.hits.get()
+    }
+    fn misses(&self) -> u64 {
+        self.misses.get()
+    }
+    fn stores(&self) -> u64 {
+        self.stores.get()
+    }
+    fn replacements(&self) -> u64 {
+        self.replacements.get()
     }
 
     fn stored_entries(&self) -> usize {
@@ -337,6 +363,24 @@ impl TtTable {
     }
 
     fn lookup_keys(
+        &self,
+        key_lo: u64,
+        key_hi: u64,
+        cur_atk: u32,
+        cur_def: u32,
+        is_or: bool,
+        use_dominance: bool,
+    ) -> LookupHit {
+        let hit = self.lookup_keys_inner(key_lo, key_hi, cur_atk, cur_def, is_or, use_dominance);
+        if matches!(&hit, LookupHit::Miss) {
+            self.misses.set(self.misses.get() + 1);
+        } else {
+            self.hits.set(self.hits.get() + 1);
+        }
+        hit
+    }
+
+    fn lookup_keys_inner(
         &self,
         key_lo: u64,
         key_hi: u64,
@@ -416,6 +460,7 @@ impl TtTable {
         // History-dependence taint is only meaningful on non-terminal
         // entries; terminal values are hd-free by the store-time invariant.
         let hd = hd && pn != 0 && dn != 0;
+        self.stores.set(self.stores.get() + 1);
         let gen = self.generation;
         let idx = self.cluster_idx(key_lo);
         let cluster = &mut self.clusters[idx];
@@ -506,6 +551,15 @@ impl TtTable {
         } else {
             worst_slot
         };
+        let replaced = cluster[target].valid()
+            && !(cluster[target].key_lo == key_lo
+                && cluster[target].key_hi == key_hi
+                && cluster[target].is_or() == is_or
+                && cluster[target].hand_atk == hand_atk
+                && cluster[target].hand_def == hand_def);
+        if replaced {
+            self.replacements.set(self.replacements.get() + 1);
+        }
         cluster[target] = TtEntry {
             key_lo,
             key_hi,
@@ -809,6 +863,16 @@ pub struct TtSearchStats {
     pub dom_disproof_hits: u64,
     pub proof_ms: u128,
     pub proof_us: u64,
+    pub tt_hits: u64,
+    pub tt_misses: u64,
+    pub tt_stores: u64,
+    pub tt_replacements: u64,
+    pub depth_visits: Vec<u64>,
+    pub est_calls: u64,
+    pub est_ns: u64,
+    pub est_calls_by_depth: Vec<u64>,
+    pub est_ns_by_depth: Vec<u64>,
+    pub pn_trace: Vec<(u64, u32, u32)>,
 }
 
 /// A positional defender strategy certifying `NoMate` under the engine
@@ -954,6 +1018,14 @@ pub struct TtSolver {
     dom_disproof_hits: u64,
     aborted: bool,
     path: Vec<u64>,
+    depth_visits: Vec<u64>,
+    est_calls: u64,
+    est_ns: u64,
+    est_calls_by_depth: Vec<u64>,
+    est_ns_by_depth: Vec<u64>,
+    pn_trace: Vec<(u64, u32, u32)>,
+    next_trace: u64,
+    start: Instant,
 }
 
 impl TtSolver {
@@ -972,6 +1044,14 @@ impl TtSolver {
             dom_disproof_hits: 0,
             aborted: false,
             path: Vec::with_capacity(256),
+            depth_visits: vec![0; 256],
+            est_calls: 0,
+            est_ns: 0,
+            est_calls_by_depth: vec![0; 256],
+            est_ns_by_depth: vec![0; 256],
+            pn_trace: Vec::new(),
+            next_trace: 1_000_000,
+            start: Instant::now(),
         }
     }
 
@@ -1020,6 +1100,14 @@ impl TtSolver {
         self.tt.clear();
         self.attacker_color = board.turn;
         self.visits = 0;
+        self.depth_visits.iter_mut().for_each(|v| *v = 0);
+        self.est_calls = 0;
+        self.est_ns = 0;
+        self.est_calls_by_depth.iter_mut().for_each(|v| *v = 0);
+        self.est_ns_by_depth.iter_mut().for_each(|v| *v = 0);
+        self.pn_trace.clear();
+        self.next_trace = 1_000_000;
+        self.start = Instant::now();
         self.max_depth = 0;
         self.dom_proof_hits = 0;
         self.dom_disproof_hits = 0;
@@ -1050,6 +1138,16 @@ impl TtSolver {
             dom_disproof_hits: self.dom_disproof_hits,
             proof_ms: elapsed.as_millis(),
             proof_us: elapsed.as_micros() as u64,
+            tt_hits: self.tt.hits(),
+            tt_misses: self.tt.misses(),
+            tt_stores: self.tt.stores(),
+            tt_replacements: self.tt.replacements(),
+            depth_visits: self.depth_visits.clone(),
+            est_calls: self.est_calls,
+            est_ns: self.est_ns,
+            est_calls_by_depth: self.est_calls_by_depth.clone(),
+            est_ns_by_depth: self.est_ns_by_depth.clone(),
+            pn_trace: self.pn_trace.clone(),
         }
     }
 
@@ -1465,11 +1563,18 @@ impl TtSolver {
         }
 
         let def_color = self.attacker_color.opp();
+        let t_est = Instant::now();
         let (pn, dn) = if child_is_or {
             static_eval_or_post(board, mv, parent_captured, was_king_move, def_color)
         } else {
             static_eval_and_post(board, mv, parent_captured, def_color)
         };
+        self.est_calls += 1;
+        let est_elapsed = t_est.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        self.est_ns += est_elapsed;
+        let est_depth = (self.path.len() + 1).min(255);
+        self.est_calls_by_depth[est_depth] += 1;
+        self.est_ns_by_depth[est_depth] += est_elapsed;
         board.unmake_move(mv, undo);
         ChildState {
             mv,
@@ -1505,6 +1610,8 @@ impl TtSolver {
         }
 
         self.path.push(board.hash);
+        let depth = self.path.len().min(255);
+        self.depth_visits[depth] += 1;
         if self.path.len() > self.max_depth {
             self.max_depth = self.path.len();
         }
@@ -1818,6 +1925,12 @@ impl TtSolver {
                     false,
                 );
                 return (0, INF, false, Some((atk_need, def_cap)), None);
+            }
+
+            if self.path.len() == 1 && self.visits >= self.next_trace {
+                self.pn_trace
+                    .push((self.start.elapsed().as_millis() as u64, pn_n, dn_n));
+                self.next_trace = self.visits.saturating_add(1_000_000);
             }
 
             if dn_n == 0 {
