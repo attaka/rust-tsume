@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import resource
 import subprocess
@@ -45,7 +46,10 @@ def main():
                 'fixtures_sha256': hashlib.sha256(args.problems.read_bytes()).hexdigest(),
                 'kind': args.kind, 'deadline_ms': deadline, 'external_seconds': args.external_seconds,
                 'visit_budget': budget, 'address_mb': args.address_mb, 'reps': args.reps,
-                'ids': args.ids, 'clock': 'monotonic', 'mode': 'proof_only'}
+                'ids': args.ids, 'clock': 'monotonic', 'mode': 'proof_only',
+                'platform': platform.platform(), 'machine': platform.machine(),
+                'git_head': subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip(),
+                'git_status': subprocess.run(['git', 'status', '--short'], capture_output=True, text=True).stdout}
     (args.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     records = []
     for rep in range(args.reps):
@@ -53,7 +57,7 @@ def main():
             for enabled in ([False, True] if rep % 2 == 0 else [True, False]):
                 name = f'{pid}.r{rep+1}.{ "on" if enabled else "off"}'
                 prefix = (args.out / name).resolve()
-                env = {k: v for k, v in os.environ.items() if not k.startswith(('RT_BENCH_', 'RT_STAGNATION_'))}
+                env = {k: v for k, v in os.environ.items() if not k.startswith('RT_')}
                 env.update(RT_BENCH_SFEN=rows[pid], RT_BENCH_SOLVE_MODE='proof_only',
                            RT_BENCH_PROOF_ONLY='1', RT_BENCH_REPEAT='0',
                            RT_BENCH_VISIT_BUDGET=str(budget), RT_BENCH_DEADLINE_MS=str(deadline))
@@ -84,6 +88,8 @@ def main():
                     writer = csv.DictWriter(f, fieldnames=record.keys())
                     writer.writeheader(); writer.writerows(records)
                 print(name, 'timeout' if timed else code, f'{wall:.3f}s', flush=True)
+                if timed or code != 0:
+                    raise SystemExit(f'{name}: stopped after failed process; inspect retained artifacts')
 
 if __name__ == '__main__':
     main()

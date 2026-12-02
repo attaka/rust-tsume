@@ -71,3 +71,10 @@ selection intervals. Internal `settled` records newly recognized terminal labels
 it does not count every aggregate pn/dn transition to zero. E says a block was
 observed somewhere in a selected descent, not that the block caused that edge's
 revisit.
+
+C uses the narrow settlement counter described above; aggregate-only progress
+can be included, so near-C resource share is optimistic for the registered
+no-settlement hypothesis. The runner stops after a nonzero exit or external
+kill, retaining that run; it does not silently proceed after a failed condition.
+The manifest records machine and Git state as seen from the working directory,
+which must be checked against the build provenance of the supplied binary.
