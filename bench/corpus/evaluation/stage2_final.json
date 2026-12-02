@@ -1,0 +1,808 @@
+{
+ "total_rows": 150,
+ "expected_rows": 150,
+ "per_config": {
+  "tt": {
+   "rows": 50,
+   "solved": 36,
+   "solved_ids": [
+    "z003",
+    "z010",
+    "z014",
+    "z019",
+    "z027",
+    "z034",
+    "z037",
+    "z044",
+    "z047",
+    "z048",
+    "z063",
+    "z067",
+    "z070",
+    "z073",
+    "z076",
+    "z080",
+    "z082",
+    "z086",
+    "z090",
+    "z093",
+    "z105",
+    "z119",
+    "z123",
+    "z131",
+    "z140",
+    "z147",
+    "z157",
+    "z160",
+    "z171",
+    "z177",
+    "z185",
+    "z190",
+    "z195",
+    "z199",
+    "z204",
+    "z217"
+   ],
+   "certified_nominal": 23,
+   "uncertified_or_mismatch": [
+    {
+     "id": "z177",
+     "pvlen": "9",
+     "bound": "9",
+     "nominal": "7",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z123",
+     "pvlen": "11",
+     "bound": "11",
+     "nominal": "9",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z044",
+     "pvlen": "7",
+     "bound": "11",
+     "nominal": "11",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z140",
+     "pvlen": "13",
+     "bound": "15",
+     "nominal": "11",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z204",
+     "pvlen": "9",
+     "bound": "13",
+     "nominal": "11",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z034",
+     "pvlen": "15",
+     "bound": "15",
+     "nominal": "13",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z093",
+     "pvlen": "9",
+     "bound": "13",
+     "nominal": "13",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z217",
+     "pvlen": "15",
+     "bound": "15",
+     "nominal": "13",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z063",
+     "pvlen": "31",
+     "bound": "31",
+     "nominal": "15",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z195",
+     "pvlen": "13",
+     "bound": "15",
+     "nominal": "15",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z003",
+     "pvlen": "13",
+     "bound": "19",
+     "nominal": "17",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z090",
+     "pvlen": "21",
+     "bound": "21",
+     "nominal": "17",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z048",
+     "pvlen": "23",
+     "bound": "23",
+     "nominal": "21",
+     "pv_minimal": "1"
+    }
+   ],
+   "total_time_s": 2244.9,
+   "peak_rss_kb_max": 496948
+  },
+  "static_delayed": {
+   "rows": 50,
+   "solved": 34,
+   "solved_ids": [
+    "z003",
+    "z010",
+    "z014",
+    "z019",
+    "z027",
+    "z034",
+    "z037",
+    "z044",
+    "z047",
+    "z048",
+    "z063",
+    "z067",
+    "z070",
+    "z073",
+    "z076",
+    "z080",
+    "z082",
+    "z086",
+    "z090",
+    "z093",
+    "z119",
+    "z123",
+    "z131",
+    "z140",
+    "z147",
+    "z157",
+    "z171",
+    "z177",
+    "z185",
+    "z195",
+    "z199",
+    "z204",
+    "z217",
+    "z221"
+   ],
+   "certified_nominal": 18,
+   "uncertified_or_mismatch": [
+    {
+     "id": "z177",
+     "pvlen": "9",
+     "bound": "9",
+     "nominal": "7",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z123",
+     "pvlen": "11",
+     "bound": "11",
+     "nominal": "9",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z044",
+     "pvlen": "7",
+     "bound": "11",
+     "nominal": "11",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z140",
+     "pvlen": "13",
+     "bound": "15",
+     "nominal": "11",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z204",
+     "pvlen": "9",
+     "bound": "13",
+     "nominal": "11",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z034",
+     "pvlen": "15",
+     "bound": "15",
+     "nominal": "13",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z093",
+     "pvlen": "9",
+     "bound": "13",
+     "nominal": "13",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z217",
+     "pvlen": "15",
+     "bound": "15",
+     "nominal": "13",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z063",
+     "pvlen": "29",
+     "bound": "-1",
+     "nominal": "15",
+     "pv_minimal": "0"
+    },
+    {
+     "id": "z073",
+     "pvlen": "13",
+     "bound": "15",
+     "nominal": "15",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z003",
+     "pvlen": "13",
+     "bound": "19",
+     "nominal": "17",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z070",
+     "pvlen": "13",
+     "bound": "17",
+     "nominal": "17",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z090",
+     "pvlen": "39",
+     "bound": "-1",
+     "nominal": "17",
+     "pv_minimal": "0"
+    },
+    {
+     "id": "z221",
+     "pvlen": "19",
+     "bound": "-1",
+     "nominal": "17",
+     "pv_minimal": "0"
+    },
+    {
+     "id": "z048",
+     "pvlen": "23",
+     "bound": "23",
+     "nominal": "21",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z080",
+     "pvlen": "19",
+     "bound": "21",
+     "nominal": "21",
+     "pv_minimal": "1"
+    }
+   ],
+   "total_time_s": 1325.0,
+   "peak_rss_kb_max": 1113072
+  },
+  "legacy": {
+   "rows": 50,
+   "solved": 28,
+   "solved_ids": [
+    "z003",
+    "z010",
+    "z014",
+    "z019",
+    "z027",
+    "z034",
+    "z037",
+    "z044",
+    "z047",
+    "z048",
+    "z067",
+    "z070",
+    "z073",
+    "z076",
+    "z080",
+    "z082",
+    "z105",
+    "z119",
+    "z131",
+    "z157",
+    "z160",
+    "z171",
+    "z177",
+    "z185",
+    "z190",
+    "z195",
+    "z204",
+    "z217"
+   ],
+   "certified_nominal": 21,
+   "uncertified_or_mismatch": [
+    {
+     "id": "z044",
+     "pvlen": "7",
+     "bound": "11",
+     "nominal": "11",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z204",
+     "pvlen": "9",
+     "bound": "13",
+     "nominal": "11",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z034",
+     "pvlen": "15",
+     "bound": "15",
+     "nominal": "13",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z217",
+     "pvlen": "15",
+     "bound": "15",
+     "nominal": "13",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z195",
+     "pvlen": "13",
+     "bound": "15",
+     "nominal": "15",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z003",
+     "pvlen": "19",
+     "bound": "19",
+     "nominal": "17",
+     "pv_minimal": "1"
+    },
+    {
+     "id": "z048",
+     "pvlen": "23",
+     "bound": "23",
+     "nominal": "21",
+     "pv_minimal": "1"
+    }
+   ],
+   "total_time_s": 2746.4,
+   "peak_rss_kb_max": 340456
+  }
+ },
+ "solved_any_config": [
+  "z003",
+  "z010",
+  "z014",
+  "z019",
+  "z027",
+  "z034",
+  "z037",
+  "z044",
+  "z047",
+  "z048",
+  "z063",
+  "z067",
+  "z070",
+  "z073",
+  "z076",
+  "z080",
+  "z082",
+  "z086",
+  "z090",
+  "z093",
+  "z105",
+  "z119",
+  "z123",
+  "z131",
+  "z140",
+  "z147",
+  "z157",
+  "z160",
+  "z171",
+  "z177",
+  "z185",
+  "z190",
+  "z195",
+  "z199",
+  "z204",
+  "z217",
+  "z221"
+ ],
+ "new_solves_any_config": [
+  {
+   "id": "z003",
+   "author": "柏川悦夫",
+   "title": "（無題）",
+   "nominal": "17",
+   "band": "中編"
+  },
+  {
+   "id": "z019",
+   "author": "柴田昭彦",
+   "title": "（無題）",
+   "nominal": "23",
+   "band": "中編"
+  },
+  {
+   "id": "z027",
+   "author": "藤田剛",
+   "title": "（無題）",
+   "nominal": "11",
+   "band": "短編"
+  },
+  {
+   "id": "z034",
+   "author": "酒井克彦",
+   "title": "（無題）",
+   "nominal": "13",
+   "band": "短編"
+  },
+  {
+   "id": "z037",
+   "author": "上田吉一",
+   "title": "（無題）",
+   "nominal": "11",
+   "band": "短編"
+  },
+  {
+   "id": "z044",
+   "author": "橋本樹",
+   "title": "（無題）",
+   "nominal": "11",
+   "band": "短編"
+  },
+  {
+   "id": "z063",
+   "author": "愛上夫",
+   "title": "（無題）",
+   "nominal": "15",
+   "band": "短編"
+  },
+  {
+   "id": "z067",
+   "author": "柳原夕士",
+   "title": "（無題）",
+   "nominal": "11",
+   "band": "短編"
+  },
+  {
+   "id": "z073",
+   "author": "鶴田康夫",
+   "title": "（無題）",
+   "nominal": "15",
+   "band": "短編"
+  },
+  {
+   "id": "z080",
+   "author": "富樫昌利",
+   "title": "（無題）",
+   "nominal": "21",
+   "band": "中編"
+  },
+  {
+   "id": "z082",
+   "author": "水上仁",
+   "title": "（無題）",
+   "nominal": "9",
+   "band": "短編"
+  },
+  {
+   "id": "z086",
+   "author": "若島正",
+   "title": "（無題）",
+   "nominal": "15",
+   "band": "短編"
+  },
+  {
+   "id": "z090",
+   "author": "宗岡博之",
+   "title": "MOTOR DRIVE",
+   "nominal": "17",
+   "band": "中編"
+  },
+  {
+   "id": "z093",
+   "author": "小林敏樹",
+   "title": "（無題）",
+   "nominal": "13",
+   "band": "短編"
+  },
+  {
+   "id": "z105",
+   "author": "原亜津夫",
+   "title": "（無題）",
+   "nominal": "21",
+   "band": "中編"
+  },
+  {
+   "id": "z119",
+   "author": "高橋和",
+   "title": "（無題）",
+   "nominal": "15",
+   "band": "短編"
+  },
+  {
+   "id": "z123",
+   "author": "原亜津夫",
+   "title": "（無題）",
+   "nominal": "9",
+   "band": "短編"
+  },
+  {
+   "id": "z131",
+   "author": "斎藤夏雄",
+   "title": "（無題）",
+   "nominal": "17",
+   "band": "中編"
+  },
+  {
+   "id": "z140",
+   "author": "中村雅哉",
+   "title": "（無題）",
+   "nominal": "11",
+   "band": "短編"
+  },
+  {
+   "id": "z147",
+   "author": "谷口 均",
+   "title": "（無題）",
+   "nominal": "7",
+   "band": "短編"
+  },
+  {
+   "id": "z160",
+   "author": "田島秀男",
+   "title": "（無題）",
+   "nominal": "17",
+   "band": "中編"
+  },
+  {
+   "id": "z171",
+   "author": "片山 知",
+   "title": "（無題）",
+   "nominal": "15",
+   "band": "短編"
+  },
+  {
+   "id": "z177",
+   "author": "上谷直希",
+   "title": "（無題）",
+   "nominal": "7",
+   "band": "短編"
+  },
+  {
+   "id": "z185",
+   "author": "鈴川優希",
+   "title": "（無題）",
+   "nominal": "17",
+   "band": "中編"
+  },
+  {
+   "id": "z195",
+   "author": "市島啓樹",
+   "title": "（無題）",
+   "nominal": "15",
+   "band": "短編"
+  },
+  {
+   "id": "z199",
+   "author": "上谷直希",
+   "title": "（無題）",
+   "nominal": "11",
+   "band": "短編"
+  },
+  {
+   "id": "z204",
+   "author": "相馬慎一",
+   "title": "（無題）",
+   "nominal": "11",
+   "band": "短編"
+  },
+  {
+   "id": "z217",
+   "author": "大崎壮太郎",
+   "title": "（無題）",
+   "nominal": "13",
+   "band": "短編"
+  },
+  {
+   "id": "z221",
+   "author": "有吉弘敏",
+   "title": "（無題）",
+   "nominal": "17",
+   "band": "中編"
+  }
+ ],
+ "misjudgments": [],
+ "proof_no_shortest": {
+  "z038": [
+   {
+    "config": "tt",
+    "bound": 23,
+    "nominal": 23
+   },
+   {
+    "config": "static_delayed",
+    "bound": 23,
+    "nominal": 23
+   },
+   {
+    "config": "legacy",
+    "bound": 23,
+    "nominal": 23
+   }
+  ],
+  "z041": [
+   {
+    "config": "tt",
+    "bound": 43,
+    "nominal": 23
+   }
+  ],
+  "z045": [
+   {
+    "config": "tt",
+    "bound": 37,
+    "nominal": 21
+   },
+   {
+    "config": "static_delayed",
+    "bound": 45,
+    "nominal": 21
+   }
+  ],
+  "z053": [
+   {
+    "config": "tt",
+    "bound": 19,
+    "nominal": 15
+   },
+   {
+    "config": "static_delayed",
+    "bound": 19,
+    "nominal": 15
+   }
+  ],
+  "z068": [
+   {
+    "config": "tt",
+    "bound": 25,
+    "nominal": 23
+   }
+  ],
+  "z086": [
+   {
+    "config": "legacy",
+    "bound": 45,
+    "nominal": 15
+   }
+  ],
+  "z087": [
+   {
+    "config": "tt",
+    "bound": 23,
+    "nominal": 19
+   },
+   {
+    "config": "static_delayed",
+    "bound": 27,
+    "nominal": 19
+   }
+  ],
+  "z096": [
+   {
+    "config": "tt",
+    "bound": 17,
+    "nominal": 13
+   },
+   {
+    "config": "static_delayed",
+    "bound": 13,
+    "nominal": 13
+   },
+   {
+    "config": "legacy",
+    "bound": 15,
+    "nominal": 13
+   }
+  ],
+  "z140": [
+   {
+    "config": "legacy",
+    "bound": 21,
+    "nominal": 11
+   }
+  ],
+  "z144": [
+   {
+    "config": "tt",
+    "bound": 29,
+    "nominal": 21
+   }
+  ],
+  "z152": [
+   {
+    "config": "tt",
+    "bound": 17,
+    "nominal": 15
+   },
+   {
+    "config": "static_delayed",
+    "bound": 15,
+    "nominal": 15
+   }
+  ],
+  "z199": [
+   {
+    "config": "legacy",
+    "bound": 11,
+    "nominal": 11
+   }
+  ],
+  "z211": [
+   {
+    "config": "tt",
+    "bound": 27,
+    "nominal": 17
+   }
+  ],
+  "z221": [
+   {
+    "config": "tt",
+    "bound": 33,
+    "nominal": 17
+   }
+  ]
+ },
+ "proof_no_shortest_works": [
+  "z038",
+  "z041",
+  "z045",
+  "z053",
+  "z068",
+  "z086",
+  "z087",
+  "z096",
+  "z140",
+  "z144",
+  "z152",
+  "z199",
+  "z211",
+  "z221"
+ ],
+ "per_band_solved": {
+  "tt": {
+   "短編": 24,
+   "中編": 12
+  },
+  "static_delayed": {
+   "短編": 23,
+   "中編": 11
+  },
+  "legacy": {
+   "短編": 17,
+   "中編": 11
+  }
+ },
+ "band_totals": {
+  "短編": 28,
+  "中編": 22
+ }
+}

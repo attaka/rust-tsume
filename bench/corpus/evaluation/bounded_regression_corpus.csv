@@ -1,0 +1,23 @@
+id,band,nominal,config,proven_bound,total_ms,note
+z140,短編,11,legacy,21,60026,proof obtained; shortest refinement incomplete
+z199,短編,11,legacy,11,60008,proof obtained; shortest refinement incomplete
+z096,短編,13,tt,17,60027,proof obtained; shortest refinement incomplete
+z096,短編,13,static_delayed,13,60013,proof obtained; shortest refinement incomplete
+z096,短編,13,legacy,15,60003,proof obtained; shortest refinement incomplete
+z053,短編,15,tt,19,60020,proof obtained; shortest refinement incomplete
+z053,短編,15,static_delayed,19,60004,proof obtained; shortest refinement incomplete
+z086,短編,15,legacy,45,60009,proof obtained; shortest refinement incomplete
+z152,短編,15,tt,17,60033,proof obtained; shortest refinement incomplete
+z152,短編,15,static_delayed,15,60008,proof obtained; shortest refinement incomplete
+z211,中編,17,tt,27,120075,proof obtained; shortest refinement incomplete
+z221,中編,17,tt,33,120034,proof obtained; shortest refinement incomplete
+z087,中編,19,tt,23,120086,proof obtained; shortest refinement incomplete
+z087,中編,19,static_delayed,27,120085,proof obtained; shortest refinement incomplete
+z045,中編,21,tt,37,120055,proof obtained; shortest refinement incomplete
+z045,中編,21,static_delayed,45,120054,proof obtained; shortest refinement incomplete
+z144,中編,21,tt,29,120032,proof obtained; shortest refinement incomplete
+z038,中編,23,tt,23,120102,proof obtained; shortest refinement incomplete
+z038,中編,23,static_delayed,23,120079,proof obtained; shortest refinement incomplete
+z038,中編,23,legacy,23,120105,proof obtained; shortest refinement incomplete
+z041,中編,23,tt,43,120088,proof obtained; shortest refinement incomplete
+z068,中編,23,tt,25,120087,proof obtained; shortest refinement incomplete
