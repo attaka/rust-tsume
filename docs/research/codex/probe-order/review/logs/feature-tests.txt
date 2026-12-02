@@ -1,0 +1,278 @@
+   Compiling rust-tsume v0.1.0 (/workspace/work/cycle-order)
+    Finished `release` profile [optimized] target(s) in 11.39s
+     Running unittests src/lib.rs (target/release/build/rust-tsume/e8d2b5a8f27297e0/out/rust_tsume-e8d2b5a8f27297e0)
+
+running 9 tests
+test dfpn::frontier_witness::tests::sibling_witnesses_match_independent_legal_move_list ... ok
+test dfpn::frontier_witness::tests::frontier_hits_and_full_certificate_on_same_position ... ok
+test dfpn::probe_order_tests::promotion_is_stable_exact_and_role_scoped ... ok
+test dfpn::tests::certified_acyclic_positive_negative_and_control ... ok
+test dfpn::tests::proven_upper_bound_rejects_partial_defender_expansion ... ok
+test dfpn::tests::proven_upper_bound_returns_unknown_for_unexpanded_sibling_and_cycles ... ok
+test dfpn::tests::proven_upper_bound_uses_leaf_bound_not_pv_len ... ok
+test dfpn::tests::refine_mate_with_unknown_bound_never_claims_minimal_or_uses_pv_len ... ok
+test dfpn::probe_order_tests::modes_preserve_checkable_smoke_proof_and_reset ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.68s
+
+     Running unittests src/main.rs (target/release/build/rust-tsume/7eb508abc4382356/out/rust_tsume-7eb508abc4382356)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/dfpn_tests.rs (target/release/build/rust-tsume/b3f351433103e837/out/dfpn_tests-b3f351433103e837)
+
+running 20 tests
+test dfpn_bare_king_no_mate ... ok
+test dfpn_cache_hit_distinguishes_exact_and_covering_proof_dag_across_hands ... ok
+test dfpn_expired_and_short_deadlines_stop_promptly_including_estimate ... ok
+test dfpn_extracts_verified_root_proof_dag_directly_without_fallback_on_z076 ... ok
+test dfpn_frontier_witness_coexists_with_direct_proof_dag_on_z076 ... ok
+test dfpn_mate_in_one ... ok
+test dfpn_mid_run_cancellation_returns_unknown_never_nomate ... ok
+test dfpn_mode_switch_proof_dag_only_to_proof_only_skips_warm_strict_postprocessing ... ok
+test dfpn_normal_solve_populates_phase_timings ... ok
+test dfpn_proof_dag_memory_accounting_handles_shared_and_distinct_arcs ... ok
+test dfpn_proof_dag_only_cold_extraction_failure_returns_unknown ... ok
+test dfpn_extracts_verified_root_proof_dag_directly_on_z010 ... ok
+test dfpn_proof_dag_only_warm_specialization_budget_exhaustion_returns_unknown ... ok
+test dfpn_proof_only_records_proven_upper_bound_and_timings ... ok
+test dfpn_proof_dag_only_mode_extracts_verified_dag_without_refinement ... ok
+test dfpn_proof_only_skips_refinement ... ok
+test dfpn_root_rebuild_budget_disabled_skips_fallback_and_preserves_soundness ... ok
+test dfpn_solver_reuse_across_positions ... ok
+test dfpn_z076_excl_mate_in_three ... ok
+test dfpn_root_rebuild_budget_records_clone_and_node_stats ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.44s
+
+     Running tests/dominance_tests.rs (target/release/build/rust-tsume/87e67617a805f1be/out/dominance_tests-87e67617a805f1be)
+
+running 6 tests
+test dominance_actually_prunes_during_search ... ok
+test dominance_matches_oracle_across_single_king_and_monotonic_hands ... ok
+test dominance_matches_oracle_on_double_king_and_reverse_check ... ok
+test dominance_matches_oracle_on_captures_white_attacker_and_cycles ... ok
+test dominance_monotonicity_across_hand_lattice ... ok
+test dominance_matches_oracle_on_nifu_and_uchifuzume_families ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+
+     Running tests/fastpath_tests.rs (target/release/build/rust-tsume/eccd4896363171d2/out/fastpath_tests-eccd4896363171d2)
+
+running 2 tests
+test incremental_hash_matches_recompute ... ok
+test fast_attack_matches_bruteforce ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/movegen_equiv_tests.rs (target/release/build/rust-tsume/68bb837ce03eb236/out/movegen_equiv_tests-68bb837ce03eb236)
+
+running 1 test
+test evasion_and_checking_equivalence_on_known_lines ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mudaai_tests.rs (target/release/build/rust-tsume/58ae94c32fa1ef98/out/mudaai_tests-58ae94c32fa1ef98)
+
+running 7 tests
+test mudaai_controlled_respects_cancellation_and_deadline ... ok
+test verify_line_modulo_rejects_attacker_mate_modulo_by_reverse_check ... ok
+test verify_line_modulo_rejects_attacker_mated_by_reverse_check ... ok
+test z027_no_interpositions_unchanged ... ok
+test z076_allow_9_becomes_excl_3 ... ok
+test z206_terminal_interpositions_removed ... ok
+test z147_pawn_interposition_chains_removed ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/oracle_tests.rs (target/release/build/rust-tsume/d6d9ffd61df74728/out/oracle_tests-d6d9ffd61df74728)
+
+running 12 tests
+test abstract_confluence_shares_distances ... ok
+test abstract_cycle_with_escape_stays_open ... ok
+test abstract_pure_cycle_is_not_mate ... ok
+test abstract_distances_are_node_order_invariant ... ok
+test abstract_shortest_distance_wins_over_discovery_order ... ok
+test dfpn_agrees_with_oracle_on_small_positions ... ok
+test ghi_stopgap_turns_cyclic_disproof_unknown ... ok
+test oracle_mate_in_one_both_colours ... ok
+test oracle_v2_frontier_handling_and_duplicate_edges_are_sound ... ok
+test oracle_lone_gold_is_no_mate ... ok
+test oracle_v2_scales_linearly_on_large_cyclic_graph ... ok
+test oracle_v2_matches_reference_on_random_cyclic_confluent_graphs ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/proof_tests.rs (target/release/build/rust-tsume/93e24a4edd823c7f/out/proof_tests-93e24a4edd823c7f)
+
+running 16 tests
+test build_proof_dag_for_with_control_matches_z076_and_verifies ... ok
+test build_proof_controlled_cancellation_and_accounting ... ok
+test build_proof_for_attacker_to_move_white ... ok
+test build_proof_for_attacker_to_move_black ... ok
+test build_proof_for_defender_to_move_white ... ok
+test build_proof_for_with_control_mid_run_cancellation ... ok
+test build_proof_for_defender_to_move_black ... ok
+test certificate_for_mate_in_one_verifies ... ok
+test build_proof_for_with_control_reports_build_and_clone_stats ... ok
+test certificate_for_z076_strict_mate_verifies ... ok
+test check_proof_cancellable_reports_cancellation ... ok
+test checker_rejects_wrong_claims ... ok
+test checker_rejects_a_missing_defence ... ok
+test no_certificate_within_too_few_plies ... ok
+test control_distinguishes_stop_reasons_across_proof_operations ... ok
+test proof_dag_checker_accepts_shared_dag_and_rejects_cycles_oob_and_missing_defences ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.85s
+
+     Running tests/proofpieces_tests.rs (target/release/build/rust-tsume/5e317b5785aa8e47/out/proofpieces_tests-5e317b5785aa8e47)
+
+running 13 tests
+test covering_validation_rejects_uchifuzume_attack ... ok
+test covering_validation_rejects_uncovered_defence ... ok
+test hand_requirement_capture_replenished_drop ... ok
+test hand_requirement_initial_hand_drop ... ok
+test proof_pieces_blocked_by_larger_defender_hand ... ok
+test proof_pieces_blocked_without_the_used_piece ... ok
+test proof_pieces_defender_node_roles ... ok
+test proof_pieces_incomplete_tree_not_reused ... ok
+test covering_verification_updates_longest_line_when_hand_shrinks ... ok
+test proof_pieces_reuse_with_covering_hand ... ok
+test proof_pieces_reuse_with_shrunken_defender_hand ... ok
+test proof_pieces_lookup_extracts_the_longest_line ... ok
+test proof_pieces_reuse_z076_second_solve_is_free ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+
+     Running tests/review2_regression.rs (target/release/build/rust-tsume/de8f6da783a48585/out/review2_regression-de8f6da783a48585)
+
+running 4 tests
+test dfpn_white_attacker_mate_in_one ... ok
+test dfpn_white_attacker_no_mate_and_reuse_across_colours ... ok
+test pawn_drop_mate_is_illegal_in_legal_moves ... ok
+test sakui_rejects_an_illegal_line_without_panicking ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/sakui_tests.rs (target/release/build/rust-tsume/9105164c7c13ff31/out/sakui_tests-9105164c7c13ff31)
+
+running 3 tests
+test sakui_budget_exhaustion_is_unknown_not_no_mate ... ok
+test kif_parser_extracts_composed_lines ... ok
+test z076_solves_as_composed ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/shortest_tests.rs (target/release/build/rust-tsume/76166938f2b0c5d8/out/shortest_tests-76166938f2b0c5d8)
+
+running 15 tests
+test budget_deadline_and_cancellation_return_incomplete_or_unknown ... ok
+test certified_acyclic_seed_budget_exhaustion_still_runs_minimization ... ok
+test certified_acyclic_seeds_positive_shogi_disproofs_and_respects_cancellation ... ok
+test differential_parity_against_oracle_solve ... ok
+test ghi_finite_vs_unbounded_disproof_and_cycle_soundness ... ok
+test graph_model_rejects_malformed_graphs_and_oob_root ... ok
+test graph_shared_bounds_rejects_cross_graph_pollution ... ok
+test massive_abstract_graph_differential_and_ghi_repair_verification ... ok
+test adversarial_c5_stale_stopgap_and_disproof_seed_policy_soundness ... ok
+test rejects_fake_finite_and_unbounded_disproof_injection ... ok
+test rejects_invalid_or_covering_only_initial_proof_and_respects_boundaries ... ok
+test shared_bounds_is_bound_to_single_attacker_color ... ok
+test shorter_mate_outside_initial_proof_dag_is_never_pruned ... ok
+test tight_upper_bound_exact_minimality_and_disproof_caching_on_z076_and_3ply ... ok
+test mode_transitions_and_kh_vs_guided_parity_on_z076_and_z010 ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.41s
+
+     Running tests/solver_tests.rs (target/release/build/rust-tsume/eab398f767852513/out/solver_tests-eab398f767852513)
+
+running 11 tests
+test mate_in_1_head_gold ... ok
+test mated_position_detected ... ok
+test sfen_roundtrip_17te ... ok
+test sfen_roundtrip_initial ... ok
+test no_mate_bare_king_center ... ok
+test uchifuzume_is_not_a_checking_move ... ok
+test verify_pv_for_rejects_attacker_mated_by_reverse_check ... ok
+test z010_excl_mate_in_19_with_chugai ... ignored
+test z076_excl_mate_in_3_no_mudaai ... ok
+test z076_strict_mode_still_available ... ok
+test z147_excl_mate_in_7_no_mudaai ... ok
+
+test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.10s
+
+     Running tests/soundness_shogi_tests.rs (target/release/build/rust-tsume/2e2e0dbdafcacbd6/out/soundness_shogi_tests-2e2e0dbdafcacbd6)
+
+running 6 tests
+test cancellation_yields_unknown_never_nomate ... ok
+test depth_bound_never_fabricates_mate ... ok
+test depth_bound_on_mate_in_one ... ok
+test mate_pv_lengths_stable_across_reuse ... ok
+test budget_monotonicity_no_definite_flip ... ok
+test solver_reuse_matches_fresh_instances ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.67s
+
+     Running tests/soundness_tests.rs (target/release/build/rust-tsume/d90566dc1f2ce321/out/soundness_tests-d90566dc1f2ce321)
+
+running 31 tests
+test biased_ghi_generator_reproduces_pollution_by_construction ... ok
+test checker_rejects_inflated_or_distance_with_shorter_child ... ok
+test checker_rejects_mate_leaf_inside_nomate_region ... ok
+test checker_rejects_other_corruptions ... ok
+test encode_decode_roundtrip ... ok
+test exhaustive_assignments_unique_on_small_graphs ... ok
+test false_nomate_can_kill_two_mate_root_branches ... ok
+test generator_is_deterministic_and_diverse ... ok
+test ghi_counterexample_robustness_profile ... ok
+test ghi_counterexample_unsafe_falsely_disproves_stopgap_recovers ... ok
+test graph_dfpn_agrees_on_random_acyclic_graphs ... ok
+test graph_dfpn_budget_exhaustion_is_unknown_not_nomate ... ok
+test graph_dfpn_solves_acyclic_graphs ... ok
+test certified_reuse_matches_full_graph_scc_on_ghi_family ... ok
+test incremental_scc_conditioning_is_unsound_on_partial_graphs ... ok
+test malformed_graph_shapes_are_rejected_not_panicked ... ok
+test mate_within_rejects_malformed_input_without_panicking ... ok
+test nomate_region_decides_existence_not_greedy_choice ... ok
+test nomate_region_ignores_entries_outside_the_region ... ok
+test nomate_region_soundness_core_on_small_graphs ... ok
+test pessimistic_mode_never_falsely_decides ... ok
+test reference_agrees_with_oracle_on_random_graphs ... ok
+test reference_matches_hand_computed_graphs ... ok
+test incremental_strategies_are_sound_on_mutations ... ok
+test scc_conditioned_sharing_is_exact_on_corpora ... ok
+test scc_exact_solve_matches_reference_everywhere ... ok
+test shortest_mate_requires_disproof_of_shorter_bounds ... ok
+test single_mutations_of_true_certificates_are_rejected ... ok
+test stale_stopgap_collapses_to_unsafe_on_structured_corpora ... ok
+test tarjan_scc_groups_cycle_members ... ok
+test scc_conditioned_known_completeness_ceiling ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+
+     Running tests/usi_tests.rs (target/release/build/rust-tsume/70e5ce30393354aa/out/usi_tests-70e5ce30393354aa)
+
+running 13 tests
+test parse_go_variants ... ok
+test parse_position_rejects_illegal_moves_without_panic ... ok
+test parse_position_sfen ... ok
+test parse_position_sfen_with_moves_and_bad_move ... ok
+test parse_position_startpos_and_moves ... ok
+test setoption_updates ... ok
+test sfen_rejects_impossible_hand_counts_without_panic ... ok
+test solve_depth_limited_no_mate_is_timeout_not_nomate ... ok
+test solve_mate_in_one_via_usi ... ok
+test solve_nomate_via_usi ... ok
+test solve_timeout_when_budget_too_small ... ok
+test usi_protocol_end_to_end ... ok
+test solve_z076_via_usi_is_excl_no_mudaai ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+   Doc-tests rust_tsume
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

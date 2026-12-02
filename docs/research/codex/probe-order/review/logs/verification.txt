@@ -1,0 +1,96 @@
+F visit_zero Unknown { visits: 1, nodes: 1 }
+F visit_limit Unknown { visits: 17, nodes: 47 } promotions=0
+F expired Unknown { visits: 0, nodes: 0 }
+F preset Unknown { visits: 0, nodes: 0 }
+F running_cancel visits=17 promotions=0 elapsed=86.835851ms
+F running_deadline visits=17 promotions=0 elapsed=88.809013ms
+F reuse_no_checks NoMate { visits: 1, nodes: 1 } promotions=0
+FO visit_zero Unknown { visits: 1, nodes: 1 }
+FO visit_limit Unknown { visits: 17, nodes: 47 } promotions=44
+FO expired Unknown { visits: 0, nodes: 0 }
+FO preset Unknown { visits: 0, nodes: 0 }
+FO running_cancel visits=19 promotions=50 elapsed=86.541368ms
+FO running_deadline visits=19 promotions=50 elapsed=85.059968ms
+FO reuse_no_checks NoMate { visits: 1, nodes: 1 } promotions=0
+FOD visit_zero Unknown { visits: 1, nodes: 1 }
+FOD visit_limit Unknown { visits: 17, nodes: 47 } promotions=47
+FOD expired Unknown { visits: 0, nodes: 0 }
+FOD preset Unknown { visits: 0, nodes: 0 }
+FOD running_cancel visits=19 promotions=64 elapsed=87.131366ms
+FOD running_deadline visits=18 promotions=56 elapsed=81.325978ms
+FOD reuse_no_checks NoMate { visits: 1, nodes: 1 } promotions=0
+mate1	F	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+mate1	FO	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+mate1	FOD	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=7	dag_nodes=2	dag_bound=Some(1)
+mate1 first_fod_promotion=defender
+white_mate1	F	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+white_mate1	FO	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+white_mate1	FOD	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=5	dag_nodes=2	dag_bound=Some(1)
+white_mate1 first_fod_promotion=defender
+drop_and_reverse	F	oracle=Unknown/5000	dfpn=NoMate	visits=3	promotions=0	dag_nodes=0	dag_bound=None
+drop_and_reverse	FO	oracle=Unknown/5000	dfpn=NoMate	visits=3	promotions=0	dag_nodes=0	dag_bound=None
+drop_and_reverse	FOD	oracle=Unknown/5000	dfpn=NoMate	visits=3	promotions=5	dag_nodes=0	dag_bound=None
+drop_and_reverse first_fod_promotion=defender
+double_king	F	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+double_king	FO	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+double_king	FOD	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=7	dag_nodes=2	dag_bound=Some(1)
+double_king first_fod_promotion=defender
+solo_pawn	F	oracle=NoMate/1407	dfpn=NoMate	visits=1	promotions=0	dag_nodes=0	dag_bound=None
+solo_pawn	FO	oracle=NoMate/1407	dfpn=NoMate	visits=1	promotions=0	dag_nodes=0	dag_bound=None
+solo_pawn	FOD	oracle=NoMate/1407	dfpn=NoMate	visits=1	promotions=0	dag_nodes=0	dag_bound=None
+nifu	F	oracle=Mate(1)/7	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+nifu	FO	oracle=Mate(1)/7	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+nifu	FOD	oracle=Mate(1)/7	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+uchifuzume	F	oracle=Unknown/10000	dfpn=Unknown	visits=301	promotions=0	dag_nodes=0	dag_bound=None
+uchifuzume	FO	oracle=Unknown/10000	dfpn=Unknown	visits=301	promotions=216	dag_nodes=0	dag_bound=None
+uchifuzume	FOD	oracle=Unknown/10000	dfpn=Unknown	visits=301	promotions=429	dag_nodes=0	dag_bound=None
+capture_mate	F	oracle=Unknown/10000	dfpn=Mate	visits=102	promotions=0	dag_nodes=8	dag_bound=Some(7)
+capture_mate	FO	oracle=Unknown/10000	dfpn=Mate	visits=102	promotions=275	dag_nodes=8	dag_bound=Some(7)
+capture_mate	FOD	oracle=Unknown/10000	dfpn=Mate	visits=102	promotions=729	dag_nodes=8	dag_bound=Some(7)
+corner_gold	F	oracle=NoMate/1401	dfpn=NoMate	visits=1	promotions=0	dag_nodes=0	dag_bound=None
+corner_gold	FO	oracle=NoMate/1401	dfpn=NoMate	visits=1	promotions=0	dag_nodes=0	dag_bound=None
+corner_gold	FOD	oracle=NoMate/1401	dfpn=NoMate	visits=1	promotions=0	dag_nodes=0	dag_bound=None
+lone_rook_cycle	F	oracle=NoMate/6966	dfpn=Unknown	visits=18	promotions=0	dag_nodes=0	dag_bound=None
+lone_rook_cycle	FO	oracle=NoMate/6966	dfpn=Unknown	visits=18	promotions=0	dag_nodes=0	dag_bound=None
+lone_rook_cycle	FOD	oracle=NoMate/6966	dfpn=Unknown	visits=18	promotions=32	dag_nodes=0	dag_bound=None
+lone_rook_cycle first_fod_promotion=defender
+defender_stock_mate1	F	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+defender_stock_mate1	FO	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+defender_stock_mate1	FOD	oracle=Mate(1)/9	dfpn=Mate	visits=1	promotions=7	dag_nodes=2	dag_bound=Some(1)
+defender_stock_mate1 first_fod_promotion=defender
+stock_mate1	F	oracle=Mate(1)/21	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+stock_mate1	FO	oracle=Mate(1)/21	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+stock_mate1	FOD	oracle=Mate(1)/21	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+open_lures_mate1	F	oracle=Mate(1)/22	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+open_lures_mate1	FO	oracle=Mate(1)/22	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+open_lures_mate1	FOD	oracle=Mate(1)/22	dfpn=Mate	visits=1	promotions=0	dag_nodes=2	dag_bound=Some(1)
+central_stock	F	oracle=Mate(1)/20	dfpn=Mate	visits=2	promotions=0	dag_nodes=7	dag_bound=Some(5)
+central_stock	FO	oracle=Mate(1)/20	dfpn=Mate	visits=2	promotions=9	dag_nodes=7	dag_bound=Some(5)
+central_stock	FOD	oracle=Mate(1)/20	dfpn=Mate	visits=2	promotions=9	dag_nodes=7	dag_bound=Some(5)
+z076_no_def_stock	F	oracle=Mate(3)/199	dfpn=Mate	visits=1	promotions=0	dag_nodes=5	dag_bound=Some(3)
+z076_no_def_stock	FO	oracle=Mate(3)/199	dfpn=Mate	visits=1	promotions=5	dag_nodes=5	dag_bound=Some(3)
+z076_no_def_stock	FOD	oracle=Mate(3)/199	dfpn=Mate	visits=1	promotions=11	dag_nodes=5	dag_bound=Some(3)
+z076_defender_gold	F	oracle=Mate(5)/3897	dfpn=Mate	visits=2	promotions=0	dag_nodes=11	dag_bound=Some(5)
+z076_defender_gold	FO	oracle=Mate(5)/3897	dfpn=Mate	visits=2	promotions=20	dag_nodes=11	dag_bound=Some(5)
+z076_defender_gold	FOD	oracle=Mate(5)/3897	dfpn=Mate	visits=2	promotions=41	dag_nodes=11	dag_bound=Some(5)
+z076_defender_pawn	F	oracle=Mate(3)/283	dfpn=Mate	visits=2	promotions=0	dag_nodes=10	dag_bound=Some(5)
+z076_defender_pawn	FO	oracle=Mate(3)/283	dfpn=Mate	visits=2	promotions=20	dag_nodes=10	dag_bound=Some(5)
+z076_defender_pawn	FOD	oracle=Mate(3)/283	dfpn=Mate	visits=2	promotions=41	dag_nodes=10	dag_bound=Some(5)
+z076_defender_knight	F	oracle=Mate(5)/3851	dfpn=Mate	visits=2	promotions=0	dag_nodes=11	dag_bound=Some(5)
+z076_defender_knight	FO	oracle=Mate(5)/3851	dfpn=Mate	visits=2	promotions=20	dag_nodes=11	dag_bound=Some(5)
+z076_defender_knight	FOD	oracle=Mate(5)/3851	dfpn=Mate	visits=2	promotions=41	dag_nodes=11	dag_bound=Some(5)
+silver_escape	F	oracle=NoMate/2833	dfpn=NoMate	visits=1	promotions=0	dag_nodes=0	dag_bound=None
+silver_escape	FO	oracle=NoMate/2833	dfpn=NoMate	visits=1	promotions=0	dag_nodes=0	dag_bound=None
+silver_escape	FOD	oracle=NoMate/2833	dfpn=NoMate	visits=1	promotions=7	dag_nodes=0	dag_bound=None
+silver_escape first_fod_promotion=defender
+closed_uchifuzume	F	oracle=Unknown/20000	dfpn=NoMate	visits=5	promotions=0	dag_nodes=0	dag_bound=None
+closed_uchifuzume	FO	oracle=Unknown/20000	dfpn=NoMate	visits=5	promotions=0	dag_nodes=0	dag_bound=None
+closed_uchifuzume	FOD	oracle=Unknown/20000	dfpn=NoMate	visits=5	promotions=2	dag_nodes=0	dag_bound=None
+closed_uchifuzume first_fod_promotion=defender
+z076	F	oracle=Unknown/150000	dfpn=Mate	visits=54	promotions=0	dag_nodes=230	dag_bound=Some(9)
+z076	FO	oracle=Unknown/150000	dfpn=Mate	visits=54	promotions=702	dag_nodes=230	dag_bound=Some(9)
+z076	FOD	oracle=Unknown/150000	dfpn=Mate	visits=54	promotions=1042	dag_nodes=230	dag_bound=Some(9)
+z010	F	oracle=Unknown/75000	dfpn=Mate	visits=345	promotions=0	dag_nodes=78	dag_bound=Some(19)
+z010	FO	oracle=Unknown/75000	dfpn=Mate	visits=345	promotions=898	dag_nodes=78	dag_bound=Some(19)
+z010	FOD	oracle=Unknown/75000	dfpn=Mate	visits=344	promotions=1629	dag_nodes=78	dag_bound=Some(19)
+oracle_decided=16 definite_agreements=45 certificates=45 active_certificates=[0, 8, 12] oracle_active_mates=[0, 5, 9] oracle_active_no_mates=[0, 0, 1] first_defender_promotions=8

@@ -1,0 +1,205 @@
+    Checking rust-tsume v0.1.0 (/workspace/work/probe-order-review/baseline)
+error: empty line after doc comment
+   --> src/usi.rs:285:1
+    |
+285 | / /// Solve one position under USI `go` parameters.
+286 | |
+    | |_^
+...
+294 |   fn finalize_pv(board: &Board, pv: &[Move]) -> Vec<Move> {
+    |   -------------- the comment documents this function
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#empty_line_after_doc_comments
+    = note: `-D clippy::empty-line-after-doc-comments` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::empty_line_after_doc_comments)]`
+    = help: if the empty line is unintentional, remove it
+help: if the documentation should include the empty line include it in the comment
+    |
+286 | ///
+    |
+
+error: this loop could be written as a `for` loop
+   --> src/board.rs:192:13
+    |
+192 |             while let Some(c) = chars.next() {
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: try: `for c in chars`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#while_let_on_iterator
+    = note: `-D clippy::while-let-on-iterator` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::while_let_on_iterator)]`
+
+error: this `map_or` can be simplified
+   --> src/solver.rs:127:16
+    |
+127 |               && self
+    |  ________________^
+128 | |                 .fail_memo
+129 | |                 .get(&key)
+130 | |                 .map_or(false, |&d| d >= plies_left)
+    | |____________________________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unnecessary_map_or
+    = note: `-D clippy::unnecessary-map-or` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::unnecessary_map_or)]`
+help: use `is_some_and` instead
+    |
+130 -                 .map_or(false, |&d| d >= plies_left)
+130 +                 .is_some_and(|&d| d >= plies_left)
+    |
+
+error: manual implementation of `.is_multiple_of()`
+   --> src/solver.rs:254:12
+    |
+254 |         if self.nodes % 1024 == 0 && self.cancelled() {
+    |            ^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `self.nodes.is_multiple_of(1024)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#manual_is_multiple_of
+    = note: `-D clippy::manual-is-multiple-of` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::manual_is_multiple_of)]`
+
+error: doc list item without indentation
+   --> src/solver.rs:325:9
+    |
+325 |     /// A node whose defences are all futile interpositions ends the
+    |         ^
+    |
+    = help: if this is supposed to be its own paragraph, add a blank line
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#doc_lazy_continuation
+    = note: `-D clippy::doc-lazy-continuation` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::doc_lazy_continuation)]`
+help: indent this line
+    |
+325 |     ///     A node whose defences are all futile interpositions ends the
+    |         ++++
+
+error: doc list item without indentation
+   --> src/solver.rs:326:9
+    |
+326 |     /// PV only under the capture-collapsible criterion of
+    |         ^
+    |
+    = help: if this is supposed to be its own paragraph, add a blank line
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#doc_lazy_continuation
+help: indent this line
+    |
+326 |     ///     PV only under the capture-collapsible criterion of
+    |         ++++
+
+error: doc list item without indentation
+   --> src/solver.rs:327:9
+    |
+327 |     /// `mudaai::is_mate_modulo` (the same criterion the independent
+    |         ^
+    |
+    = help: if this is supposed to be its own paragraph, add a blank line
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#doc_lazy_continuation
+help: indent this line
+    |
+327 |     ///     `mudaai::is_mate_modulo` (the same criterion the independent
+    |         ++++
+
+error: doc list item without indentation
+   --> src/solver.rs:328:9
+    |
+328 |     /// verifier uses), never merely because blocks are ignorable:
+    |         ^
+    |
+    = help: if this is supposed to be its own paragraph, add a blank line
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#doc_lazy_continuation
+help: indent this line
+    |
+328 |     ///     verifier uses), never merely because blocks are ignorable:
+    |         ++++
+
+error: doc list item without indentation
+   --> src/solver.rs:329:9
+    |
+329 |     /// an ignorable block still costs real plies to answer, so
+    |         ^
+    |
+    = help: if this is supposed to be its own paragraph, add a blank line
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#doc_lazy_continuation
+help: indent this line
+    |
+329 |     ///     an ignorable block still costs real plies to answer, so
+    |         ++++
+
+error: doc list item without indentation
+   --> src/solver.rs:330:9
+    |
+330 |     /// ending the PV there would understate the length.
+    |         ^
+    |
+    = help: if this is supposed to be its own paragraph, add a blank line
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#doc_lazy_continuation
+help: indent this line
+    |
+330 |     ///     ending the PV there would understate the length.
+    |         ++++
+
+error: this `map_or` can be simplified
+   --> src/solver.rs:556:24
+    |
+556 |                       if best_full
+    |  ________________________^
+557 | |                         .as_ref()
+558 | |                         .map_or(true, |b: &Vec<Move>| line.len() < b.len())
+    | |___________________________________________________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unnecessary_map_or
+help: use `is_none_or` instead
+    |
+558 -                         .map_or(true, |b: &Vec<Move>| line.len() < b.len())
+558 +                         .is_none_or(|b: &Vec<Move>| line.len() < b.len())
+    |
+
+error: this `map_or` can be simplified
+   --> src/solver.rs:561:28
+    |
+561 |                         if best_full.as_ref().map_or(false, |b| b.len() <= 2) {
+    |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unnecessary_map_or
+help: use `is_some_and` instead
+    |
+561 -                         if best_full.as_ref().map_or(false, |b| b.len() <= 2) {
+561 +                         if best_full.as_ref().is_some_and(|b| b.len() <= 2) {
+    |
+
+error: manual implementation of `.is_multiple_of()`
+   --> src/solver.rs:595:12
+    |
+595 |         if self.nodes % 1024 == 0 && self.cancelled() {
+    |            ^^^^^^^^^^^^^^^^^^^^^^ help: replace with: `self.nodes.is_multiple_of(1024)`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#manual_is_multiple_of
+
+error: this `map_or` can be simplified
+   --> src/solver.rs:677:28
+    |
+677 |                         if best.as_ref().map_or(true, |b| line.len() > b.len()) {
+    |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unnecessary_map_or
+help: use `is_none_or` instead
+    |
+677 -                         if best.as_ref().map_or(true, |b| line.len() > b.len()) {
+677 +                         if best.as_ref().is_none_or(|b| line.len() > b.len()) {
+    |
+
+error: this `map_or` can be simplified
+    --> src/soundness.rs:1148:52
+     |
+1148 |                 return walk.contains(&node.gid) || sig.map_or(false, |s| s.contains(&node.gid));
+     |                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unnecessary_map_or
+help: use `is_some_and` instead
+     |
+1148 -                 return walk.contains(&node.gid) || sig.map_or(false, |s| s.contains(&node.gid));
+1148 +                 return walk.contains(&node.gid) || sig.is_some_and(|s| s.contains(&node.gid));
+     |
+
+error: could not compile `rust-tsume` (lib test) due to 15 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `rust-tsume` (lib) due to 15 previous errors
