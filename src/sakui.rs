@@ -25,7 +25,9 @@
 //! with an unexamined mating alternative as complete. Review P0-1.)
 
 use crate::board::{Board, Move};
-use crate::movegen::{checking_moves, is_mated, legal_moves};
+use crate::movegen::{
+    checking_moves_into, evasion_moves_into, in_check, is_mated, legal_moves_into, MoveList,
+};
 use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo};
 use std::collections::HashMap;
 
@@ -85,7 +87,7 @@ impl Ctx {
 /// Attacker to move: is there a forced mate within `plies` plies,
 /// counting the end modulo mudaai? `Yes` = proven mate, `No` =
 /// proven no mate within `plies`, `Unknown` = budget exhausted.
-fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
+fn attacker_mates(board: &mut Board, plies: usize, ctx: &mut Ctx) -> Verdict {
     if plies == 0 {
         return Verdict::No;
     }
@@ -98,9 +100,13 @@ fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
         return v;
     }
     let mut saw_unknown = false;
-    for mv in checking_moves(board) {
-        let child = board.apply(mv);
-        match defender_fails(&child, plies - 1, ctx) {
+    let mut moves = MoveList::new();
+    checking_moves_into(board, &mut moves);
+    for &mv in moves.as_slice() {
+        let undo = board.make_move(mv);
+        let verdict = defender_fails(board, plies - 1, ctx);
+        board.unmake_move(mv, undo);
+        match verdict {
             Verdict::Yes => {
                 ctx.memo.insert(key, Verdict::Yes);
                 return Verdict::Yes;
@@ -119,7 +125,7 @@ fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
 /// Defender to move (in check): does every defence end in mate within
 /// `plies` further plies (modulo mudaai at the end)? Same three-valued
 /// contract as [`attacker_mates`].
-fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
+fn defender_fails(board: &mut Board, plies: usize, ctx: &mut Ctx) -> Verdict {
     if is_mated(board) {
         return Verdict::Yes;
     }
@@ -139,9 +145,21 @@ fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
         return Verdict::Unknown;
     }
     let mut saw_unknown = false;
-    for d in legal_moves(board) {
-        let child = board.apply(d);
-        match attacker_mates(&child, plies - 1, ctx) {
+    let mut moves = MoveList::new();
+    if in_check(board, board.turn) {
+        let mut inter = MoveList::new();
+        evasion_moves_into(board, &mut moves, &mut inter);
+        for &mv in inter.as_slice() {
+            moves.push(mv);
+        }
+    } else {
+        legal_moves_into(board, &mut moves);
+    }
+    for &d in moves.as_slice() {
+        let undo = board.make_move(d);
+        let verdict = attacker_mates(board, plies - 1, ctx);
+        board.unmake_move(d, undo);
+        match verdict {
             Verdict::Yes => {}
             Verdict::No => return Verdict::No,
             Verdict::Unknown => saw_unknown = true,
@@ -176,28 +194,37 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             holds: false,
         };
     }
-    let mut positions: Vec<Board> = vec![board.clone()];
-    for mv in line {
-        let next = positions.last().unwrap().apply(*mv);
-        positions.push(next);
-    }
+    let mut pos = board.clone();
     let mut defences = Vec::new();
     let mut attackers = Vec::new();
-    for i in 0..line.len() {
-        let pos = &positions[i];
+    let mut moves = MoveList::new();
+    let mut inter = MoveList::new();
+    for (i, &line_mv) in line.iter().enumerate() {
         let remaining_after = line.len() - i - 1;
+        moves.clear();
         if i % 2 == 1 {
-            let alts: Vec<Move> = legal_moves(pos)
-                .into_iter()
-                .filter(|m| *m != line[i])
-                .collect();
-            let total = alts.len();
+            if in_check(&pos, pos.turn) {
+                inter.clear();
+                evasion_moves_into(&pos, &mut moves, &mut inter);
+                for &mv in inter.as_slice() {
+                    moves.push(mv);
+                }
+            } else {
+                legal_moves_into(&pos, &mut moves);
+            }
+            let total = moves.as_slice().iter().filter(|&&m| m != line_mv).count();
             let mut mating = 0;
             let mut unknown = 0;
-            for alt in &alts {
-                let child = pos.apply(*alt);
+            for j in 0..moves.len() {
+                let alt = moves.as_slice()[j];
+                if alt == line_mv {
+                    continue;
+                }
+                let undo = pos.make_move(alt);
                 let mut ctx = Ctx::new(budget);
-                match attacker_mates(&child, remaining_after, &mut ctx) {
+                let verdict = attacker_mates(&mut pos, remaining_after, &mut ctx);
+                pos.unmake_move(alt, undo);
+                match verdict {
                     Verdict::Yes => mating += 1,
                     Verdict::No => {}
                     Verdict::Unknown => unknown += 1,
@@ -211,17 +238,20 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
                 ok: unknown == 0 && mating == total,
             });
         } else {
-            let alts: Vec<Move> = checking_moves(pos)
-                .into_iter()
-                .filter(|m| *m != line[i])
-                .collect();
-            let total = alts.len();
+            checking_moves_into(&pos, &mut moves);
+            let total = moves.as_slice().iter().filter(|&&m| m != line_mv).count();
             let mut mating = 0;
             let mut unknown = 0;
-            for alt in &alts {
-                let child = pos.apply(*alt);
+            for j in 0..moves.len() {
+                let alt = moves.as_slice()[j];
+                if alt == line_mv {
+                    continue;
+                }
+                let undo = pos.make_move(alt);
                 let mut ctx = Ctx::new(budget);
-                match defender_fails(&child, remaining_after, &mut ctx) {
+                let verdict = defender_fails(&mut pos, remaining_after, &mut ctx);
+                pos.unmake_move(alt, undo);
+                match verdict {
                     Verdict::Yes => mating += 1,
                     Verdict::No => {}
                     Verdict::Unknown => unknown += 1,
@@ -235,10 +265,9 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
                 ok: unknown == 0 && mating == 0,
             });
         }
+        pos.make_move(line_mv);
     }
-    let holds = line_valid
-        && defences.iter().all(|d| d.ok)
-        && attackers.iter().all(|a| a.ok);
+    let holds = line_valid && defences.iter().all(|d| d.ok) && attackers.iter().all(|a| a.ok);
     SakuiReport {
         line_valid,
         defences,

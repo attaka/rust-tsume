@@ -20,9 +20,12 @@
 //! designed to be serialisable into a form a Lean 4 checker could
 //! consume later.
 
-use crate::board::{Board, Move};
+use crate::board::{Board, Move, Z_SQ, Z_SQ2, Z_TURN, Z_TURN2};
 use crate::control::{Control, StopReason};
-use crate::movegen::{checking_moves, in_check, legal_moves};
+use crate::movegen::{
+    checking_moves, checking_moves_into, evasion_moves_into, in_check, is_mated, legal_moves,
+    legal_moves_into, MoveList,
+};
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -678,9 +681,9 @@ impl ProofDag {
 pub(crate) struct ExactBoardKey {
     hash: u64,
     squares: [Option<Piece>; 81],
-    hand_black: [u8; 7],
-    hand_white: [u8; 7],
-    turn: Color,
+    pub(crate) hand_black: [u8; 7],
+    pub(crate) hand_white: [u8; 7],
+    pub(crate) turn: Color,
 }
 
 impl ExactBoardKey {
@@ -693,6 +696,23 @@ impl ExactBoardKey {
             turn: b.turn,
         }
     }
+
+    pub(crate) fn board_hashes(&self) -> (u64, u64) {
+        let mut h1 = 0u64;
+        let mut h2 = 0u64;
+        for (sq, p_opt) in self.squares.iter().enumerate() {
+            if let Some(p) = p_opt {
+                let idx = p.kind.index() * 2 + (p.color == Color::White) as usize;
+                h1 ^= Z_SQ[idx][sq];
+                h2 ^= Z_SQ2[idx][sq];
+            }
+        }
+        if self.turn == Color::White {
+            h1 ^= Z_TURN;
+            h2 ^= Z_TURN2;
+        }
+        (h1, h2)
+    }
 }
 
 impl Hash for ExactBoardKey {
@@ -701,8 +721,27 @@ impl Hash for ExactBoardKey {
     }
 }
 
+#[inline]
+fn defender_legal_moves_into(board: &Board, out: &mut MoveList, scratch_inter: &mut MoveList) {
+    if in_check(board, board.turn) {
+        evasion_moves_into(board, out, scratch_inter);
+        for &mv in scratch_inter.as_slice() {
+            out.push(mv);
+        }
+    } else {
+        legal_moves_into(board, out);
+    }
+}
+
+#[inline]
+fn is_legal_check(board: &Board, mv: Move) -> bool {
+    let mut mvs = MoveList::new();
+    checking_moves_into(board, &mut mvs);
+    mvs.as_slice().contains(&mv)
+}
+
 fn check_dag_strict_ctl(
-    board: &Board,
+    board: &mut Board,
     id: ProofId,
     dag: &ProofDag,
     attacker: Color,
@@ -721,49 +760,40 @@ fn check_dag_strict_ctl(
     }
     visiting[idx] = true;
     let ok = match &dag.nodes[idx] {
-        ProofDagNode::Mated => Ok(board.turn == attacker.opp()
-            && in_check(board, board.turn)
-            && legal_moves(board).is_empty()),
+        ProofDagNode::Mated => Ok(board.turn == attacker.opp() && is_mated(board)),
         ProofDagNode::Attack { mv, child } => {
-            if board.turn != attacker || !checking_moves(board).contains(mv) {
+            if board.turn != attacker || !is_legal_check(board, *mv) {
                 Ok(false)
             } else {
-                check_dag_strict_ctl(
-                    &board.apply(*mv),
-                    *child,
-                    dag,
-                    attacker,
-                    visiting,
-                    memo,
-                    ctl,
-                )
+                let undo = board.make_move(*mv);
+                let r = check_dag_strict_ctl(board, *child, dag, attacker, visiting, memo, ctl);
+                board.unmake_move(*mv, undo);
+                r
             }
         }
         ProofDagNode::Defend { replies } => {
             if board.turn != attacker.opp() {
                 Ok(false)
             } else {
-                let legal = legal_moves(board);
+                let mut legal = MoveList::new();
+                let mut inter = MoveList::new();
+                defender_legal_moves_into(board, &mut legal, &mut inter);
                 if legal.is_empty() || replies.len() != legal.len() {
                     Ok(false)
                 } else {
                     let mut seen: Vec<Move> = Vec::with_capacity(replies.len());
                     let mut all_ok = true;
-                    for (mv, sub) in replies {
-                        if !legal.contains(mv) || seen.contains(mv) {
+                    for &(mv, sub) in replies {
+                        if !legal.as_slice().contains(&mv) || seen.contains(&mv) {
                             all_ok = false;
                             break;
                         }
-                        seen.push(*mv);
-                        if !check_dag_strict_ctl(
-                            &board.apply(*mv),
-                            *sub,
-                            dag,
-                            attacker,
-                            visiting,
-                            memo,
-                            ctl,
-                        )? {
+                        seen.push(mv);
+                        let undo = board.make_move(mv);
+                        let sub_res =
+                            check_dag_strict_ctl(board, sub, dag, attacker, visiting, memo, ctl);
+                        board.unmake_move(mv, undo);
+                        if !sub_res? {
                             all_ok = false;
                             break;
                         }
@@ -792,8 +822,9 @@ pub fn check_proof_dag_for_controlled(
 ) -> Result<bool, StopReason> {
     let mut visiting = vec![false; dag.nodes.len()];
     let mut memo = HashMap::new();
+    let mut work = board.clone();
     check_dag_strict_ctl(
-        board,
+        &mut work,
         dag.root,
         dag,
         attacker,
@@ -949,7 +980,7 @@ pub fn specialize_proof_dag_for_controlled(
 type CoveringMemoVal = Option<(usize, Option<(Move, ProofId)>)>;
 
 fn verify_dag_covering_rec(
-    board: &Board,
+    board: &mut Board,
     id: ProofId,
     dag: &ProofDag,
     attacker: Color,
@@ -969,37 +1000,34 @@ fn verify_dag_covering_rec(
     visiting[idx] = true;
     let computed: Result<CoveringMemoVal, StopReason> = match &dag.nodes[idx] {
         ProofDagNode::Mated => {
-            if board.turn == attacker.opp()
-                && in_check(board, board.turn)
-                && legal_moves(board).is_empty()
-            {
+            if board.turn == attacker.opp() && is_mated(board) {
                 Ok(Some((0, None)))
             } else {
                 Ok(None)
             }
         }
         ProofDagNode::Attack { mv, child } => {
-            if board.turn != attacker || !checking_moves(board).contains(mv) {
+            if board.turn != attacker || !is_legal_check(board, *mv) {
                 Ok(None)
-            } else if let Some(sub_ub) = verify_dag_covering_rec(
-                &board.apply(*mv),
-                *child,
-                dag,
-                attacker,
-                visiting,
-                memo,
-                ctl,
-            )? {
-                Ok(Some((1 + sub_ub, Some((*mv, *child)))))
             } else {
-                Ok(None)
+                let undo = board.make_move(*mv);
+                let sub =
+                    verify_dag_covering_rec(board, *child, dag, attacker, visiting, memo, ctl);
+                board.unmake_move(*mv, undo);
+                if let Some(sub_ub) = sub? {
+                    Ok(Some((1 + sub_ub, Some((*mv, *child)))))
+                } else {
+                    Ok(None)
+                }
             }
         }
         ProofDagNode::Defend { replies } => {
             if board.turn != attacker.opp() {
                 Ok(None)
             } else {
-                let legal = legal_moves(board);
+                let mut legal = MoveList::new();
+                let mut inter = MoveList::new();
+                defender_legal_moves_into(board, &mut legal, &mut inter);
                 if legal.is_empty() {
                     if in_check(board, board.turn) {
                         Ok(Some((0, None)))
@@ -1009,21 +1037,17 @@ fn verify_dag_covering_rec(
                 } else {
                     let mut best: Option<(usize, Move, ProofId)> = None;
                     let mut failed = false;
-                    for mv in legal {
+                    for &mv in legal.as_slice() {
                         let Some(&(_, sub_id)) = replies.iter().find(|(rm, _)| *rm == mv) else {
                             failed = true;
                             break;
                         };
-                        let Some(sub_ub) = verify_dag_covering_rec(
-                            &board.apply(mv),
-                            sub_id,
-                            dag,
-                            attacker,
-                            visiting,
-                            memo,
-                            ctl,
-                        )?
-                        else {
+                        let undo = board.make_move(mv);
+                        let sub = verify_dag_covering_rec(
+                            board, sub_id, dag, attacker, visiting, memo, ctl,
+                        );
+                        board.unmake_move(mv, undo);
+                        let Some(sub_ub) = sub? else {
                             failed = true;
                             break;
                         };
@@ -1060,8 +1084,9 @@ pub fn verify_proof_dag_covering(
     let start_nodes = ctl.nodes_used();
     let mut visiting = vec![false; dag.nodes.len()];
     let mut memo: HashMap<(ProofId, ExactBoardKey), CoveringMemoVal> = HashMap::new();
+    let mut work = board.clone();
     let Some(upper_bound) = verify_dag_covering_rec(
-        board,
+        &mut work,
         dag.root,
         dag,
         attacker,
@@ -1084,7 +1109,7 @@ pub fn verify_proof_dag_covering(
             break;
         };
         pv.push(*mv);
-        cur_board = cur_board.apply(*mv);
+        cur_board.make_move(*mv);
         cur_id = *next_id;
     }
     Ok(Some(VerifiedProof {
@@ -1113,7 +1138,7 @@ pub(crate) fn index_proof_dag_controlled(
 ) -> Result<Option<HashMap<ExactBoardKey, DagNodeHint>>, StopReason> {
     #[allow(clippy::too_many_arguments)]
     fn rec(
-        board: &Board,
+        board: &mut Board,
         id: ProofId,
         dag: &ProofDag,
         attacker: Color,
@@ -1135,38 +1160,33 @@ pub(crate) fn index_proof_dag_controlled(
         visiting[idx] = true;
         let computed: Result<Option<(usize, Option<Move>)>, StopReason> = match &dag.nodes[idx] {
             ProofDagNode::Mated => {
-                if board.turn == attacker.opp()
-                    && in_check(board, board.turn)
-                    && legal_moves(board).is_empty()
-                {
+                if board.turn == attacker.opp() && is_mated(board) {
                     Ok(Some((0, None)))
                 } else {
                     Ok(None)
                 }
             }
             ProofDagNode::Attack { mv, child } => {
-                if board.turn != attacker || !checking_moves(board).contains(mv) {
+                if board.turn != attacker || !is_legal_check(board, *mv) {
                     Ok(None)
-                } else if let Some(sub) = rec(
-                    &board.apply(*mv),
-                    *child,
-                    dag,
-                    attacker,
-                    visiting,
-                    memo,
-                    hints,
-                    ctl,
-                )? {
-                    Ok(Some((1 + sub, Some(*mv))))
                 } else {
-                    Ok(None)
+                    let undo = board.make_move(*mv);
+                    let sub_res = rec(board, *child, dag, attacker, visiting, memo, hints, ctl);
+                    board.unmake_move(*mv, undo);
+                    if let Some(sub) = sub_res? {
+                        Ok(Some((1 + sub, Some(*mv))))
+                    } else {
+                        Ok(None)
+                    }
                 }
             }
             ProofDagNode::Defend { replies } => {
                 if board.turn != attacker.opp() {
                     Ok(None)
                 } else {
-                    let legal = legal_moves(board);
+                    let mut legal = MoveList::new();
+                    let mut inter = MoveList::new();
+                    defender_legal_moves_into(board, &mut legal, &mut inter);
                     if legal.is_empty() {
                         if in_check(board, board.turn) {
                             Ok(Some((0, None)))
@@ -1179,23 +1199,17 @@ pub(crate) fn index_proof_dag_controlled(
                         let mut max_sub = 0usize;
                         let mut seen = Vec::with_capacity(replies.len());
                         let mut ok = true;
-                        for (mv, sub_id) in replies {
-                            if !legal.contains(mv) || seen.contains(mv) {
+                        for &(mv, sub_id) in replies {
+                            if !legal.as_slice().contains(&mv) || seen.contains(&mv) {
                                 ok = false;
                                 break;
                             }
-                            seen.push(*mv);
-                            let Some(sub) = rec(
-                                &board.apply(*mv),
-                                *sub_id,
-                                dag,
-                                attacker,
-                                visiting,
-                                memo,
-                                hints,
-                                ctl,
-                            )?
-                            else {
+                            seen.push(mv);
+                            let undo = board.make_move(mv);
+                            let sub_res =
+                                rec(board, sub_id, dag, attacker, visiting, memo, hints, ctl);
+                            board.unmake_move(mv, undo);
+                            let Some(sub) = sub_res? else {
                                 ok = false;
                                 break;
                             };
@@ -1240,8 +1254,9 @@ pub(crate) fn index_proof_dag_controlled(
     let mut visiting = vec![false; dag.nodes.len()];
     let mut memo = HashMap::new();
     let mut hints = HashMap::new();
+    let mut work = board.clone();
     match rec(
-        board,
+        &mut work,
         dag.root,
         dag,
         attacker,

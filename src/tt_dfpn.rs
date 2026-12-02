@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const EST_CLAMP: u32 = 1_000_000;
-const MAX_HAND: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
+pub(crate) const MAX_HAND: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
 
 // Bit-packed hand layout inside `u32` (values 0..=MAX_HAND[k], separated by 1
 // zero guard bit above each field so subtraction borrow propagation detects any
@@ -81,7 +81,7 @@ fn hand_kind_index(hk: HandKind) -> usize {
 /// Adjust a packed hand `u32` forward across a move `mv` made by that hand's owner
 /// (with pre-move `captured` piece at `mv.to`), matching `pack_hand` in O(1).
 #[inline(always)]
-fn adjust_packed_hand_forward(bits: u32, mv: Move, captured: Option<Piece>) -> u32 {
+pub(crate) fn adjust_packed_hand_forward(bits: u32, mv: Move, captured: Option<Piece>) -> u32 {
     if mv.from.is_none() {
         if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
             let idx = hk as usize;
@@ -108,7 +108,7 @@ fn adjust_packed_hand_forward(bits: u32, mv: Move, captured: Option<Piece>) -> u
 /// Bits `0..7`: `to` (0..81), `7..14`: `from` (0..81) or `81 + drop_hk`,
 /// `14`: promote, `15`: valid (`1`).
 #[inline]
-fn pack_move(mv: Option<Move>) -> u16 {
+pub(crate) fn pack_move(mv: Option<Move>) -> u16 {
     let Some(m) = mv else {
         return 0;
     };
@@ -128,7 +128,7 @@ fn pack_move(mv: Option<Move>) -> u16 {
 }
 
 #[inline]
-fn unpack_move(raw: u16) -> Option<Move> {
+pub(crate) fn unpack_move(raw: u16) -> Option<Move> {
     if (raw & (1u16 << 15)) == 0 {
         return None;
     }
@@ -1082,7 +1082,11 @@ fn filter_mirror_duplicate_checks_in_place(moves: &mut MoveList) {
 /// Adjust a mover-hand bound (`atk_need` or `atk_cap`) backward across an OR
 /// move `mv` played from `parent` (where `captured` is the piece originally at `mv.to`).
 #[inline]
-fn adjust_atk_hand_back_or(mv: Move, captured: Option<Piece>, child_atk: [u8; 7]) -> [u8; 7] {
+pub(crate) fn adjust_atk_hand_back_or(
+    mv: Move,
+    captured: Option<Piece>,
+    child_atk: [u8; 7],
+) -> [u8; 7] {
     let mut hand = child_atk;
     if mv.from.is_none() {
         if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
@@ -1101,7 +1105,11 @@ fn adjust_atk_hand_back_or(mv: Move, captured: Option<Piece>, child_atk: [u8; 7]
 /// Adjust a defender-hand bound (`def_cap` or `def_need`) backward across an
 /// AND evasion `mv` played from `parent` (where `captured` was at `mv.to`).
 #[inline]
-fn adjust_def_hand_back_and(mv: Move, captured: Option<Piece>, child_def: [u8; 7]) -> [u8; 7] {
+pub(crate) fn adjust_def_hand_back_and(
+    mv: Move,
+    captured: Option<Piece>,
+    child_def: [u8; 7],
+) -> [u8; 7] {
     let mut hand = child_def;
     if mv.from.is_none() {
         if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
@@ -1118,7 +1126,7 @@ fn adjust_def_hand_back_and(mv: Move, captured: Option<Piece>, child_def: [u8; 7
 }
 
 /// Upward-generalized defender proof cap at a checkmated AND leaf.
-fn proof_def_cap_at_mated(board: &Board, cur_def: &[u8; 7]) -> [u8; 7] {
+pub(crate) fn proof_def_cap_at_mated(board: &Board, cur_def: &[u8; 7]) -> [u8; 7] {
     let mut cap = [0u8; 7];
     for (k, &hk) in HandKind::ALL.iter().enumerate() {
         cap[k] = if cur_def[k] > 0 || !can_drop_interposition_of_kind(board, hk) {
@@ -1132,7 +1140,7 @@ fn proof_def_cap_at_mated(board: &Board, cur_def: &[u8; 7]) -> [u8; 7] {
 
 /// O(1) static df-pn+ initial `(pn, dn)` for a newly created AND child
 /// (`child` is post-move; `captured` is `undo.captured`) without cloning `parent`.
-fn static_eval_and_post(
+pub(crate) fn static_eval_and_post(
     child: &Board,
     mv: Move,
     captured: Option<Piece>,
@@ -1196,7 +1204,7 @@ fn static_eval_and_post(
 /// O(1) static df-pn+ initial `(pn, dn)` for a newly created OR child
 /// (`child` is post-evasion; `captured` is `undo.captured`, `was_king_move` was
 /// checked before `make_move`).
-fn static_eval_or_post(
+pub(crate) fn static_eval_or_post(
     child: &Board,
     mv: Move,
     captured: Option<Piece>,

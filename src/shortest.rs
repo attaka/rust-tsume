@@ -3,44 +3,43 @@
 //! finite vs unconditional disproof separation, GHI-safe repetition
 //! provenance, and `ProofDag` guidance.
 
-use crate::board::{Board, Move, Z_SQ, Z_TURN};
+use crate::board::{Board, Move};
 use crate::control::{Control, StopReason};
-use crate::dfpn::frontier_witness::FrontierHints;
-use crate::dfpn::{gen_moves, INF};
-use crate::movegen::{checking_moves, in_check, is_mated};
-use crate::piece::{Color, Piece};
+use crate::dfpn::{build_delayed_evasions_into, order_checking_moves, INF};
+use crate::movegen::{
+    any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind, checking_moves,
+    checking_moves_into, evasion_moves_into, in_check, is_mated, MoveList,
+};
+use crate::piece::{Color, HandKind, Piece};
 use crate::proof::{
     check_proof_dag_for_controlled, copy_subdag_into, index_proof_dag_controlled,
-    verify_proof_dag_covering, ExactBoardKey, Proof, ProofDag, ProofId,
+    verify_proof_dag_covering, ExactBoardKey, ProofDag, ProofId,
 };
 use crate::solver::verify_pv_for;
+use crate::tt_dfpn::{
+    adjust_atk_hand_back_or, adjust_def_hand_back_and, adjust_packed_hand_forward, hand_geq,
+    pack_hand, pack_move, proof_def_cap_at_mated, static_eval_and_post, static_eval_or_post,
+    unpack_hand, unpack_move, MAX_HAND,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-const EST_DEPTH: usize = 3;
-const EST_BUDGET: u64 = 1200;
-const EST_CLAMP: u32 = 1_000_000;
-const BATCH: usize = 6;
-const DEFAULT_ARENA_CAP: usize = 2_000_000;
+#[path = "shortest_tt.rs"]
+mod shortest_tt;
 
+use shortest_tt::{seed_bounds_into_tt, BoundedTt, BoundedTtDfpn};
+
+const EST_CLAMP: u32 = 1_000_000;
+const SHORTEST_TT_CLUSTERS: usize = 32_768; // ~12 MiB cache-line-split TT reused across passes
+const VERIFY_TT_CLUSTERS: usize = 1_024; // ~384 KiB TT for isolated record_verified_disproof
+
+#[inline]
 fn sat_add(a: u32, b: u32) -> u32 {
     a.saturating_add(b).min(INF)
 }
 
-fn board_only_key(board: &Board) -> u64 {
-    let mut h = 0u64;
-    for (i, sq) in board.squares.iter().enumerate() {
-        if let Some(p) = sq {
-            h ^= Z_SQ[p.kind.index() * 2 + (p.color == Color::White) as usize][i];
-        }
-    }
-    if board.turn == Color::White {
-        h ^= Z_TURN;
-    }
-    h
-}
-
+#[inline]
 fn hand_leq(a: &[u8; 7], b: &[u8; 7]) -> bool {
     a.iter().zip(b.iter()).all(|(&x, &y)| x <= y)
 }
@@ -229,6 +228,10 @@ impl SharedBounds {
         self.attacker
     }
 
+    pub(crate) fn use_dominance(&self) -> bool {
+        self.use_dominance
+    }
+
     /// Verify `board` cannot force mate for `self.attacker` within `dlen` plies
     /// (for finite `dlen`: via an isolated path-independent bounded search; for
     /// `MateLen::UNBOUNDED`: only when `board.turn == self.attacker` has zero legal
@@ -253,18 +256,25 @@ impl SharedBounds {
 
         let root_is_attacker = board.turn == self.attacker;
         let mut isolated = SharedBounds::new(self.attacker, self.use_dominance);
-        let mut checker =
-            BoundedDfpn::new(board, root_is_attacker, dlen, &mut isolated, false, ctl);
-        if checker.nodes[0].state != NodeState::Terminal && !checker.aborted {
-            checker.search(0, INF, INF);
-        }
-        if let Some(reason) = checker.stop_reason {
+        let clusters = if dlen <= MateLen::from_plies(5)
+            || ctl.remaining_budget().is_some_and(|b| b <= 50_000)
+        {
+            VERIFY_TT_CLUSTERS
+        } else {
+            SHORTEST_TT_CLUSTERS
+        };
+        let mut tt = BoundedTt::with_clusters(clusters);
+        let (dn, hd, final_dlen, stop_reason) = {
+            let mut checker = BoundedTtDfpn::new(&mut tt, &mut isolated, false, ctl);
+            let res = checker.solve(board, root_is_attacker, dlen);
+            (res.dn, res.hd, res.disproven_len, res.stop_reason)
+        };
+        if let Some(reason) = stop_reason {
             return Err(reason);
         }
-        let verified = checker.nodes[0].dn == 0 && checker.nodes[0].rep_deps.is_empty();
+        let verified = dn == 0 && !hd;
         if verified {
-            let final_dlen = checker.nodes[0].disproven_len.max(dlen);
-            self.record_disproof(board, final_dlen);
+            self.record_disproof(board, final_dlen.max(dlen));
         }
         Ok(verified)
     }
@@ -291,7 +301,7 @@ impl SharedBounds {
             entry.disproven_len = dlen;
         }
         if self.use_dominance {
-            let bkey = board_only_key(board);
+            let bkey = board.board_hash;
             let atk = *board.hand(self.attacker);
             let def = *board.hand(self.attacker.opp());
             let list = self.dom.entry(bkey).or_default();
@@ -371,7 +381,7 @@ impl SharedBounds {
                 (e.disproven_len, e.proven_len)
             });
         if self.use_dominance {
-            let bkey = board_only_key(board);
+            let bkey = board.board_hash;
             if let Some(list) = self.dom.get(&bkey) {
                 let atk = board.hand(self.attacker);
                 let def = board.hand(self.attacker.opp());
@@ -390,31 +400,6 @@ impl SharedBounds {
         (dlen, plen)
     }
 
-    fn disproven_bound(&self, board: &Board, key: &ExactBoardKey) -> MateLen {
-        let mut best = self
-            .entries
-            .get(key)
-            .map_or(MateLen::MINUS_1, |e| e.disproven_len);
-        if self.use_dominance {
-            let bkey = board_only_key(board);
-            if let Some(list) = self.dom.get(&bkey) {
-                let atk = board.hand(self.attacker);
-                let def = board.hand(self.attacker.opp());
-                for e in list {
-                    if e.turn == board.turn
-                        && e.squares == board.squares
-                        && hand_leq(atk, &e.atk)
-                        && hand_leq(&e.def, def)
-                        && e.disproven_len > best
-                    {
-                        best = e.disproven_len;
-                    }
-                }
-            }
-        }
-        best
-    }
-
     pub fn disproof_entries(&self) -> usize {
         self.entries
             .values()
@@ -424,1129 +409,6 @@ impl SharedBounds {
 
     pub fn proof_entries(&self) -> usize {
         self.proofs.len()
-    }
-}
-
-#[derive(Clone)]
-enum BoundedLeafProof {
-    Mated,
-    OnePly(Move),
-    Tree(Proof),
-    SubDag(Arc<ProofDag>, ProofId),
-}
-
-#[derive(Clone, PartialEq)]
-enum NodeState {
-    Unexpanded,
-    Expanded {
-        moves: Vec<Move>,
-        children: Vec<(Move, usize)>,
-    },
-    Terminal,
-}
-
-#[derive(Clone)]
-struct BNode {
-    board: Board,
-    key: ExactBoardKey,
-    rem: MateLen,
-    attacker: bool,
-    pn: u32,
-    dn: u32,
-    state: NodeState,
-    proven_len: MateLen,
-    disproven_len: MateLen,
-    /// Sorted-free set of `(recursion_depth, exact_board_key)` ancestors on the
-    /// active stack whose path-repetition leaves contributed to this disproof.
-    /// Empty iff the disproof is independent of all ancestors above this node.
-    rep_deps: Vec<(usize, ExactBoardKey)>,
-    leaf_proof: Option<BoundedLeafProof>,
-}
-
-struct EstOut {
-    pn: u32,
-    dn: u32,
-    proof: Option<(usize, Proof)>,
-    rep_deps: Vec<(usize, ExactBoardKey)>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn bounded_estimate(
-    board: &Board,
-    attacker: bool,
-    rem: MateLen,
-    depth: usize,
-    ctl: &mut Control,
-    path_keys: &mut Vec<ExactBoardKey>,
-    bounds: &SharedBounds,
-    hints: &mut FrontierHints,
-) -> EstOut {
-    if ctl.step().is_err() {
-        return EstOut {
-            pn: 1,
-            dn: 1,
-            proof: None,
-            rep_deps: Vec::new(),
-        };
-    }
-    let bkey = ExactBoardKey::from_board(board);
-    if let Some(rd) = path_keys.iter().position(|&k| k == bkey) {
-        return EstOut {
-            pn: INF,
-            dn: 0,
-            proof: None,
-            rep_deps: vec![(rd, bkey)],
-        };
-    }
-    if !attacker && is_mated(board) {
-        return EstOut {
-            pn: 0,
-            dn: INF,
-            proof: Some((0, Proof::Mated)),
-            rep_deps: Vec::new(),
-        };
-    }
-    if rem <= MateLen::ZERO {
-        return EstOut {
-            pn: INF,
-            dn: 0,
-            proof: None,
-            rep_deps: Vec::new(),
-        };
-    }
-    if rem <= bounds.disproven_bound(board, &bkey) {
-        return EstOut {
-            pn: INF,
-            dn: 0,
-            proof: None,
-            rep_deps: Vec::new(),
-        };
-    }
-    if cfg!(feature = "research-frontier-witness")
-        && depth == 0
-        && rem > MateLen::ZERO
-        && hints.has_witness(board, attacker)
-    {
-        return EstOut {
-            pn: 1,
-            dn: 1,
-            proof: None,
-            rep_deps: Vec::new(),
-        };
-    }
-    let moves = gen_moves(board, attacker);
-    hints.generated += 1;
-    if cfg!(feature = "research-frontier-witness") && depth == 0 {
-        hints.remember(board, attacker, &moves);
-    }
-    if moves.is_empty() {
-        return if attacker {
-            EstOut {
-                pn: INF,
-                dn: 0,
-                proof: None,
-                rep_deps: Vec::new(),
-            }
-        } else if in_check(board, board.turn) {
-            EstOut {
-                pn: 0,
-                dn: INF,
-                proof: Some((0, Proof::Mated)),
-                rep_deps: Vec::new(),
-            }
-        } else {
-            EstOut {
-                pn: INF,
-                dn: 0,
-                proof: None,
-                rep_deps: Vec::new(),
-            }
-        };
-    }
-    if !attacker && rem <= MateLen::from_plies(1) {
-        return EstOut {
-            pn: INF,
-            dn: 0,
-            proof: None,
-            rep_deps: Vec::new(),
-        };
-    }
-    if depth == 0 {
-        return EstOut {
-            pn: 1,
-            dn: 1,
-            proof: None,
-            rep_deps: Vec::new(),
-        };
-    }
-
-    let cur_depth = path_keys.len();
-    path_keys.push(bkey);
-    let rem_c = rem.sub_plies(1);
-    let mut out = if attacker {
-        let mut pn = INF;
-        let mut dn = 0u32;
-        let mut proven: Option<(usize, Proof)> = None;
-        let mut all_reps: Vec<(usize, ExactBoardKey)> = Vec::new();
-        let mut aborted_loop = false;
-        for mv in moves {
-            if ctl.stop_reason().is_some() {
-                aborted_loop = true;
-                break;
-            }
-            let cb = board.apply(mv);
-            let c = bounded_estimate(&cb, false, rem_c, depth - 1, ctl, path_keys, bounds, hints);
-            for dep in c.rep_deps {
-                if dep.0 < cur_depth && !all_reps.contains(&dep) {
-                    all_reps.push(dep);
-                }
-            }
-            if ctl.stop_reason().is_some() {
-                aborted_loop = true;
-                break;
-            }
-            if c.pn == 0 {
-                if let Some((cp, cproof)) = c.proof {
-                    let cand = (
-                        1 + cp,
-                        Proof::Attack {
-                            mv,
-                            child: Box::new(cproof),
-                        },
-                    );
-                    if proven.as_ref().is_none_or(|(bp, _)| cand.0 < *bp) {
-                        proven = Some(cand);
-                    }
-                }
-                pn = 0;
-                dn = INF;
-                break;
-            }
-            if c.pn < pn {
-                pn = c.pn;
-            }
-            dn = sat_add(dn, c.dn);
-        }
-        if pn == 0 {
-            EstOut {
-                pn: 0,
-                dn: INF,
-                proof: proven,
-                rep_deps: Vec::new(),
-            }
-        } else if dn == 0 && !aborted_loop {
-            EstOut {
-                pn: INF,
-                dn: 0,
-                proof: None,
-                rep_deps: all_reps,
-            }
-        } else {
-            EstOut {
-                pn: pn.clamp(1, EST_CLAMP),
-                dn: dn.clamp(1, EST_CLAMP),
-                proof: None,
-                rep_deps: Vec::new(),
-            }
-        }
-    } else {
-        let mut pn = 0u32;
-        let mut dn = INF;
-        let mut disproven_reps: Option<Vec<(usize, ExactBoardKey)>> = None;
-        let mut all_proven = true;
-        let mut max_plies = 0usize;
-        let mut replies: Vec<(Move, Proof)> = Vec::with_capacity(moves.len());
-        for mv in moves {
-            if ctl.stop_reason().is_some() {
-                all_proven = false;
-                break;
-            }
-            let cb = board.apply(mv);
-            let c = bounded_estimate(&cb, true, rem_c, depth - 1, ctl, path_keys, bounds, hints);
-            if ctl.stop_reason().is_some() {
-                all_proven = false;
-                break;
-            }
-            if c.dn == 0 {
-                let mut deps = Vec::new();
-                for dep in c.rep_deps {
-                    if dep.0 < cur_depth && !deps.contains(&dep) {
-                        deps.push(dep);
-                    }
-                }
-                disproven_reps = Some(deps);
-                all_proven = false;
-                break;
-            }
-            if c.dn < dn {
-                dn = c.dn;
-            }
-            pn = sat_add(pn, c.pn);
-            if c.pn == 0 {
-                if let Some((cp, cproof)) = c.proof {
-                    if 1 + cp > max_plies {
-                        max_plies = 1 + cp;
-                    }
-                    replies.push((mv, cproof));
-                } else {
-                    all_proven = false;
-                }
-            } else {
-                all_proven = false;
-            }
-        }
-        if let Some(deps) = disproven_reps {
-            EstOut {
-                pn: INF,
-                dn: 0,
-                proof: None,
-                rep_deps: deps,
-            }
-        } else if all_proven {
-            EstOut {
-                pn: 0,
-                dn: INF,
-                proof: Some((max_plies, Proof::Defend { replies })),
-                rep_deps: Vec::new(),
-            }
-        } else {
-            EstOut {
-                pn: pn.clamp(1, EST_CLAMP),
-                dn: dn.clamp(1, EST_CLAMP),
-                proof: None,
-                rep_deps: Vec::new(),
-            }
-        }
-    };
-    path_keys.pop();
-    if out.pn == 0 && out.proof.is_none() {
-        out.pn = 1;
-        out.dn = 1;
-    }
-    out
-}
-
-struct BoundedDfpn<'a, 'c> {
-    nodes: Vec<BNode>,
-    arena_index: HashMap<(ExactBoardKey, MateLen), usize>,
-    on_path: HashSet<usize>,
-    path_keys: Vec<ExactBoardKey>,
-    bounds: &'a mut SharedBounds,
-    use_proof_guidance: bool,
-    hints: FrontierHints,
-    ctl: &'a mut Control<'c>,
-    visits: u64,
-    est_nodes: u64,
-    proof_reuse_hits: u64,
-    disproof_reuse_hits: u64,
-    ghi_aborts: u64,
-    ghi_repairs: u64,
-    aborted: bool,
-    stop_reason: Option<StopReason>,
-}
-
-impl<'a, 'c> BoundedDfpn<'a, 'c> {
-    fn new(
-        board: &Board,
-        root_is_attacker: bool,
-        rem: MateLen,
-        bounds: &'a mut SharedBounds,
-        use_proof_guidance: bool,
-        ctl: &'a mut Control<'c>,
-    ) -> Self {
-        let mut s = Self {
-            nodes: Vec::new(),
-            arena_index: HashMap::new(),
-            on_path: HashSet::new(),
-            path_keys: Vec::new(),
-            bounds,
-            use_proof_guidance,
-            hints: FrontierHints::default(),
-            ctl,
-            visits: 0,
-            est_nodes: 0,
-            proof_reuse_hits: 0,
-            disproof_reuse_hits: 0,
-            ghi_aborts: 0,
-            ghi_repairs: 0,
-            aborted: false,
-            stop_reason: None,
-        };
-        let root_idx = s.create_node(board.clone(), root_is_attacker, rem, true);
-        debug_assert_eq!(root_idx, 0);
-        s
-    }
-
-    fn check_budget(&mut self) -> bool {
-        if self.aborted {
-            return false;
-        }
-        if self.nodes.len() > DEFAULT_ARENA_CAP {
-            self.aborted = true;
-            self.stop_reason = Some(StopReason::MemoryBudget);
-            return false;
-        }
-        if let Err(reason) = self.ctl.step() {
-            self.aborted = true;
-            self.stop_reason = Some(reason);
-            return false;
-        }
-        true
-    }
-
-    fn rep_deps_match_path(&self, deps: &[(usize, ExactBoardKey)]) -> bool {
-        deps.iter()
-            .all(|(rd, rkey)| self.path_keys.get(*rd) == Some(rkey))
-    }
-
-    fn get_or_make_child(&mut self, parent_idx: usize, mv: Move) -> usize {
-        let child_board = self.nodes[parent_idx].board.apply(mv);
-        let attacker = !self.nodes[parent_idx].attacker;
-        let rem = self.nodes[parent_idx].rem.sub_plies(1);
-        let key = ExactBoardKey::from_board(&child_board);
-
-        // Path repetition takes precedence: repetition on current stack is a
-        // path-dependent leaf anchored at its ancestor depth.
-        if let Some(rd) = self.path_keys.iter().position(|&k| k == key) {
-            let idx = self.nodes.len();
-            self.nodes.push(BNode {
-                board: child_board,
-                key,
-                rem,
-                attacker,
-                pn: INF,
-                dn: 0,
-                state: NodeState::Terminal,
-                proven_len: MateLen::UNBOUNDED_PLUS_1,
-                disproven_len: rem,
-                rep_deps: vec![(rd, key)],
-                leaf_proof: None,
-            });
-            return idx;
-        }
-
-        if let Some(&existing) = self.arena_index.get(&(key, rem)) {
-            if self.nodes[existing].attacker == attacker {
-                let valid =
-                    if self.nodes[existing].dn == 0 && !self.nodes[existing].rep_deps.is_empty() {
-                        self.rep_deps_match_path(&self.nodes[existing].rep_deps)
-                    } else {
-                        true
-                    };
-                if valid {
-                    return existing;
-                }
-                // Cross-path repetition mismatch: create unshared node on this path.
-                self.ghi_repairs += 1;
-                return self.create_node(child_board, attacker, rem, false);
-            }
-        }
-
-        self.create_node(child_board, attacker, rem, true)
-    }
-
-    fn create_node(&mut self, board: Board, attacker: bool, rem: MateLen, register: bool) -> usize {
-        let key = ExactBoardKey::from_board(&board);
-        let idx = self.nodes.len();
-
-        let (
-            mut pn,
-            mut dn,
-            mut state,
-            mut proven_len,
-            mut disproven_len,
-            mut rep_deps,
-            mut leaf_proof,
-        ) = (
-            1u32,
-            1u32,
-            NodeState::Unexpanded,
-            MateLen::UNBOUNDED_PLUS_1,
-            MateLen::MINUS_1,
-            Vec::new(),
-            None,
-        );
-
-        if !attacker && is_mated(&board) {
-            pn = 0;
-            dn = INF;
-            state = NodeState::Terminal;
-            proven_len = MateLen::ZERO;
-            leaf_proof = Some(BoundedLeafProof::Mated);
-        } else if rem <= MateLen::ZERO {
-            pn = INF;
-            dn = 0;
-            state = NodeState::Terminal;
-            disproven_len = MateLen::ZERO;
-        } else if !attacker && rem <= MateLen::from_plies(1) {
-            // Defender node has legal evasions only if not mated; wait: if mated
-            // we returned above! Could defender stalemate without check? In tsume
-            // defender is always in check at defender nodes, still double check `in_check`.
-            let legal = crate::movegen::legal_moves(&board);
-            if legal.is_empty() && in_check(&board, board.turn) {
-                pn = 0;
-                dn = INF;
-                state = NodeState::Terminal;
-                proven_len = MateLen::ZERO;
-                leaf_proof = Some(BoundedLeafProof::Mated);
-            } else {
-                pn = INF;
-                dn = 0;
-                state = NodeState::Terminal;
-                disproven_len = MateLen::from_plies(1);
-            }
-        } else if let Some(ip) = self.bounds.proofs.get(&key) {
-            let ip_len = MateLen::from_plies(ip.exact_plies);
-            if ip_len <= rem {
-                pn = 0;
-                dn = INF;
-                state = NodeState::Terminal;
-                proven_len = ip_len;
-                leaf_proof = Some(BoundedLeafProof::SubDag(Arc::clone(&ip.dag), ip.proof_id));
-                self.proof_reuse_hits += 1;
-            }
-        }
-
-        if state == NodeState::Unexpanded {
-            let dbound = self.bounds.disproven_bound(&board, &key);
-            if rem <= dbound {
-                pn = INF;
-                dn = 0;
-                state = NodeState::Terminal;
-                disproven_len = dbound;
-                self.disproof_reuse_hits += 1;
-            } else if attacker && rem == MateLen::from_plies(1) {
-                let checks = checking_moves(&board);
-                let has_checks = !checks.is_empty();
-                let mut found_mate = None;
-                for mv in checks {
-                    let nb = board.apply(mv);
-                    if is_mated(&nb) {
-                        found_mate = Some(mv);
-                        break;
-                    }
-                }
-                state = NodeState::Terminal;
-                if let Some(mv) = found_mate {
-                    pn = 0;
-                    dn = INF;
-                    proven_len = MateLen::from_plies(1);
-                    leaf_proof = Some(BoundedLeafProof::OnePly(mv));
-                } else {
-                    pn = INF;
-                    dn = 0;
-                    if has_checks {
-                        disproven_len = MateLen::from_plies(1);
-                        if register {
-                            self.bounds.record_disproof(&board, disproven_len);
-                        }
-                    } else {
-                        disproven_len = MateLen::UNBOUNDED;
-                        if register {
-                            self.bounds.record_unbounded_disproof(&board);
-                        }
-                    }
-                }
-            } else if let Some(rem_plies) = rem.plies().or(Some(EST_DEPTH)) {
-                let depth_cap = EST_DEPTH.min(rem_plies);
-                let mut est_ctl = self.ctl.sub_budget(EST_BUDGET);
-                let est = bounded_estimate(
-                    &board,
-                    attacker,
-                    rem,
-                    depth_cap,
-                    &mut est_ctl,
-                    &mut self.path_keys,
-                    self.bounds,
-                    &mut self.hints,
-                );
-                self.est_nodes += est_ctl.nodes_used();
-                self.ctl.absorb_child(&est_ctl);
-                if let Some(reason) = self.ctl.stop_reason() {
-                    self.aborted = true;
-                    self.stop_reason = Some(reason);
-                }
-                pn = est.pn;
-                dn = est.dn;
-                if pn == 0 {
-                    if let Some((plies, p)) = est.proof {
-                        let plen = MateLen::from_plies(plies);
-                        if plen <= rem {
-                            state = NodeState::Terminal;
-                            proven_len = plen;
-                            leaf_proof = Some(BoundedLeafProof::Tree(p));
-                        } else {
-                            pn = 1;
-                            dn = 1;
-                        }
-                    } else {
-                        pn = 1;
-                        dn = 1;
-                    }
-                } else if dn == 0 {
-                    let depth_here = self.path_keys.len();
-                    let deps: Vec<_> = est
-                        .rep_deps
-                        .into_iter()
-                        .filter(|&(rd, _)| rd < depth_here)
-                        .collect();
-                    rep_deps = deps;
-                    state = NodeState::Terminal;
-                    disproven_len = rem;
-                    if rep_deps.is_empty() && register {
-                        self.bounds.record_disproof(&board, disproven_len);
-                    }
-                }
-            }
-        }
-
-        self.nodes.push(BNode {
-            board,
-            key,
-            rem,
-            attacker,
-            pn,
-            dn,
-            state,
-            proven_len,
-            disproven_len,
-            rep_deps,
-            leaf_proof,
-        });
-        if register {
-            self.arena_index.insert((key, rem), idx);
-        }
-        idx
-    }
-
-    fn expand(&mut self, idx: usize) {
-        let board = self.nodes[idx].board.clone();
-        let attacker = self.nodes[idx].attacker;
-        let rem = self.nodes[idx].rem;
-        let key = self.nodes[idx].key;
-        let mut moves = gen_moves(&board, attacker);
-        if moves.is_empty() {
-            if !attacker && in_check(&board, board.turn) {
-                self.nodes[idx].pn = 0;
-                self.nodes[idx].dn = INF;
-                self.nodes[idx].proven_len = MateLen::ZERO;
-                self.nodes[idx].leaf_proof = Some(BoundedLeafProof::Mated);
-            } else {
-                self.nodes[idx].pn = INF;
-                self.nodes[idx].dn = 0;
-                self.nodes[idx].disproven_len = MateLen::UNBOUNDED;
-                self.bounds.record_unbounded_disproof(&board);
-            }
-            self.nodes[idx].state = NodeState::Terminal;
-            return;
-        }
-        if attacker && self.use_proof_guidance {
-            if let Some(ip) = self.bounds.proofs.get(&key) {
-                if let Some(hint_mv) = ip.attack_move {
-                    if let Some(pos) = moves.iter().position(|&m| m == hint_mv) {
-                        if pos != 0 {
-                            moves.swap(0, pos);
-                        }
-                    }
-                }
-            }
-        }
-        // Extra safety: non-mated defender with <= 1 ply left cannot mate.
-        if !attacker && rem <= MateLen::from_plies(1) {
-            self.nodes[idx].pn = INF;
-            self.nodes[idx].dn = 0;
-            self.nodes[idx].disproven_len = rem;
-            self.nodes[idx].state = NodeState::Terminal;
-            self.bounds.record_disproof(&board, rem);
-            return;
-        }
-
-        let first_n = moves.len().min(BATCH);
-        let mut children = Vec::with_capacity(first_n);
-        for &mv in &moves[..first_n] {
-            let c = self.get_or_make_child(idx, mv);
-            children.push((mv, c));
-        }
-        self.nodes[idx].state = NodeState::Expanded { moves, children };
-    }
-
-    fn create_batch(&mut self, idx: usize) {
-        let (start, end, batch) = match &self.nodes[idx].state {
-            NodeState::Expanded { moves, children } => {
-                let s = children.len();
-                let e = moves.len().min(s + BATCH);
-                (s, e, moves[s..e].to_vec())
-            }
-            _ => return,
-        };
-        if start >= end {
-            return;
-        }
-        let mut added = Vec::with_capacity(batch.len());
-        for mv in batch {
-            let c = self.get_or_make_child(idx, mv);
-            added.push((mv, c));
-        }
-        if let NodeState::Expanded { children, .. } = &mut self.nodes[idx].state {
-            children.extend(added);
-        }
-    }
-
-    fn search(&mut self, idx: usize, thpn: u32, thdn: u32) {
-        self.visits += 1;
-        if !self.check_budget() {
-            return;
-        }
-        if self.nodes[idx].state == NodeState::Terminal
-            || self.nodes[idx].pn == 0
-            || (self.nodes[idx].dn == 0 && self.rep_deps_match_path(&self.nodes[idx].rep_deps))
-        {
-            return;
-        }
-        let key = self.nodes[idx].key;
-        self.path_keys.push(key);
-        self.on_path.insert(idx);
-        self.search_inner(idx, thpn, thdn);
-        self.on_path.remove(&idx);
-        self.path_keys.pop();
-    }
-
-    fn search_inner(&mut self, idx: usize, thpn: u32, thdn: u32) {
-        let attacker = self.nodes[idx].attacker;
-        let rem = self.nodes[idx].rem;
-        let my_depth = self.path_keys.len() - 1;
-
-        loop {
-            if !self.check_budget() {
-                return;
-            }
-            if self.nodes[idx].state == NodeState::Unexpanded {
-                self.expand(idx);
-                if self.nodes[idx].state == NodeState::Terminal {
-                    return;
-                }
-            }
-
-            // Verify any cached/shared dn==0 children that depended on repetition
-            // ancestors still match the active path.
-            let mut repaired = false;
-            if let NodeState::Expanded { children, .. } = &self.nodes[idx].state {
-                let snapshot: Vec<(usize, Move, usize)> = children
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &(m, c))| (i, m, c))
-                    .collect();
-                for (slot, mv, c) in snapshot {
-                    if self.nodes[c].dn == 0
-                        && !self.nodes[c].rep_deps.is_empty()
-                        && !self.rep_deps_match_path(&self.nodes[c].rep_deps)
-                    {
-                        let child_board = self.nodes[idx].board.apply(mv);
-                        let rem_c = rem.sub_plies(1);
-                        self.ghi_repairs += 1;
-                        let fresh = self.create_node(child_board, !attacker, rem_c, false);
-                        if let NodeState::Expanded { children, .. } = &mut self.nodes[idx].state {
-                            children[slot].1 = fresh;
-                        }
-                        repaired = true;
-                        break;
-                    }
-                }
-            }
-            if repaired {
-                continue;
-            }
-
-            let (total_moves, children) = match &self.nodes[idx].state {
-                NodeState::Expanded { moves, children } => (moves.len(), children.clone()),
-                NodeState::Terminal => return,
-                NodeState::Unexpanded => unreachable!(),
-            };
-            let pending = total_moves - children.len();
-
-            // Treat any child whose key already appears on the active path as a
-            // virtual repetition leaf (pn = INF, dn = 0, finite disproof = rem - 1)
-            // without mutating shared arena entries.
-            let (mut pn_n, mut dn_n) = if attacker {
-                let mut min_pn = INF;
-                let mut sum_dn = 0u32;
-                for &(_, c) in &children {
-                    if self.path_keys.contains(&self.nodes[c].key) {
-                        min_pn = min_pn.min(INF);
-                        sum_dn = sat_add(sum_dn, 0);
-                    } else {
-                        min_pn = min_pn.min(self.nodes[c].pn);
-                        sum_dn = sat_add(sum_dn, self.nodes[c].dn);
-                    }
-                }
-                for _ in 0..pending {
-                    min_pn = min_pn.min(1);
-                    sum_dn = sat_add(sum_dn, 1);
-                }
-                (min_pn, sum_dn)
-            } else {
-                let mut sum_pn = 0u32;
-                let mut min_dn = INF;
-                for &(_, c) in &children {
-                    if self.path_keys.contains(&self.nodes[c].key) {
-                        sum_pn = INF;
-                        min_dn = 0;
-                    } else {
-                        sum_pn = sat_add(sum_pn, self.nodes[c].pn);
-                        min_dn = min_dn.min(self.nodes[c].dn);
-                    }
-                }
-                for _ in 0..pending {
-                    sum_pn = sat_add(sum_pn, 1);
-                    min_dn = min_dn.min(1);
-                }
-                (sum_pn, min_dn)
-            };
-
-            // If every generated child on an OR node failed with dn == 0 while
-            // pending == 0, aggregate rep_deps + bounded disproven_len.
-            if pn_n == 0 {
-                let plen = if attacker {
-                    children
-                        .iter()
-                        .filter(|&&(_, c)| {
-                            self.nodes[c].pn == 0 && !self.path_keys.contains(&self.nodes[c].key)
-                        })
-                        .map(|&(_, c)| self.nodes[c].proven_len.add_plies(1))
-                        .min()
-                        .unwrap_or(rem)
-                } else {
-                    children
-                        .iter()
-                        .map(|&(_, c)| self.nodes[c].proven_len.add_plies(1))
-                        .max()
-                        .unwrap_or(rem)
-                };
-                self.nodes[idx].pn = 0;
-                self.nodes[idx].dn = INF;
-                self.nodes[idx].proven_len = plen;
-                self.nodes[idx].rep_deps.clear();
-                self.bounds.record_proven(self.nodes[idx].key, plen, None);
-                return;
-            }
-            if dn_n == 0 {
-                let mut deps: Vec<(usize, ExactBoardKey)> = Vec::new();
-                let mut all_unbounded = true;
-                let mut best_dlen = if attacker {
-                    MateLen::UNBOUNDED
-                } else {
-                    MateLen::MINUS_1
-                };
-                if attacker {
-                    for &(_, c) in &children {
-                        if let Some(rd) =
-                            self.path_keys.iter().position(|&k| k == self.nodes[c].key)
-                        {
-                            all_unbounded = false;
-                            if rem < best_dlen {
-                                best_dlen = rem;
-                            }
-                            if rd < my_depth {
-                                let d = (rd, self.nodes[c].key);
-                                if !deps.contains(&d) {
-                                    deps.push(d);
-                                }
-                            }
-                            continue;
-                        }
-                        for &d in &self.nodes[c].rep_deps {
-                            if d.0 < my_depth && !deps.contains(&d) {
-                                deps.push(d);
-                            }
-                        }
-                        if !self.nodes[c].disproven_len.is_unbounded() {
-                            all_unbounded = false;
-                            let cand = self.nodes[c].disproven_len.add_plies(1);
-                            if cand < best_dlen {
-                                best_dlen = cand;
-                            }
-                        }
-                    }
-                } else {
-                    // Pick a disproven (or on-path cycle) child; prefer one without rep_deps.
-                    let chosen = children
-                        .iter()
-                        .filter_map(|&(_, c)| {
-                            let cyc = self.path_keys.iter().position(|&k| k == self.nodes[c].key);
-                            if cyc.is_none() && self.nodes[c].dn != 0 {
-                                return None;
-                            }
-                            let has_deps = if let Some(rd) = cyc {
-                                rd < my_depth
-                            } else {
-                                !self.nodes[c].rep_deps.is_empty()
-                            };
-                            let unbounded =
-                                cyc.is_none() && self.nodes[c].disproven_len.is_unbounded();
-                            Some((has_deps, !unbounded, c, cyc))
-                        })
-                        .min_by_key(|&(has_deps, not_unbounded, _, _)| (has_deps, not_unbounded));
-                    if let Some((_, _, c, cyc)) = chosen {
-                        if let Some(rd) = cyc {
-                            all_unbounded = false;
-                            best_dlen = rem;
-                            if rd < my_depth {
-                                deps.push((rd, self.nodes[c].key));
-                            }
-                        } else {
-                            for &d in &self.nodes[c].rep_deps {
-                                if d.0 < my_depth && !deps.contains(&d) {
-                                    deps.push(d);
-                                }
-                            }
-                            if !self.nodes[c].disproven_len.is_unbounded() {
-                                all_unbounded = false;
-                                best_dlen = self.nodes[c].disproven_len.add_plies(1);
-                            }
-                        }
-                    }
-                }
-                let final_dlen = if all_unbounded {
-                    MateLen::UNBOUNDED
-                } else {
-                    best_dlen.max(rem)
-                };
-                self.nodes[idx].pn = INF;
-                self.nodes[idx].dn = 0;
-                self.nodes[idx].disproven_len = final_dlen;
-                self.nodes[idx].rep_deps = deps;
-                if self.nodes[idx].rep_deps.is_empty() {
-                    let b = self.nodes[idx].board.clone();
-                    self.bounds.record_disproof(&b, final_dlen);
-                }
-                return;
-            }
-
-            self.nodes[idx].pn = pn_n;
-            self.nodes[idx].dn = dn_n;
-
-            if pn_n >= thpn || dn_n >= thdn {
-                return;
-            }
-
-            let key_val = |s: &Self, c: usize| {
-                if s.path_keys.contains(&s.nodes[c].key) {
-                    if attacker {
-                        INF
-                    } else {
-                        0
-                    }
-                } else if attacker {
-                    s.nodes[c].pn
-                } else {
-                    s.nodes[c].dn
-                }
-            };
-            let mut best = usize::MAX;
-            let mut best_key = INF;
-            for &(_, c) in &children {
-                if self.nodes[c].state == NodeState::Terminal
-                    || self.nodes[c].pn == 0
-                    || self.nodes[c].dn == 0
-                    || self.on_path.contains(&c)
-                    || self.path_keys.contains(&self.nodes[c].key)
-                {
-                    continue;
-                }
-                let k = key_val(self, c);
-                if k < best_key {
-                    best_key = k;
-                    best = c;
-                }
-            }
-            if pending > 0 && (best == usize::MAX || best_key > 1) {
-                self.create_batch(idx);
-                continue;
-            }
-            if best == usize::MAX {
-                return;
-            }
-            let mut second_val = if pending > 0 { 1 } else { INF };
-            for &(_, c) in &children {
-                if c == best {
-                    continue;
-                }
-                let k = key_val(self, c);
-                if k < second_val {
-                    second_val = k;
-                }
-            }
-            let (bpn, bdn) = (self.nodes[best].pn, self.nodes[best].dn);
-            let (thpn_c, thdn_c) = if attacker {
-                (
-                    thpn.min(second_val.saturating_add(1).min(INF)),
-                    thdn.saturating_sub(dn_n).saturating_add(bdn).min(INF),
-                )
-            } else {
-                (
-                    thpn.saturating_sub(pn_n).saturating_add(bpn).min(INF),
-                    thdn.min(second_val.saturating_add(1).min(INF)),
-                )
-            };
-            if bpn >= thpn_c || bdn >= thdn_c {
-                // Local stall (rare under virtual=1): refresh thresholds once by
-                // re-reading or returning.
-                pn_n = self.nodes[idx].pn;
-                dn_n = self.nodes[idx].dn;
-                if pn_n >= thpn || dn_n >= thdn {
-                    return;
-                }
-                return;
-            }
-            self.search(best, thpn_c, thdn_c);
-            if self.aborted {
-                return;
-            }
-        }
-    }
-
-    fn extract_proof_dag(&self, ctl: &mut Control) -> Result<Option<ProofDag>, StopReason> {
-        struct ExtractCtx<'e, 'c> {
-            out: &'e mut ProofDag,
-            arena_cache: &'e mut HashMap<usize, ProofId>,
-            subdag_maps: &'e mut HashMap<usize, HashMap<ProofId, ProofId>>,
-            visiting: &'e mut HashSet<usize>,
-            ctl: &'e mut Control<'c>,
-        }
-
-        fn rec(
-            solver: &BoundedDfpn<'_, '_>,
-            idx: usize,
-            depth: usize,
-            ctx: &mut ExtractCtx<'_, '_>,
-        ) -> Result<Option<ProofId>, StopReason> {
-            ctx.ctl.step()?;
-            if depth > 400 {
-                return Ok(None);
-            }
-            if let Some(&pid) = ctx.arena_cache.get(&idx) {
-                return Ok(Some(pid));
-            }
-            let node = &solver.nodes[idx];
-            if node.pn != 0 {
-                return Ok(None);
-            }
-            if !ctx.visiting.insert(idx) {
-                return Ok(None);
-            }
-            let res = match &node.state {
-                NodeState::Terminal | NodeState::Unexpanded => {
-                    if !node.attacker && is_mated(&node.board) {
-                        Ok(Some(ProofDag::MATED_ID))
-                    } else {
-                        match &node.leaf_proof {
-                            Some(BoundedLeafProof::Mated) => Ok(Some(ProofDag::MATED_ID)),
-                            Some(BoundedLeafProof::OnePly(mv)) => {
-                                Ok(Some(ctx.out.add_attack(*mv, ProofDag::MATED_ID)))
-                            }
-                            Some(BoundedLeafProof::Tree(p)) => Ok(Some(intern_tree(ctx.out, p))),
-                            Some(BoundedLeafProof::SubDag(src, src_id)) => {
-                                let map = ctx
-                                    .subdag_maps
-                                    .entry(Arc::as_ptr(src) as usize)
-                                    .or_default();
-                                let mut lv = HashSet::new();
-                                copy_subdag_into(src, *src_id, ctx.out, map, &mut lv, ctx.ctl)
-                            }
-                            None => Ok(None),
-                        }
-                    }
-                }
-                NodeState::Expanded { moves, children } => {
-                    if !node.attacker && moves.is_empty() && is_mated(&node.board) {
-                        Ok(Some(ProofDag::MATED_ID))
-                    } else if !node.attacker && children.len() != moves.len() {
-                        Ok(None)
-                    } else if node.attacker {
-                        // Pick proven child with smallest proven_len first.
-                        let mut cands: Vec<(MateLen, Move, usize)> = children
-                            .iter()
-                            .filter(|&&(_, c)| solver.nodes[c].pn == 0)
-                            .map(|&(mv, c)| (solver.nodes[c].proven_len, mv, c))
-                            .collect();
-                        cands.sort_by_key(|&(len, _, _)| len);
-                        let mut found = None;
-                        for (_, mv, c) in cands {
-                            if let Some(sub) = rec(solver, c, depth + 1, ctx)? {
-                                found = Some(ctx.out.add_attack(mv, sub));
-                                break;
-                            }
-                        }
-                        Ok(found)
-                    } else {
-                        let mut replies = Vec::with_capacity(children.len());
-                        let mut ok = true;
-                        for &(mv, c) in children {
-                            if solver.nodes[c].pn != 0 {
-                                ok = false;
-                                break;
-                            }
-                            match rec(solver, c, depth + 1, ctx)? {
-                                Some(sub) => replies.push((mv, sub)),
-                                None => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if ok {
-                            Ok(Some(ctx.out.add_defend(replies)))
-                        } else {
-                            Ok(None)
-                        }
-                    }
-                }
-            };
-            ctx.visiting.remove(&idx);
-            if let Ok(Some(pid)) = res {
-                ctx.arena_cache.insert(idx, pid);
-            }
-            res
-        }
-
-        fn intern_tree(out: &mut ProofDag, p: &Proof) -> ProofId {
-            match p {
-                Proof::Mated => ProofDag::MATED_ID,
-                Proof::Attack { mv, child } => {
-                    let cid = intern_tree(out, child);
-                    out.add_attack(*mv, cid)
-                }
-                Proof::Defend { replies } => {
-                    let out_replies = replies
-                        .iter()
-                        .map(|(mv, sub)| (*mv, intern_tree(out, sub)))
-                        .collect();
-                    out.add_defend(out_replies)
-                }
-            }
-        }
-
-        let mut out = ProofDag::new();
-        let mut arena_cache = HashMap::new();
-        let mut subdag_maps = HashMap::new();
-        let mut visiting = HashSet::new();
-        let root_opt = {
-            let mut ctx = ExtractCtx {
-                out: &mut out,
-                arena_cache: &mut arena_cache,
-                subdag_maps: &mut subdag_maps,
-                visiting: &mut visiting,
-                ctl,
-            };
-            rec(self, 0, 0, &mut ctx)?
-        };
-        match root_opt {
-            Some(root_pid) => {
-                out.set_root(root_pid);
-                Ok(Some(out))
-            }
-            None => Ok(None),
-        }
     }
 }
 
@@ -1689,6 +551,14 @@ pub fn minimize_strict_mate_with_bounds(
     // Main KH loop: first obtain a verified proof at `norm_ub` if none was
     // valid on entry, then repeatedly probe `best_plies - 2`.
     let mut need_initial_verify = best_proof.is_none();
+    let clusters = if ctl.remaining_budget().is_some_and(|b| b <= 50_000) {
+        VERIFY_TT_CLUSTERS
+    } else {
+        SHORTEST_TT_CLUSTERS
+    };
+    let mut tt = BoundedTt::with_clusters(clusters);
+    seed_bounds_into_tt(bounds, &mut tt, use_guidance);
+
     loop {
         if let Err(r) = ctl.check_now() {
             stats.disproof_entries = bounds.disproof_entries();
@@ -1725,51 +595,29 @@ pub fn minimize_strict_mate_with_bounds(
 
         let rem = MateLen::from_plies(target_plies);
         stats.iterations += 1;
+        tt.new_iteration();
 
-        let mut solver = BoundedDfpn::new(board, true, rem, bounds, use_guidance, ctl);
-        // Re-allow learned proof reuse inside `KhBoundedDfpn` for subproofs
-        // produced during shortening (only initial_proof indexing was skipped in KH).
-        let (
-            pn,
-            dn,
-            stop_reason,
-            root_reps,
-            visits,
-            nodes_len,
-            est_n,
-            p_hits,
-            d_hits,
-            g_aborts,
-            g_repairs,
-        ) = {
-            if solver.nodes[0].state != NodeState::Terminal && !solver.aborted {
-                solver.search(0, INF, INF);
-            }
+        let (pn, dn, hd, stop_reason, visits, p_hits, d_hits) = {
+            let mut solver = BoundedTtDfpn::new(&mut tt, bounds, use_guidance, ctl);
+            let res = solver.solve(board, true, rem);
             (
-                solver.nodes[0].pn,
-                solver.nodes[0].dn,
-                solver.stop_reason,
-                solver.nodes[0].rep_deps.clone(),
+                res.pn,
+                res.dn,
+                res.hd,
+                res.stop_reason,
                 solver.visits,
-                solver.nodes.len(),
-                solver.est_nodes,
                 solver.proof_reuse_hits,
                 solver.disproof_reuse_hits,
-                solver.ghi_aborts,
-                solver.ghi_repairs,
             )
         };
         stats.bounded_visits += visits;
-        stats.bounded_nodes = stats.bounded_nodes.max(nodes_len);
-        stats.est_nodes += est_n;
+        stats.bounded_nodes = stats.bounded_nodes.max(tt.stored_entries());
         stats.proof_reuse_hits += p_hits;
         stats.disproof_reuse_hits += d_hits;
-        stats.ghi_aborts += g_aborts;
-        stats.ghi_repairs += g_repairs;
 
         if let Some(reason) = stop_reason {
-            stats.disproof_entries = solver.bounds.disproof_entries();
-            stats.proof_entries = solver.bounds.proof_entries();
+            stats.disproof_entries = bounds.disproof_entries();
+            stats.proof_entries = bounds.proof_entries();
             return ShortestOutcome::Incomplete {
                 best_plies,
                 best_pv,
@@ -1780,14 +628,20 @@ pub fn minimize_strict_mate_with_bounds(
         }
 
         if pn == 0 {
-            let mut ext_ctl = solver.ctl.sub_budget(1_000_000);
-            let extracted = solver.extract_proof_dag(&mut ext_ctl);
-            solver.ctl.absorb_child(&ext_ctl);
+            let extracted = {
+                let mut ext_ctl = ctl.sub_budget(1_000_000);
+                let mut extractor = BoundedTtDfpn::new(&mut tt, bounds, use_guidance, &mut ext_ctl);
+                let res = extractor.extract_proof_dag(board, rem);
+                stats.bounded_visits += extractor.visits;
+                drop(extractor);
+                ctl.absorb_child(&ext_ctl);
+                res
+            };
             let dag = match extracted {
                 Ok(Some(d)) => Arc::new(d),
                 Ok(None) => {
-                    stats.disproof_entries = solver.bounds.disproof_entries();
-                    stats.proof_entries = solver.bounds.proof_entries();
+                    stats.disproof_entries = bounds.disproof_entries();
+                    stats.proof_entries = bounds.proof_entries();
                     return ShortestOutcome::Incomplete {
                         best_plies,
                         best_pv,
@@ -1797,8 +651,8 @@ pub fn minimize_strict_mate_with_bounds(
                     };
                 }
                 Err(r) => {
-                    stats.disproof_entries = solver.bounds.disproof_entries();
-                    stats.proof_entries = solver.bounds.proof_entries();
+                    stats.disproof_entries = bounds.disproof_entries();
+                    stats.proof_entries = bounds.proof_entries();
                     return ShortestOutcome::Incomplete {
                         best_plies,
                         best_pv,
@@ -1808,12 +662,12 @@ pub fn minimize_strict_mate_with_bounds(
                     };
                 }
             };
-            let checked = check_proof_dag_for_controlled(board, &dag, attacker, solver.ctl);
+            let checked = check_proof_dag_for_controlled(board, &dag, attacker, ctl);
             let covered = match checked {
-                Ok(true) => verify_proof_dag_covering(board, &dag, attacker, solver.ctl),
+                Ok(true) => verify_proof_dag_covering(board, &dag, attacker, ctl),
                 Ok(false) => {
-                    stats.disproof_entries = solver.bounds.disproof_entries();
-                    stats.proof_entries = solver.bounds.proof_entries();
+                    stats.disproof_entries = bounds.disproof_entries();
+                    stats.proof_entries = bounds.proof_entries();
                     return ShortestOutcome::Incomplete {
                         best_plies,
                         best_pv,
@@ -1823,8 +677,8 @@ pub fn minimize_strict_mate_with_bounds(
                     };
                 }
                 Err(r) => {
-                    stats.disproof_entries = solver.bounds.disproof_entries();
-                    stats.proof_entries = solver.bounds.proof_entries();
+                    stats.disproof_entries = bounds.disproof_entries();
+                    stats.proof_entries = bounds.proof_entries();
                     return ShortestOutcome::Incomplete {
                         best_plies,
                         best_pv,
@@ -1837,8 +691,8 @@ pub fn minimize_strict_mate_with_bounds(
             let vp = match covered {
                 Ok(Some(v)) if v.upper_bound <= target_plies && v.upper_bound >= 1 => v,
                 Err(r) => {
-                    stats.disproof_entries = solver.bounds.disproof_entries();
-                    stats.proof_entries = solver.bounds.proof_entries();
+                    stats.disproof_entries = bounds.disproof_entries();
+                    stats.proof_entries = bounds.proof_entries();
                     return ShortestOutcome::Incomplete {
                         best_plies,
                         best_pv,
@@ -1848,8 +702,8 @@ pub fn minimize_strict_mate_with_bounds(
                     };
                 }
                 _ => {
-                    stats.disproof_entries = solver.bounds.disproof_entries();
-                    stats.proof_entries = solver.bounds.proof_entries();
+                    stats.disproof_entries = bounds.disproof_entries();
+                    stats.proof_entries = bounds.proof_entries();
                     return ShortestOutcome::Incomplete {
                         best_plies,
                         best_pv,
@@ -1868,20 +722,43 @@ pub fn minimize_strict_mate_with_bounds(
             best_proof = Some(Arc::clone(&dag));
             need_initial_verify = false;
 
-            if let Ok(Some(hints)) = index_proof_dag_controlled(board, &dag, attacker, solver.ctl) {
+            if let Ok(Some(hints)) = index_proof_dag_controlled(board, &dag, attacker, ctl) {
+                let use_dom = bounds.use_dominance();
+                let atk_c = bounds.attacker();
                 for (k, h) in hints {
-                    solver.bounds.record_proven(
-                        k,
-                        MateLen::from_plies(h.exact_plies),
-                        Some((Arc::clone(&dag), h.proof_id, h.attack_move)),
-                    );
+                    let plen = MateLen::from_plies(h.exact_plies);
+                    let mv = h.attack_move;
+                    bounds.record_proven(k, plen, Some((Arc::clone(&dag), h.proof_id, mv)));
+                    if use_guidance && !plen.is_unbounded() {
+                        let (bh1, bh2) = k.board_hashes();
+                        let (atk_h, def_h) = if atk_c == Color::Black {
+                            (&k.hand_black, &k.hand_white)
+                        } else {
+                            (&k.hand_white, &k.hand_black)
+                        };
+                        tt.store(
+                            bh1,
+                            bh2,
+                            k.turn == atk_c,
+                            pack_hand(atk_h),
+                            pack_hand(def_h),
+                            0,
+                            INF,
+                            MateLen::MINUS_1,
+                            plen,
+                            MateLen::UNBOUNDED_PLUS_1,
+                            1,
+                            mv,
+                            use_dom,
+                        );
+                    }
                 }
             }
             if best_plies == 1 {
                 if let (Some(pv), Some(proof_dag)) = (best_pv.clone(), best_proof.clone()) {
                     if verify_pv_for(board, &pv, attacker) {
-                        stats.disproof_entries = solver.bounds.disproof_entries();
-                        stats.proof_entries = solver.bounds.proof_entries();
+                        stats.disproof_entries = bounds.disproof_entries();
+                        stats.proof_entries = bounds.proof_entries();
                         return ShortestOutcome::ExactMinimal {
                             strict_plies: 1,
                             pv,
@@ -1892,20 +769,10 @@ pub fn minimize_strict_mate_with_bounds(
                 }
             }
         } else if dn == 0 {
-            // Item 4 invariant: internal cycles anchored at `my_depth == 0` are
-            // eliminated (`d.0 < 0` is always false) because a cycle back to the
-            // root on attacker-escapes-to-cycle means all root-reachable repetitions
-            // genuinely belong to the subproblem rooted at 0 (no external ancestor).
-            // Cross-path pollution between sibling subtrees is prevented dynamically by
-            // `rep_deps_match_path` unsharing/repair (`ghi_repairs`).
-            debug_assert!(
-                root_reps.is_empty(),
-                "root rep_deps must be empty at my_depth == 0"
-            );
-            if !root_reps.is_empty() {
+            if hd {
                 stats.ghi_aborts += 1;
-                stats.disproof_entries = solver.bounds.disproof_entries();
-                stats.proof_entries = solver.bounds.proof_entries();
+                stats.disproof_entries = bounds.disproof_entries();
+                stats.proof_entries = bounds.proof_entries();
                 return ShortestOutcome::Incomplete {
                     best_plies,
                     best_pv,
@@ -1916,8 +783,8 @@ pub fn minimize_strict_mate_with_bounds(
             }
             if need_initial_verify {
                 // Disproven at `norm_ub` when no valid initial proof existed.
-                stats.disproof_entries = solver.bounds.disproof_entries();
-                stats.proof_entries = solver.bounds.proof_entries();
+                stats.disproof_entries = bounds.disproof_entries();
+                stats.proof_entries = bounds.proof_entries();
                 return ShortestOutcome::Incomplete {
                     best_plies,
                     best_pv: None,
@@ -1930,8 +797,8 @@ pub fn minimize_strict_mate_with_bounds(
             // is strictly verified at `best_plies` -> exact minimal!
             if let (Some(pv), Some(proof_dag)) = (best_pv.clone(), best_proof.clone()) {
                 if verify_pv_for(board, &pv, attacker) {
-                    stats.disproof_entries = solver.bounds.disproof_entries();
-                    stats.proof_entries = solver.bounds.proof_entries();
+                    stats.disproof_entries = bounds.disproof_entries();
+                    stats.proof_entries = bounds.proof_entries();
                     return ShortestOutcome::ExactMinimal {
                         strict_plies: best_plies,
                         pv,
@@ -1940,8 +807,8 @@ pub fn minimize_strict_mate_with_bounds(
                     };
                 }
             }
-            stats.disproof_entries = solver.bounds.disproof_entries();
-            stats.proof_entries = solver.bounds.proof_entries();
+            stats.disproof_entries = bounds.disproof_entries();
+            stats.proof_entries = bounds.proof_entries();
             return ShortestOutcome::Incomplete {
                 best_plies,
                 best_pv,
@@ -1950,8 +817,8 @@ pub fn minimize_strict_mate_with_bounds(
                 stats,
             };
         } else {
-            stats.disproof_entries = solver.bounds.disproof_entries();
-            stats.proof_entries = solver.bounds.proof_entries();
+            stats.disproof_entries = bounds.disproof_entries();
+            stats.proof_entries = bounds.proof_entries();
             return ShortestOutcome::Incomplete {
                 best_plies,
                 best_pv,
