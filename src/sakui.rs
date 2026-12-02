@@ -261,3 +261,84 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
         holds,
     }
 }
+
+/// One alternative move at a line position and its bounded verdict.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlternativeVerdict {
+    pub mv: Move,
+    pub verdict: Verdict,
+}
+
+/// Per-ply explanation of a composed line: the chosen move and the bounded
+/// verdict of every alternative (other checks for the attacker, other legal
+/// defences for the defender).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlyAnalysis {
+    pub ply: usize,
+    pub attacker: bool,
+    pub chosen: Move,
+    pub alternatives: Vec<AlternativeVerdict>,
+}
+
+/// Goal 3/4/5: explain why the alternatives fail (or that they do not).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineAnalysis {
+    pub line_valid: bool,
+    pub plies: Vec<PlyAnalysis>,
+}
+
+/// Analyze every ply of `line` with the nominal (mudaai-filtered) remaining
+/// length. `Yes` alternatives are mate/escape alternatives, so a `Yes` at an
+/// attacker ply is evidence of non-uniqueness (余詰); `No` is the reason the
+/// alternative is rejected. Unknown stays unknown.
+pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
+    if !verify_line_modulo(board, line) {
+        return LineAnalysis {
+            line_valid: false,
+            plies: Vec::new(),
+        };
+    }
+    let mut positions = vec![board.clone()];
+    for mv in line {
+        let next = positions.last().expect("root board").apply(*mv);
+        positions.push(next);
+    }
+    let mut plies = Vec::with_capacity(line.len());
+    for i in 0..line.len() {
+        let pos = &positions[i];
+        let attacker = i.is_multiple_of(2);
+        let remaining = nominal_remaining(&positions, line, i);
+        let mut alternatives = Vec::new();
+        if attacker {
+            for mv in checking_moves(pos) {
+                if mv == line[i] {
+                    continue;
+                }
+                let child = pos.apply(mv);
+                let mut ctx = Ctx::new(budget);
+                let verdict = defender_fails(&child, remaining, &mut ctx);
+                alternatives.push(AlternativeVerdict { mv, verdict });
+            }
+        } else {
+            for mv in legal_moves(pos) {
+                if mv == line[i] {
+                    continue;
+                }
+                let child = pos.apply(mv);
+                let mut ctx = Ctx::new(budget);
+                let verdict = attacker_mates(&child, remaining, &mut ctx);
+                alternatives.push(AlternativeVerdict { mv, verdict });
+            }
+        }
+        plies.push(PlyAnalysis {
+            ply: i + 1,
+            attacker,
+            chosen: line[i],
+            alternatives,
+        });
+    }
+    LineAnalysis {
+        line_valid: true,
+        plies,
+    }
+}
