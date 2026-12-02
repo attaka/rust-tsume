@@ -3,8 +3,8 @@ use rust_tsume::usi::{
     apply_setoption, format_bestmove_result, format_mate_result, parse_go, parse_position,
     solve_mate, GoParams, UsiMateResult, UsiOptions, STARTPOS_SFEN,
 };
-use std::process::{Command, Stdio};
 use std::io::Write;
+use std::process::{Command, Stdio};
 
 fn tokens(s: &str) -> Vec<&str> {
     s.split_whitespace().collect()
@@ -12,10 +12,7 @@ fn tokens(s: &str) -> Vec<&str> {
 
 #[test]
 fn parse_position_sfen() {
-    let b = parse_position(&tokens(
-        "position sfen 8k/9/8P/9/9/9/9/9/7R1 b G 1",
-    ))
-    .unwrap();
+    let b = parse_position(&tokens("position sfen 8k/9/8P/9/9/9/9/9/7R1 b G 1")).unwrap();
     assert_eq!(b.to_sfen(), "8k/9/8P/9/9/9/9/9/7R1 b G 1");
 }
 
@@ -98,10 +95,7 @@ fn solve_mate_in_one_via_usi() {
 fn solve_z076_via_usi_is_excl_no_mudaai() {
     // The USI checkmate line must be the mudaai-excluded 3-move line with no
     // interposition in it, not the strict 9-ply line.
-    let board = Board::from_sfen(
-        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
-    )
-    .unwrap();
+    let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let go = GoParams {
         mate: true,
         mate_ms: Some(30_000),
@@ -110,7 +104,12 @@ fn solve_z076_via_usi_is_excl_no_mudaai() {
     let result = solve_mate(&board, &UsiOptions::default(), &go, None);
     match &result {
         UsiMateResult::Mate(pv) => {
-            assert_eq!(pv.len(), 3, "pv: {:?}", pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>());
+            assert_eq!(
+                pv.len(),
+                3,
+                "pv: {:?}",
+                pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>()
+            );
             let mut cur = board.clone();
             for (i, mv) in pv.iter().enumerate() {
                 if i % 2 == 1 {
@@ -148,10 +147,7 @@ fn solve_depth_limited_no_mate_is_timeout_not_nomate() {
     // is not a no-mate proof. z076 is mate in 3 (excl), so depth 1
     // must answer timeout, never nomate -- on both the `go depth`
     // path and the UseDFPN=false path.
-    let board = Board::from_sfen(
-        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
-    )
-    .unwrap();
+    let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let go = GoParams {
         mate: true,
         depth: Some(1),
@@ -161,9 +157,11 @@ fn solve_depth_limited_no_mate_is_timeout_not_nomate() {
         solve_mate(&board, &UsiOptions::default(), &go, None),
         UsiMateResult::Timeout
     );
-    let mut opts = UsiOptions::default();
-    opts.use_dfpn = false;
-    opts.max_plies = 1;
+    let opts = UsiOptions {
+        use_dfpn: false,
+        max_plies: 1,
+        ..Default::default()
+    };
     let go2 = GoParams {
         mate: true,
         mate_ms: Some(10_000),
@@ -206,13 +204,12 @@ fn sfen_rejects_impossible_hand_counts_without_panic() {
 fn solve_timeout_when_budget_too_small() {
     // z076 cannot be solved with a visit budget of 10; the engine must
     // say timeout, never nomate.
-    let board = Board::from_sfen(
-        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
-    )
-    .unwrap();
-    let mut opts = UsiOptions::default();
-    opts.node_limit = 10;
-    opts.max_plies = 1; // keep the fallback from solving it either
+    let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let opts = UsiOptions {
+        node_limit: 10,
+        max_plies: 1, // keep the fallback from solving it either
+        ..Default::default()
+    };
     let go = GoParams {
         mate: true,
         infinite: true,

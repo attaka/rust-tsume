@@ -39,9 +39,9 @@ jobs:
             fi
           fi
       - name: Clippy (default features)
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
       - name: Clippy (research-frontier-witness)
-        run: cargo clippy --all-targets --features research-frontier-witness
+        run: cargo clippy --all-targets --features research-frontier-witness -- -D warnings
 
   tests-and-soundness:
     name: Unit, Integration, Proof Verification & Fault Injection
@@ -50,6 +50,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+
+      - name: Full unit & integration tests (debug, overflow checks)
+        run: cargo test --all-targets
 
       - name: Full unit & integration tests (default)
         run: cargo test --release --all-targets

@@ -212,9 +212,8 @@ impl Board {
         }
         for (rank, row) in rows.iter().enumerate() {
             let mut file: i32 = 0;
-            let mut chars = row.chars().peekable();
             let mut promote_next = false;
-            while let Some(c) = chars.next() {
+            for c in row.chars() {
                 if c == '+' {
                     promote_next = true;
                     continue;
