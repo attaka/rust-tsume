@@ -148,7 +148,15 @@ fn is_step_attack(kind: PieceKind, color: Color, df: i32, dr: i32) -> bool {
     }
 }
 
-fn path_clear(board: &Board, from: Square, target: Square, sdf: i32, sdr: i32) -> bool {
+#[inline]
+fn path_clear(
+    board: &Board,
+    from: Square,
+    target: Square,
+    sdf: i32,
+    sdr: i32,
+    vacated: Option<Square>,
+) -> bool {
     let (mut f, mut r) = (file_of(from) + sdf, rank_of(from) + sdr);
     loop {
         let Some(sq) = make_sq(f, r) else {
@@ -157,7 +165,7 @@ fn path_clear(board: &Board, from: Square, target: Square, sdf: i32, sdr: i32) -
         if sq == target {
             return true;
         }
-        if board.squares[sq as usize].is_some() {
+        if Some(sq) != vacated && board.squares[sq as usize].is_some() {
             return false;
         }
         f += sdf;
@@ -167,6 +175,17 @@ fn path_clear(board: &Board, from: Square, target: Square, sdf: i32, sdr: i32) -
 
 /// Does the piece on `from` attack `target`? Allocation-free.
 pub fn piece_attacks_square(board: &Board, from: Square, piece: Piece, target: Square) -> bool {
+    piece_attacks_square_excluding(board, from, piece, target, None)
+}
+
+#[inline]
+fn piece_attacks_square_excluding(
+    board: &Board,
+    from: Square,
+    piece: Piece,
+    target: Square,
+    vacated: Option<Square>,
+) -> bool {
     let df = file_of(target) - file_of(from);
     let dr = rank_of(target) - rank_of(from);
     if df == 0 && dr == 0 {
@@ -177,12 +196,16 @@ pub fn piece_attacks_square(board: &Board, from: Square, piece: Piece, target: S
     }
     let f = piece.color.forward();
     match piece.kind {
-        PieceKind::Lance => df == 0 && dr.signum() == f && path_clear(board, from, target, 0, f),
+        PieceKind::Lance => {
+            df == 0 && dr.signum() == f && path_clear(board, from, target, 0, f, vacated)
+        }
         PieceKind::Bishop | PieceKind::Horse => {
-            df.abs() == dr.abs() && path_clear(board, from, target, df.signum(), dr.signum())
+            df.abs() == dr.abs()
+                && path_clear(board, from, target, df.signum(), dr.signum(), vacated)
         }
         PieceKind::Rook | PieceKind::Dragon => {
-            (df == 0 || dr == 0) && path_clear(board, from, target, df.signum(), dr.signum())
+            (df == 0 || dr == 0)
+                && path_clear(board, from, target, df.signum(), dr.signum(), vacated)
         }
         _ => false,
     }
@@ -825,6 +848,33 @@ pub(crate) fn can_drop_check_of_kind(board: &Board, hk: HandKind) -> bool {
     false
 }
 
+/// Friendly pieces that alone block one of our sliders' rays to the king.
+fn discovered_check_blockers(board: &Board, king: Square, mover: Color) -> u128 {
+    let mut blockers = 0;
+    for &(df, dr) in STEP_KING {
+        let mut file = file_of(king) + df;
+        let mut rank = rank_of(king) + dr;
+        let mut blocker = None;
+        while let Some(sq) = make_sq(file, rank) {
+            if let Some(piece) = board.squares[sq as usize] {
+                if piece.color != mover {
+                    break;
+                }
+                if let Some(origin) = blocker {
+                    if slide_dirs(piece.kind, mover).contains(&(-df, -dr)) {
+                        blockers |= 1u128 << origin;
+                    }
+                    break;
+                }
+                blocker = Some(sq);
+            }
+            file += df;
+            rank += dr;
+        }
+    }
+    blockers
+}
+
 /// Checking moves for the attacker (side to move), with uchifuzume
 /// removed: a pawn drop that delivers immediate mate is illegal and
 /// excluded. Same result set as filtering all legal moves, but drops
@@ -832,6 +882,17 @@ pub(crate) fn can_drop_check_of_kind(board: &Board, hk: HandKind) -> bool {
 pub fn checking_moves(board: &Board) -> Vec<Move> {
     let mover = board.turn;
     let opp = mover.opp();
+    let Some(king) = board.king_sq(opp) else {
+        return Vec::new();
+    };
+    // Accepted SFENs can already have the opponent in check. In that
+    // case unrelated moves may preserve the check.
+    let already_checked = is_attacked(board, king, mover);
+    let blockers = if already_checked {
+        0
+    } else {
+        discovered_check_blockers(board, king, mover)
+    };
     let own_has_king = board.king_sq(mover).is_some();
     let mut work = board.clone();
     let mut out = Vec::new();
@@ -853,6 +914,19 @@ pub fn checking_moves(board: &Board) -> Vec<Move> {
             cands.clear();
             push_move_variants(&mut cands, sq, to, piece);
             for &mv in &cands {
+                if !already_checked && blockers & (1u128 << sq) == 0 {
+                    let landed = Piece {
+                        kind: if mv.promote {
+                            piece.kind.promoted().unwrap()
+                        } else {
+                            piece.kind
+                        },
+                        color: mover,
+                    };
+                    if !piece_attacks_square_excluding(board, to, landed, king, Some(sq)) {
+                        continue;
+                    }
+                }
                 let u = work.make_move(mv);
                 let legal = !own_has_king || !in_check(&work, mover);
                 let gives_check = legal && in_check(&work, opp);

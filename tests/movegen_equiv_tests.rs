@@ -86,7 +86,9 @@ fn evasion_and_checking_equivalence_on_known_lines() {
     // z076 strict line (interposition-rich: P*8g, P*7f blocks).
     walk_line(
         "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
-        &["7e7b+", "6d5d", "7f5f", "P*8g", "9h8g", "P*7f", "8g7f", "L*6e", "7f6e"],
+        &[
+            "7e7b+", "6d5d", "7f5f", "P*8g", "9h8g", "P*7f", "8g7f", "L*6e", "7f6e",
+        ],
     );
     // z147 mudaai-excluded line (pawn interposition chains in the defences
     // that the walk passes through).
@@ -99,4 +101,19 @@ fn evasion_and_checking_equivalence_on_known_lines() {
         "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
         &[],
     );
+}
+
+#[test]
+fn checking_prefilter_covers_discovery_promotion_and_existing_check() {
+    for (sfen, required) in [
+        ("4k4/9/4G4/9/4L4/9/9/9/9 b - 1", "5c4c"),
+        ("9/9/9/9/4l4/9/4g4/9/4K4 w - 1", "5g4g"),
+        ("9/5k3/4P4/9/9/9/9/9/9 b - 1", "5c5b+"),
+        ("4k4/9/9/9/4R4/9/1G7/9/9 b - 1", "8g8f"),
+    ] {
+        let board = Board::from_sfen(sfen).unwrap();
+        let checks = usi_set(&checking_moves(&board));
+        assert!(checks.iter().any(|mv| mv == required), "{sfen}: {required}");
+        assert_eq!(checks, reference_checking(&board), "{sfen}");
+    }
 }
