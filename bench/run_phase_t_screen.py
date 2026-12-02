@@ -53,6 +53,24 @@ SCREEN_CONFIGS = {
         "RT_EST_MODE": "adaptive",
         "RT_DELAYED_INTER": "1",
     },
+    "T3_T4_tt_nodelay": {
+        "RT_EST_DEPTH": "0",
+        "RT_EST_BUDGET": "0",
+        "RT_EST_LAZY": "0",
+        "RT_EST_MODE": "static",
+        "RT_DELAYED_INTER": "0",
+        "RT_TT_ENGINE": "1",
+        "RT_TT_MB": "256",
+    },
+    "T3_T4_tt": {
+        "RT_EST_DEPTH": "0",
+        "RT_EST_BUDGET": "0",
+        "RT_EST_LAZY": "0",
+        "RT_EST_MODE": "static",
+        "RT_DELAYED_INTER": "1",
+        "RT_TT_ENGINE": "1",
+        "RT_TT_MB": "256",
+    },
 }
 
 
@@ -197,6 +215,8 @@ def main() -> int:
                 env = dict(os.environ)
                 env["RT_EST_MODE"] = "legacy"
                 env["RT_DELAYED_INTER"] = "0"
+                env["RT_TT_ENGINE"] = "0"
+                env["RT_TT_MB"] = "256"
                 env.update(cfg)
                 env["RT_BENCH_SFEN"] = sfen
                 env["RT_BENCH_DEADLINE_MS"] = str(max(1, args.timeout * 1000 - 2000))
@@ -271,9 +291,9 @@ def main() -> int:
                             r["phase"], "1",
                         )
                         notes = [f"has_exact_dag={r.get('has_exact_dag', '')}"]
-                        if "est_mode" in r or "delayed_inter" in r:
+                        if "est_mode" in r or "delayed_inter" in r or "tt_engine" in r:
                             notes.append(
-                                f"est_mode={r.get('est_mode', '')} delayed_inter={r.get('delayed_inter', '')}"
+                                f"est_mode={r.get('est_mode', '')} delayed_inter={r.get('delayed_inter', '')} tt_engine={r.get('tt_engine', '')}"
                             )
                         if "est_generated" in r:
                             notes.append(

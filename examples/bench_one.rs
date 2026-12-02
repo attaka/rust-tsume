@@ -21,6 +21,8 @@
 //!   RT_EST_DEPTH / RT_EST_BUDGET / RT_EST_LAZY   estimation knobs
 //!   RT_EST_MODE                legacy | static | adaptive (default legacy)
 //!   RT_DELAYED_INTER           1 = group/defer redundant AND drop interpositions
+//!   RT_TT_ENGINE               1 = fixed-memory 8-way compact TT df-pn+ engine
+//!   RT_TT_MB                   TT size in MiB when RT_TT_ENGINE=1 (default 256)
 //!   RT_DFPN_PROFILE            1 = profile split on stderr
 use rust_tsume::board::Board;
 use rust_tsume::control::{Control, StopReason};
@@ -222,8 +224,9 @@ fn main() {
             EstMode::Adaptive => "adaptive",
         };
         let delayed_inter = usize::from(solver.delayed_interpositions());
+        let tt_engine = usize::from(solver.use_tt_engine());
         println!(
-            "BENCH1\tphase={phase}\tmin_policy={min_policy_label}\tdisproof_seed={disproof_seed_label}\test_mode={est_mode_label}\tdelayed_inter={delayed_inter}\tmin_iters={}\tmin_visits={}\tmin_proof_hits={}\tmin_disproof_hits={}\tmin_ghi_aborts={}\tmin_ghi_repairs={}\tmin_seeded_disproofs={}\test_generated={generated}\tfrontier_hits={hits}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\thas_exact_dag={has_exact_dag}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}",
+            "BENCH1\tphase={phase}\tmin_policy={min_policy_label}\tdisproof_seed={disproof_seed_label}\test_mode={est_mode_label}\tdelayed_inter={delayed_inter}\ttt_engine={tt_engine}\tmin_iters={}\tmin_visits={}\tmin_proof_hits={}\tmin_disproof_hits={}\tmin_ghi_aborts={}\tmin_ghi_repairs={}\tmin_seeded_disproofs={}\test_generated={generated}\tfrontier_hits={hits}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\thas_exact_dag={has_exact_dag}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}",
             sstats.iterations,
             sstats.bounded_visits,
             sstats.proof_reuse_hits,

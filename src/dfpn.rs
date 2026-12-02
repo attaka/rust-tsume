@@ -321,6 +321,10 @@ pub struct DfpnSolver {
     /// Proof-pieces cache (証明駒): persists across `solve` calls
     /// on this instance, unlike the per-search state above.
     ppt: ProofPieces,
+    /// Opt-in fixed-memory compact TT stack-based df-pn+ engine (Phase T-3/T-4).
+    use_tt_engine: bool,
+    /// Transposition table size in MiB when `use_tt_engine` is enabled.
+    tt_mb: usize,
 }
 
 /// Independent resource cap for root fallback `build_proof_for_with_control`
@@ -377,7 +381,7 @@ pub struct SolveTimings {
     pub total_us: u64,
 }
 
-fn sat_add(a: u32, b: u32) -> u32 {
+pub(crate) fn sat_add(a: u32, b: u32) -> u32 {
     a.saturating_add(b).min(INF)
 }
 
@@ -412,7 +416,7 @@ fn total_hand_pieces(board: &Board) -> u32 {
 
 /// KomoringHeights-inspired O(1) df-pn+ initial `(pn, dn)` for a newly created
 /// AND node (`child_board`, defender in check after attacker move `mv`).
-fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
+pub(crate) fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
     const UNIT: u32 = 2;
     let atk_color = def_color.opp();
     let mut pn = UNIT;
@@ -486,7 +490,7 @@ fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color: Color) ->
 
 /// O(1) df-pn+ initial `(pn, dn)` for a newly created OR node (`child_board`,
 /// attacker to move after defender evasion `mv`).
-fn static_eval_or(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
+pub(crate) fn static_eval_or(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
     let atk_color = def_color.opp();
     if parent.squares[mv.to as usize].is_some() {
         return (4, 2);
@@ -527,7 +531,7 @@ fn static_eval_or(parent: &Board, mv: Move, child: &Board, def_color: Color) -> 
 
 /// Order attacker checking moves so tight/high-pressure checks (adjacent,
 /// captures, promotions, strong drops) appear in the earliest expansion batches.
-fn order_checking_moves(board: &Board, moves: &mut [Move]) {
+pub(crate) fn order_checking_moves(board: &Board, moves: &mut [Move]) {
     let def_color = board.turn.opp();
     let Some(ksq) = board.king_sq(def_color) else {
         return;
@@ -566,7 +570,11 @@ fn interposition_piece_rank(mv: Move) -> u8 {
 /// Partition AND-node evasions into eager moves (`real` + one cheapest
 /// representative drop per blocking square + board interpositions) and
 /// redundant deferred interpositions (Phase T-2). Returns `(ordered, defer_start)`.
-fn build_delayed_evasions(board: &Board, mut real: Vec<Move>, mut inter: Vec<Move>) -> (Vec<Move>, usize) {
+pub(crate) fn build_delayed_evasions(
+    board: &Board,
+    mut real: Vec<Move>,
+    mut inter: Vec<Move>,
+) -> (Vec<Move>, usize) {
     if inter.len() <= 1 {
         real.extend(inter);
         let len = real.len();
@@ -904,6 +912,13 @@ impl DfpnSolver {
             disproof_seed_budget: None,
             last_shortest_stats: None,
             ppt: ProofPieces::new(),
+            use_tt_engine: std::env::var("RT_TT_ENGINE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            tt_mb: std::env::var("RT_TT_MB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256),
         }
     }
 
@@ -959,6 +974,22 @@ impl DfpnSolver {
 
     pub fn delayed_interpositions(&self) -> bool {
         self.delayed_interpositions
+    }
+
+    pub fn set_use_tt_engine(&mut self, on: bool) {
+        self.use_tt_engine = on;
+    }
+
+    pub fn use_tt_engine(&self) -> bool {
+        self.use_tt_engine
+    }
+
+    pub fn set_tt_mb(&mut self, mb: usize) {
+        self.tt_mb = mb.max(1);
+    }
+
+    pub fn tt_mb(&self) -> usize {
+        self.tt_mb
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
@@ -1272,6 +1303,9 @@ impl DfpnSolver {
                 }
             }
         }
+        if self.use_tt_engine {
+            return self.solve_inner_tt(board);
+        }
         let root = self.nodes.len();
         self.nodes.push(Node {
             board: board.clone(),
@@ -1403,6 +1437,96 @@ impl DfpnSolver {
             DfpnResult::NoMate { visits, nodes }
         } else {
             DfpnResult::Unknown { visits, nodes }
+        }
+    }
+
+    fn solve_inner_tt(&mut self, board: &Board) -> DfpnResult {
+        use crate::proof::verify_proof_dag_covering;
+        use crate::tt_dfpn::{TtSolver, TtVerdict};
+
+        let mut engine = TtSolver::new(self.tt_mb);
+        engine.configure(
+            self.use_dominance,
+            self.delayed_interpositions,
+            self.visit_budget,
+            self.stop.clone(),
+            self.deadline,
+        );
+        let stats = engine.solve(board);
+        self.last_proof_ms = stats.proof_ms;
+        self.last_timings.proof_search_us = stats.proof_us;
+        self.max_depth = stats.max_depth;
+        self.dominance_hits = stats.dom_proof_hits + stats.dom_disproof_hits;
+        let visits = stats.visits;
+        let nodes = stats.tt_entries;
+
+        match stats.verdict {
+            TtVerdict::NoMate => DfpnResult::NoMate { visits, nodes },
+            TtVerdict::Unknown => {
+                self.aborted = true;
+                DfpnResult::Unknown { visits, nodes }
+            }
+            TtVerdict::Mate => {
+                let t_pv = Instant::now();
+                let stop_arc = self.stop.clone();
+                let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+                let Ok(Some((dag, _root_id))) = engine.extract_proof_dag(board, &mut post_ctl)
+                else {
+                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    self.aborted = post_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown { visits, nodes };
+                };
+                let Ok(true) = check_proof_dag_for_controlled(
+                    board,
+                    &dag,
+                    self.attacker_color,
+                    &mut post_ctl,
+                ) else {
+                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    self.aborted = post_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown { visits, nodes };
+                };
+                let Ok(Some(vp)) =
+                    verify_proof_dag_covering(board, &dag, self.attacker_color, &mut post_ctl)
+                else {
+                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    self.aborted = post_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown { visits, nodes };
+                };
+                self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                if !verify_pv(board, &vp.pv) {
+                    return DfpnResult::Unknown { visits, nodes };
+                }
+                self.last_proven_bound = Some(vp.upper_bound);
+                self.last_timings.proof_dag_nodes = dag.len();
+                self.last_timings.proof_dag_bytes = dag.estimated_bytes();
+                let dag_arc = Arc::new(dag);
+                if self.solve_mode == SolveMode::ProofOnly {
+                    return DfpnResult::Mate {
+                        pv: vp.pv,
+                        visits,
+                        nodes,
+                        pv_minimal: false,
+                    };
+                }
+                self.last_covering_proof_dag = Some(Arc::clone(&dag_arc));
+                self.last_proof_dag = Some(Arc::clone(&dag_arc));
+                let _ = self.ppt.insert_dag_controlled(
+                    board,
+                    dag_arc,
+                    self.attacker_color,
+                    &mut post_ctl,
+                );
+                if self.solve_mode == SolveMode::ProofDagOnly {
+                    return DfpnResult::Mate {
+                        pv: vp.pv,
+                        visits,
+                        nodes,
+                        pv_minimal: false,
+                    };
+                }
+                self.refine_mate(board, vp.pv, ProvenBound::Known(vp.upper_bound), visits, nodes)
+            }
         }
     }
 

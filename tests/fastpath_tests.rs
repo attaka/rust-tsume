@@ -43,11 +43,29 @@ fn incremental_hash_matches_recompute() {
     ];
     for (sfen, line) in cases {
         let mut b = Board::from_sfen(sfen).unwrap();
+        let (h1, h2) = b.compute_board_hashes();
         assert_eq!(b.hash, b.compute_hash());
+        assert_eq!((b.board_hash, b.board_hash2), (h1, h2));
         for usi in line.split_whitespace() {
             let mv = Move::from_usi(usi).unwrap();
             b = b.apply(mv);
+            let (eh1, eh2) = b.compute_board_hashes();
             assert_eq!(b.hash, b.compute_hash(), "hash drift after {usi}");
+            assert_eq!(
+                (b.board_hash, b.board_hash2),
+                (eh1, eh2),
+                "board_hash drift after {usi}"
+            );
+            for color in [Color::Black, Color::White] {
+                let expected = (0..81u8).find(|&sq| {
+                    b.squares[sq as usize]
+                        == Some(rust_tsume::piece::Piece {
+                            kind: rust_tsume::piece::PieceKind::King,
+                            color,
+                        })
+                });
+                assert_eq!(b.king_sq(color), expected, "king_sq drift after {usi}");
+            }
         }
     }
 }
