@@ -1,0 +1,2 @@
+L1M	verdict=unknown	pvlen=-1	wall_ms=21836	proof_ms=21836	total_us=21836305	visits=1203109	nodes=3000004	est_nodes=0	max_depth=53	hd_unshared=400	dom_hits=7	peak_rss_kb=1103636
+L1TIME	proof_search_us=21836292	harvest_extract_us=0	harvest_verify_us=0	pv_extract_us=0	refine_andor_us=0	mudaai_filter_us=0	root_pp_lookup_us=0	proof_dag_nodes=1	proof_dag_bytes=24	est_proofs_stored=13704

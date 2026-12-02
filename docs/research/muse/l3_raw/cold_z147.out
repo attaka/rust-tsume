@@ -1,0 +1,2 @@
+L3G	tt_mb_nominal=64	ways=8	clusters=131072	entry_bytes=40	capacity_entries=1048576	table_bytes=41943040
+L3S	single	name=z147	verdict=mate	visits=122750	wall_ms=1192	entries_start=0	entries_end=31371	max_depth=34	dom_hits=48725	lookups=565700	hits=370469	misses=195231	miss_after_eviction=3	stores=31399	store_new=31371	store_replace_same_key=21	evictions=7	rederive_episodes=1	rederive_visits=1	rederive_max=1	rederive_b0=1	rederive_b10=0	rederive_b100=0	rederive_b1000=0	rederive_bbig=0	rederive_episodes_all=1	rederive_visits_gross=1	tt_policy=0	peak_rss_kb=43528
