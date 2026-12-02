@@ -1,0 +1,5 @@
+id,band,nominal,status,detail
+z038,中編,23,solved_extended,"Kaggle（TT 1<<21・制限1800秒）で ExactMinimal 解題（厳密23手、総211秒、反証38.2M visits）。帯別制限（120秒・ローカル）では未解題のため、制限内解題を今後の回帰確認対象として残す"
+z053,短編,15,solved,"TT 1<<18〜1<<20 で ExactMinimal 解題（厳密15手＝公称、帯別制限内）。回帰コーパスから卒業"
+z144,中編,21,solved_nonminimal,"サルベージにより mate・proven_bound=21＝公称（帯別制限内）。ExactMinimal（19手プローブ完走）が残件。訪問予算10億での再試行中（Kaggle rt-mincap-z144-vb）"
+z152,短編,15,solved,"TT 1<<17 以上で ExactMinimal 解題（厳密15手＝公称、帯別制限内）。回帰コーパスから卒業"
