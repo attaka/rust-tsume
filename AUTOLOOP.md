@@ -64,7 +64,7 @@ available, re-run CI on `main` after merge and revert if it goes red.
 ## State
 
 - iteration: 3
-- last merged: A1 (#61); A2 (#84); A3 open (this iteration)
+- last merged: A1 (#61); A2 (#84); A3 open (PR #94)
 - strikes: 0
 - started: 2026-12-03
 - stop: create `scripts/autoloop/STOP`
@@ -75,7 +75,7 @@ available, re-run CI on `main` after merge and revert if it goes red.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | A1 | #61 | local pass | mate 3/bound 9/min 1, 72 ms (legacy) / 40 ms (TT), RSS 4.9/45.9 MB | mate 19/bound 19/min 1, 190 ms / 149 ms, RSS 9.1/50.1 MB | mate 11/bound 11/min 1, 21,198 ms / 3,221 ms, RSS 37.9/63.7 MB | GHI family integration tests; default config, 120 s deadline, `RT_TT_MB=64`; legacy/TT |
 | 2 | A2 | #84 | local pass | mate 3/bound 9/min 1, 45 ms (legacy) / 22 ms (TT), RSS 16.8/57.4 MB | mate 19/bound 19/min 1, 116 ms / 67 ms, RSS 17.4/57.9 MB | mate 11/bound 11/min 1, 21,975 ms / 1,747 ms, RSS 29.6/57.6 MB | dn==0 HD reuse counters + disproof-reachability audit; redo of closed PR #69 on updated main; same config as iter 1; min of 2 reps, within noise of the main baseline re-measured here (66/21, 106/62, 20,791/1,643 ms) |
-| 3 | A3 | (open) | local pass | mate 3/bound 9/min 1, 51 ms (legacy) / 20 ms (TT), RSS 16.7/57.5 MB | mate 19/bound 19/min 1, 104 ms / 61 ms, RSS 17.3/57.8 MB | mate 11/bound 11/min 1, 19,643 ms / 1,637 ms, RSS 32.2/57.5 MB | `RT_GHI_STRICT=1` path-dependence separation: strict rejects `dn==0` TT entries, disables dominance disproofs, gates `NoMate` on an HD-free disproof subgraph; default unchanged; strict legacy gives the same 3 mate rows (53/105/20,936 ms) |
+| 3 | A3 | #94 | local pass | mate 3/bound 9/min 1, 51 ms (legacy) / 20 ms (TT), RSS 16.7/57.5 MB | mate 19/bound 19/min 1, 104 ms / 61 ms, RSS 17.3/57.8 MB | mate 11/bound 11/min 1, 19,643 ms / 1,637 ms, RSS 32.2/57.5 MB | `RT_GHI_STRICT=1` path-dependence separation: strict rejects `dn==0` TT entries, disables dominance disproofs, gates `NoMate` on an HD-free disproof subgraph; default unchanged; strict legacy gives the same 3 mate rows (53/105/20,936 ms) |
 
 ## Outage fallback
 
