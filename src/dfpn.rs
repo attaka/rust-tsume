@@ -2129,14 +2129,16 @@ impl DfpnSolver {
     /// transposition table, dominance (disproof only), and the
     /// initial-estimation search.
     fn make_child(&mut self, parent: usize, mv: Move) -> usize {
-        let parent_board = self.nodes[parent].board.clone();
         let attacker = !self.nodes[parent].attacker;
         let t_app = if self.prof {
             Some(Instant::now())
         } else {
             None
         };
-        let child_board = parent_board.apply(mv);
+        // Single clone + in-place make_move (L2 P5): `Board::apply`
+        // would clone a second time. The resulting board is identical.
+        let mut child_board = self.nodes[parent].board.clone();
+        child_board.make_move(mv);
         if let Some(t) = t_app {
             self.t_apply_ns += t.elapsed().as_nanos() as u64;
         }
@@ -2279,12 +2281,20 @@ impl DfpnSolver {
                     dn = INF;
                     terminal = true;
                 } else {
-                    (pn, dn) =
-                        static_eval_and(&parent_board, mv, &child_board, self.attacker_color.opp());
+                    (pn, dn) = static_eval_and(
+                        &self.nodes[parent].board,
+                        mv,
+                        &child_board,
+                        self.attacker_color.opp(),
+                    );
                 }
             } else {
-                (pn, dn) =
-                    static_eval_or(&parent_board, mv, &child_board, self.attacker_color.opp());
+                (pn, dn) = static_eval_or(
+                    &self.nodes[parent].board,
+                    mv,
+                    &child_board,
+                    self.attacker_color.opp(),
+                );
             }
         } else if self.est_lazy {
             // Lazy estimation: keep pn = dn = 1 for now; the
