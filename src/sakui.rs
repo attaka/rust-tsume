@@ -236,13 +236,79 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             });
         }
     }
-    let holds = line_valid
-        && defences.iter().all(|d| d.ok)
-        && attackers.iter().all(|a| a.ok);
+    let holds = line_valid && defences.iter().all(|d| d.ok) && attackers.iter().all(|a| a.ok);
     SakuiReport {
         line_valid,
         defences,
         attackers,
         holds,
+    }
+}
+
+/// One root attacker move and the bounded verdict for the position after it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RootCandidate {
+    pub mv: Move,
+    pub verdict: Verdict,
+}
+
+/// Root-level sakui derivation: every legal checking first move, with the
+/// bounded verdict for its resulting position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RootDerivation {
+    pub candidates: Vec<RootCandidate>,
+    pub mates: Vec<Move>,
+    pub unknown: Vec<Move>,
+}
+
+impl RootDerivation {
+    /// True only when exactly one first move is proven to mate and no
+    /// alternative is unknown. Ambiguity is reported, never guessed away.
+    pub fn is_unique(&self) -> bool {
+        self.mates.len() == 1 && self.unknown.is_empty()
+    }
+}
+
+/// Enumerate every legal checking first move of `board` and decide whether
+/// it forces mate within `max_plies`, using a fresh `budget` per candidate.
+///
+/// This is the first slice of MISSION goal 3: it can say "the first move is
+/// uniquely determined" or list the alternatives (and any unknown ones)
+/// without consulting the composer's solution.
+pub fn enumerate_root_mating_moves(
+    board: &Board,
+    max_plies: usize,
+    budget: u64,
+) -> Vec<RootCandidate> {
+    if max_plies == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for mv in checking_moves(board) {
+        let child = board.apply(mv);
+        let mut ctx = Ctx::new(budget);
+        let verdict = defender_fails(&child, max_plies - 1, &mut ctx);
+        out.push(RootCandidate { mv, verdict });
+    }
+    out
+}
+
+/// [`enumerate_root_mating_moves`] plus the proven-mate and unknown subsets.
+pub fn derive_root_mating_moves(board: &Board, max_plies: usize, budget: u64) -> RootDerivation {
+    let candidates = enumerate_root_mating_moves(board, max_plies, budget);
+    let mates = candidates
+        .iter()
+        .filter(|c| c.verdict == Verdict::Yes)
+        .map(|c| c.mv)
+        .collect();
+    let unknown = candidates
+        .iter()
+        .filter(|c| c.verdict == Verdict::Unknown)
+        .map(|c| c.mv)
+        .collect();
+    RootDerivation {
+        candidates,
+        mates,
+        unknown,
     }
 }
