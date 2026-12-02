@@ -1,0 +1,8 @@
+problem,or_nodes_sampled,valid_lemmas,avg_mask_pop,avg_pieces
+toybox_01,64,3,27.7,4.3
+toybox_02,64,6,26.7,5.7
+toybox_03,64,15,13.1,6.8
+z027,64,32,28.1,6.4
+z147,64,64,36.2,8.2
+z010,64,26,25.8,9.8
+muso_030,64,49,27.2,5.5
