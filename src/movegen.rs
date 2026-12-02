@@ -431,9 +431,112 @@ pub fn captures_on(board: &Board, target: Square) -> Vec<Move> {
 }
 
 /// Does the side to move (in check) have any evasion?
+/// Short-circuits on the first legal evasion instead of allocating all
+/// interpositions and captures.
 pub fn any_evasion(board: &Board) -> bool {
-    let (real, inter) = evasion_moves(board);
-    !real.is_empty() || !inter.is_empty()
+    let mover = board.turn;
+    let Some(ksq) = board.king_sq(mover) else {
+        return false;
+    };
+    let checkers = attackers_of(board, ksq, mover.opp());
+    if checkers.is_empty() {
+        return !legal_moves(board).is_empty();
+    }
+    let legal = |mv: Move| !in_check(&board.apply(mv), mover);
+    let king_piece = board.squares[ksq as usize].unwrap();
+    for to in piece_destinations(board, ksq, king_piece) {
+        if let Some(dest) = board.squares[to as usize] {
+            if dest.kind == PieceKind::King {
+                continue;
+            }
+        }
+        let mv = Move { from: Some(ksq), to, promote: false, drop_kind: None };
+        if legal(mv) {
+            return true;
+        }
+    }
+    if checkers.len() == 1 {
+        let csq = checkers[0];
+        let cpiece = board.squares[csq as usize].unwrap();
+        let mut cands = Vec::new();
+        for sq in 0..81u8 {
+            if sq == ksq {
+                continue;
+            }
+            let Some(p) = board.squares[sq as usize] else { continue };
+            if p.color != mover {
+                continue;
+            }
+            if piece_attacks_square(board, sq, p, csq) {
+                cands.clear();
+                push_move_variants(&mut cands, sq, csq, p);
+                for &mv in &cands {
+                    if legal(mv) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if matches!(
+            cpiece.kind,
+            PieceKind::Lance
+                | PieceKind::Bishop
+                | PieceKind::Rook
+                | PieceKind::Horse
+                | PieceKind::Dragon
+        ) {
+            let df = (file_of(ksq) - file_of(csq)).signum();
+            let dr = (rank_of(ksq) - rank_of(csq)).signum();
+            let (mut f, mut r) = (file_of(csq) + df, rank_of(csq) + dr);
+            while let Some(bsq) = make_sq(f, r) {
+                if bsq == ksq {
+                    break;
+                }
+                // Check non-pawn drops first (O(1): cannot expose king or be uchifuzume).
+                for hk in HandKind::ALL {
+                    if board.hand(mover)[hk as usize] == 0 {
+                        continue;
+                    }
+                    if !drop_square_ok(board, mover, hk, bsq) {
+                        continue;
+                    }
+                    if hk != HandKind::Pawn {
+                        return true;
+                    }
+                    let mv = Move {
+                        from: None,
+                        to: bsq,
+                        promote: false,
+                        drop_kind: Some(PieceKind::Pawn),
+                    };
+                    if !is_uchifuzume(board, mv) {
+                        return true;
+                    }
+                }
+                for sq in 0..81u8 {
+                    if sq == ksq {
+                        continue;
+                    }
+                    let Some(p) = board.squares[sq as usize] else { continue };
+                    if p.color != mover {
+                        continue;
+                    }
+                    if piece_attacks_square(board, sq, p, bsq) {
+                        cands.clear();
+                        push_move_variants(&mut cands, sq, bsq, p);
+                        for &mv in &cands {
+                            if legal(mv) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                f += df;
+                r += dr;
+            }
+        }
+    }
+    false
 }
 
 /// Is `mv` a pawn-drop mate (打ち歩詰め)? Only a pawn drop can be:

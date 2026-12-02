@@ -32,6 +32,27 @@ SCREEN_CONFIGS = {
     "L_3_300": {"RT_EST_DEPTH": "3", "RT_EST_BUDGET": "300", "RT_EST_LAZY": "1"},
     "G": {"RT_EST_DEPTH": "3", "RT_EST_BUDGET": "1200", "RT_EST_LAZY": "1"},
     "F": {"RT_EST_DEPTH": "3", "RT_EST_BUDGET": "1200", "RT_EST_LAZY": "0"},
+    "T1_static": {
+        "RT_EST_DEPTH": "0",
+        "RT_EST_BUDGET": "0",
+        "RT_EST_LAZY": "0",
+        "RT_EST_MODE": "static",
+        "RT_DELAYED_INTER": "0",
+    },
+    "T1_T2_static_delay": {
+        "RT_EST_DEPTH": "0",
+        "RT_EST_BUDGET": "0",
+        "RT_EST_LAZY": "0",
+        "RT_EST_MODE": "static",
+        "RT_DELAYED_INTER": "1",
+    },
+    "T1_T2_adaptive_delay": {
+        "RT_EST_DEPTH": "1",
+        "RT_EST_BUDGET": "64",
+        "RT_EST_LAZY": "0",
+        "RT_EST_MODE": "adaptive",
+        "RT_DELAYED_INTER": "1",
+    },
 }
 
 
@@ -174,6 +195,8 @@ def main() -> int:
                     continue
 
                 env = dict(os.environ)
+                env["RT_EST_MODE"] = "legacy"
+                env["RT_DELAYED_INTER"] = "0"
                 env.update(cfg)
                 env["RT_BENCH_SFEN"] = sfen
                 env["RT_BENCH_DEADLINE_MS"] = str(max(1, args.timeout * 1000 - 2000))
@@ -248,6 +271,10 @@ def main() -> int:
                             r["phase"], "1",
                         )
                         notes = [f"has_exact_dag={r.get('has_exact_dag', '')}"]
+                        if "est_mode" in r or "delayed_inter" in r:
+                            notes.append(
+                                f"est_mode={r.get('est_mode', '')} delayed_inter={r.get('delayed_inter', '')}"
+                            )
                         if "est_generated" in r:
                             notes.append(
                                 f"est_generated={r['est_generated']} frontier_hits={r['frontier_hits']}"
