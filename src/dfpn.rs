@@ -419,7 +419,12 @@ fn total_hand_pieces(board: &Board) -> u32 {
 
 /// KomoringHeights-inspired O(1) df-pn+ initial `(pn, dn)` for a newly created
 /// AND node (`child_board`, defender in check after attacker move `mv`).
-pub(crate) fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
+pub(crate) fn static_eval_and(
+    parent: &Board,
+    mv: Move,
+    child: &Board,
+    def_color: Color,
+) -> (u32, u32) {
     const UNIT: u32 = 2;
     let atk_color = def_color.opp();
     let mut pn = UNIT;
@@ -483,7 +488,8 @@ pub(crate) fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color
         let tf = file_of(to);
         let tr = rank_of(to);
         if ((tf - kf).abs() > 1 || (tr - kr).abs() > 1)
-            && (mv.from.is_none() || moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, ksq)))
+            && (mv.from.is_none()
+                || moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, ksq)))
         {
             pn += UNIT;
         }
@@ -493,7 +499,12 @@ pub(crate) fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color
 
 /// O(1) df-pn+ initial `(pn, dn)` for a newly created OR node (`child_board`,
 /// attacker to move after defender evasion `mv`).
-pub(crate) fn static_eval_or(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
+pub(crate) fn static_eval_or(
+    parent: &Board,
+    mv: Move,
+    child: &Board,
+    def_color: Color,
+) -> (u32, u32) {
     let atk_color = def_color.opp();
     if parent.squares[mv.to as usize].is_some() {
         return (4, 2);
@@ -585,7 +596,11 @@ pub(crate) fn build_delayed_evasions(
     }
     let ksq = board.king_sq(board.turn);
     inter.sort_by_cached_key(|&mv| {
-        let dist = ksq.map_or(0, |k| (file_of(mv.to) - file_of(k)).abs().max((rank_of(mv.to) - rank_of(k)).abs()));
+        let dist = ksq.map_or(0, |k| {
+            (file_of(mv.to) - file_of(k))
+                .abs()
+                .max((rank_of(mv.to) - rank_of(k)).abs())
+        });
         (
             mv.from.is_none(), // board interpositions before drop interpositions
             dist,
@@ -1499,12 +1514,9 @@ impl DfpnSolver {
                 let stop_arc = self.stop.clone();
                 let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
                 let dag = &*dag_arc;
-                let Ok(true) = check_proof_dag_for_controlled(
-                    board,
-                    dag,
-                    self.attacker_color,
-                    &mut post_ctl,
-                ) else {
+                let Ok(true) =
+                    check_proof_dag_for_controlled(board, dag, self.attacker_color, &mut post_ctl)
+                else {
                     self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
                     self.aborted = post_ctl.is_aborted_externally();
                     return DfpnResult::Unknown { visits, nodes };
@@ -1547,7 +1559,13 @@ impl DfpnSolver {
                         pv_minimal: false,
                     };
                 }
-                self.refine_mate(board, vp.pv, ProvenBound::Known(vp.upper_bound), visits, nodes)
+                self.refine_mate(
+                    board,
+                    vp.pv,
+                    ProvenBound::Known(vp.upper_bound),
+                    visits,
+                    nodes,
+                )
             }
         }
     }

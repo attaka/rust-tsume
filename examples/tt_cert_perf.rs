@@ -35,9 +35,18 @@ fn peak_rss_mb() -> f64 {
 
 fn main() {
     let cases: &[(&str, &str)] = &[
-        ("z076 (Mate 3/9)", "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1"),
-        ("z010 (Mate 19)", "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1"),
-        ("interposition (Mate 5)", "3pkp3/9/3p1p3/9/4R4/9/9/9/9 b B2p 1"),
+        (
+            "z076 (Mate 3/9)",
+            "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+        ),
+        (
+            "z010 (Mate 19)",
+            "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+        ),
+        (
+            "interposition (Mate 5)",
+            "3pkp3/9/3p1p3/9/4R4/9/9/9/9 b B2p 1",
+        ),
         ("cyclic rook + P (NoMate)", "9/9/9/9/4k4/9/9/9/4R4 b p 1"),
         ("uchifuzume (NoMate)", "4k4/9/9/9/9/9/9/9/9 b P 1"),
     ];

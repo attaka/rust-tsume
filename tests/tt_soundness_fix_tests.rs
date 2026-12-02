@@ -18,9 +18,7 @@ use rust_tsume::dfpn::{DfpnResult, DfpnSolver, SolveMode};
 use rust_tsume::mudaai::verify_line_modulo;
 use rust_tsume::oracle::{oracle_solve, OracleVerdict};
 use rust_tsume::proof::check_proof_dag_for_controlled;
-use rust_tsume::tt_dfpn::{
-    verify_disproof_certificate, TtSolver, TtVerifiedVerdict,
-};
+use rust_tsume::tt_dfpn::{verify_disproof_certificate, TtSolver, TtVerifiedVerdict};
 
 /// Positions chosen to stress the previously unguarded paths: repetition
 /// / GHI-prone cycles, captures that change hands mid-line, double kings
@@ -84,12 +82,7 @@ fn check_verified_against_oracle(
         ),
         (TtVerifiedVerdict::Mate(dag), _) => {
             assert_eq!(
-                check_proof_dag_for_controlled(
-                    &board,
-                    dag,
-                    board.turn,
-                    &mut Control::unlimited()
-                ),
+                check_proof_dag_for_controlled(&board, dag, board.turn, &mut Control::unlimited()),
                 Ok(true),
                 "verified Mate carries an invalid ProofDag on {sfen}"
             );
@@ -122,8 +115,7 @@ fn verified_tt_never_contradicts_oracle_under_eviction_and_dominance() {
     for &clusters in &[1usize, 16] {
         for (use_dom, delay) in [(true, true), (true, false), (false, true)] {
             for sfen in CORPUS {
-                let (m, n, _) =
-                    check_verified_against_oracle(sfen, clusters, use_dom, delay);
+                let (m, n, _) = check_verified_against_oracle(sfen, clusters, use_dom, delay);
                 if clusters == 16 {
                     total_mate += m;
                     total_nomate += n;
@@ -188,12 +180,12 @@ fn dfpn_tt_path_only_returns_certified_verdicts() {
         s.set_delayed_interpositions(true);
         s.set_solve_mode(SolveMode::ProofDagOnly);
         match (&expected, s.solve(&board)) {
-            (OracleVerdict::NoMate, DfpnResult::Mate { .. }) => panic!(
-                "DfpnSolver TT path returned Mate where oracle decided NoMate on {sfen}"
-            ),
-            (OracleVerdict::Mate(_), DfpnResult::NoMate { .. }) => panic!(
-                "DfpnSolver TT path returned NoMate where oracle decided Mate on {sfen}"
-            ),
+            (OracleVerdict::NoMate, DfpnResult::Mate { .. }) => {
+                panic!("DfpnSolver TT path returned Mate where oracle decided NoMate on {sfen}")
+            }
+            (OracleVerdict::Mate(_), DfpnResult::NoMate { .. }) => {
+                panic!("DfpnSolver TT path returned NoMate where oracle decided Mate on {sfen}")
+            }
             (_, DfpnResult::Mate { .. }) => {
                 let dag = s
                     .last_proof_dag()
@@ -223,8 +215,7 @@ fn verified_mate_survives_tiny_tt_and_reprove() {
     // reprove path, including its pn=0 stores) and still produce a DAG
     // that passes the independent checker.
     let z010 =
-        Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
-            .unwrap();
+        Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1").unwrap();
     let mut engine = TtSolver::with_clusters_for_test(16);
     engine.configure(true, true, 2_000_000, None, None);
     let v = engine
@@ -233,12 +224,7 @@ fn verified_mate_survives_tiny_tt_and_reprove() {
     match &v.verdict {
         TtVerifiedVerdict::Mate(dag) => {
             assert_eq!(
-                check_proof_dag_for_controlled(
-                    &z010,
-                    dag,
-                    z010.turn,
-                    &mut Control::unlimited()
-                ),
+                check_proof_dag_for_controlled(&z010, dag, z010.turn, &mut Control::unlimited()),
                 Ok(true),
                 "tiny-TT verified Mate carries an invalid DAG on z010"
             );
@@ -272,12 +258,7 @@ fn verified_mate_survives_tiny_tt_and_reprove() {
         );
         if let TtVerifiedVerdict::Mate(dag) = &v.verdict {
             assert_eq!(
-                check_proof_dag_for_controlled(
-                    &board,
-                    dag,
-                    board.turn,
-                    &mut Control::unlimited()
-                ),
+                check_proof_dag_for_controlled(&board, dag, board.turn, &mut Control::unlimited()),
                 Ok(true),
                 "single-cluster verified Mate carries an invalid DAG on {sfen}"
             );
@@ -294,7 +275,11 @@ fn dfpn_tt_nomate_is_certified_in_every_solve_mode() {
     let board = Board::from_sfen("4k4/9/9/9/9/9/9/9/9 b P 1").unwrap();
     let (expected, _) = oracle_solve(&board, 20_000);
     assert_eq!(expected, OracleVerdict::NoMate);
-    for mode in [SolveMode::Full, SolveMode::ProofOnly, SolveMode::ProofDagOnly] {
+    for mode in [
+        SolveMode::Full,
+        SolveMode::ProofOnly,
+        SolveMode::ProofDagOnly,
+    ] {
         let mut s = DfpnSolver::new(100_000);
         s.set_use_tt_engine(true);
         s.set_tt_mb(1);
@@ -334,9 +319,7 @@ fn interposition_position_is_strict_mate_5_nominal_3() {
     // nominal value, and the line itself must verify modulo.
     let mut s = DfpnSolver::new(2_000_000);
     match s.solve(&board) {
-        DfpnResult::Mate {
-            pv, pv_minimal, ..
-        } => {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
             assert_eq!(pv.len(), 3, "nominal mate length must be 3 plies");
             assert!(pv_minimal, "nominal PV must be confirmed minimal");
             assert!(

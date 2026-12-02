@@ -4,7 +4,7 @@ use rust_tsume::dfpn::{DfpnResult, DfpnSolver, SolveMode};
 use rust_tsume::oracle::{oracle_solve, OracleVerdict};
 use rust_tsume::proof::{check_proof_dag_for_controlled, verify_proof_dag_covering};
 use rust_tsume::sakui::verify_sakui;
-use rust_tsume::tt_dfpn::{TtSolver, TtRawVerdict};
+use rust_tsume::tt_dfpn::{TtRawVerdict, TtSolver};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
