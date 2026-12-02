@@ -1,0 +1,30 @@
+L1M	verdict=unknown	pvlen=-1	wall_ms=11170	proof_ms=11169	total_us=11170072	visits=1203109	nodes=3000004	est_nodes=0	max_depth=53	hd_unshared=400	dom_hits=7	peak_rss_kb=1131216
+L1TIME	proof_search_us=11169850	harvest_extract_us=0	harvest_verify_us=0	pv_extract_us=0	refine_andor_us=0	mudaai_filter_us=0	root_pp_lookup_us=0	proof_dag_nodes=1	proof_dag_bytes=24	est_proofs_stored=13704
+L1S	make_child_calls=3571922	links_existing=571919	links_existing_proven=4475	links_existing_disproven=17	created_registered=2999580	created_unreg_repetition=23	created_unreg_hd=400	created_unreg_collision=0	node_revisits=616157	expansions=586902	batch_calls=708498	agg_passes=2527752	agg_edge_reads=23044884	agg_shared_reads=5121479	cycle_guard_skips=0	descents=1203108	descents_no_change=8	tt_store_skipped_hd=38853	hd_disproof_at_return=6	hd_proof_at_return=28
+L1T	visits=50000	arena=163770	proven=1680	disproven=1	root_pn=41	root_dn=10740	max_depth=19
+L1T	visits=100000	arena=301246	proven=2939	disproven=2	root_pn=50	root_dn=17369	max_depth=25
+L1T	visits=150000	arena=426644	proven=4189	disproven=14	root_pn=56	root_dn=22781	max_depth=41
+L1T	visits=200000	arena=552357	proven=5500	disproven=21	root_pn=61	root_dn=28499	max_depth=45
+L1T	visits=250000	arena=679456	proven=7015	disproven=22	root_pn=63	root_dn=33579	max_depth=49
+L1T	visits=300000	arena=805756	proven=8228	disproven=22	root_pn=66	root_dn=38363	max_depth=53
+L1T	visits=350000	arena=934760	proven=9633	disproven=22	root_pn=70	root_dn=42566	max_depth=53
+L1T	visits=400000	arena=1063942	proven=10901	disproven=25	root_pn=72	root_dn=47911	max_depth=53
+L1T	visits=450000	arena=1194923	proven=11988	disproven=25	root_pn=73	root_dn=53818	max_depth=53
+L1T	visits=500000	arena=1314262	proven=13192	disproven=65	root_pn=76	root_dn=57829	max_depth=53
+L1T	visits=550000	arena=1435971	proven=14208	disproven=92	root_pn=78	root_dn=61751	max_depth=53
+L1T	visits=600000	arena=1557795	proven=15239	disproven=92	root_pn=79	root_dn=63877	max_depth=53
+L1T	visits=650000	arena=1675688	proven=16569	disproven=93	root_pn=81	root_dn=70343	max_depth=53
+L1T	visits=700000	arena=1800265	proven=18135	disproven=116	root_pn=83	root_dn=72380	max_depth=53
+L1T	visits=750000	arena=1925692	proven=19936	disproven=121	root_pn=84	root_dn=75577	max_depth=53
+L1T	visits=800000	arena=2045875	proven=20942	disproven=121	root_pn=86	root_dn=79208	max_depth=53
+L1T	visits=850000	arena=2167690	proven=21903	disproven=124	root_pn=88	root_dn=82716	max_depth=53
+L1T	visits=900000	arena=2288239	proven=22918	disproven=128	root_pn=90	root_dn=87522	max_depth=53
+L1T	visits=950000	arena=2409801	proven=23952	disproven=145	root_pn=92	root_dn=90773	max_depth=53
+L1T	visits=1000000	arena=2527426	proven=25269	disproven=147	root_pn=93	root_dn=94093	max_depth=53
+L1T	visits=1050000	arena=2644613	proven=26163	disproven=179	root_pn=95	root_dn=97835	max_depth=53
+L1T	visits=1100000	arena=2763647	proven=27656	disproven=179	root_pn=96	root_dn=99668	max_depth=53
+L1T	visits=1150000	arena=2870873	proven=28787	disproven=181	root_pn=96	root_dn=104601	max_depth=53
+L1T	visits=1200000	arena=2992475	proven=29869	disproven=192	root_pn=99	root_dn=107648	max_depth=53
+L1R	nodes_len=3000004	nodes_cap=4194304	size_node=304	size_board=240	size_move=5	size_dom_entry=178	bytes_nodes_vec=1275068416	edges_len=3571922	edges_cap=4869228	bytes_edges=77907648	moves_len=4655676	moves_cap=5993794	bytes_moves=29968970	index_len=2999581	index_cap=3670016	bytes_index_est=62390272	tt_len=586516	tt_cap=917504	bytes_tt_est=15597568	dom_keys=107	dom_entries=107	bytes_dom=22742	proven_leaves_len=13704	bytes_proven_leaves=767424	and_inter_entries=50015	proof_dag_nodes=1	proof_dag_bytes=24	ppt_entries=0	bytes_l1_aux=33161216	shared_nodes=383060	max_indeg=29	redundant_edges=571919	dup_nodes=423	dup_nodes_proven=0	dup_nodes_disproven=23	hd_nodes_final=1566	proven_total=29930	disproven_total=192	expanded_nodes=586902	unexpanded_nodes=2399319	terminal_nodes=13783	unique_visited=586952	max_node_visits=2665	nodes_visited_ge10=12206	nodes_visited_ge100=325
+L2S	t_child_clone_ns=256356566	child_clone_calls=2527752	child_clone_elems=23044884	t_agg_ns=240383192	t_hd_scan_ns=150739027	t_select_ns=530851406	t_mc_parent_clone_ns=202651863	t_mc_apply_ns=336635593	t_mc_index_ns=1582510968	t_mc_eval_ns=1399602916	t_mc_ppt_ns=622415504	path_contains_calls=12571931	path_scan_elems=126410115	links_to_expanded=133178	links_to_unexpanded=437959	links_to_terminal=782	board_clones_expansion=586951	board_clones_tt_store=1164195
+L2R	fate_expanded=586902	fate_visited_unexpanded=1	fate_read_unexpanded=2399318	fate_terminal_unvisited=13734	fate_untouched=0

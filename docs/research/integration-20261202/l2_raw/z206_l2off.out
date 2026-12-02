@@ -1,0 +1,2 @@
+L1M	verdict=mate	pvlen=51	wall_ms=1116	proof_ms=1102	total_us=1116683	visits=146201	nodes=242785	est_nodes=0	max_depth=51	hd_unshared=22	dom_hits=54	peak_rss_kb=97096
+L1TIME	proof_search_us=1102777	harvest_extract_us=0	harvest_verify_us=0	pv_extract_us=13891	refine_andor_us=0	mudaai_filter_us=0	root_pp_lookup_us=1	proof_dag_nodes=1	proof_dag_bytes=24	est_proofs_stored=2912

@@ -1,0 +1,2 @@
+L3G	tt_mb_nominal=64	ways=8	clusters=131072	entry_bytes=40	capacity_entries=1048576	table_bytes=41943040
+L3S	single	name=muso	verdict=mate	visits=934	wall_ms=5	entries_start=0	entries_end=464	max_depth=29	dom_hits=87	lookups=3944	hits=1666	misses=2278	miss_after_eviction=0	stores=464	store_new=464	store_replace_same_key=0	evictions=0	rederive_episodes=0	rederive_visits=0	rederive_max=0	rederive_b0=0	rederive_b10=0	rederive_b100=0	rederive_b1000=0	rederive_bbig=0	rederive_episodes_all=0	rederive_visits_gross=0	tt_policy=0	peak_rss_kb=43484

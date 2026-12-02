@@ -1,0 +1,2 @@
+L3G	tt_mb_nominal=256	ways=8	clusters=524288	entry_bytes=40	capacity_entries=4194304	table_bytes=167772160
+L3S	single	name=z206	verdict=mate	visits=85848	wall_ms=3596	entries_start=0	entries_end=36704	max_depth=48	dom_hits=26537	lookups=476901	hits=231029	misses=245872	miss_after_eviction=38	stores=37023	store_new=36704	store_replace_same_key=316	evictions=3	rederive_episodes=10	rederive_visits=592	rederive_max=266	rederive_b0=0	rederive_b10=2	rederive_b100=6	rederive_b1000=2	rederive_bbig=0	rederive_episodes_all=15	rederive_visits_gross=601	tt_policy=0	peak_rss_kb=166336
