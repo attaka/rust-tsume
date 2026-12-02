@@ -218,6 +218,36 @@ fn main() {
         let has_exact_dag = usize::from(solver.last_proof_dag().is_some());
         let (generated, hits) = solver.estimate_movegen_counts();
         let sstats = solver.last_shortest_stats().cloned().unwrap_or_default();
+        let depth_str = timings
+            .tt_depth_visits
+            .iter()
+            .enumerate()
+            .filter(|(_, &n)| n > 0)
+            .map(|(d, &n)| format!("{d}:{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let est_depth_str = timings
+            .tt_est_calls_by_depth
+            .iter()
+            .enumerate()
+            .filter(|(_, &n)| n > 0)
+            .map(|(d, &n)| format!("{d}:{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let est_ns_depth_str = timings
+            .tt_est_ns_by_depth
+            .iter()
+            .enumerate()
+            .filter(|(_, &n)| n > 0)
+            .map(|(d, &n)| format!("{d}:{}", n / 1000))
+            .collect::<Vec<_>>()
+            .join(",");
+        let trace_str = timings
+            .tt_pn_trace
+            .iter()
+            .map(|(ms, pn, dn)| format!("{ms}:{pn}:{dn}"))
+            .collect::<Vec<_>>()
+            .join(",");
         let est_mode_label = match solver.est_mode() {
             EstMode::Legacy => "legacy",
             EstMode::Static => "static",
@@ -226,7 +256,7 @@ fn main() {
         let delayed_inter = usize::from(solver.delayed_interpositions());
         let tt_engine = usize::from(solver.use_tt_engine());
         println!(
-            "BENCH1\tphase={phase}\tmin_policy={min_policy_label}\tdisproof_seed={disproof_seed_label}\test_mode={est_mode_label}\tdelayed_inter={delayed_inter}\ttt_engine={tt_engine}\tmin_iters={}\tmin_visits={}\tmin_proof_hits={}\tmin_disproof_hits={}\tmin_ghi_aborts={}\tmin_ghi_repairs={}\tmin_seeded_disproofs={}\test_generated={generated}\tfrontier_hits={hits}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\thas_exact_dag={has_exact_dag}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}",
+            "BENCH1\tphase={phase}\tmin_policy={min_policy_label}\tdisproof_seed={disproof_seed_label}\test_mode={est_mode_label}\tdelayed_inter={delayed_inter}\ttt_engine={tt_engine}\tmin_iters={}\tmin_visits={}\tmin_proof_hits={}\tmin_disproof_hits={}\tmin_ghi_aborts={}\tmin_ghi_repairs={}\tmin_seeded_disproofs={}\test_generated={generated}\tfrontier_hits={hits}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\thas_exact_dag={has_exact_dag}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}\ttt_hits={}\ttt_misses={}\ttt_stores={}\ttt_replacements={}\ttt_est_calls={}\ttt_est_ms={}\tt_depth_visits={}\tt_est_calls_by_depth={}\tt_est_us_by_depth={}\tt_pn_trace={}",
             sstats.iterations,
             sstats.bounded_visits,
             sstats.proof_reuse_hits,
@@ -264,6 +294,16 @@ fn main() {
             solver.max_depth(),
             solver.dominance_hits(),
             peak_rss_kb(),
+            timings.tt_hits,
+            timings.tt_misses,
+            timings.tt_stores,
+            timings.tt_replacements,
+            timings.tt_est_calls,
+            fmt_ms(timings.tt_est_ns / 1000),
+            depth_str,
+            est_depth_str,
+            est_ns_depth_str,
+            trace_str,
         );
         if print_pv {
             if let DfpnResult::Mate { pv, .. } = &result {

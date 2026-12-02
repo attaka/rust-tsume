@@ -403,6 +403,16 @@ pub struct SolveTimings {
     pub refine_andor_us: u64,
     pub mudaai_filter_us: u64,
     pub total_us: u64,
+    pub tt_hits: u64,
+    pub tt_misses: u64,
+    pub tt_stores: u64,
+    pub tt_replacements: u64,
+    pub tt_depth_visits: Vec<u64>,
+    pub tt_est_calls: u64,
+    pub tt_est_ns: u64,
+    pub tt_est_calls_by_depth: Vec<u64>,
+    pub tt_est_ns_by_depth: Vec<u64>,
+    pub tt_pn_trace: Vec<(u64, u32, u32)>,
 }
 
 pub(crate) fn sat_add(a: u32, b: u32) -> u32 {
@@ -1606,6 +1616,16 @@ impl DfpnSolver {
             };
         };
         let stats = vstats.raw;
+        self.last_timings.tt_hits = stats.tt_hits;
+        self.last_timings.tt_misses = stats.tt_misses;
+        self.last_timings.tt_stores = stats.tt_stores;
+        self.last_timings.tt_replacements = stats.tt_replacements;
+        self.last_timings.tt_depth_visits = stats.depth_visits.clone();
+        self.last_timings.tt_est_calls = stats.est_calls;
+        self.last_timings.tt_est_ns = stats.est_ns;
+        self.last_timings.tt_est_calls_by_depth = stats.est_calls_by_depth.clone();
+        self.last_timings.tt_est_ns_by_depth = stats.est_ns_by_depth.clone();
+        self.last_timings.tt_pn_trace = stats.pn_trace.clone();
         self.last_proof_ms = stats.proof_ms;
         self.last_timings.proof_search_us = stats.proof_us;
         self.max_depth = stats.max_depth;
