@@ -323,3 +323,108 @@ fn verified_tt_engine_ghi_family_certificates_reverify() {
         "expected at least one conservative downgrade: {unknowns}"
     );
 }
+
+fn strict_legacy_solver() -> DfpnSolver {
+    let mut s = legacy_solver();
+    s.set_ghi_strict(true);
+    s
+}
+
+#[test]
+fn legacy_strict_mode_is_opt_in_and_default_off() {
+    let s = DfpnSolver::new(1_000);
+    assert!(!s.ghi_strict(), "strict GHI mode must default to off");
+    let mut s = strict_legacy_solver();
+    assert!(s.ghi_strict());
+    s.set_ghi_strict(false);
+    assert!(!s.ghi_strict());
+}
+
+#[test]
+fn legacy_strict_mode_only_reports_history_free_disproofs() {
+    // A3: with strict path-dependence separation on, a definite NoMate
+    // must rest on a disproof subgraph with no history-dependent node,
+    // and hand-dominance disproofs (Theorem 2 caveat) are not used.
+    // Strict is conservative: it may downgrade, never fabricate.
+    let mut mates = 0usize;
+    for case in GHI_FAMILY {
+        let board = Board::from_sfen(case.sfen).unwrap();
+        let (expected, _) = oracle_solve(&board, case.oracle_cap);
+        let mut s = strict_legacy_solver();
+        let verdict = s.solve(&board);
+        assert_eq!(
+            s.dominance_hits(),
+            0,
+            "strict mode used dominance: {}",
+            case.sfen
+        );
+        assert_eq!(
+            s.hd_disproof_reused(),
+            0,
+            "strict mode reused a path-dependent disproof ({}): {}",
+            case.note,
+            case.sfen
+        );
+        match verdict {
+            DfpnResult::Mate { pv, .. } => {
+                assert!(!pv.is_empty(), "strict Mate with empty PV: {}", case.note);
+                assert!(
+                    !matches!(expected, OracleVerdict::NoMate),
+                    "strict Mate contradicts oracle NoMate ({}): {}",
+                    case.note,
+                    case.sfen
+                );
+                assert_legacy_mate_certificate(&board, &s, case.note);
+                mates += 1;
+            }
+            DfpnResult::NoMate { .. } => {
+                assert!(
+                    !matches!(expected, OracleVerdict::Mate(_)),
+                    "strict NoMate contradicts oracle Mate ({}): {}",
+                    case.note,
+                    case.sfen
+                );
+                assert!(
+                    !s.nomate_disproof_touches_history(),
+                    "strict NoMate still touches history ({}): {}",
+                    case.note,
+                    case.sfen
+                );
+            }
+            DfpnResult::Unknown { .. } => {}
+        }
+    }
+    // Non-vacuity: strict mode must keep proving mates. The disproof
+    // side is deliberately conservative, so it is allowed to downgrade
+    // every NoMate in this family to Unknown.
+    assert!(mates >= 3, "too few strict Mate verdicts: {mates}");
+}
+
+#[test]
+fn legacy_strict_mode_disables_dominance_disproofs() {
+    // `8k/7P1/7L1/9/9/9/9/9/9 b GP 1` exercises hand-dominance pruning in
+    // the default legacy engine (tests/dominance_tests.rs). Strict mode
+    // must not use a dominance disproof, whose source path is unknown.
+    let sfen = "8k/7P1/7L1/9/9/9/9/9/9 b GP 1";
+    let board = Board::from_sfen(sfen).unwrap();
+    let mut default = DfpnSolver::new(100_000);
+    default.set_use_tt_engine(false);
+    default.set_proof_only(true);
+    default.set_use_dominance(true);
+    default.set_est_config(1, 40, true);
+    let _ = default.solve(&board);
+    assert!(
+        default.dominance_hits() >= 2,
+        "expected dominance pruning on {sfen}, got {}",
+        default.dominance_hits()
+    );
+
+    let mut strict = DfpnSolver::new(100_000);
+    strict.set_use_tt_engine(false);
+    strict.set_proof_only(true);
+    strict.set_use_dominance(true);
+    strict.set_est_config(1, 40, true);
+    strict.set_ghi_strict(true);
+    let _ = strict.solve(&board);
+    assert_eq!(strict.dominance_hits(), 0, "strict mode used dominance");
+}

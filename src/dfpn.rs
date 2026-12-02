@@ -304,6 +304,18 @@ pub struct DfpnSolver {
     /// `history_dependent` and `dn == 0` -- the stale-flag exposure
     /// tracked in `GHI.md` §3. A tripwire, not a proof of unsoundness.
     hd_disproof_tt_stale: u64,
+    /// Strict GHI path-dependence separation (A3, `RT_GHI_STRICT`). When
+    /// on, a disproof value is trusted only if its whole contributing
+    /// subgraph is history-free: TT `dn == 0` entries are not reused,
+    /// hand-dominance disproofs are disabled, and a root `NoMate` needs
+    /// the HD-free disproof-reachability audit, not just a clean root
+    /// flag. Conservative: it can only turn a would-be `NoMate` into
+    /// `Unknown`. Off by default; the legacy engine only (the TT engine
+    /// already certifies every `NoMate`).
+    ghi_strict: bool,
+    /// Strict-mode instrumentation: `dn == 0` TT entries refused because
+    /// a disproof may have been derived under another path.
+    strict_tt_disproof_blocked: u64,
     /// Arena index of the last search's root. `None` before any search
     /// and when the verdict came from a cache without an arena.
     last_arena_root: Option<usize>,
@@ -930,6 +942,10 @@ impl DfpnSolver {
             hd_disproof_blocked: 0,
             hd_disproof_reused: 0,
             hd_disproof_tt_stale: 0,
+            ghi_strict: std::env::var("RT_GHI_STRICT")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            strict_tt_disproof_blocked: 0,
             last_arena_root: None,
             ghi_unsafe: false,
             use_dominance: true,
@@ -1022,9 +1038,14 @@ impl DfpnSolver {
     /// one of its children became history-dependent. A definite
     /// `NoMate` must never return `true` here.
     pub fn nomate_disproof_touches_history(&self) -> bool {
-        let Some(root) = self.last_arena_root else {
-            return false;
-        };
+        self.last_arena_root
+            .is_some_and(|root| self.disproof_touches_history(root))
+    }
+
+    /// Reachability core of [`Self::nomate_disproof_touches_history`],
+    /// rooted at an explicit arena index so strict mode can gate the
+    /// live root before `last_arena_root` is finalised.
+    fn disproof_touches_history(&self, root: usize) -> bool {
         let Some(root_node) = self.nodes.get(root) else {
             return false;
         };
@@ -1050,6 +1071,22 @@ impl DfpnSolver {
             }
         }
         false
+    }
+
+    /// Enable strict GHI path-dependence separation (`RT_GHI_STRICT`).
+    /// Off by default; affects the legacy engine only.
+    pub fn set_ghi_strict(&mut self, on: bool) {
+        self.ghi_strict = on;
+    }
+
+    pub fn ghi_strict(&self) -> bool {
+        self.ghi_strict
+    }
+
+    /// Strict-mode instrumentation: how many `dn == 0` transposition-table
+    /// entries were refused because a disproof may depend on another path.
+    pub fn strict_tt_disproof_blocked(&self) -> u64 {
+        self.strict_tt_disproof_blocked
     }
 
     pub fn set_ghi_unsafe_for_testing(&mut self, on: bool) {
@@ -1284,6 +1321,7 @@ impl DfpnSolver {
         self.hd_disproof_blocked = 0;
         self.hd_disproof_reused = 0;
         self.hd_disproof_tt_stale = 0;
+        self.strict_tt_disproof_blocked = 0;
         self.last_arena_root = None;
         self.dominance_hits = 0;
         self.aborted = false;
@@ -1483,7 +1521,16 @@ impl DfpnSolver {
         }
         let root_pn = self.nodes[root].pn;
         let root_dn = self.nodes[root].dn;
-        if self.nodes[root].history_dependent && root_dn == 0 && !self.ghi_unsafe {
+        let root_disproof_path_dependent = if self.ghi_strict {
+            // Strict path-dependence separation (A3): a clean root flag
+            // is not enough. The whole `dn == 0` disproof subgraph must
+            // be history-free; a stale child flag left behind after a
+            // finished aggregation then downgrades instead of leaking.
+            self.disproof_touches_history(root)
+        } else {
+            self.nodes[root].history_dependent
+        };
+        if root_disproof_path_dependent && root_dn == 0 && !self.ghi_unsafe {
             // GHI stopgap (Phase 0-B): a *disproof* whose value
             // depended on path history is not reported. The
             // dependence flows through repetition leaves (pn = INF,
@@ -2147,7 +2194,11 @@ impl DfpnSolver {
     /// and attacker role dominates `board` -- the attacker holds no more
     /// and the defender no less than there.
     fn dom_disproven(&self, board: &Board) -> bool {
-        if !self.use_dominance {
+        // A3: strict mode refuses hand-dominance disproofs. The stored
+        // entry has no path provenance, so its `dn == 0` source cannot
+        // be shown history-independent (the Theorem 2 caveat in
+        // AGENTS.md §2).
+        if !self.use_dominance || self.ghi_strict {
             return false;
         }
         let Some(entries) = self.dom.get(&board_key(board)) else {
@@ -2387,6 +2438,38 @@ impl DfpnSolver {
             }
         };
         let cidx = self.nodes.len();
+        // TT lookup (kept here so strict mode can refuse a `dn == 0`
+        // entry before the creation branch chain). A repetition or
+        // proof-pieces child never reads the table, exactly as before.
+        let tt_raw = if self.path.contains(&child_board.hash) || ppt_entry.is_some() {
+            None
+        } else {
+            self.tt.get(&child_board.hash).copied()
+        };
+        if let Some((_, tdn)) = tt_raw {
+            if tdn == 0
+                && self
+                    .index
+                    .get(&child_board.hash)
+                    .is_some_and(|&i| self.nodes[i].history_dependent && self.nodes[i].dn == 0)
+            {
+                // A2: the TT entry was stored before the arena node for
+                // this board was flagged history-dependent (stale-flag
+                // residual, GHI.md §3).
+                self.hd_disproof_tt_stale += 1;
+            }
+        }
+        // A3: strict mode never reuses a disproof from the table. The
+        // entry carries no path provenance, so a value stored on a clean
+        // path may have been invalidated later (stale flag) or derived
+        // through an unregistered occurrence. Re-derive it locally.
+        let tt_entry = match tt_raw {
+            Some((_, 0)) if self.ghi_strict => {
+                self.strict_tt_disproof_blocked += 1;
+                None
+            }
+            other => other,
+        };
         let (mut pn, mut dn) = (1u32, 1u32);
         let mut terminal = false;
         let mut hist = false;
@@ -2415,20 +2498,9 @@ impl DfpnSolver {
                     proof: Some(LeafProof::Cached(dag)),
                 },
             );
-        } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
+        } else if let Some((tpn, tdn)) = tt_entry {
             pn = tpn;
             dn = tdn;
-            if tdn == 0
-                && self
-                    .index
-                    .get(&child_board.hash)
-                    .is_some_and(|&i| self.nodes[i].history_dependent && self.nodes[i].dn == 0)
-            {
-                // A2: the TT entry was stored before the arena node for
-                // this board was flagged history-dependent (stale-flag
-                // residual, GHI.md §3).
-                self.hd_disproof_tt_stale += 1;
-            }
             if self.should_use_static_eval(&child_board) {
                 if pn == 0 && !attacker && is_mated(&child_board) {
                     self.record_estimate_witness(
@@ -2844,7 +2916,7 @@ impl DfpnSolver {
             let board = self.nodes[idx].board.clone();
             let v = (self.nodes[idx].pn, self.nodes[idx].dn);
             self.tt.insert(board.hash, v);
-            if self.use_dominance && v.1 == 0 {
+            if self.use_dominance && !self.ghi_strict && v.1 == 0 {
                 let entries = self.dom.entry(board_key(&board)).or_default();
                 let entry = DomEntry {
                     squares: board.squares,
