@@ -1,0 +1,19 @@
+L1M	verdict=unknown	pvlen=-1	wall_ms=19822	proof_ms=19822	total_us=19822411	visits=780775	nodes=2000003	est_nodes=0	max_depth=53	hd_unshared=234	dom_hits=3	peak_rss_kb=773140
+L1TIME	proof_search_us=19822225	harvest_extract_us=0	harvest_verify_us=0	pv_extract_us=0	refine_andor_us=0	mudaai_filter_us=0	root_pp_lookup_us=0	proof_dag_nodes=1	proof_dag_bytes=24	est_proofs_stored=9357
+L1S	make_child_calls=2368389	links_existing=368387	links_existing_proven=2942	links_existing_disproven=6	created_registered=1999749	created_unreg_repetition=19	created_unreg_hd=234	created_unreg_collision=0	node_revisits=394468	expansions=386276	batch_calls=468027	agg_passes=1643260	agg_edge_reads=15113964	agg_shared_reads=3174654	cycle_guard_skips=0	descents=780774	descents_no_change=6	tt_store_skipped_hd=20283	hd_disproof_at_return=6	hd_proof_at_return=18
+L1T	visits=50000	arena=163770	proven=1680	disproven=1	root_pn=41	root_dn=10740	max_depth=19
+L1T	visits=100000	arena=301246	proven=2939	disproven=2	root_pn=50	root_dn=17369	max_depth=25
+L1T	visits=150000	arena=426644	proven=4189	disproven=14	root_pn=56	root_dn=22781	max_depth=41
+L1T	visits=200000	arena=552357	proven=5500	disproven=21	root_pn=61	root_dn=28499	max_depth=45
+L1T	visits=250000	arena=679456	proven=7015	disproven=22	root_pn=63	root_dn=33579	max_depth=49
+L1T	visits=300000	arena=805756	proven=8228	disproven=22	root_pn=66	root_dn=38363	max_depth=53
+L1T	visits=350000	arena=934760	proven=9633	disproven=22	root_pn=70	root_dn=42566	max_depth=53
+L1T	visits=400000	arena=1063942	proven=10901	disproven=25	root_pn=72	root_dn=47911	max_depth=53
+L1T	visits=450000	arena=1194923	proven=11988	disproven=25	root_pn=73	root_dn=53818	max_depth=53
+L1T	visits=500000	arena=1314262	proven=13192	disproven=65	root_pn=76	root_dn=57829	max_depth=53
+L1T	visits=550000	arena=1435971	proven=14208	disproven=92	root_pn=78	root_dn=61751	max_depth=53
+L1T	visits=600000	arena=1557795	proven=15239	disproven=92	root_pn=79	root_dn=63877	max_depth=53
+L1T	visits=650000	arena=1675688	proven=16569	disproven=93	root_pn=81	root_dn=70343	max_depth=53
+L1T	visits=700000	arena=1800265	proven=18135	disproven=116	root_pn=83	root_dn=72380	max_depth=53
+L1T	visits=750000	arena=1925692	proven=19936	disproven=121	root_pn=84	root_dn=75577	max_depth=53
+L1R	nodes_len=2000003	nodes_cap=2097152	size_node=304	size_board=240	size_move=5	size_dom_entry=178	bytes_nodes_vec=637534208	edges_len=2368389	edges_cap=3231320	bytes_edges=51701120	moves_len=3118686	moves_cap=4005991	bytes_moves=20029955	index_len=1999750	index_cap=3670016	bytes_index_est=62390272	tt_len=386044	tt_cap=458752	bytes_tt_est=7798784	dom_keys=63	dom_entries=63	bytes_dom=14910	proven_leaves_len=9357	bytes_proven_leaves=523992	and_inter_entries=35083	proof_dag_nodes=1	proof_dag_bytes=24	ppt_entries=0	bytes_l1_aux=16580608	shared_nodes=249531	max_indeg=29	redundant_edges=368387	dup_nodes=253	dup_nodes_proven=0	dup_nodes_disproven=19	hd_nodes_final=940	proven_total=20495	disproven_total=121	expanded_nodes=386276	unexpanded_nodes=1604318	terminal_nodes=9409	unique_visited=386307	max_node_visits=1782	nodes_visited_ge10=8026	nodes_visited_ge100=191

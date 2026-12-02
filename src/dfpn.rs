@@ -56,10 +56,10 @@
 //! avoidance). Estimates that used a repetition leaf are likewise
 //! marked history-dependent.
 
-use crate::board::{Board, Move, Z_SQ, Z_TURN};
+use crate::board::{file_of, make_sq, rank_of, Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
-use crate::movegen::{checking_moves, evasion_moves, is_mated};
-use crate::piece::{Color, Piece};
+use crate::movegen::{checking_moves, evasion_moves, is_mated, piece_attacks_square};
+use crate::piece::{Color, Piece, PieceKind};
 use crate::proof::{
     build_proof_dag_for_with_control, check_proof_dag_for_controlled, copy_subdag_into,
     specialize_proof_dag_for_controlled, Proof, ProofDag, ProofId,
@@ -89,6 +89,20 @@ const DEFAULT_CERTIFIED_SEED_MAX_BUDGET: u64 = 50_000;
 /// inconsistent estimate (large dn with pn > 0) can never stall or
 /// fabricate a parent's threshold decision.
 const EST_CLAMP: u32 = 1_000_000;
+
+/// How `DfpnSolver` computes initial `(pn, dn)` priors on newly created nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EstMode {
+    /// Existing bounded recursive AND/OR estimation search (`estimate()`).
+    #[default]
+    Legacy,
+    /// O(1) KomoringHeights-style static df-pn+ liberty/support heuristics plus
+    /// fast short-circuit terminal `is_mated` check on AND children.
+    Static,
+    /// Adaptive: `Static` on open/high-hand positions (`>= 8` total hand pieces),
+    /// shallow `(depth=1, budget=64)` estimation on tight low-hand positions.
+    Adaptive,
+}
 
 /// Post-proof behaviour after df-pn finds a mate (PR #6 Review #2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -236,6 +250,14 @@ pub struct DfpnSolver {
     /// over 99.5% of proof time while many created children are
     /// never visited at all.
     est_lazy: bool,
+    /// Initial `(pn, dn)` mode (`Legacy`, `Static`, or `Adaptive`).
+    est_mode: EstMode,
+    /// Group and defer redundant AND-node drop interpositions behind one
+    /// cheapest representative drop per blocking square (Phase T-2).
+    delayed_interpositions: bool,
+    /// For AND nodes under `delayed_interpositions`: index in `moves` where
+    /// deferred redundant interpositions begin.
+    and_inter_start: HashMap<usize, usize>,
     t_estimate_ns: u64,
     t_expand_ns: u64,
     t_apply_ns: u64,
@@ -299,6 +321,27 @@ pub struct DfpnSolver {
     /// Proof-pieces cache (証明駒): persists across `solve` calls
     /// on this instance, unlike the per-search state above.
     ppt: ProofPieces,
+    /// Opt-in fixed-memory compact TT stack-based df-pn+ engine (Phase T-3/T-4).
+    use_tt_engine: bool,
+    /// Transposition table size in MiB when `use_tt_engine` is enabled.
+    tt_mb: usize,
+    /// L1 bottleneck measurement (research/l1-measurement): when true,
+    /// `l1_stats` and the parallel per-node vectors are populated.
+    /// Measurement only; no search behaviour depends on them.
+    l1: bool,
+    l1_stats: L1Stats,
+    /// Live in-degree per arena node (parallel to `nodes`).
+    l1_indeg: Vec<u32>,
+    /// Entry count per arena node (parallel to `nodes`).
+    l1_node_visits: Vec<u32>,
+    /// TT-engine L1 counters from the most recent TT solve.
+    l1_tt_stats: Option<L1TtStats>,
+    /// L2 factorized-measurement counters (Issue #19), same gate as L1.
+    l2_stats: L2Stats,
+    /// Per-node fate bits (Issue #19), parallel to `nodes`:
+    /// bit 0 = read as a child in some aggregation, bit 1 = selected
+    /// for descent at least once.
+    l2_fate: Vec<u8>,
 }
 
 /// Independent resource cap for root fallback `build_proof_for_with_control`
@@ -322,6 +365,212 @@ impl Default for RootRebuildBudget {
             max_ms: None,
         }
     }
+}
+
+/// L1 bottleneck-measurement counters (2026-12-02, research/l1-measurement).
+/// Measurement only: populated exclusively when `DfpnSolver::set_l1_enabled`
+/// was called; no search behaviour depends on any of these values.
+#[derive(Debug, Clone, Default)]
+pub struct L1Stats {
+    /// `make_child` invocations (child creation attempts).
+    pub make_child_calls: u64,
+    /// Creations that linked to an already-existing arena node.
+    pub links_existing: u64,
+    /// Links where the existing node was already proven (pn == 0).
+    pub links_existing_proven: u64,
+    /// Links where the existing node was already disproven (dn == 0).
+    pub links_existing_disproven: u64,
+    /// Creations registered in the graph index.
+    pub created_registered: u64,
+    /// Creations left unregistered because the position is a path repetition.
+    pub created_unreg_repetition: u64,
+    /// Creations left unregistered because sharing was blocked by the
+    /// GHI stopgap (history-dependent existing node).
+    pub created_unreg_hd: u64,
+    /// Creations left unregistered because of a hash collision.
+    pub created_unreg_collision: u64,
+    /// `dfpn` entries into a node that was already expanded.
+    pub node_revisits: u64,
+    /// Unexpanded -> Expanded transitions.
+    pub expansions: u64,
+    /// `create_batch` calls.
+    pub batch_calls: u64,
+    /// Aggregation executions in the df-pn main loop.
+    pub agg_passes: u64,
+    /// Child (pn, dn) reads performed by aggregations.
+    pub agg_edge_reads: u64,
+    /// Aggregation reads of children whose live in-degree is >= 2
+    /// (the summed component of these reads is the graph double-count
+    /// exposure of df-pn aggregation).
+    pub agg_shared_reads: u64,
+    /// Selection-loop child skips due to the on-path cycle guard.
+    pub cycle_guard_skips: u64,
+    /// Descents into the selected child.
+    pub descents: u64,
+    /// Descents after which the child's (pn, dn) were unchanged.
+    pub descents_no_change: u64,
+    /// Main-loop completions whose result was history-dependent and
+    /// therefore not stored to the transposition/dominance tables.
+    pub tt_store_skipped_hd: u64,
+    /// Main-loop completions returning a history-dependent disproof.
+    pub hd_disproof_at_return: u64,
+    /// Main-loop completions returning a history-dependent proof.
+    pub hd_proof_at_return: u64,
+    /// Periodic progress samples (every 50k visits).
+    pub trace: Vec<L1TracePoint>,
+}
+
+/// One progress sample of the arena search.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct L1TracePoint {
+    pub visits: u64,
+    pub arena: usize,
+    pub proven: u64,
+    pub disproven: u64,
+    pub root_pn: u32,
+    pub root_dn: u32,
+    pub max_depth: usize,
+}
+
+/// TT-engine L1 counters captured from the most recent TT solve.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct L1TtStats {
+    pub lookups: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub miss_after_eviction: u64,
+    pub stores: u64,
+    pub store_new: u64,
+    pub store_replace_same_key: u64,
+    pub evictions: u64,
+    /// L2 re-derivation accounting (Issue #19), outermost episodes.
+    pub rederive_episodes: u64,
+    pub rederive_visits: u64,
+    pub rederive_max: u64,
+    pub rederive_b0: u64,
+    pub rederive_b10: u64,
+    pub rederive_b100: u64,
+    pub rederive_b1000: u64,
+    pub rederive_bbig: u64,
+    pub rederive_episodes_all: u64,
+    pub rederive_visits_gross: u64,
+    pub tt_policy: u8,
+}
+
+/// Final-scan results and memory breakdown for the arena search,
+/// computed by `DfpnSolver::l1_report` after a solve.
+#[derive(Debug, Clone, Default)]
+pub struct L1Report {
+    pub nodes_len: usize,
+    pub nodes_cap: usize,
+    pub size_node: usize,
+    pub size_board: usize,
+    pub size_move: usize,
+    pub size_dom_entry: usize,
+    pub bytes_nodes_vec: usize,
+    pub edges_len: usize,
+    pub edges_cap: usize,
+    pub bytes_edges: usize,
+    pub moves_len: usize,
+    pub moves_cap: usize,
+    pub bytes_moves: usize,
+    pub index_len: usize,
+    pub index_cap: usize,
+    pub bytes_index_est: usize,
+    pub tt_len: usize,
+    pub tt_cap: usize,
+    pub bytes_tt_est: usize,
+    pub dom_keys: usize,
+    pub dom_entries: usize,
+    pub bytes_dom: usize,
+    pub proven_leaves_len: usize,
+    pub bytes_proven_leaves: usize,
+    pub and_inter_entries: usize,
+    pub proof_dag_nodes: usize,
+    pub proof_dag_bytes: usize,
+    pub ppt_entries: usize,
+    pub bytes_l1_aux: usize,
+    /// Nodes with in-degree >= 2 in the final arena graph.
+    pub shared_nodes: usize,
+    pub max_indeg: usize,
+    /// Sum of (in-degree - 1) over nodes with in-degree >= 1.
+    pub redundant_edges: usize,
+    /// Arena nodes not present in the graph index (duplicates).
+    pub dup_nodes: usize,
+    pub dup_nodes_proven: usize,
+    pub dup_nodes_disproven: usize,
+    pub hd_nodes_final: usize,
+    pub proven_total: usize,
+    pub disproven_total: usize,
+    pub expanded_nodes: usize,
+    pub unexpanded_nodes: usize,
+    pub terminal_nodes: usize,
+    /// Distinct arena nodes entered at least once.
+    pub unique_visited: usize,
+    pub max_node_visits: u32,
+    pub nodes_visited_ge10: usize,
+    pub nodes_visited_ge100: usize,
+    // L2 fate classification of created arena nodes (Issue #19).
+    /// Nodes whose state is Expanded at the end.
+    pub fate_expanded: usize,
+    /// Unexpanded, non-terminal nodes entered at least once.
+    pub fate_visited_unexpanded: usize,
+    /// Unexpanded, non-terminal nodes never entered but read at
+    /// least once as a child in a parent's aggregation.
+    pub fate_read_unexpanded: usize,
+    /// Terminal nodes never entered.
+    pub fate_terminal_unvisited: usize,
+    /// Unexpanded, non-terminal nodes never entered and never read
+    /// in any aggregation (pure frontier).
+    pub fate_untouched: usize,
+}
+
+/// L2 factorized-measurement counters (2026-12-02, Issue #19).
+/// Populated exclusively when `DfpnSolver::set_l1_enabled` was
+/// called (same gate as L1); no search behaviour depends on any of
+/// these values. Timers use `Instant` accumulation and therefore
+/// inflate the measured sections; the inflation itself is estimated
+/// by the L1 on/off comparison and reported alongside.
+#[derive(Debug, Clone, Default)]
+pub struct L2Stats {
+    /// Time spent cloning the children Vec at the top of each
+    /// df-pn main-loop iteration.
+    pub t_child_clone_ns: u64,
+    pub child_clone_calls: u64,
+    /// Total (Move, usize) elements copied by those clones.
+    pub child_clone_elems: u64,
+    /// Time in the (pn, dn) aggregation loop over children.
+    pub t_agg_ns: u64,
+    /// Time in the history-dependence propagation scan over children.
+    pub t_hd_scan_ns: u64,
+    /// Time in the best-child + second-value selection scans.
+    pub t_select_ns: u64,
+    /// make_child: time cloning the parent Board.
+    pub t_mc_parent_clone_ns: u64,
+    /// make_child: time in `Board::apply` (clone + make_move).
+    pub t_mc_apply_ns: u64,
+    /// make_child: time in graph-index get/insert.
+    pub t_mc_index_ns: u64,
+    /// make_child: time evaluating the child (ppt excluded):
+    /// TT lookup, dominance check, static eval, full estimate.
+    pub t_mc_eval_ns: u64,
+    /// make_child: time in the proof-pieces lookup.
+    pub t_mc_ppt_ns: u64,
+    /// make_child: `path.contains` invocations (linear scans).
+    pub path_contains_calls: u64,
+    /// Upper bound of elements scanned by those calls (path length
+    /// at call time; `contains` may stop early on a hit).
+    pub path_scan_elems: u64,
+    /// Links (make_child returning an existing node) by the target
+    /// node's state at link time.
+    pub links_to_expanded: u64,
+    pub links_to_unexpanded: u64,
+    pub links_to_terminal: u64,
+    /// Board clones at the expansion site (one per expansion).
+    pub board_clones_expansion: u64,
+    /// Board clones at the dfpn_inner exit TT-store site (one per
+    /// non-history-dependent completion).
+    pub board_clones_tt_store: u64,
 }
 
 /// Per-phase wall-clock breakdown (in microseconds) and counters of
@@ -355,7 +604,7 @@ pub struct SolveTimings {
     pub total_us: u64,
 }
 
-fn sat_add(a: u32, b: u32) -> u32 {
+pub(crate) fn sat_add(a: u32, b: u32) -> u32 {
     a.saturating_add(b).min(INF)
 }
 
@@ -369,6 +618,229 @@ pub(crate) fn gen_moves(board: &Board, attacker: bool) -> Vec<Move> {
         real.extend(inters);
         real
     }
+}
+
+pub(crate) fn count_attackers_on(board: &Board, target: u8, by: Color) -> u32 {
+    let mut n = 0u32;
+    let mut bb = board.occ(by);
+    while bb != 0 {
+        let sq = bb.trailing_zeros() as u8;
+        bb &= bb - 1;
+        if let Some(p) = board.squares[sq as usize] {
+            if piece_attacks_square(board, sq, p, target) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn total_hand_pieces(board: &Board) -> u32 {
+    board.hand_black.iter().copied().map(u32::from).sum::<u32>()
+        + board.hand_white.iter().copied().map(u32::from).sum::<u32>()
+}
+
+/// KomoringHeights-inspired O(1) df-pn+ initial `(pn, dn)` for a newly created
+/// AND node (`child_board`, defender in check after attacker move `mv`).
+pub(crate) fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
+    const UNIT: u32 = 2;
+    let atk_color = def_color.opp();
+    let mut pn = UNIT;
+    let mut dn = UNIT;
+    let to = mv.to;
+    let atk_sup = count_attackers_on(parent, to, atk_color) + u32::from(mv.from.is_none());
+    let def_sup = count_attackers_on(parent, to, def_color);
+    if def_sup >= 2 {
+        pn += UNIT;
+    }
+    if atk_sup > def_sup {
+        dn += UNIT;
+    } else if let Some(cap) = parent.squares[to as usize] {
+        if matches!(
+            cap.kind,
+            PieceKind::Gold
+                | PieceKind::Silver
+                | PieceKind::Tokin
+                | PieceKind::PromotedLance
+                | PieceKind::PromotedKnight
+                | PieceKind::PromotedSilver
+                | PieceKind::Bishop
+                | PieceKind::Rook
+                | PieceKind::Horse
+                | PieceKind::Dragon
+        ) {
+            dn += UNIT;
+        } else {
+            pn += UNIT;
+        }
+    } else {
+        pn += UNIT;
+    }
+    if let Some(ksq) = child.king_sq(def_color) {
+        let kf = file_of(ksq);
+        let kr = rank_of(ksq);
+        let moved_pc = child.squares[to as usize];
+        let mut escapes = 0u32;
+        for df in -1..=1 {
+            for dr in -1..=1 {
+                if df == 0 && dr == 0 {
+                    continue;
+                }
+                let Some(nsq) = make_sq(kf + df, kr + dr) else {
+                    continue;
+                };
+                if child.squares[nsq as usize].is_some_and(|p| p.color == def_color) {
+                    continue;
+                }
+                if moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, nsq)) {
+                    continue;
+                }
+                escapes += 1;
+            }
+        }
+        if escapes <= 1 {
+            dn += UNIT;
+        } else if escapes >= 4 {
+            pn += UNIT;
+        }
+        let tf = file_of(to);
+        let tr = rank_of(to);
+        if ((tf - kf).abs() > 1 || (tr - kr).abs() > 1)
+            && (mv.from.is_none() || moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, ksq)))
+        {
+            pn += UNIT;
+        }
+    }
+    (pn, dn)
+}
+
+/// O(1) df-pn+ initial `(pn, dn)` for a newly created OR node (`child_board`,
+/// attacker to move after defender evasion `mv`).
+pub(crate) fn static_eval_or(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
+    let atk_color = def_color.opp();
+    if parent.squares[mv.to as usize].is_some() {
+        return (4, 2);
+    }
+    if mv.from == parent.king_sq(def_color) {
+        let tf = file_of(mv.to);
+        let tr = rank_of(mv.to);
+        let mut escapes = 0u32;
+        for df in -1..=1 {
+            for dr in -1..=1 {
+                if df == 0 && dr == 0 {
+                    continue;
+                }
+                let Some(nsq) = make_sq(tf + df, tr + dr) else {
+                    continue;
+                };
+                if !child.squares[nsq as usize].is_some_and(|p| p.color == def_color) {
+                    escapes += 1;
+                }
+            }
+        }
+        return if escapes >= 4 {
+            (4, 2)
+        } else if escapes <= 1 {
+            (2, 4)
+        } else {
+            (2, 2)
+        };
+    }
+    let atk_sup = count_attackers_on(parent, mv.to, atk_color);
+    let def_sup = count_attackers_on(parent, mv.to, def_color) + u32::from(mv.from.is_none());
+    if atk_sup < def_sup {
+        (4, 2)
+    } else {
+        (2, 4)
+    }
+}
+
+/// Order attacker checking moves so tight/high-pressure checks (adjacent,
+/// captures, promotions, strong drops) appear in the earliest expansion batches.
+pub(crate) fn order_checking_moves(board: &Board, moves: &mut [Move]) {
+    let def_color = board.turn.opp();
+    let Some(ksq) = board.king_sq(def_color) else {
+        return;
+    };
+    let kf = file_of(ksq);
+    let kr = rank_of(ksq);
+    moves.sort_by_cached_key(|&mv| {
+        let df = (file_of(mv.to) - kf).abs();
+        let dr = (rank_of(mv.to) - kr).abs();
+        let dist = df.max(dr);
+        let not_capture = i32::from(board.squares[mv.to as usize].is_none());
+        let not_prom = i32::from(!mv.promote);
+        let drop_pen = match mv.drop_kind {
+            None => 0,
+            Some(PieceKind::Gold | PieceKind::Silver) => 1,
+            Some(PieceKind::Rook | PieceKind::Bishop) => 2,
+            Some(_) => 3,
+        };
+        (dist > 1, not_capture, dist, not_prom, drop_pen)
+    });
+}
+
+fn interposition_piece_rank(mv: Move) -> u8 {
+    match mv.drop_kind {
+        Some(PieceKind::Pawn) => 0,
+        Some(PieceKind::Lance) => 1,
+        Some(PieceKind::Knight) => 2,
+        Some(PieceKind::Silver) => 3,
+        Some(PieceKind::Gold) => 4,
+        Some(PieceKind::Bishop) => 5,
+        Some(PieceKind::Rook) => 6,
+        _ => 7,
+    }
+}
+
+/// Partition AND-node evasions into eager moves (`real` + one cheapest
+/// representative drop per blocking square + board interpositions) and
+/// redundant deferred interpositions (Phase T-2). Returns `(ordered, defer_start)`.
+pub(crate) fn build_delayed_evasions(
+    board: &Board,
+    mut real: Vec<Move>,
+    mut inter: Vec<Move>,
+) -> (Vec<Move>, usize) {
+    if inter.len() <= 1 {
+        real.extend(inter);
+        let len = real.len();
+        return (real, len);
+    }
+    let ksq = board.king_sq(board.turn);
+    inter.sort_by_cached_key(|&mv| {
+        let dist = ksq.map_or(0, |k| (file_of(mv.to) - file_of(k)).abs().max((rank_of(mv.to) - rank_of(k)).abs()));
+        (
+            mv.from.is_none(), // board interpositions before drop interpositions
+            dist,
+            mv.to,
+            interposition_piece_rank(mv),
+            u8::from(!mv.promote),
+        )
+    });
+    let mut reps = Vec::with_capacity(inter.len());
+    let mut deferred = Vec::new();
+    let mut seen_drop_sq = [false; 81];
+    let mut seen_board_pair: Vec<(u8, u8)> = Vec::new();
+    for mv in inter {
+        if let Some(from) = mv.from {
+            let pair = (from, mv.to);
+            if seen_board_pair.contains(&pair) {
+                deferred.push(mv);
+            } else {
+                seen_board_pair.push(pair);
+                reps.push(mv);
+            }
+        } else if !seen_drop_sq[mv.to as usize] {
+            seen_drop_sq[mv.to as usize] = true;
+            reps.push(mv);
+        } else {
+            deferred.push(mv);
+        }
+    }
+    real.extend(reps);
+    let defer_start = real.len();
+    real.extend(deferred);
+    (real, defer_start)
 }
 
 /// Board-only key (squares + turn, hands excluded) for the dominance
@@ -614,6 +1086,20 @@ impl DfpnSolver {
             est_lazy: std::env::var("RT_EST_LAZY")
                 .map(|v| v == "1" || v == "true")
                 .unwrap_or(false),
+            est_mode: match std::env::var("RT_EST_MODE")
+                .ok()
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("static") => EstMode::Static,
+                Some("adaptive") => EstMode::Adaptive,
+                _ => EstMode::Legacy,
+            },
+            delayed_interpositions: std::env::var("RT_DELAYED_INTER")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            and_inter_start: HashMap::new(),
             t_estimate_ns: 0,
             t_expand_ns: 0,
             t_apply_ns: 0,
@@ -652,6 +1138,20 @@ impl DfpnSolver {
             disproof_seed_budget: None,
             last_shortest_stats: None,
             ppt: ProofPieces::new(),
+            use_tt_engine: std::env::var("RT_TT_ENGINE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            tt_mb: std::env::var("RT_TT_MB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256),
+            l1: false,
+            l1_stats: L1Stats::default(),
+            l1_indeg: Vec::new(),
+            l1_node_visits: Vec::new(),
+            l1_tt_stats: None,
+            l2_stats: L2Stats::default(),
+            l2_fate: Vec::new(),
         }
     }
 
@@ -691,6 +1191,38 @@ impl DfpnSolver {
         self.est_depth = depth;
         self.est_budget = budget;
         self.est_lazy = lazy;
+    }
+
+    pub fn set_est_mode(&mut self, mode: EstMode) {
+        self.est_mode = mode;
+    }
+
+    pub fn est_mode(&self) -> EstMode {
+        self.est_mode
+    }
+
+    pub fn set_delayed_interpositions(&mut self, on: bool) {
+        self.delayed_interpositions = on;
+    }
+
+    pub fn delayed_interpositions(&self) -> bool {
+        self.delayed_interpositions
+    }
+
+    pub fn set_use_tt_engine(&mut self, on: bool) {
+        self.use_tt_engine = on;
+    }
+
+    pub fn use_tt_engine(&self) -> bool {
+        self.use_tt_engine
+    }
+
+    pub fn set_tt_mb(&mut self, mb: usize) {
+        self.tt_mb = mb.max(1);
+    }
+
+    pub fn tt_mb(&self) -> usize {
+        self.tt_mb
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
@@ -764,6 +1296,207 @@ impl DfpnSolver {
 
     pub fn set_arena_cap(&mut self, cap: usize) {
         self.arena_cap = cap;
+    }
+
+    /// Enable L1 bottleneck measurement (research/l1-measurement).
+    /// Also enables the `prof` timers (estimate / expand / apply split),
+    /// which are part of the measured instrumentation overhead.
+    pub fn set_l1_enabled(&mut self, on: bool) {
+        self.l1 = on;
+        if on {
+            self.prof = true;
+        }
+    }
+
+    pub fn l1_enabled(&self) -> bool {
+        self.l1
+    }
+
+    pub fn l1_stats(&self) -> &L1Stats {
+        &self.l1_stats
+    }
+
+    /// L2 factorized-measurement counters (Issue #19).
+    pub fn l2_stats(&self) -> &L2Stats {
+        &self.l2_stats
+    }
+
+    /// Mark a fate bit for an arena node (L2, Issue #19).
+    fn l2_mark(&mut self, idx: usize, bit: u8) {
+        if self.l2_fate.len() <= idx {
+            self.l2_fate.resize(idx + 1, 0);
+        }
+        self.l2_fate[idx] |= bit;
+    }
+
+    pub fn l1_tt_stats(&self) -> Option<L1TtStats> {
+        self.l1_tt_stats
+    }
+
+    /// Take one progress sample (called automatically every 50k visits
+    /// while L1 is enabled, and once more from `l1_report` callers via
+    /// the final arena state).
+    fn l1_sample(&mut self) {
+        let mut proven = 0u64;
+        let mut disproven = 0u64;
+        for n in &self.nodes {
+            if n.pn == 0 {
+                proven += 1;
+            }
+            if n.dn == 0 {
+                disproven += 1;
+            }
+        }
+        let (root_pn, root_dn) = self
+            .nodes
+            .first()
+            .map(|n| (n.pn, n.dn))
+            .unwrap_or((0, 0));
+        self.l1_stats.trace.push(L1TracePoint {
+            visits: self.visits,
+            arena: self.nodes.len(),
+            proven,
+            disproven,
+            root_pn,
+            root_dn,
+            max_depth: self.max_depth,
+        });
+    }
+
+    /// Final scan + memory breakdown of the arena after a solve.
+    /// Only meaningful when L1 was enabled for that solve.
+    pub fn l1_report(&self) -> L1Report {
+        let mut rep = L1Report {
+            nodes_len: self.nodes.len(),
+            nodes_cap: self.nodes.capacity(),
+            size_node: std::mem::size_of::<Node>(),
+            size_board: std::mem::size_of::<Board>(),
+            size_move: std::mem::size_of::<Move>(),
+            size_dom_entry: std::mem::size_of::<DomEntry>(),
+            index_len: self.index.len(),
+            index_cap: self.index.capacity(),
+            tt_len: self.tt.len(),
+            tt_cap: self.tt.capacity(),
+            dom_keys: self.dom.len(),
+            proven_leaves_len: self.proven_leaves.len(),
+            and_inter_entries: self.and_inter_start.len(),
+            proof_dag_nodes: self.proof_dag.len(),
+            proof_dag_bytes: self.proof_dag.estimated_bytes(),
+            ppt_entries: self.ppt.len(),
+            ..Default::default()
+        };
+        rep.bytes_nodes_vec = rep.nodes_cap * rep.size_node;
+        // HashMap byte figures are lower-bound estimates: capacity times
+        // (key + value + 1 control byte); allocator/bucket overhead of
+        // hashbrown is not included.
+        rep.bytes_index_est = rep.index_cap * (8 + 8 + 1);
+        rep.bytes_tt_est = rep.tt_cap * (8 + 8 + 1);
+        let mut indeg = vec![0u32; self.nodes.len()];
+        for n in &self.nodes {
+            match &n.state {
+                NodeState::Expanded { moves, children } => {
+                    rep.expanded_nodes += 1;
+                    rep.edges_len += children.len();
+                    rep.edges_cap += children.capacity();
+                    rep.moves_len += moves.len();
+                    rep.moves_cap += moves.capacity();
+                    for &(_, c) in children {
+                        if c < indeg.len() {
+                            indeg[c] += 1;
+                        }
+                    }
+                }
+                NodeState::Unexpanded => rep.unexpanded_nodes += 1,
+                NodeState::Terminal => rep.terminal_nodes += 1,
+            }
+            if n.history_dependent {
+                rep.hd_nodes_final += 1;
+            }
+            if n.pn == 0 {
+                rep.proven_total += 1;
+            }
+            if n.dn == 0 {
+                rep.disproven_total += 1;
+            }
+        }
+        rep.bytes_edges = rep.edges_cap * std::mem::size_of::<(Move, usize)>();
+        rep.bytes_moves = rep.moves_cap * rep.size_move;
+        for &d in &indeg {
+            if d >= 2 {
+                rep.shared_nodes += 1;
+            }
+            if d >= 1 {
+                rep.redundant_edges += (d - 1) as usize;
+            }
+            if d as usize > rep.max_indeg {
+                rep.max_indeg = d as usize;
+            }
+        }
+        let registered: std::collections::HashSet<usize> =
+            self.index.values().copied().collect();
+        rep.dup_nodes = rep.nodes_len - registered.len().min(rep.nodes_len);
+        for (i, n) in self.nodes.iter().enumerate() {
+            if !registered.contains(&i) {
+                if n.pn == 0 {
+                    rep.dup_nodes_proven += 1;
+                }
+                if n.dn == 0 {
+                    rep.dup_nodes_disproven += 1;
+                }
+            }
+        }
+        rep.dom_entries = self.dom.values().map(|v| v.len()).sum();
+        rep.bytes_dom = self.dom.capacity() * (8 + 24 + 1)
+            + rep.dom_entries * rep.size_dom_entry;
+        let pv_bytes: usize = self
+            .proven_leaves
+            .values()
+            .map(|l| l.pv.capacity() * rep.size_move)
+            .sum();
+        rep.bytes_proven_leaves =
+            self.proven_leaves.len() * (8 + std::mem::size_of::<ProvenLeaf>()) + pv_bytes;
+        rep.bytes_l1_aux =
+            (self.l1_indeg.capacity() + self.l1_node_visits.capacity()) * 4;
+        for &v in &self.l1_node_visits {
+            if v > 0 {
+                rep.unique_visited += 1;
+            }
+            if v > rep.max_node_visits {
+                rep.max_node_visits = v;
+            }
+            if v >= 10 {
+                rep.nodes_visited_ge10 += 1;
+            }
+            if v >= 100 {
+                rep.nodes_visited_ge100 += 1;
+            }
+        }
+        // L2 fate classification (Issue #19): every created node is
+        // counted in exactly one bucket, except terminal nodes that
+        // were visited (derivable as terminal_nodes minus
+        // fate_terminal_unvisited).
+        for (i, n) in self.nodes.iter().enumerate() {
+            let visited = i < self.l1_node_visits.len() && self.l1_node_visits[i] > 0;
+            let agg_read = i < self.l2_fate.len() && (self.l2_fate[i] & 1) != 0;
+            match &n.state {
+                NodeState::Expanded { .. } => rep.fate_expanded += 1,
+                NodeState::Terminal => {
+                    if !visited {
+                        rep.fate_terminal_unvisited += 1;
+                    }
+                }
+                NodeState::Unexpanded => {
+                    if visited {
+                        rep.fate_visited_unexpanded += 1;
+                    } else if agg_read {
+                        rep.fate_read_unexpanded += 1;
+                    } else {
+                        rep.fate_untouched += 1;
+                    }
+                }
+            }
+        }
+        rep
     }
 
     pub fn set_visit_budget(&mut self, budget: u64) {
@@ -852,6 +1585,7 @@ impl DfpnSolver {
         self.tt.clear();
         self.dom.clear();
         self.proven_leaves.clear();
+        self.and_inter_start.clear();
         self.proof_dag = ProofDag::new();
         self.last_proof_dag = None;
         self.last_covering_proof_dag = None;
@@ -872,6 +1606,12 @@ impl DfpnSolver {
         self.t_apply_ns = 0;
         self.n_estimate = 0;
         self.n_links = 0;
+        self.l1_stats = L1Stats::default();
+        self.l1_indeg.clear();
+        self.l1_node_visits.clear();
+        self.l1_tt_stats = None;
+        self.l2_stats = L2Stats::default();
+        self.l2_fate.clear();
         // The attacker is the side to move at the root; dominance
         // compares hands by this role (review round 2, P1-1).
         self.attacker_color = board.turn;
@@ -1003,6 +1743,9 @@ impl DfpnSolver {
                 }
             }
         }
+        if self.use_tt_engine {
+            return self.solve_inner_tt(board);
+        }
         let root = self.nodes.len();
         self.nodes.push(Node {
             board: board.clone(),
@@ -1031,7 +1774,7 @@ impl DfpnSolver {
             let app = self.t_apply_ns as f64 / 1e9;
             let rest = t_proof.as_secs_f64() - est - exp - app;
             eprintln!(
-                "profile: proof={:.2}s estimate={:.2}s ({} calls) expand_gen={:.2}s apply={:.2}s rest={:.2}s links={}",
+                "profile: proof={:.4}s estimate={:.4}s ({} calls) expand_gen={:.4}s apply={:.4}s rest={:.4}s links={}",
                 t_proof.as_secs_f64(), est, self.n_estimate, exp, app, rest, self.n_links
             );
         }
@@ -1134,6 +1877,120 @@ impl DfpnSolver {
             DfpnResult::NoMate { visits, nodes }
         } else {
             DfpnResult::Unknown { visits, nodes }
+        }
+    }
+
+    fn solve_inner_tt(&mut self, board: &Board) -> DfpnResult {
+        use crate::proof::verify_proof_dag_covering;
+        use crate::tt_dfpn::{TtSolver, TtVerdict};
+
+        let mut engine = TtSolver::new(self.tt_mb);
+        engine.configure(
+            self.use_dominance,
+            self.delayed_interpositions,
+            self.visit_budget,
+            self.stop.clone(),
+            self.deadline,
+        );
+        engine.set_l1(self.l1);
+        let stats = engine.solve(board);
+        if self.l1 {
+            self.l1_tt_stats = Some(L1TtStats {
+                lookups: stats.tt_lookups,
+                hits: stats.tt_hits,
+                misses: stats.tt_misses,
+                miss_after_eviction: stats.tt_miss_after_eviction,
+                stores: stats.tt_stores,
+                store_new: stats.tt_store_new,
+                store_replace_same_key: stats.tt_store_replace_same_key,
+                evictions: stats.tt_evictions,
+                rederive_episodes: stats.tt_rederive_episodes,
+                rederive_visits: stats.tt_rederive_visits,
+                rederive_max: stats.tt_rederive_max,
+                rederive_b0: stats.tt_rederive_b0,
+                rederive_b10: stats.tt_rederive_b10,
+                rederive_b100: stats.tt_rederive_b100,
+                rederive_b1000: stats.tt_rederive_b1000,
+                rederive_bbig: stats.tt_rederive_bbig,
+                rederive_episodes_all: stats.tt_rederive_episodes_all,
+                rederive_visits_gross: stats.tt_rederive_visits_gross,
+                tt_policy: stats.tt_policy,
+            });
+        }
+        self.last_proof_ms = stats.proof_ms;
+        self.last_timings.proof_search_us = stats.proof_us;
+        self.max_depth = stats.max_depth;
+        self.dominance_hits = stats.dom_proof_hits + stats.dom_disproof_hits;
+        let visits = stats.visits;
+        let nodes = stats.tt_entries;
+
+        match stats.verdict {
+            TtVerdict::NoMate => DfpnResult::NoMate { visits, nodes },
+            TtVerdict::Unknown => {
+                self.aborted = true;
+                DfpnResult::Unknown { visits, nodes }
+            }
+            TtVerdict::Mate => {
+                let t_pv = Instant::now();
+                let stop_arc = self.stop.clone();
+                let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+                let Ok(Some((dag, _root_id))) = engine.extract_proof_dag(board, &mut post_ctl)
+                else {
+                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    self.aborted = post_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown { visits, nodes };
+                };
+                let Ok(true) = check_proof_dag_for_controlled(
+                    board,
+                    &dag,
+                    self.attacker_color,
+                    &mut post_ctl,
+                ) else {
+                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    self.aborted = post_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown { visits, nodes };
+                };
+                let Ok(Some(vp)) =
+                    verify_proof_dag_covering(board, &dag, self.attacker_color, &mut post_ctl)
+                else {
+                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    self.aborted = post_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown { visits, nodes };
+                };
+                self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                if !verify_pv(board, &vp.pv) {
+                    return DfpnResult::Unknown { visits, nodes };
+                }
+                self.last_proven_bound = Some(vp.upper_bound);
+                self.last_timings.proof_dag_nodes = dag.len();
+                self.last_timings.proof_dag_bytes = dag.estimated_bytes();
+                let dag_arc = Arc::new(dag);
+                if self.solve_mode == SolveMode::ProofOnly {
+                    return DfpnResult::Mate {
+                        pv: vp.pv,
+                        visits,
+                        nodes,
+                        pv_minimal: false,
+                    };
+                }
+                self.last_covering_proof_dag = Some(Arc::clone(&dag_arc));
+                self.last_proof_dag = Some(Arc::clone(&dag_arc));
+                let _ = self.ppt.insert_dag_controlled(
+                    board,
+                    dag_arc,
+                    self.attacker_color,
+                    &mut post_ctl,
+                );
+                if self.solve_mode == SolveMode::ProofDagOnly {
+                    return DfpnResult::Mate {
+                        pv: vp.pv,
+                        visits,
+                        nodes,
+                        pv_minimal: false,
+                    };
+                }
+                self.refine_mate(board, vp.pv, ProvenBound::Known(vp.upper_bound), visits, nodes)
+            }
         }
     }
 
@@ -1521,6 +2378,20 @@ impl DfpnSolver {
 
     fn dfpn(&mut self, idx: usize, thpn: u32, thdn: u32) {
         self.visits += 1;
+        if self.l1 {
+            if self.l1_node_visits.len() <= idx {
+                self.l1_node_visits.resize(idx + 1, 0);
+            }
+            self.l1_node_visits[idx] += 1;
+            if self.nodes[idx].state != NodeState::Unexpanded
+                && self.nodes[idx].state != NodeState::Terminal
+            {
+                self.l1_stats.node_revisits += 1;
+            }
+            if self.visits.is_multiple_of(50_000) {
+                self.l1_sample();
+            }
+        }
         if self.visits > self.visit_budget || self.nodes.len() > self.arena_cap {
             self.aborted = true;
             return;
@@ -1604,6 +2475,21 @@ impl DfpnSolver {
         );
     }
 
+    fn should_use_static_eval(&self, board: &Board) -> bool {
+        match self.est_mode {
+            EstMode::Legacy => false,
+            EstMode::Static => true,
+            EstMode::Adaptive => total_hand_pieces(board) >= 8,
+        }
+    }
+
+    fn effective_est_params(&self, board: &Board) -> (usize, u64) {
+        match self.est_mode {
+            EstMode::Adaptive if total_hand_pieces(board) < 8 => (1, 64),
+            _ => (self.est_depth, self.est_budget),
+        }
+    }
+
     /// Run the initial estimation once, with profiling and node
     /// accounting under `Control`. `path` holds the ancestors of
     /// `board` (excluding `board` itself).
@@ -1613,8 +2499,20 @@ impl DfpnSolver {
         attacker: bool,
         path: Vec<u64>,
     ) -> (u32, u32, Option<EstWitness>, bool) {
+        let (depth, budget) = self.effective_est_params(board);
+        self.run_estimate_with(board, attacker, path, depth, budget)
+    }
+
+    fn run_estimate_with(
+        &mut self,
+        board: &Board,
+        attacker: bool,
+        path: Vec<u64>,
+        depth: usize,
+        budget: u64,
+    ) -> (u32, u32, Option<EstWitness>, bool) {
         let stop_arc = self.stop.clone();
-        let mut ctl = Control::new(stop_arc.as_deref(), self.deadline, Some(self.est_budget));
+        let mut ctl = Control::new(stop_arc.as_deref(), self.deadline, Some(budget));
         let mut path = path;
         let t_est = if self.prof {
             Some(Instant::now())
@@ -1624,7 +2522,7 @@ impl DfpnSolver {
         let r = estimate(
             board,
             attacker,
-            self.est_depth,
+            depth,
             self.keep_proofs,
             &mut ctl,
             &mut path,
@@ -1669,14 +2567,25 @@ impl DfpnSolver {
     /// transposition table, dominance (disproof only), and the
     /// initial-estimation search.
     fn make_child(&mut self, parent: usize, mv: Move) -> usize {
+        if self.l1 {
+            self.l1_stats.make_child_calls += 1;
+        }
+        let t_mc_clone = if self.l1 { Some(Instant::now()) } else { None };
         let parent_board = self.nodes[parent].board.clone();
+        if let Some(t) = t_mc_clone {
+            self.l2_stats.t_mc_parent_clone_ns += t.elapsed().as_nanos() as u64;
+        }
         let attacker = !self.nodes[parent].attacker;
         let t_app = if self.prof {
             Some(Instant::now())
         } else {
             None
         };
+        let t_mc_apply = if self.l1 { Some(Instant::now()) } else { None };
         let child_board = parent_board.apply(mv);
+        if let Some(t) = t_mc_apply {
+            self.l2_stats.t_mc_apply_ns += t.elapsed().as_nanos() as u64;
+        }
         if let Some(t) = t_app {
             self.t_apply_ns += t.elapsed().as_nanos() as u64;
         }
@@ -1694,8 +2603,17 @@ impl DfpnSolver {
         // the residual cases and the oracle-based full design.
         let mut share_blocked_hd = false;
         let mut hash_collision = false;
+        if self.l1 {
+            self.l2_stats.path_contains_calls += 1;
+            self.l2_stats.path_scan_elems += self.path.len() as u64;
+        }
         if !self.path.contains(&child_board.hash) {
-            if let Some(&existing) = self.index.get(&child_board.hash) {
+            let t_idx = if self.l1 { Some(Instant::now()) } else { None };
+            let existing_opt = self.index.get(&child_board.hash).copied();
+            if let Some(t) = t_idx {
+                self.l2_stats.t_mc_index_ns += t.elapsed().as_nanos() as u64;
+            }
+            if let Some(existing) = existing_opt {
                 if self.nodes[existing].board != child_board
                     || self.nodes[existing].attacker != attacker
                 {
@@ -1706,6 +2624,20 @@ impl DfpnSolver {
                     share_blocked_hd = true;
                 } else {
                     self.n_links += 1;
+                    if self.l1 {
+                        self.l1_stats.links_existing += 1;
+                        if self.nodes[existing].pn == 0 {
+                            self.l1_stats.links_existing_proven += 1;
+                        }
+                        if self.nodes[existing].dn == 0 {
+                            self.l1_stats.links_existing_disproven += 1;
+                        }
+                        match &self.nodes[existing].state {
+                            NodeState::Expanded { .. } => self.l2_stats.links_to_expanded += 1,
+                            NodeState::Unexpanded => self.l2_stats.links_to_unexpanded += 1,
+                            NodeState::Terminal => self.l2_stats.links_to_terminal += 1,
+                        }
+                    }
                     return existing;
                 }
             }
@@ -1713,6 +2645,11 @@ impl DfpnSolver {
         // Proof-pieces reuse (before TT / dominance / estimation):
         // a stored proof DAG that transfers to this child's exact
         // position proves it on the spot, preserving its certificate.
+        if self.l1 {
+            self.l2_stats.path_contains_calls += 1;
+            self.l2_stats.path_scan_elems += self.path.len() as u64;
+        }
+        let t_ppt = if self.l1 { Some(Instant::now()) } else { None };
         let ppt_entry = if self.path.contains(&child_board.hash) {
             None
         } else {
@@ -1731,6 +2668,9 @@ impl DfpnSolver {
                 _ => None,
             }
         };
+        if let Some(t) = t_ppt {
+            self.l2_stats.t_mc_ppt_ns += t.elapsed().as_nanos() as u64;
+        }
         let cidx = self.nodes.len();
         let (mut pn, mut dn) = (1u32, 1u32);
         let mut terminal = false;
@@ -1742,6 +2682,11 @@ impl DfpnSolver {
         // by the GHI stopgap is per-occurrence too: registering it
         // would replace the shared node in the index.
         let mut register = !share_blocked_hd && !hash_collision;
+        if self.l1 {
+            self.l2_stats.path_contains_calls += 1;
+            self.l2_stats.path_scan_elems += self.path.len() as u64;
+        }
+        let t_eval = if self.l1 { Some(Instant::now()) } else { None };
         if self.path.contains(&child_board.hash) {
             pn = INF;
             dn = 0;
@@ -1763,7 +2708,23 @@ impl DfpnSolver {
         } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
             pn = tpn;
             dn = tdn;
-            if pn == 0 && self.est_lazy {
+            if self.should_use_static_eval(&child_board) {
+                if pn == 0 && !attacker && is_mated(&child_board) {
+                    self.record_estimate_witness(
+                        cidx,
+                        EstWitness {
+                            pv: Vec::new(),
+                            upper_bound: 0,
+                            proof: if self.keep_proofs {
+                                Some(Proof::Mated)
+                            } else {
+                                None
+                            },
+                        },
+                    );
+                    terminal = true;
+                }
+            } else if pn == 0 && self.est_lazy {
                 // Defer the line-recovery estimation to the first
                 // visit (it may never be needed).
                 estimated = false;
@@ -1784,6 +2745,32 @@ impl DfpnSolver {
             pn = INF;
             dn = 0;
             terminal = true;
+        } else if self.should_use_static_eval(&child_board) {
+            if !attacker {
+                if is_mated(&child_board) {
+                    self.record_estimate_witness(
+                        cidx,
+                        EstWitness {
+                            pv: Vec::new(),
+                            upper_bound: 0,
+                            proof: if self.keep_proofs {
+                                Some(Proof::Mated)
+                            } else {
+                                None
+                            },
+                        },
+                    );
+                    pn = 0;
+                    dn = INF;
+                    terminal = true;
+                } else {
+                    (pn, dn) =
+                        static_eval_and(&parent_board, mv, &child_board, self.attacker_color.opp());
+                }
+            } else {
+                (pn, dn) =
+                    static_eval_or(&parent_board, mv, &child_board, self.attacker_color.opp());
+            }
         } else if self.est_lazy {
             // Lazy estimation: keep pn = dn = 1 for now; the
             // detailed estimation runs on first visit.
@@ -1795,6 +2782,22 @@ impl DfpnSolver {
             dn = d2;
             terminal = t2;
             hist = h2;
+        }
+        if let Some(t) = t_eval {
+            self.l2_stats.t_mc_eval_ns += t.elapsed().as_nanos() as u64;
+        }
+        if self.l1 {
+            self.l2_stats.path_contains_calls += 1;
+            self.l2_stats.path_scan_elems += self.path.len() as u64;
+            if self.path.contains(&child_board.hash) {
+                self.l1_stats.created_unreg_repetition += 1;
+            } else if share_blocked_hd {
+                self.l1_stats.created_unreg_hd += 1;
+            } else if hash_collision {
+                self.l1_stats.created_unreg_collision += 1;
+            } else {
+                self.l1_stats.created_registered += 1;
+            }
         }
         let child_hash = child_board.hash;
         self.nodes.push(Node {
@@ -1811,7 +2814,11 @@ impl DfpnSolver {
             estimated,
         });
         if register {
+            let t_ins = if self.l1 { Some(Instant::now()) } else { None };
             self.index.insert(child_hash, cidx);
+            if let Some(t) = t_ins {
+                self.l2_stats.t_mc_index_ns += t.elapsed().as_nanos() as u64;
+            }
         }
         if hist {
             self.nodes[parent].history_dependent = true;
@@ -1820,9 +2827,30 @@ impl DfpnSolver {
     }
 
     /// Delayed expansion: create up to `BATCH` further children of
-    /// node `idx`, in move order.
+    /// node `idx`, in move order (capped before `and_inter_start`, and 1 at a
+    /// time once inside deferred redundant interpositions).
     fn create_batch(&mut self, idx: usize) {
-        for _ in 0..BATCH {
+        if self.l1 {
+            self.l1_stats.batch_calls += 1;
+        }
+        let limit = if !self.nodes[idx].attacker {
+            if let Some(&defer_start) = self.and_inter_start.get(&idx) {
+                let cur_len = match &self.nodes[idx].state {
+                    NodeState::Expanded { children, .. } => children.len(),
+                    _ => 0,
+                };
+                if cur_len < defer_start {
+                    BATCH.min(defer_start - cur_len)
+                } else {
+                    1
+                }
+            } else {
+                BATCH
+            }
+        } else {
+            BATCH
+        };
+        for _ in 0..limit {
             if self.aborted {
                 break;
             }
@@ -1836,6 +2864,12 @@ impl DfpnSolver {
             let cidx = self.make_child(idx, mv);
             if let NodeState::Expanded { children, .. } = &mut self.nodes[idx].state {
                 children.push((mv, cidx));
+            }
+            if self.l1 {
+                if self.l1_indeg.len() <= cidx {
+                    self.l1_indeg.resize(cidx + 1, 0);
+                }
+                self.l1_indeg[cidx] += 1;
             }
             if self.aborted {
                 break;
@@ -1885,6 +2919,9 @@ impl DfpnSolver {
 
         // Expansion: generate the move list, create the first batch.
         if self.nodes[idx].state == NodeState::Unexpanded {
+            if self.l1 {
+                self.l2_stats.board_clones_expansion += 1;
+            }
             let board = self.nodes[idx].board.clone();
             let attacker = self.nodes[idx].attacker;
             let t_exp = if self.prof {
@@ -1892,7 +2929,29 @@ impl DfpnSolver {
             } else {
                 None
             };
-            let moves = gen_moves(&board, attacker);
+            let (moves, defer_start_opt) = if attacker {
+                let mut mvs = gen_moves(&board, true);
+                if self.est_mode != EstMode::Legacy {
+                    order_checking_moves(&board, &mut mvs);
+                }
+                (mvs, None)
+            } else if self.delayed_interpositions {
+                let (real, inter) = evasion_moves(&board);
+                if real.is_empty() && inter.is_empty() {
+                    if let Some(t) = t_exp {
+                        self.t_expand_ns += t.elapsed().as_nanos() as u64;
+                    }
+                    self.nodes[idx].pn = 0;
+                    self.nodes[idx].dn = INF;
+                    self.nodes[idx].state = NodeState::Terminal;
+                    return;
+                }
+                let (ordered, defer_start) = build_delayed_evasions(&board, real, inter);
+                let opt = (defer_start < ordered.len()).then_some(defer_start);
+                (ordered, opt)
+            } else {
+                (gen_moves(&board, false), None)
+            };
             if let Some(t) = t_exp {
                 self.t_expand_ns += t.elapsed().as_nanos() as u64;
             }
@@ -1907,6 +2966,12 @@ impl DfpnSolver {
                 self.nodes[idx].state = NodeState::Terminal;
                 return;
             }
+            if let Some(ds) = defer_start_opt {
+                self.and_inter_start.insert(idx, ds);
+            }
+            if self.l1 {
+                self.l1_stats.expansions += 1;
+            }
             self.nodes[idx].state = NodeState::Expanded {
                 moves,
                 children: Vec::new(),
@@ -1914,19 +2979,47 @@ impl DfpnSolver {
             self.create_batch(idx);
         }
 
-        // Main loop. Uncreated children count as virtual pn = dn = 1.
+        // Main loop. Uncreated children count as virtual pn = dn = 1 (or
+        // max(deferred/8, 1) pn-only penalty for deferred AND interpositions).
         loop {
             if self.aborted {
                 return;
             }
             let attacker = self.nodes[idx].attacker;
+            let t_clone = if self.l1 { Some(Instant::now()) } else { None };
             let (moves_len, children) = match &self.nodes[idx].state {
                 NodeState::Expanded { moves, children } => (moves.len(), children.clone()),
                 _ => return,
             };
+            if let Some(t) = t_clone {
+                self.l2_stats.t_child_clone_ns += t.elapsed().as_nanos() as u64;
+                self.l2_stats.child_clone_calls += 1;
+                self.l2_stats.child_clone_elems += children.len() as u64;
+            }
             let pending = moves_len - children.len();
+            let eager_pending = if !attacker {
+                self.and_inter_start
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(moves_len)
+                    .saturating_sub(children.len())
+            } else {
+                pending
+            };
+            let deferred_pending = pending.saturating_sub(eager_pending);
 
             // Aggregate over created children plus virtuals.
+            if self.l1 {
+                self.l1_stats.agg_passes += 1;
+                self.l1_stats.agg_edge_reads += children.len() as u64;
+                for &(_, c) in &children {
+                    if c < self.l1_indeg.len() && self.l1_indeg[c] >= 2 {
+                        self.l1_stats.agg_shared_reads += 1;
+                    }
+                    self.l2_mark(c, 1);
+                }
+            }
+            let t_agg = if self.l1 { Some(Instant::now()) } else { None };
             let (pn_n, dn_n) = if attacker {
                 let mut pn_min = if pending > 0 { 1 } else { INF };
                 let mut dn_sum = pending as u32;
@@ -1938,16 +3031,27 @@ impl DfpnSolver {
                 }
                 (pn_min, dn_sum)
             } else {
-                let mut dn_min = if pending > 0 { 1 } else { INF };
-                let mut pn_sum = pending as u32;
+                let mut dn_min = if eager_pending > 0 { 1 } else { INF };
+                let defer_pen = if deferred_pending > 0 {
+                    (deferred_pending as u32).div_ceil(8)
+                } else {
+                    0
+                };
+                let mut pn_sum = (eager_pending as u32).saturating_add(defer_pen);
                 for &(_, c) in &children {
                     if self.nodes[c].dn < dn_min {
                         dn_min = self.nodes[c].dn;
                     }
                     pn_sum = sat_add(pn_sum, self.nodes[c].pn);
                 }
+                if deferred_pending > 0 && dn_min == INF {
+                    dn_min = 1;
+                }
                 (pn_sum, dn_min)
             };
+            if let Some(t) = t_agg {
+                self.l2_stats.t_agg_ns += t.elapsed().as_nanos() as u64;
+            }
             self.nodes[idx].pn = pn_n;
             self.nodes[idx].dn = dn_n;
             // History dependence propagates at every aggregation,
@@ -1955,11 +3059,15 @@ impl DfpnSolver {
             // history-dependent after this node linked it (through
             // another parent's exploration) marks this node too
             // (Phase 0-B propagation check).
+            let t_hd = if self.l1 { Some(Instant::now()) } else { None };
             if children
                 .iter()
                 .any(|&(_, c)| self.nodes[c].history_dependent)
             {
                 self.nodes[idx].history_dependent = true;
+            }
+            if let Some(t) = t_hd {
+                self.l2_stats.t_hd_scan_ns += t.elapsed().as_nanos() as u64;
             }
             if pn_n >= thpn || dn_n >= thdn {
                 break;
@@ -1967,7 +3075,7 @@ impl DfpnSolver {
 
             // Best expandable child by the selection key (OR: pn,
             // AND: dn), and the second-smallest key over all created
-            // children and the virtual value.
+            // children and the eager virtual value.
             let key = |s: &Self, c: usize| {
                 if attacker {
                     s.nodes[c].pn
@@ -1977,11 +3085,15 @@ impl DfpnSolver {
             };
             let mut best = usize::MAX;
             let mut best_key = INF;
+            let t_sel1 = if self.l1 { Some(Instant::now()) } else { None };
             for &(_, c) in &children {
                 if self.nodes[c].state == NodeState::Terminal {
                     continue;
                 }
                 if self.on_path.contains(&c) {
+                    if self.l1 {
+                        self.l1_stats.cycle_guard_skips += 1;
+                    }
                     continue; // graph cycle guard: never re-enter an ancestor
                 }
                 let k = key(self, c);
@@ -1990,17 +3102,23 @@ impl DfpnSolver {
                     best = c;
                 }
             }
-            // While uncreated children pin the node's value (their
-            // virtual 1 is at least as good as every created child),
-            // creating more of them is the productive step.
-            if pending > 0 && (best == usize::MAX || best_key > 1) {
+            if let Some(t) = t_sel1 {
+                self.l2_stats.t_select_ns += t.elapsed().as_nanos() as u64;
+            }
+            // While eager uncreated children pin the node's value (or all
+            // created children are settled/cycles while moves remain),
+            // creating more children is the productive step.
+            if (eager_pending > 0 && (best == usize::MAX || best_key > 1))
+                || (pending > 0 && best == usize::MAX)
+            {
                 self.create_batch(idx);
                 continue;
             }
             if best == usize::MAX {
                 break; // nothing expandable and nothing pending
             }
-            let mut second_val = if pending > 0 { 1 } else { INF };
+            let mut second_val = if eager_pending > 0 { 1 } else { INF };
+            let t_sel2 = if self.l1 { Some(Instant::now()) } else { None };
             for &(_, c) in &children {
                 if c == best {
                     continue;
@@ -2009,6 +3127,9 @@ impl DfpnSolver {
                 if k < second_val {
                     second_val = k;
                 }
+            }
+            if let Some(t) = t_sel2 {
+                self.l2_stats.t_select_ns += t.elapsed().as_nanos() as u64;
             }
             let (bpn, bdn) = (self.nodes[best].pn, self.nodes[best].dn);
             let (thpn_c, thdn_c) = if attacker {
@@ -2024,15 +3145,25 @@ impl DfpnSolver {
             };
             if bpn >= thpn_c || bdn >= thdn_c {
                 // The selected child cannot progress under these
-                // thresholds (possible only while virtual children pin
-                // the aggregates); create more children if any remain.
-                if pending > 0 {
+                // thresholds (possible only while eager virtual children
+                // pin the aggregates); create more eager children if any.
+                if eager_pending > 0 {
                     self.create_batch(idx);
                     continue;
                 }
                 break;
             }
-            self.dfpn(best, thpn_c, thdn_c);
+            if self.l1 {
+                self.l1_stats.descents += 1;
+                self.l2_mark(best, 2);
+                let before = (self.nodes[best].pn, self.nodes[best].dn);
+                self.dfpn(best, thpn_c, thdn_c);
+                if (self.nodes[best].pn, self.nodes[best].dn) == before {
+                    self.l1_stats.descents_no_change += 1;
+                }
+            } else {
+                self.dfpn(best, thpn_c, thdn_c);
+            }
             if self.nodes[best].history_dependent {
                 self.nodes[idx].history_dependent = true;
             }
@@ -2041,7 +3172,19 @@ impl DfpnSolver {
         // Store to the transposition table and the dominance index
         // unless the result depended on the current path (repetition
         // leaves). Only proven disproofs (dn == 0) are filed in `dom`.
+        if self.l1 && self.nodes[idx].history_dependent {
+            self.l1_stats.tt_store_skipped_hd += 1;
+            if self.nodes[idx].dn == 0 {
+                self.l1_stats.hd_disproof_at_return += 1;
+            }
+            if self.nodes[idx].pn == 0 {
+                self.l1_stats.hd_proof_at_return += 1;
+            }
+        }
         if !self.nodes[idx].history_dependent {
+            if self.l1 {
+                self.l2_stats.board_clones_tt_store += 1;
+            }
             let board = self.nodes[idx].board.clone();
             let v = (self.nodes[idx].pn, self.nodes[idx].dn);
             self.tt.insert(board.hash, v);
