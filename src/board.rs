@@ -187,6 +187,42 @@ pub struct Board {
     occ: [u128; 2],
 }
 
+fn validate_material(board: &Board) -> Result<(), String> {
+    let mut totals = [0u32; 8];
+    let mut kings = [0u32; 2];
+    for piece in board.squares.iter().flatten() {
+        let base = piece
+            .kind
+            .as_hand_kind()
+            .map(HandKind::to_piece_kind)
+            .unwrap_or(piece.kind);
+        if base == PieceKind::King {
+            kings[(piece.color == Color::White) as usize] += 1;
+        } else {
+            totals[base.index()] += 1;
+        }
+    }
+    for color in [Color::Black, Color::White] {
+        for hk in HandKind::ALL {
+            totals[hk.to_piece_kind().index()] += board.hand(color)[hk as usize] as u32;
+        }
+    }
+    // 18 pawns, 4 each of L/N/S/G, 2 each of B/R across the whole position.
+    const MAX: [u32; 8] = [18, 4, 4, 4, 4, 2, 2, 0];
+    for (i, &n) in totals.iter().enumerate() {
+        if n > MAX[i] {
+            return Err(format!(
+                "too many pieces of kind index {i} across board and hands ({n} > {})",
+                MAX[i]
+            ));
+        }
+    }
+    if kings[0] > 1 || kings[1] > 1 {
+        return Err("more than one king for one side".to_string());
+    }
+    Ok(())
+}
+
 impl Board {
     pub fn hand(&self, color: Color) -> &[u8; 7] {
         match color {
@@ -324,6 +360,7 @@ impl Board {
                 board.hand_mut(color)[hk as usize] = total as u8;
             }
         }
+        validate_material(&board)?;
         board.hash = board.compute_hash();
         let (bh1, bh2) = board.compute_board_hashes();
         board.board_hash = bh1;

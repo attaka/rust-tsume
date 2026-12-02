@@ -418,9 +418,9 @@ fn dfpn_cache_hit_distinguishes_exact_and_covering_proof_dag_across_hands() {
 
     // Defender pawn allows P*4b interposition after 2b3c (strict 3-ply mate); without
     // defender pawn, 2b3c is immediate 1-ply mate.
-    let with_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
-    let no_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
-    let extra_atk_g = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b Gp 1").unwrap();
+    let with_def_p = Board::from_sfen("3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let no_def_p = Board::from_sfen("3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
+    let extra_atk_g = Board::from_sfen("3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b Gp 1").unwrap();
 
     let mut s = DfpnSolver::new(200_000);
     match s.solve(&with_def_p) {
@@ -586,8 +586,8 @@ fn dfpn_proof_dag_only_cold_extraction_failure_returns_unknown() {
 fn dfpn_proof_dag_only_warm_specialization_budget_exhaustion_returns_unknown() {
     use rust_tsume::dfpn::SolveMode;
 
-    let with_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
-    let no_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
+    let with_def_p = Board::from_sfen("3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let no_def_p = Board::from_sfen("3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
 
     let mut s = DfpnSolver::new(200_000);
     s.set_solve_mode(SolveMode::ProofDagOnly);
@@ -623,8 +623,8 @@ fn dfpn_proof_dag_only_warm_specialization_budget_exhaustion_returns_unknown() {
 fn dfpn_mode_switch_proof_dag_only_to_proof_only_skips_warm_strict_postprocessing() {
     use rust_tsume::dfpn::SolveMode;
 
-    let with_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
-    let no_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
+    let with_def_p = Board::from_sfen("3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let no_def_p = Board::from_sfen("3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
 
     let mut s = DfpnSolver::new(200_000);
     s.set_solve_mode(SolveMode::ProofDagOnly);
@@ -659,9 +659,9 @@ fn dfpn_proof_dag_memory_accounting_handles_shared_and_distinct_arcs() {
     use rust_tsume::proof::ProofDag;
     use std::sync::Arc;
 
-    let with_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
-    let no_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
-    let extra_atk_g = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b Gp 1").unwrap();
+    let with_def_p = Board::from_sfen("3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let no_def_p = Board::from_sfen("3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
+    let extra_atk_g = Board::from_sfen("3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b Gp 1").unwrap();
 
     let mut s = DfpnSolver::new(200_000);
     assert!(matches!(s.solve(&with_def_p), DfpnResult::Mate { .. }));
