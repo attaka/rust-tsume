@@ -7,7 +7,9 @@
 `corpus.csv`：241件（看寿賞受賞作品234件、okamura-2004『驚愕の曠野』、mate-engine-test のテスト局面6件）。
 手数帯別：短編49／中編80／長編60／超長編49／手数未詳3。
 
-項目：`id, title, author, band, nominal（公称手数）, strict（厳密手数の検証状況）, source, license, sfen, sakui（作意の収録状況）, split, rt, kho_fork, kho_upstream, shtsume, source_detail, notes`
+項目：`id, title, author, band, nominal_plies_primary（公称手数）, strict_plies_aux（厳密手数の検証状況）, mudaai_status, mudaai_detail, l2_candidate, source, license, sfen, sakui（作意の収録状況）, split, rt, kho_fork, kho_upstream, shtsume, source_detail, notes`
+
+解題成績の主指標は公称手数とし、厳密手数は補助指標として保持する。`mudaai_status` は無駄合の有無・検証状況（検証済み3件：z206・z076・z010、残りは作意走査による推定）、`l2_candidate` は z206 以外の無駄合検証用作品9件（L2 研究の検証対象）を示す。
 
 ## 利用条件と配布範囲
 
