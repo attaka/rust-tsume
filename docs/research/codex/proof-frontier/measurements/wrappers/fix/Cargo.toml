@@ -1,0 +1,6 @@
+[package]
+name = "frontier-bench-fix"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+rust-tsume = { path = "/workspace/work/frontier-pr12" }
