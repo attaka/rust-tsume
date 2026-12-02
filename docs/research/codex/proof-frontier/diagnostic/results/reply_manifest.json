@@ -1,0 +1,32 @@
+{
+  "configs": {
+    "phaseT-verified-tt": {
+      "sha256": "a82285170fbd4e006e16cbd1753ec01bb40e64cebceb759bdf9ddb1871dc19e5",
+      "env": {
+        "RT_EST_DEPTH": "0",
+        "RT_EST_BUDGET": "0",
+        "RT_EST_LAZY": "0",
+        "RT_EST_MODE": "static",
+        "RT_DELAYED_INTER": "1",
+        "RT_TT_ENGINE": "1",
+        "RT_TT_MB": "256"
+      }
+    }
+  },
+  "source_sha": {
+    "main": "2db02d7709b8b81f825366652047ba43e9d84294",
+    "phaseT": "2bbe20574365cbbb615929d81df116c2633d55b4"
+  },
+  "fixture_sha256": "12ee5dea21a30b4058d20ea0f73d24861778d7a3e0375b4f057f1dc55d32e9fe",
+  "harness_sha256": "b9479e1a9445f1749b75c605ee85cf9bb7d0e9e76cbf8245719d9c77d07a625e",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "affinity": 0,
+  "rlimit_as_bytes": 536870912,
+  "external_seconds": 6,
+  "checker": "rust_tsume::proof::check_proof_dag_for after Mate, full exact replay, same process, timed separately; None means no exact DAG",
+  "order": "selected kinds in order; rotating config order across repeats and roots",
+  "clock_ms": 1000,
+  "fixed_ms": 30000,
+  "fixed_visits": 2000,
+  "repeats": 3
+}

@@ -14,6 +14,7 @@ const MAX_PLIES: usize = 65;
 const USAGE: &str = "usage:
   frontier-diagnostic unrestricted NODES MS 'SFEN'
   frontier-diagnostic forced-first NODES MS 'SFEN' SOURCE_MOVE
+  frontier-diagnostic source-replies 'SFEN' SOURCE_MOVE
   frontier-diagnostic published-prefix 'SFEN' UTF8_KIF REMAINING_PLIES [MAX_MOVES]";
 
 #[derive(Clone, Copy)]
@@ -351,6 +352,23 @@ fn parse_move(usi: &str) -> Result<Move, String> {
         .ok_or_else(|| "source move must be canonical USI".to_owned())
 }
 
+fn source_replies(board: &Board, source: Move) -> Result<(), String> {
+    if !checking_moves(board).contains(&source) {
+        return Err("source move must be a legal check".to_owned());
+    }
+    let defender = board.apply(source);
+    for (idx, reply) in legal_moves(&defender).into_iter().enumerate() {
+        println!(
+            "{}\t{}\t{}\t{}",
+            idx + 1,
+            reply.to_usi(),
+            u8::from(is_interposition(&defender, reply)),
+            defender.apply(reply).to_sfen()
+        );
+    }
+    Ok(())
+}
+
 fn cli(args: &[String]) -> Result<(), String> {
     match args {
         [cmd, nodes, ms, sfen] if cmd == "unrestricted" => diagnose(
@@ -365,6 +383,9 @@ fn cli(args: &[String]) -> Result<(), String> {
             ms.parse().map_err(|_| "invalid time limit")?,
             &Board::from_sfen(sfen)?,
         ),
+        [cmd, sfen, usi] if cmd == "source-replies" => {
+            source_replies(&Board::from_sfen(sfen)?, parse_move(usi)?)
+        }
         [cmd, sfen, path, remaining, limit @ ..]
             if cmd == "published-prefix" && limit.len() <= 1 =>
         {
