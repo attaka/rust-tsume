@@ -1568,6 +1568,24 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
     }
 }
 
+/// Number of clusters for the per-iteration bounded-search TT
+/// (`BoundedTtDfpn`). Defaults to the historical `1 << 15` (≈12 MiB);
+/// overridable via `RT_MIN_TT_CLUSTERS` (a power-of-two cluster count)
+/// for capacity experiments. TT capacity only affects search efficiency:
+/// extracted proofs and disproofs are independently verified, and bounded
+/// disproofs are never widened, so this knob cannot change verdicts.
+fn min_tt_clusters() -> usize {
+    use std::sync::OnceLock;
+    static CLUSTERS: OnceLock<usize> = OnceLock::new();
+    *CLUSTERS.get_or_init(|| {
+        std::env::var("RT_MIN_TT_CLUSTERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 64 && n.is_power_of_two())
+            .unwrap_or(1 << 15)
+    })
+}
+
 /// Convenience wrapper creating a fresh [`SharedBounds`] with dominance enabled.
 pub fn minimize_strict_mate_controlled(
     board: &Board,
@@ -1757,7 +1775,7 @@ pub fn minimize_strict_mate_with_bounds(
         //   copies SharedBounds entries verbatim (never widened).
         // - Proof soundness does not rely on the TT search: extracted DAGs
         //   go through the same independent check/verify below.
-        let mut tt = shortest_tt::BoundedTt::with_clusters(1 << 15);
+        let mut tt = shortest_tt::BoundedTt::with_clusters(min_tt_clusters());
         shortest_tt::seed_bounds_into_tt(bounds, &mut tt, use_guidance);
         let mut solver = shortest_tt::BoundedTtDfpn::new(&mut tt, bounds, use_guidance, ctl);
         let res = solver.solve(board, true, rem);
