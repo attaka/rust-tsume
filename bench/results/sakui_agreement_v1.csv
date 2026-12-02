@@ -1,0 +1,20 @@
+id,title,author,band,split,nominal,uniqueness_class,verdict,limit_s,wall_s,len_rt_raw,len_rt_filtered,removed_pairs,filtered_verified,proven_bound,pv_minimal,total_ms,visits,exact_nominal,exact_strict,ply_match_rate_nominal_pct,ply_match_rate_strict_pct,common_prefix_len,first_divergence_ply,divergence_side,class
+z003,（無題）,柏川悦夫,中編,dev,17,unverified,mate,120,10.1,13,13,0,1,19,1,10137,764704,0,0,41.2,41.2,7,8,defender,diverge_defender
+z010,オリンピック記念組曲,安達栄司,中編,dev,19,unverified,mate,120,0.2,19,19,0,1,19,1,178,4192,1,1,100.0,100.0,19,,none,exact
+z027,（無題）,藤田剛,短編,dev,11,unverified,mate,60,3.9,11,11,0,1,11,1,3869,406699,0,0,63.6,63.6,7,8,defender,diverge_defender
+z041,（無題）,新ヶ江幸弘,中編,dev,23,shtsume_reproduced,mate,120,72.6,29,29,0,1,29,1,72634,6128159,0,0,21.7,21.7,3,4,defender,diverge_defender
+z045,（無題）,添川公司,中編,dev,21,shtsume_reproduced,mate,120,46.2,23,23,0,1,23,1,46152,3404299,0,0,23.8,23.8,1,2,defender,diverge_defender
+z048,（無題）,飯田繁和,中編,dev,21,shtsume_reproduced,mate,120,1.5,23,23,0,1,23,1,1519,113544,0,0,23.8,23.8,3,4,defender,diverge_defender
+z068,（無題）,若島正,中編,dev,23,unverified,mate,120,13.6,23,23,0,1,23,1,13637,272180,0,0,4.3,4.3,1,2,defender,diverge_defender
+z076,新たなる殺意,行き詰まり,短編,dev,3,unverified,mate,60,0.1,3,3,0,1,9,1,76,2688,0,0,33.3,33.3,1,2,defender,diverge_defender
+z082,（無題）,水上仁,短編,dev,9,unverified,mate,60,1.8,9,9,0,1,11,1,1776,33145,1,1,100.0,100.0,9,,none,exact
+z087,（無題）,相馬慎一,中編,dev,19,unverified,mate,120,21.8,19,19,0,1,19,1,21834,2324512,0,0,94.7,94.7,17,18,defender,diverge_defender
+z096,（無題）,仲西哲男,短編,dev,13,unverified,mate,60,35.9,13,13,0,1,13,1,35866,223706,0,0,23.1,23.1,3,4,defender,diverge_defender
+z123,（無題）,原亜津夫,短編,dev,9,shtsume_reproduced,mate,60,3.5,11,11,0,1,11,1,3452,475513,0,0,22.2,22.2,1,2,defender,diverge_defender
+z131,（無題）,斎藤夏雄,中編,dev,17,unverified,mate,120,12.8,17,17,0,1,17,1,12747,143832,0,0,94.1,94.1,15,16,defender,diverge_defender
+z147,（無題）,谷口 均,短編,dev,7,unverified,mate,60,27.5,7,7,0,1,29,1,27513,974943,0,0,85.7,85.7,3,4,defender,diverge_defender
+z177,（無題）,上谷直希,短編,dev,7,shtsume_reproduced,mate,60,3.1,9,9,0,1,9,1,3089,416923,0,0,57.1,57.1,3,4,defender,diverge_defender
+z199,（無題）,上谷直希,短編,dev,11,unverified,mate,60,3.9,11,11,0,1,11,1,3934,360471,0,0,36.4,36.4,1,2,defender,diverge_defender
+z206,（無題）,岩村凛太朗,中編,dev,43,unverified,mate,120,14.7,43,43,0,1,49,1,14674,533342,0,0,97.7,97.7,10,11,attacker,diverge_attacker
+z211,（無題）,原亜津夫,中編,dev,17,unverified,unknown,120,120.0,,,,,25,,120026,3137627,,,,,,,,not_solved
+z221,（無題）,有吉弘敏,中編,dev,17,unverified,mate,120,47.1,19,19,0,1,19,1,47101,5994503,0,0,11.8,11.8,1,2,defender,diverge_defender
