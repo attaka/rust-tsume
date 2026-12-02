@@ -56,9 +56,12 @@
 //! avoidance). Estimates that used a repetition leaf are likewise
 //! marked history-dependent.
 
-use crate::board::{file_of, make_sq, rank_of, Board, Move, Z_SQ, Z_TURN};
+use crate::board::{file_of, rank_of, Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
-use crate::movegen::{checking_moves, evasion_moves, is_mated, piece_attacks_square};
+use crate::movegen::{
+    attackers_bb, checking_moves, checking_moves_into, evasion_moves, evasion_moves_into, is_mated,
+    king_att_bb, piece_att_bb, piece_attacks_square, MoveList,
+};
 use crate::piece::{Color, Piece, PieceKind};
 use crate::proof::{
     build_proof_dag_for_with_control, check_proof_dag_for_controlled, copy_subdag_into,
@@ -408,19 +411,25 @@ pub(crate) fn gen_moves(board: &Board, attacker: bool) -> Vec<Move> {
     }
 }
 
-pub(crate) fn count_attackers_on(board: &Board, target: u8, by: Color) -> u32 {
-    let mut n = 0u32;
-    let mut bb = board.occ(by);
-    while bb != 0 {
-        let sq = bb.trailing_zeros() as u8;
-        bb &= bb - 1;
-        if let Some(p) = board.squares[sq as usize] {
-            if piece_attacks_square(board, sq, p, target) {
-                n += 1;
-            }
+pub(crate) fn gen_moves_into(
+    board: &Board,
+    attacker: bool,
+    out: &mut MoveList,
+    scratch_inter: &mut MoveList,
+) {
+    if attacker {
+        checking_moves_into(board, out);
+    } else {
+        evasion_moves_into(board, out, scratch_inter);
+        for &mv in scratch_inter.as_slice() {
+            out.push(mv);
         }
     }
-    n
+}
+
+#[inline]
+pub(crate) fn count_attackers_on(board: &Board, target: u8, by: Color) -> u32 {
+    attackers_bb(board, target, by).count_ones()
 }
 
 fn total_hand_pieces(board: &Board) -> u32 {
@@ -430,7 +439,12 @@ fn total_hand_pieces(board: &Board) -> u32 {
 
 /// KomoringHeights-inspired O(1) df-pn+ initial `(pn, dn)` for a newly created
 /// AND node (`child_board`, defender in check after attacker move `mv`).
-pub(crate) fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
+pub(crate) fn static_eval_and(
+    parent: &Board,
+    mv: Move,
+    child: &Board,
+    def_color: Color,
+) -> (u32, u32) {
     const UNIT: u32 = 2;
     let atk_color = def_color.opp();
     let mut pn = UNIT;
@@ -468,24 +482,8 @@ pub(crate) fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color
         let kf = file_of(ksq);
         let kr = rank_of(ksq);
         let moved_pc = child.squares[to as usize];
-        let mut escapes = 0u32;
-        for df in -1..=1 {
-            for dr in -1..=1 {
-                if df == 0 && dr == 0 {
-                    continue;
-                }
-                let Some(nsq) = make_sq(kf + df, kr + dr) else {
-                    continue;
-                };
-                if child.squares[nsq as usize].is_some_and(|p| p.color == def_color) {
-                    continue;
-                }
-                if moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, nsq)) {
-                    continue;
-                }
-                escapes += 1;
-            }
-        }
+        let moved_att = moved_pc.map_or(0u128, |mp| piece_att_bb(to, mp, child.occ_all()));
+        let escapes = (king_att_bb(ksq) & !child.occ(def_color) & !moved_att).count_ones();
         if escapes <= 1 {
             dn += UNIT;
         } else if escapes >= 4 {
@@ -494,7 +492,8 @@ pub(crate) fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color
         let tf = file_of(to);
         let tr = rank_of(to);
         if ((tf - kf).abs() > 1 || (tr - kr).abs() > 1)
-            && (mv.from.is_none() || moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, ksq)))
+            && (mv.from.is_none()
+                || moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, ksq)))
         {
             pn += UNIT;
         }
@@ -504,28 +503,18 @@ pub(crate) fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color
 
 /// O(1) df-pn+ initial `(pn, dn)` for a newly created OR node (`child_board`,
 /// attacker to move after defender evasion `mv`).
-pub(crate) fn static_eval_or(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
+pub(crate) fn static_eval_or(
+    parent: &Board,
+    mv: Move,
+    child: &Board,
+    def_color: Color,
+) -> (u32, u32) {
     let atk_color = def_color.opp();
     if parent.squares[mv.to as usize].is_some() {
         return (4, 2);
     }
     if mv.from == parent.king_sq(def_color) {
-        let tf = file_of(mv.to);
-        let tr = rank_of(mv.to);
-        let mut escapes = 0u32;
-        for df in -1..=1 {
-            for dr in -1..=1 {
-                if df == 0 && dr == 0 {
-                    continue;
-                }
-                let Some(nsq) = make_sq(tf + df, tr + dr) else {
-                    continue;
-                };
-                if !child.squares[nsq as usize].is_some_and(|p| p.color == def_color) {
-                    escapes += 1;
-                }
-            }
-        }
+        let escapes = (king_att_bb(mv.to) & !child.occ(def_color)).count_ones();
         return if escapes >= 4 {
             (4, 2)
         } else if escapes <= 1 {
@@ -543,29 +532,74 @@ pub(crate) fn static_eval_or(parent: &Board, mv: Move, child: &Board, def_color:
     }
 }
 
+const SQ_FILE: [i8; 81] = {
+    let mut t = [0i8; 81];
+    let mut i = 0usize;
+    while i < 81 {
+        t[i] = (i % 9) as i8;
+        i += 1;
+    }
+    t
+};
+
+const SQ_RANK: [i8; 81] = {
+    let mut t = [0i8; 81];
+    let mut i = 0usize;
+    while i < 81 {
+        t[i] = (i / 9) as i8;
+        i += 1;
+    }
+    t
+};
+
 /// Order attacker checking moves so tight/high-pressure checks (adjacent,
 /// captures, promotions, strong drops) appear in the earliest expansion batches.
 pub(crate) fn order_checking_moves(board: &Board, moves: &mut [Move]) {
+    let len = moves.len();
+    if len <= 1 {
+        return;
+    }
     let def_color = board.turn.opp();
     let Some(ksq) = board.king_sq(def_color) else {
         return;
     };
-    let kf = file_of(ksq);
-    let kr = rank_of(ksq);
-    moves.sort_by_cached_key(|&mv| {
-        let df = (file_of(mv.to) - kf).abs();
-        let dr = (rank_of(mv.to) - kr).abs();
-        let dist = df.max(dr);
-        let not_capture = i32::from(board.squares[mv.to as usize].is_none());
-        let not_prom = i32::from(!mv.promote);
+    let kf = SQ_FILE[ksq as usize];
+    let kr = SQ_RANK[ksq as usize];
+    let calc_key = |mv: Move| -> u32 {
+        let tf = SQ_FILE[mv.to as usize];
+        let tr = SQ_RANK[mv.to as usize];
+        let df = (tf - kf).abs();
+        let dr = (tr - kr).abs();
+        let dist = df.max(dr) as u32;
+        let not_capture = u32::from(board.squares[mv.to as usize].is_none());
+        let not_prom = u32::from(!mv.promote);
         let drop_pen = match mv.drop_kind {
-            None => 0,
+            None => 0u32,
             Some(PieceKind::Gold | PieceKind::Silver) => 1,
             Some(PieceKind::Rook | PieceKind::Bishop) => 2,
             Some(_) => 3,
         };
-        (dist > 1, not_capture, dist, not_prom, drop_pen)
-    });
+        (u32::from(dist > 1) << 16) | (not_capture << 12) | (dist << 8) | (not_prom << 4) | drop_pen
+    };
+    if len <= 128 {
+        let mut keyed = [0u64; 128];
+        let mut orig = [Move {
+            from: None,
+            to: 0,
+            promote: false,
+            drop_kind: None,
+        }; 128];
+        orig[..len].copy_from_slice(moves);
+        for (i, &mv) in orig[..len].iter().enumerate() {
+            keyed[i] = (u64::from(calc_key(mv)) << 8) | (i as u64);
+        }
+        keyed[..len].sort_unstable();
+        for (dst, &kv) in moves.iter_mut().zip(keyed[..len].iter()) {
+            *dst = orig[(kv & 0xFF) as usize];
+        }
+    } else {
+        moves.sort_unstable_by_key(|&mv| calc_key(mv));
+    }
 }
 
 fn interposition_piece_rank(mv: Move) -> u8 {
@@ -579,6 +613,79 @@ fn interposition_piece_rank(mv: Move) -> u8 {
         Some(PieceKind::Rook) => 6,
         _ => 7,
     }
+}
+
+#[inline]
+fn delayed_inter_sort_key(ksq: Option<u8>, mv: Move) -> u32 {
+    let dist = ksq.map_or(0u32, |k| {
+        (file_of(mv.to) - file_of(k))
+            .abs()
+            .max((rank_of(mv.to) - rank_of(k)).abs()) as u32
+    });
+    (u32::from(mv.from.is_none()) << 24)
+        | (dist << 16)
+        | (u32::from(mv.to) << 8)
+        | (u32::from(interposition_piece_rank(mv)) << 1)
+        | u32::from(!mv.promote)
+}
+
+/// Zero-allocation partition of AND-node evasions into eager moves (`real` +
+/// one cheapest representative per blocking square / board source-dest pair)
+/// and redundant deferred interpositions into `out`, returning `defer_start`.
+pub(crate) fn build_delayed_evasions_into(
+    board: &Board,
+    real: &MoveList,
+    inter: &mut MoveList,
+    out: &mut MoveList,
+    deferred: &mut MoveList,
+) -> usize {
+    out.clear();
+    for &mv in real.as_slice() {
+        out.push(mv);
+    }
+    if inter.len() <= 1 {
+        for &mv in inter.as_slice() {
+            out.push(mv);
+        }
+        return out.len();
+    }
+    let ksq = board.king_sq(board.turn);
+    inter
+        .as_mut_slice()
+        .sort_unstable_by_key(|&mv| delayed_inter_sort_key(ksq, mv));
+    deferred.clear();
+    let mut seen_drop_sq = [false; 81];
+    let mut seen_pairs = [(0u8, 0u8); 64];
+    let mut seen_pairs_len = 0usize;
+    let mut extra_pairs: Vec<(u8, u8)> = Vec::new();
+    for &mv in inter.as_slice() {
+        if let Some(from) = mv.from {
+            let pair = (from, mv.to);
+            let dup = seen_pairs[..seen_pairs_len].contains(&pair)
+                || (!extra_pairs.is_empty() && extra_pairs.contains(&pair));
+            if dup {
+                deferred.push(mv);
+            } else {
+                if seen_pairs_len < seen_pairs.len() {
+                    seen_pairs[seen_pairs_len] = pair;
+                    seen_pairs_len += 1;
+                } else {
+                    extra_pairs.push(pair);
+                }
+                out.push(mv);
+            }
+        } else if !seen_drop_sq[mv.to as usize] {
+            seen_drop_sq[mv.to as usize] = true;
+            out.push(mv);
+        } else {
+            deferred.push(mv);
+        }
+    }
+    let defer_start = out.len();
+    for &mv in deferred.as_slice() {
+        out.push(mv);
+    }
+    defer_start
 }
 
 /// Partition AND-node evasions into eager moves (`real` + one cheapest
@@ -595,16 +702,7 @@ pub(crate) fn build_delayed_evasions(
         return (real, len);
     }
     let ksq = board.king_sq(board.turn);
-    inter.sort_by_cached_key(|&mv| {
-        let dist = ksq.map_or(0, |k| (file_of(mv.to) - file_of(k)).abs().max((rank_of(mv.to) - rank_of(k)).abs()));
-        (
-            mv.from.is_none(), // board interpositions before drop interpositions
-            dist,
-            mv.to,
-            interposition_piece_rank(mv),
-            u8::from(!mv.promote),
-        )
-    });
+    inter.sort_unstable_by_key(|&mv| delayed_inter_sort_key(ksq, mv));
     let mut reps = Vec::with_capacity(inter.len());
     let mut deferred = Vec::new();
     let mut seen_drop_sq = [false; 81];
@@ -1542,12 +1640,9 @@ impl DfpnSolver {
                     self.aborted = post_ctl.is_aborted_externally();
                     return DfpnResult::Unknown { visits, nodes };
                 };
-                let Ok(true) = check_proof_dag_for_controlled(
-                    board,
-                    &dag,
-                    self.attacker_color,
-                    &mut post_ctl,
-                ) else {
+                let Ok(true) =
+                    check_proof_dag_for_controlled(board, &dag, self.attacker_color, &mut post_ctl)
+                else {
                     self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
                     self.aborted = post_ctl.is_aborted_externally();
                     return DfpnResult::Unknown { visits, nodes };
@@ -1591,7 +1686,13 @@ impl DfpnSolver {
                         pv_minimal: false,
                     };
                 }
-                self.refine_mate(board, vp.pv, ProvenBound::Known(vp.upper_bound), visits, nodes)
+                self.refine_mate(
+                    board,
+                    vp.pv,
+                    ProvenBound::Known(vp.upper_bound),
+                    visits,
+                    nodes,
+                )
             }
         }
     }

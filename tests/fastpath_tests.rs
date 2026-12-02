@@ -49,8 +49,19 @@ fn incremental_hash_matches_recompute() {
         for usi in line.split_whitespace() {
             let mv = Move::from_usi(usi).unwrap();
             let before = b.clone();
+            let peek = before.peek_move_hashes(mv);
             let applied = before.apply(mv);
             let undo = b.make_move(mv);
+            assert_eq!(
+                peek,
+                (
+                    b.hash,
+                    b.board_hash,
+                    b.board_hash2,
+                    before.squares[mv.to as usize].filter(|_| mv.from.is_some())
+                ),
+                "peek_move_hashes mismatch after {usi}"
+            );
             assert_eq!(b, applied, "make_move vs apply mismatch after {usi}");
             for color in [Color::Black, Color::White] {
                 let mut exp_occ = 0u128;
@@ -60,6 +71,31 @@ fn incremental_hash_matches_recompute() {
                     }
                 }
                 assert_eq!(b.occ(color), exp_occ, "occ drift after {usi}");
+            }
+            for idx in 0..14usize {
+                let mut exp_k = 0u128;
+                for sq in 0..81u8 {
+                    if b.squares[sq as usize].is_some_and(|p| p.kind.index() == idx) {
+                        exp_k |= 1u128 << sq;
+                    }
+                }
+                let kind = [
+                    rust_tsume::piece::PieceKind::Pawn,
+                    rust_tsume::piece::PieceKind::Lance,
+                    rust_tsume::piece::PieceKind::Knight,
+                    rust_tsume::piece::PieceKind::Silver,
+                    rust_tsume::piece::PieceKind::Gold,
+                    rust_tsume::piece::PieceKind::Bishop,
+                    rust_tsume::piece::PieceKind::Rook,
+                    rust_tsume::piece::PieceKind::King,
+                    rust_tsume::piece::PieceKind::Tokin,
+                    rust_tsume::piece::PieceKind::PromotedLance,
+                    rust_tsume::piece::PieceKind::PromotedKnight,
+                    rust_tsume::piece::PieceKind::PromotedSilver,
+                    rust_tsume::piece::PieceKind::Horse,
+                    rust_tsume::piece::PieceKind::Dragon,
+                ][idx];
+                assert_eq!(b.kind_bb(kind), exp_k, "kind_bb drift after {usi}");
             }
             let (eh1, eh2) = b.compute_board_hashes();
             assert_eq!(b.hash, b.compute_hash(), "hash drift after {usi}");
