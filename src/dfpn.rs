@@ -2175,6 +2175,20 @@ impl DfpnSolver {
         // position proves it on the spot, preserving its certificate.
         let ppt_entry = if self.path.contains(&child_board.hash) {
             None
+        } else if self.ppt.is_empty() {
+            // L2 P4 fast path: an empty proof-pieces table can never
+            // return advice, so skip the key construction and map
+            // lookup. The full lookup's first action is
+            // `ctl.check_now()`; reproduce its stop behaviour exactly
+            // (Cancelled/Deadline mark the search aborted).
+            let mut child_ctl = Control::new(self.stop.as_deref(), self.deadline, Some(100_000));
+            match child_ctl.check_now() {
+                Err(StopReason::Cancelled | StopReason::Deadline) => {
+                    self.aborted = true;
+                    None
+                }
+                _ => None,
+            }
         } else {
             let mut child_ctl = Control::new(self.stop.as_deref(), self.deadline, Some(100_000));
             match self
