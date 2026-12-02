@@ -24,6 +24,24 @@ use std::time::Instant;
 const EST_CLAMP: u32 = 1_000_000;
 const MAX_HAND: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
 
+/// Maximum recursion depth (in AND/OR node levels) for certificate
+/// extraction (`extract_rec` / `extract_disproof_rec`). Extraction is
+/// part of the certification boundary: it must fail (`None` / `false`,
+/// which callers map to `Unknown`), never crash the process. Without
+/// a cap, a strategy search on a position whose raw verdict was wrong
+/// dives along simple paths longer than the thread stack holds
+/// (adversarial review finding F1: stack overflow aborting the
+/// process at a 600k step budget on a 4 MiB stack, and at 1M steps
+/// on an 8 MiB stack). 2048 levels cover the 1525-ply Mikrokosmos
+/// class of proofs with margin (depth counts plies from the root;
+/// the deepest admitted frame is depth 2048). Measured post-fix
+/// stack use for a capped dive is between 1 and 2 MiB (clean
+/// failure at 2 MiB, overflow at 1 MiB), so extraction is safe on
+/// standard Rust thread stacks (>= 2 MiB) but not on 1 MiB stacks.
+/// Extraction failure only loses completeness; soundness is gated
+/// by the independent verifiers, never by extraction success.
+const MAX_EXTRACT_DEPTH: usize = 2048;
+
 // Bit-packed hand layout inside `u32` (values 0..=MAX_HAND[k], separated by 1
 // zero guard bit above each field so subtraction borrow propagation detects any
 // componentwise `<` via `(a.wrapping_sub(b) & HAND_BORROW_MASK) != 0`).
@@ -1070,10 +1088,12 @@ impl TtSolver {
             &mut failed,
             &mut on_stack,
             ctl,
+            0,
         )?;
         Ok(if ok { Some(cert) } else { None })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extract_disproof_rec(
         &mut self,
         board: &mut Board,
@@ -1082,7 +1102,15 @@ impl TtSolver {
         failed: &mut HashSet<ExactBoardKey>,
         on_stack: &mut HashSet<ExactBoardKey>,
         ctl: &mut Control,
+        depth: usize,
     ) -> Result<bool, StopReason> {
+        if depth > MAX_EXTRACT_DEPTH {
+            // Depth-capped failure (finding F1): soundness is
+            // unaffected (extraction success proves nothing without
+            // verification); only completeness is lost, degrading the
+            // verdict to Unknown.
+            return Ok(false);
+        }
         ctl.step()?;
         let key = ExactBoardKey::from_board(board);
         if (is_or && cert.or_nodes.contains(&key))
@@ -1105,8 +1133,15 @@ impl TtSolver {
             let mut all = true;
             for mv in checking_moves(board) {
                 let undo = board.make_move(mv);
-                let sub =
-                    self.extract_disproof_rec(board, false, cert, failed, on_stack, ctl);
+                let sub = self.extract_disproof_rec(
+                    board,
+                    false,
+                    cert,
+                    failed,
+                    on_stack,
+                    ctl,
+                    depth + 1,
+                );
                 board.unmake_move(mv, undo);
                 if !sub? {
                     all = false;
@@ -1141,8 +1176,15 @@ impl TtSolver {
             let mut chosen = None;
             for mv in ordered {
                 let undo = board.make_move(mv);
-                let sub =
-                    self.extract_disproof_rec(board, true, cert, failed, on_stack, ctl);
+                let sub = self.extract_disproof_rec(
+                    board,
+                    true,
+                    cert,
+                    failed,
+                    on_stack,
+                    ctl,
+                    depth + 1,
+                );
                 board.unmake_move(mv, undo);
                 if sub? {
                     chosen = Some(mv);
@@ -1981,8 +2023,15 @@ impl TtSolver {
         let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
         let mut work = root.clone();
-        let Some(root_id) =
-            self.extract_rec(&mut work, true, &mut dag, &mut memo, &mut on_stack, ctl)?
+        let Some(root_id) = self.extract_rec(
+            &mut work,
+            true,
+            &mut dag,
+            &mut memo,
+            &mut on_stack,
+            ctl,
+            0,
+        )?
         else {
             return Ok(None);
         };
@@ -1990,6 +2039,7 @@ impl TtSolver {
         Ok(Some((dag, root_id)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extract_rec(
         &mut self,
         board: &mut Board,
@@ -1998,7 +2048,14 @@ impl TtSolver {
         memo: &mut HashMap<ExactBoardKey, ProofId>,
         on_stack: &mut HashSet<ExactBoardKey>,
         ctl: &mut Control,
+        depth: usize,
     ) -> Result<Option<ProofId>, StopReason> {
+        if depth > MAX_EXTRACT_DEPTH {
+            // Depth-capped failure (finding F1): extraction failure
+            // degrades the verdict to Unknown; it can never certify
+            // anything by itself.
+            return Ok(None);
+        }
         ctl.step()?;
         let key = ExactBoardKey::from_board(board);
         if let Some(&pid) = memo.get(&key) {
@@ -2021,7 +2078,15 @@ impl TtSolver {
                     let mut all_ok = true;
                     for mv in evs {
                         let undo = board.make_move(mv);
-                        let sub = self.extract_rec(board, true, dag, memo, on_stack, ctl);
+                        let sub = self.extract_rec(
+                            board,
+                            true,
+                            dag,
+                            memo,
+                            on_stack,
+                            ctl,
+                            depth + 1,
+                        );
                         board.unmake_move(mv, undo);
                         match sub? {
                             Some(cid) => replies.push((mv, cid)),
@@ -2043,7 +2108,15 @@ impl TtSolver {
             let candidates = self.ordered_or_proof_candidates(board);
             for mv in candidates {
                 let undo = board.make_move(mv);
-                let sub = self.extract_rec(board, false, dag, memo, on_stack, ctl);
+                let sub = self.extract_rec(
+                    board,
+                    false,
+                    dag,
+                    memo,
+                    on_stack,
+                    ctl,
+                    depth + 1,
+                );
                 board.unmake_move(mv, undo);
                 if let Some(cid) = sub? {
                     found = Some(dag.add_attack(mv, cid));
@@ -2081,7 +2154,15 @@ impl TtSolver {
                 if pn == 0 {
                     for mv in self.ordered_or_proof_candidates(board) {
                         let undo = board.make_move(mv);
-                        let sub = self.extract_rec(board, false, dag, memo, on_stack, ctl);
+                        let sub = self.extract_rec(
+                            board,
+                            false,
+                            dag,
+                            memo,
+                            on_stack,
+                            ctl,
+                            depth + 1,
+                        );
                         board.unmake_move(mv, undo);
                         if let Some(cid) = sub? {
                             found = Some(dag.add_attack(mv, cid));
@@ -2190,5 +2271,284 @@ mod tests {
                 }
             }
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Independent adversarial review (2026-12-02): forged
+    // DisproofCertificate attacks against verify_disproof_certificate.
+    // The certificate fields are module-private, so forgeries can only
+    // be constructed here, inside the crate. Every mutation of a valid
+    // certificate must be rejected; the unmutated original is the
+    // positive control.
+    // -----------------------------------------------------------------
+
+    /// Replay `cert` from `root` exactly as the verifier does and
+    /// collect the board for every certificate key.
+    fn cert_boards(
+        root: &Board,
+        cert: &DisproofCertificate,
+    ) -> HashMap<ExactBoardKey, Board> {
+        let mut boards: HashMap<ExactBoardKey, Board> = HashMap::new();
+        let root_key = ExactBoardKey::from_board(root);
+        boards.insert(root_key, root.clone());
+        let mut stack: Vec<(ExactBoardKey, bool)> = vec![(root_key, true)];
+        let mut seen: HashSet<ExactBoardKey> = HashSet::new();
+        while let Some((key, is_or)) = stack.pop() {
+            if !seen.insert(key) {
+                continue;
+            }
+            let board = boards.get(&key).unwrap().clone();
+            if is_or {
+                for mv in checking_moves(&board) {
+                    let child = board.apply(mv);
+                    let ck = ExactBoardKey::from_board(&child);
+                    boards.entry(ck).or_insert(child);
+                    stack.push((ck, false));
+                }
+            } else if let Some(&mv) = cert.choices.get(&key) {
+                let child = board.apply(mv);
+                let ck = ExactBoardKey::from_board(&child);
+                boards.entry(ck).or_insert(child);
+                stack.push((ck, true));
+            }
+        }
+        boards
+    }
+
+    /// Extract a structurally rich valid certificate (>= 2 AND nodes)
+    /// from the first candidate position that yields one. Follows the
+    /// production gating (raw search first; extraction only after a
+    /// raw NoMate, under a bounded control): ungated extraction on a
+    /// position without a strategy does not terminate usefully.
+    fn rich_valid_cert() -> (Board, DisproofCertificate) {
+        for sfen in [
+            "9/9/9/9/4k4/9/9/9/4R4 b p 1",
+            "9/9/9/9/4k4/9/9/9/4R4 b - 1",
+            "4k4/9/9/9/9/9/9/9/9 b P 1",
+        ] {
+            let board = Board::from_sfen(sfen).unwrap();
+            let mut engine = TtSolver::with_clusters_for_test(64);
+            engine.configure(true, true, 500_000, None, None);
+            if engine.solve(&board).verdict != TtRawVerdict::NoMate {
+                continue;
+            }
+            let mut ctl = Control::new(None, None, Some(1_000_000));
+            if let Ok(Some(cert)) = engine.extract_disproof_certificate(&board, &mut ctl) {
+                if cert.and_nodes.len() >= 2
+                    && verify_disproof_certificate(&board, &cert, &mut Control::unlimited())
+                        == Ok(true)
+                {
+                    return (board, cert);
+                }
+            }
+        }
+        panic!("no candidate position yielded a rich valid certificate");
+    }
+
+    fn verify(root: &Board, cert: &DisproofCertificate) -> bool {
+        verify_disproof_certificate(root, cert, &mut Control::unlimited())
+            .expect("verification under unlimited control must not abort")
+    }
+
+    #[test]
+    fn forged_disproof_certificates_are_rejected() {
+        let (root, cert) = rich_valid_cert();
+        let root_key = ExactBoardKey::from_board(&root);
+        assert!(verify(&root, &cert), "positive control: valid certificate");
+
+        // (1) Root removed from the OR set.
+        let mut c = cert.clone();
+        c.or_nodes.remove(&root_key);
+        assert!(!verify(&root, &c), "rootless certificate accepted");
+
+        // (2) Attacker field flipped.
+        let mut c = cert.clone();
+        c.attacker = cert.attacker.opp();
+        assert!(!verify(&root, &c), "attacker-flipped certificate accepted");
+
+        // (3) One AND node (and its choice) removed: some checking move
+        // of its parent OR node now lands outside the certificate.
+        let mut c = cert.clone();
+        let victim = *c.and_nodes.iter().next().unwrap();
+        c.and_nodes.remove(&victim);
+        c.choices.remove(&victim);
+        assert!(!verify(&root, &c), "certificate with a missing AND node accepted");
+
+        // (4) One non-root OR node removed: the AND choice that leads
+        // to it now points outside the certificate.
+        let boards = cert_boards(&root, &cert);
+        let mut removed_or = false;
+        for (&and_key, &mv) in &cert.choices {
+            let target = ExactBoardKey::from_board(&boards[&and_key].apply(mv));
+            if target != root_key {
+                let mut c = cert.clone();
+                c.or_nodes.remove(&target);
+                assert!(
+                    !verify(&root, &c),
+                    "certificate with a missing OR target accepted"
+                );
+                removed_or = true;
+                break;
+            }
+        }
+        assert!(removed_or, "test needs an AND choice leading to a non-root OR node");
+
+        // (5) Unreachable extra OR node (reachability count mismatch).
+        let mut c = cert.clone();
+        let alien = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/9 b G 1").unwrap();
+        c.or_nodes.insert(ExactBoardKey::from_board(&alien));
+        assert!(!verify(&root, &c), "certificate with unreachable OR node accepted");
+
+        // (6) Unreachable extra AND node with a choice recorded.
+        let mut c = cert.clone();
+        let alien_key = ExactBoardKey::from_board(&alien);
+        c.and_nodes.insert(alien_key);
+        c.choices.insert(
+            alien_key,
+            Move { from: None, to: 40, promote: false, drop_kind: None },
+        );
+        assert!(!verify(&root, &c), "certificate with unreachable AND node accepted");
+
+        // (7) Empty certificate.
+        let c = DisproofCertificate {
+            attacker: root.turn,
+            choices: HashMap::new(),
+            or_nodes: HashSet::new(),
+            and_nodes: HashSet::new(),
+        };
+        assert!(!verify(&root, &c), "empty certificate accepted");
+    }
+
+    #[test]
+    fn forged_certificate_choices_are_rejected() {
+        let (root, cert) = rich_valid_cert();
+        let boards = cert_boards(&root, &cert);
+        let mut swapped = 0usize;
+        let mut bogused = 0usize;
+        for (&and_key, &chosen) in &cert.choices {
+            let board = &boards[&and_key];
+            let (real, inter) = evasion_moves(board);
+            // (a) Choice replaced by a different legal evasion whose
+            // target position is outside the certificate.
+            for cand in real.iter().chain(inter.iter()) {
+                if *cand == chosen {
+                    continue;
+                }
+                let target = ExactBoardKey::from_board(&board.apply(*cand));
+                if !cert.or_nodes.contains(&target) {
+                    let mut c = cert.clone();
+                    c.choices.insert(and_key, *cand);
+                    assert!(
+                        !verify(&root, &c),
+                        "choice swapped to an evasion leaving the certificate accepted"
+                    );
+                    swapped += 1;
+                    break;
+                }
+            }
+            // (b) Choice replaced by a move that is never generated:
+            // the defender king "staying in place".
+            if bogused == 0 {
+                if let Some(ksq) = board.king_sq(board.turn) {
+                    let bogus = Move {
+                        from: Some(ksq),
+                        to: ksq,
+                        promote: false,
+                        drop_kind: None,
+                    };
+                    let mut c = cert.clone();
+                    c.choices.insert(and_key, bogus);
+                    assert!(
+                        !verify(&root, &c),
+                        "bogus non-evasion choice accepted"
+                    );
+                    bogused += 1;
+                }
+            }
+            if swapped > 0 && bogused > 0 {
+                break;
+            }
+        }
+        assert!(bogused > 0, "bogus-choice mutation was not exercised");
+        assert!(
+            swapped > 0,
+            "no AND node had an alternative evasion leaving the certificate"
+        );
+    }
+
+    #[test]
+    fn forged_certificate_for_a_mate_root_is_rejected() {
+        // Mate in 1: every checking move's child is either mated (no
+        // legal evasion exists to record) or escapable only into
+        // positions the forgery does not cover. Any hand-built
+        // certificate must fail.
+        let root = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/9 b G 1").unwrap();
+        let root_key = ExactBoardKey::from_board(&root);
+        let mut cert = DisproofCertificate {
+            attacker: root.turn,
+            choices: HashMap::new(),
+            or_nodes: HashSet::new(),
+            and_nodes: HashSet::new(),
+        };
+        cert.or_nodes.insert(root_key);
+        for mv in checking_moves(&root) {
+            let child = root.apply(mv);
+            let ck = ExactBoardKey::from_board(&child);
+            cert.and_nodes.insert(ck);
+            cert.choices.insert(
+                ck,
+                Move { from: None, to: 0, promote: false, drop_kind: None },
+            );
+        }
+        assert!(!verify(&root, &cert), "forged certificate for a mate root accepted");
+
+        // Variant: children not covered at all.
+        let mut cert2 = DisproofCertificate {
+            attacker: root.turn,
+            choices: HashMap::new(),
+            or_nodes: HashSet::new(),
+            and_nodes: HashSet::new(),
+        };
+        cert2.or_nodes.insert(root_key);
+        assert!(!verify(&root, &cert2), "root-only certificate for a mate root accepted");
+    }
+
+    #[test]
+    fn tainted_exact_entry_cannot_leak_through_dominance_lookup() {
+        // A non-terminal aggregate recorded with the hd taint must only
+        // ever come back as an Exact hit at exactly the same hands.
+        // Under different hands (the dominance directions) it must be
+        // a Miss: the taint must not leak into a generalised hit, and
+        // the values must not be generalised either.
+        let atk = pack_hand(&[1, 0, 0, 0, 0, 0, 0]);
+        let def = pack_hand(&[0; 7]);
+        let atk_more = pack_hand(&[2, 0, 0, 0, 0, 0, 0]);
+        let def_more = pack_hand(&[1, 0, 0, 0, 0, 0, 0]);
+        let mut tt = TtTable::with_clusters_for_test(4);
+        tt.store(111, 222, true, atk, def, 5, 7, 3, None, true, true);
+        for (a, d) in [(atk_more, def), (atk, def_more), (atk_more, def_more)] {
+            match tt.lookup_keys(111, 222, a, d, true, true) {
+                LookupHit::Miss => {}
+                LookupHit::Proven { .. } => {
+                    panic!("tainted Exact entry leaked as Proven to different hands")
+                }
+                LookupHit::Disproven { .. } => {
+                    panic!("tainted Exact entry leaked as Disproven to different hands")
+                }
+                LookupHit::Exact { .. } => {
+                    panic!("tainted Exact entry leaked as Exact to different hands")
+                }
+            }
+        }
+        // Overwriting the same key with a terminal value clears the
+        // entry's taint bit (terminal entries are hd-free by masking).
+        tt.store(111, 222, true, atk, def, 0, INF, 3, None, true, true);
+        let e = tt
+            .clusters
+            .iter()
+            .flatten()
+            .find(|e| e.valid() && e.pn == 0)
+            .expect("terminal entry must exist after overwrite");
+        assert!(!e.hd(), "terminal overwrite must clear the taint bit");
     }
 }
