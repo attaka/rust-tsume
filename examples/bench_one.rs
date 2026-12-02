@@ -19,6 +19,7 @@
 //!   RT_BENCH_ROOT_REBUILD_NODES  override root rebuild node budget (`0` disables)
 //!   RT_BENCH_ROOT_REBUILD_MS     override root rebuild time cap in ms (`none` = None)
 //!   RT_EST_DEPTH / RT_EST_BUDGET / RT_EST_LAZY   estimation knobs
+//!   RT_STAGNATION_TRACE       feature-gated output prefix (per phase)
 //!   RT_DFPN_PROFILE            1 = profile split on stderr
 use rust_tsume::board::Board;
 use rust_tsume::control::{Control, StopReason};
@@ -87,6 +88,10 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(100_000_000);
     let mut solver = DfpnSolver::new(visit_budget);
+    #[cfg(feature = "research-stagnation")]
+    let trace_prefix = std::env::var("RT_STAGNATION_TRACE").ok();
+    #[cfg(feature = "research-stagnation")]
+    solver.set_stagnation_telemetry(trace_prefix.is_some());
 
     let mut rrb = solver.root_rebuild_budget();
     let mut rrb_overridden = false;
@@ -209,6 +214,10 @@ fn main() {
             | DfpnResult::NoMate { visits, nodes }
             | DfpnResult::Unknown { visits, nodes } => (*visits, *nodes),
         };
+        #[cfg(feature = "research-stagnation")]
+        if let Some(prefix) = &trace_prefix {
+            solver.stagnation_telemetry().unwrap().export(&format!("{prefix}.{phase}"), visits, solver.est_nodes()).expect("write stagnation telemetry");
+        }
         let pp_hits_delta = solver.proof_pieces_hits() - hits_before;
         let warm_pp_hit = usize::from(pp_hits_delta > 0 && visits == 0);
         let has_exact_dag = usize::from(solver.last_proof_dag().is_some());

@@ -8,3 +8,4 @@ opt-level = 3
 
 [features]
 research-frontier-witness = []
+research-stagnation = []

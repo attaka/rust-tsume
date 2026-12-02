@@ -56,6 +56,9 @@
 //! avoidance). Estimates that used a repetition leaf are likewise
 //! marked history-dependent.
 
+#[cfg(feature = "research-stagnation")]
+pub mod telemetry;
+
 use crate::board::{Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
@@ -204,6 +207,10 @@ pub enum ProvenBound {
 }
 
 pub struct DfpnSolver {
+    #[cfg(feature = "research-stagnation")]
+    telemetry: Option<telemetry::Telemetry>,
+    #[cfg(test)]
+    traversal_order: Option<Vec<(usize, usize, Move)>>,
     frontier: frontier_witness::FrontierHints,
     nodes: Vec<Node>,
     /// Graph index: full position hash -> arena index. Every created
@@ -588,6 +595,10 @@ fn estimate(
 impl DfpnSolver {
     pub fn new(visit_budget: u64) -> DfpnSolver {
         DfpnSolver {
+            #[cfg(feature = "research-stagnation")]
+            telemetry: None,
+            #[cfg(test)]
+            traversal_order: None,
             nodes: Vec::new(),
             index: HashMap::new(),
             on_path: std::collections::HashSet::new(),
@@ -815,9 +826,27 @@ impl DfpnSolver {
         false
     }
 
+    /// Enable or disable bounded observation for subsequent solves.
+    #[cfg(feature = "research-stagnation")]
+    pub fn set_stagnation_telemetry(&mut self, enabled: bool) {
+        self.telemetry = enabled.then(Default::default);
+    }
+
+    /// Read the last completed solve; board identities are arena IDs, not hashes.
+    #[cfg(feature = "research-stagnation")]
+    pub fn stagnation_telemetry(&self) -> Option<&telemetry::Telemetry> { self.telemetry.as_ref() }
+
     pub fn solve(&mut self, board: &Board) -> DfpnResult {
         let t_total = Instant::now();
         let res = self.solve_inner(board);
+        #[cfg(feature = "research-stagnation")]
+        if let Some(t) = &mut self.telemetry {
+            for e in &t.events {
+                for id in [e.parent_node, e.child_node] {
+                    t.boards.entry(id).or_insert_with(|| self.nodes[id].board.to_sfen());
+                }
+            }
+        }
         self.last_timings.total_us = t_total.elapsed().as_micros() as u64;
         let (final_dag_nodes, final_dag_bytes) = match (
             self.last_proof_dag.as_ref(),
@@ -846,6 +875,10 @@ impl DfpnSolver {
         // previous position's verdict. Review P0-4, 2026-12-01.)
         // Configuration (visit budget, arena cap, cancellation) is
         // deliberately preserved.
+        #[cfg(feature = "research-stagnation")]
+        if let Some(t) = &mut self.telemetry { *t = Default::default(); }
+        #[cfg(test)]
+        { if let Some(v) = &mut self.traversal_order { v.clear(); } }
         self.nodes.clear();
         self.index.clear();
         self.on_path.clear();
@@ -1519,18 +1552,18 @@ impl DfpnSolver {
             .collect())
     }
 
-    fn dfpn(&mut self, idx: usize, thpn: u32, thdn: u32) {
+    fn dfpn(&mut self, idx: usize, thpn: u32, thdn: u32) -> &'static str {
         self.visits += 1;
         if self.visits > self.visit_budget || self.nodes.len() > self.arena_cap {
             self.aborted = true;
-            return;
+            return if self.visits > self.visit_budget { "visit_budget" } else { "arena_cap" };
         }
         if (self.visits == 1 || self.visits.is_multiple_of(64)) && self.cancelled() {
             self.aborted = true;
-            return;
+            return if self.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) { "cancelled" } else { "deadline" };
         }
         if self.nodes[idx].state == NodeState::Terminal {
-            return;
+            return if self.nodes[idx].pn == 0 { "terminal_mate" } else { "terminal_refute" };
         }
         let key = self.nodes[idx].board.hash;
         self.path.push(key);
@@ -1538,9 +1571,10 @@ impl DfpnSolver {
             self.max_depth = self.path.len();
         }
         self.on_path.insert(idx);
-        self.dfpn_inner(idx, thpn, thdn);
+        let outcome = self.dfpn_inner(idx, thpn, thdn);
         self.on_path.remove(&idx);
         self.path.pop();
+        outcome
     }
 
     /// Dominance lookup (disproof direction): true when a stored
@@ -1669,6 +1703,8 @@ impl DfpnSolver {
     /// transposition table, dominance (disproof only), and the
     /// initial-estimation search.
     fn make_child(&mut self, parent: usize, mv: Move) -> usize {
+        #[cfg(feature = "research-stagnation")]
+        if let Some(t) = &mut self.telemetry { t.counters.candidates += 1; }
         let parent_board = self.nodes[parent].board.clone();
         let attacker = !self.nodes[parent].attacker;
         let t_app = if self.prof {
@@ -1696,6 +1732,8 @@ impl DfpnSolver {
         let mut hash_collision = false;
         if !self.path.contains(&child_board.hash) {
             if let Some(&existing) = self.index.get(&child_board.hash) {
+                #[cfg(feature = "research-stagnation")]
+                if let Some(t) = &mut self.telemetry { t.counters.index_hits += 1; }
                 if self.nodes[existing].board != child_board
                     || self.nodes[existing].attacker != attacker
                 {
@@ -1703,6 +1741,8 @@ impl DfpnSolver {
                 } else if self.nodes[existing].history_dependent && !self.ghi_unsafe {
                     self.nodes[parent].history_dependent = true;
                     self.hd_unshared += 1;
+                    #[cfg(feature = "research-stagnation")]
+                    if let Some(t) = &mut self.telemetry { t.counters.history_blocks += 1; }
                     share_blocked_hd = true;
                 } else {
                     self.n_links += 1;
@@ -1743,6 +1783,8 @@ impl DfpnSolver {
         // would replace the shared node in the index.
         let mut register = !share_blocked_hd && !hash_collision;
         if self.path.contains(&child_board.hash) {
+            #[cfg(feature = "research-stagnation")]
+            if let Some(t) = &mut self.telemetry { t.counters.repetitions += 1; }
             pn = INF;
             dn = 0;
             terminal = true;
@@ -1760,7 +1802,13 @@ impl DfpnSolver {
                     proof: Some(LeafProof::Cached(dag)),
                 },
             );
-        } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
+        } else if let Some(&(tpn, tdn)) = {
+            #[cfg(feature = "research-stagnation")]
+            if let Some(t) = &mut self.telemetry { t.counters.tt_lookups += 1; }
+            self.tt.get(&child_board.hash)
+        } {
+            #[cfg(feature = "research-stagnation")]
+            if let Some(t) = &mut self.telemetry { t.counters.tt_hits += 1; }
             pn = tpn;
             dn = tdn;
             if pn == 0 && self.est_lazy {
@@ -1796,6 +1844,8 @@ impl DfpnSolver {
             terminal = t2;
             hist = h2;
         }
+        #[cfg(feature = "research-stagnation")]
+        if terminal { if let Some(t) = &mut self.telemetry { t.counters.settled += 1; } }
         let child_hash = child_board.hash;
         self.nodes.push(Node {
             board: child_board,
@@ -1843,7 +1893,7 @@ impl DfpnSolver {
         }
     }
 
-    fn dfpn_inner(&mut self, idx: usize, thpn: u32, thdn: u32) {
+    fn dfpn_inner(&mut self, idx: usize, thpn: u32, thdn: u32) -> &'static str {
         // Lazy estimation: run the estimation deferred from child
         // creation now, on first visit. The node's own hash is on
         // the path (pushed by `dfpn`), so the seed path drops it.
@@ -1864,7 +1914,7 @@ impl DfpnSolver {
                             self.nodes[idx].state = NodeState::Terminal;
                         }
                     }
-                    return;
+                    return if self.aborted { "aborted" } else if self.nodes[idx].pn == 0 { "terminal_mate" } else { "estimate_return" };
                 }
                 let board = self.nodes[idx].board.clone();
                 let attacker = self.nodes[idx].attacker;
@@ -1877,8 +1927,10 @@ impl DfpnSolver {
                     self.nodes[idx].history_dependent = true;
                 }
                 if terminal {
+                    #[cfg(feature = "research-stagnation")]
+                    if let Some(t) = &mut self.telemetry { t.counters.settled += 1; }
                     self.nodes[idx].state = NodeState::Terminal;
-                    return;
+                    return if self.aborted { "aborted" } else if pn == 0 { "terminal_mate" } else { "terminal_refute" };
                 }
             }
         }
@@ -1892,11 +1944,15 @@ impl DfpnSolver {
             } else {
                 None
             };
+            #[cfg(feature = "research-stagnation")]
+            if let Some(t) = &mut self.telemetry { t.counters.expansions += 1; }
             let moves = gen_moves(&board, attacker);
             if let Some(t) = t_exp {
                 self.t_expand_ns += t.elapsed().as_nanos() as u64;
             }
             if moves.is_empty() {
+                #[cfg(feature = "research-stagnation")]
+                if let Some(t) = &mut self.telemetry { t.counters.settled += 1; }
                 if attacker {
                     self.nodes[idx].pn = INF;
                     self.nodes[idx].dn = 0;
@@ -1905,7 +1961,7 @@ impl DfpnSolver {
                     self.nodes[idx].dn = INF;
                 }
                 self.nodes[idx].state = NodeState::Terminal;
-                return;
+                return if attacker { "terminal_refute" } else { "terminal_mate" };
             }
             self.nodes[idx].state = NodeState::Expanded {
                 moves,
@@ -1915,14 +1971,14 @@ impl DfpnSolver {
         }
 
         // Main loop. Uncreated children count as virtual pn = dn = 1.
-        loop {
+        let outcome = loop {
             if self.aborted {
-                return;
+                return if self.visits > self.visit_budget { "visit_budget" } else if self.nodes.len() > self.arena_cap { "arena_cap" } else if self.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) { "cancelled" } else if self.deadline.is_some_and(|d| Instant::now() >= d) { "deadline" } else { "aborted_external" };
             }
             let attacker = self.nodes[idx].attacker;
             let (moves_len, children) = match &self.nodes[idx].state {
                 NodeState::Expanded { moves, children } => (moves.len(), children.clone()),
-                _ => return,
+                _ => return "not_expanded",
             };
             let pending = moves_len - children.len();
 
@@ -1962,7 +2018,7 @@ impl DfpnSolver {
                 self.nodes[idx].history_dependent = true;
             }
             if pn_n >= thpn || dn_n >= thdn {
-                break;
+                break "threshold";
             }
 
             // Best expandable child by the selection key (OR: pn,
@@ -1977,11 +2033,13 @@ impl DfpnSolver {
             };
             let mut best = usize::MAX;
             let mut best_key = INF;
+            let mut cycle_guarded = false;
             for &(_, c) in &children {
                 if self.nodes[c].state == NodeState::Terminal {
                     continue;
                 }
                 if self.on_path.contains(&c) {
+                    cycle_guarded = true;
                     continue; // graph cycle guard: never re-enter an ancestor
                 }
                 let k = key(self, c);
@@ -1998,7 +2056,7 @@ impl DfpnSolver {
                 continue;
             }
             if best == usize::MAX {
-                break; // nothing expandable and nothing pending
+                break if cycle_guarded { "cycle_guard_no_viable_child" } else { "no_viable_child" }; // nothing expandable and nothing pending
             }
             let mut second_val = if pending > 0 { 1 } else { INF };
             for &(_, c) in &children {
@@ -2030,13 +2088,47 @@ impl DfpnSolver {
                     self.create_batch(idx);
                     continue;
                 }
-                break;
+                break "child_threshold";
             }
-            self.dfpn(best, thpn_c, thdn_c);
+            #[cfg(test)]
+            { if let Some(v) = &mut self.traversal_order { if v.len() < 100_000 { v.push((idx, best, children.iter().find(|(_, c)| *c == best).unwrap().0)); } } }
+            #[cfg(feature = "research-stagnation")]
+            let eligible_second = if self.telemetry.is_some() { children.iter().filter(|(_, c)| *c != best && self.nodes[*c].state != NodeState::Terminal && !self.on_path.contains(c)).map(|(_, c)| key(self, *c)).min() } else { None };
+            #[cfg(feature = "research-stagnation")]
+            let observation = if let Some(t) = &mut self.telemetry {
+                let id = if t.events.len() < telemetry::Telemetry::CAP {
+                    let id = t.events.len();
+                    let mv = children.iter().find(|(_, c)| *c == best).unwrap().0;
+                    t.events.push(telemetry::Event { id, parent_event: t.stack.last().copied().flatten(),
+                        depth: t.stack.len() + 1, parent_node: idx, child_node: best, selected_move: mv,
+                        attacker: self.nodes[best].attacker, pre_pn: bpn, pre_dn: bdn, post_pn: bpn, post_dn: bdn,
+                        best: best_key, second: second_val, eligible_second, eligible_gap: eligible_second.map(|v| v.saturating_sub(best_key)), pre_history: self.nodes[best].history_dependent, post_history: self.nodes[best].history_dependent, gap: second_val.saturating_sub(best_key),
+                        threshold_pn: thpn_c, threshold_dn: thdn_c, outcome: "pending", elapsed_ns: 0,
+                        visits: 0, estimate_nodes: 0, counters: Default::default() });
+                    Some(id)
+                } else { t.dropped += 1; None };
+                t.stack.push(id);
+                Some((id, self.visits, self.est_nodes, t.counters, Instant::now()))
+            } else { None };
+            let child_outcome = self.dfpn(best, thpn_c, thdn_c);
+            #[cfg(not(feature = "research-stagnation"))]
+            let _ = child_outcome;
+            #[cfg(feature = "research-stagnation")]
+            if let Some((id, visits, est_nodes, counters, started)) = observation {
+                let t = self.telemetry.as_mut().unwrap();
+                t.stack.pop();
+                if let Some(id) = id {
+                    let e = &mut t.events[id];
+                    e.post_pn = self.nodes[best].pn; e.post_dn = self.nodes[best].dn; e.post_history = self.nodes[best].history_dependent;
+                    e.outcome = child_outcome; e.elapsed_ns = started.elapsed().as_nanos();
+                    e.visits = self.visits - visits; e.estimate_nodes = self.est_nodes - est_nodes;
+                    e.counters = t.counters.delta(counters);
+                }
+            }
             if self.nodes[best].history_dependent {
                 self.nodes[idx].history_dependent = true;
             }
-        }
+        };
 
         // Store to the transposition table and the dominance index
         // unless the result depended on the current path (repetition
@@ -2044,6 +2136,8 @@ impl DfpnSolver {
         if !self.nodes[idx].history_dependent {
             let board = self.nodes[idx].board.clone();
             let v = (self.nodes[idx].pn, self.nodes[idx].dn);
+            #[cfg(feature = "research-stagnation")]
+            if let Some(t) = &mut self.telemetry { if self.tt.contains_key(&board.hash) { t.counters.tt_replacements += 1; } }
             self.tt.insert(board.hash, v);
             if self.use_dominance && v.1 == 0 {
                 let entries = self.dom.entry(board_key(&board)).or_default();
@@ -2069,6 +2163,7 @@ impl DfpnSolver {
                 }
             }
         }
+        outcome
     }
 
     /// Proven forced-mate plies bound below `idx` for child selection in
@@ -2668,6 +2763,33 @@ mod tests {
             to: 1,
             promote: false,
             drop_kind: None,
+        }
+    }
+
+    #[cfg(feature = "research-stagnation")]
+    #[test]
+    fn observation_preserves_bounded_traversal() {
+        let board = Board::from_sfen("8k/7P1/7L1/9/9/9/9/9/9 b GP 1").unwrap();
+        let mut plain = DfpnSolver::new(500);
+        let mut observed = DfpnSolver::new(500);
+        plain.set_proof_only(true);
+        observed.set_proof_only(true);
+        plain.set_est_config(0, 0, true);
+        observed.set_est_config(0, 0, true);
+        observed.set_stagnation_telemetry(true);
+        plain.traversal_order = Some(Vec::new());
+        observed.traversal_order = Some(Vec::new());
+        let a = plain.solve(&board);
+        let b = observed.solve(&board);
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        assert_eq!(plain.traversal_order, observed.traversal_order);
+        let t = observed.stagnation_telemetry().unwrap();
+        assert!(!t.events.is_empty());
+        assert_eq!(t.dropped, 0);
+        for e in &t.events {
+            assert!(t.boards.contains_key(&e.parent_node));
+            assert!(t.boards.contains_key(&e.child_node));
+            if let Some(p) = e.parent_event { assert!(p < e.id); }
         }
     }
 
