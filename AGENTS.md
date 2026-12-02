@@ -1,5 +1,8 @@
 # AGENTS.md — rust-tsume Research & Engineering Knowledge Base
 
+> The canonical research mission is [`MISSION.md`](MISSION.md). The invariants and
+> prohibitions below are non-negotiable constraints on that mission.
+
 This file preserves architectural invariants, mathematical proofs, known pitfalls, and roadmap state across sessions.
 
 ---
