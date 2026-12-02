@@ -18,15 +18,20 @@ use std::sync::Mutex;
 /// shared between calls; the exclusion search asks about the same
 /// terminal positions at many search nodes. Capped: once full,
 /// results simply stop being stored.
-static MATE_MODULO_CACHE: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+///
+/// The key is [`Board::position_key`] (~128 bits), not the 64-bit
+/// Zobrist key: this cache is consulted by the independent line
+/// verifier, so a collision would let the filter and the verifier
+/// agree on a wrong verdict for a different position.
+static MATE_MODULO_CACHE: Mutex<Option<HashMap<(u64, u64), bool>>> = Mutex::new(None);
 const MATE_MODULO_CACHE_CAP: usize = 200_000;
 
-fn mate_modulo_cache_get(key: u64) -> Option<bool> {
+fn mate_modulo_cache_get(key: (u64, u64)) -> Option<bool> {
     let guard = MATE_MODULO_CACHE.lock().unwrap();
     guard.as_ref().and_then(|m| m.get(&key).copied())
 }
 
-fn mate_modulo_cache_put(key: u64, value: bool) {
+fn mate_modulo_cache_put(key: (u64, u64), value: bool) {
     let mut guard = MATE_MODULO_CACHE.lock().unwrap();
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() < MATE_MODULO_CACHE_CAP {
@@ -63,7 +68,7 @@ pub fn is_interposition(board: &Board, mv: Move) -> bool {
 fn mate_modulo_ctl(
     board: &Board,
     depth: usize,
-    memo: &mut HashMap<u64, bool>,
+    memo: &mut HashMap<(u64, u64), bool>,
     ctl: &mut Control,
 ) -> Result<bool, StopReason> {
     ctl.step()?;
@@ -76,7 +81,7 @@ fn mate_modulo_ctl(
     if depth > 40 {
         return Err(StopReason::NodeBudget);
     }
-    let key = board.key();
+    let key = board.position_key();
     if let Some(&v) = memo.get(&key) {
         return Ok(v);
     }
