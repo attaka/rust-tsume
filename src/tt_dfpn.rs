@@ -846,7 +846,7 @@ impl TtSolver {
         let reprove_blocked =
             reprove_avoid.is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(board)));
 
-        if self.path.contains(&child_hash) {
+        if self.path.contains(&child_hash) || reprove_blocked {
             board.unmake_move(mv, undo);
             return ChildState {
                 mv,
@@ -861,7 +861,7 @@ impl TtSolver {
                 hd: true,
                 ph: None,
                 dh: None,
-                reprove_blocked: false,
+                reprove_blocked,
             };
         }
 
@@ -1270,7 +1270,7 @@ impl TtSolver {
                 let (atk_need, def_cap, win_mv) = if is_or {
                     let wi = settled_idx.expect("OR pn==0 must have winning child");
                     let c = &children[wi];
-                    let (c_atk, c_def) = c.ph.unwrap_or(([0; 7], cur_def));
+                    let (c_atk, c_def) = c.ph.unwrap_or((cur_atk, cur_def));
                     (
                         adjust_atk_hand_back_or(c.mv, c.captured, c_atk),
                         c_def,
@@ -1281,17 +1281,16 @@ impl TtSolver {
                     let mut atk_need = [0u8; 7];
                     let mut def_cap = MAX_HAND;
                     for c in &children {
-                        if let Some((c_atk, c_def)) = c.ph {
-                            for (dst, src) in atk_need.iter_mut().zip(c_atk.iter()) {
-                                if *src > *dst {
-                                    *dst = *src;
-                                }
+                        let (c_atk, c_def) = c.ph.unwrap_or((cur_atk, cur_def));
+                        for (dst, src) in atk_need.iter_mut().zip(c_atk.iter()) {
+                            if *src > *dst {
+                                *dst = *src;
                             }
-                            let adj_def = adjust_def_hand_back_and(c.mv, c.captured, c_def);
-                            for (dst, src) in def_cap.iter_mut().zip(adj_def.iter()) {
-                                if *src < *dst {
-                                    *dst = *src;
-                                }
+                        }
+                        let adj_def = adjust_def_hand_back_and(c.mv, c.captured, c_def);
+                        for (dst, src) in def_cap.iter_mut().zip(adj_def.iter()) {
+                            if *src < *dst {
+                                *dst = *src;
                             }
                         }
                     }

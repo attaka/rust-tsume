@@ -143,6 +143,52 @@ Tested on commit `e69a828` (`git_dirty=0`, 8 problems, `T3_T4_tt`). Every solved
    - **Confluence double-counting (`sum_mask`)**: Without KomoringHeights-style `DoubleCountElimination` (`sum_mask`), open-board transpositions in `okamura-2004` accumulate inflated `(pn, dn)` sums across merged paths and drive `max_depth` out to `76` (beyond the 59-move line).
    - **Lack of partial-board proof/disproof transfer (`FootprintTsume` `LemmaTable`)**: On an empty 9×9 board, every king shift leaves distant empty squares identical locally; whole-board Zobrist keys (`board_hash`) miss shifted king neighborhoods.
    - **Check-generation branching & upfront child init**: Even after `order_checking_moves`, `init_child` evaluates all eager checks upfront (~40 checks on open board) and `checking_moves` still tests every pseudo-legal drop/board check sequentially without bitboard attack tables or lazy MovePicker.
+   - **Scale reference (8-thread `KomoringHeights`, `kh-opt`, `Threads=8`, `USI_Hash=1024`, `PostSearchLevel=None`, 30s)**: Reached `191,895,086` nodes (`6,630,785` nps, `seldepth 63`) and still returned `checkmate timeout`, confirming `okamura-2004` exceeds 190M single/multi-threaded nodes without stronger partial-board/structural pruning.
+
+---
+
+## Reproducibility Commands
+
+Build the release runner from a clean checkout:
+```bash
+cargo build --release --example bench_one
+# Optional (Stage 1 frontier-witness comparison):
+cargo build --release --example bench_one --features research-frontier-witness
+```
+
+Run each stage's reproducible benchmark (streaming CSV + `.env.json` with git SHA and binary hash):
+```bash
+# Stage 1 (default + optional frontier-witness)
+python3 bench/run_phase_t_screen.py --problems bench/problems_phase_t.tsv --configs A,B16,B32,B64,B128,B,L_1_64,L_1_300,L_3_300,G,F --out bench/results/phase_t_screen.csv --runner target/release/examples/bench_one --timeout 32 --policy-label default
+
+# Stage 2 (T-1 + T-2 ablation)
+python3 bench/run_phase_t_screen.py --problems bench/problems_phase_t.tsv --configs A,B,T1_static,T1_T2_static_delay,T1_T2_adaptive_delay --out bench/results/phase_t_stage2.csv --runner target/release/examples/bench_one --timeout 32 --policy-label stage2
+
+# Stage 3 (T-3 + T-4 TT engine ablation)
+python3 bench/run_phase_t_screen.py --problems bench/problems_phase_t.tsv --configs T1_T2_static_delay,T3_T4_tt,T3_T4_tt_nodelay --out bench/results/phase_t_stage3.csv --runner target/release/examples/bench_one --timeout 32 --policy-label stage3
+
+# Stage 4 (bitboard occ + make/unmake + def_cap/atk_cap generalization)
+python3 bench/run_phase_t_screen.py --problems bench/problems_phase_t.tsv --configs T3_T4_tt --out bench/results/phase_t_stage4.csv --runner target/release/examples/bench_one --timeout 32 --policy-label stage4
+
+# Extended 180s okamura-2004 probe
+RT_EST_MODE=static RT_EST_DEPTH=0 RT_EST_BUDGET=0 RT_EST_LAZY=0 RT_DELAYED_INTER=1 RT_TT_ENGINE=1 RT_TT_MB=1024 RT_BENCH_SOLVE_MODE=proof_dag_only RT_BENCH_DEADLINE_MS=180000 RT_BENCH_VISIT_BUDGET=1000000000 RT_BENCH_SFEN="4k4/9/9/9/9/9/9/9/9 b B4G2S9P2rb2s4n4l9p 1" target/release/examples/bench_one
+```
+
+---
+
+## Adversarial Self-Review & Default-Behavior Audit
+
+1. **Default-Behavior Invariance**:
+   - `DfpnSolver::new` preserves all pre-Phase-T defaults: `EstMode::Legacy`, `delayed_interpositions = false`, `use_tt_engine = false`, `tt_mb = 256`, `SolveMode::Full`, `MinimizationPolicy::ProofDagGuided`, `DisproofSeedPolicy::Off`. All Stage 1–4 features remain strictly opt-in via setters or `RT_*` environment variables (verified by `dfpn_default_configuration_is_unchanged`).
+   - Only shared core speedup affecting the default path is O(1) `Board::king_sq_cache` and bitboard `Board::occ` iteration in `movegen.rs`, cross-checked against `Board::apply`, full square scans, `movegen_equiv_tests`, and `fastpath_tests`.
+2. **Adversarial Fixes Applied Before PR**:
+   - **`reprove_blocked` TT bypass (`src/tt_dfpn.rs`)**: `init_child` previously checked `self.tt.lookup_keys` before testing `reprove_blocked`. During `extract_rec` on-demand re-proving with `Some(on_stack)`, a TT hit on an `on_stack` child could re-enter the blocked cycle. Fixed by rejecting `self.path.contains(&child_hash) || reprove_blocked` *before* TT lookup.
+   - **Conservative fallback on `pn_n == 0` aggregation (`src/tt_dfpn.rs`)**: Replaced `c.ph.unwrap_or(([0; 7], cur_def))` on OR nodes with conservative `(cur_atk, cur_def)`, and handled any `None` child proof hand on AND nodes conservatively (`c.ph.unwrap_or((cur_atk, cur_def))`) so an unpopulated leaf can never over-generalize proof bounds.
+   - **Engagement assertions (Muse F17 discipline)**: Added assertions that the 128-slot TT eviction test executes `> 128` visits (`stats.visits > 128`) and the `def_cap`/`atk_cap` generalization suite triggers `dominance_hits() > 0`.
+3. **Explicit Remaining Limitations**:
+   - `okamura-2004` remains `unknown` in 30s (`14.32M` visits) and 180s (`77.09M` visits) single-threaded; solving it will be tackled in Stage 5 (`DoubleCountElimination`, `ProofFootprint`, `LemmaTable`, parallel search, TT capacity tuning).
+   - No `Unknown` is ever reported as `NoMate`; every solved `Mate` in `ProofDagOnly` passes independent `check_proof_dag_for_controlled`.
+
 
 
 

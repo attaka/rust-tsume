@@ -89,6 +89,11 @@ fn tt_engine_tiny_tt_eviction_still_extracts_verified_proof_dag() {
         TtVerdict::Mate,
         "z010 must still solve under 128-slot TT"
     );
+    assert!(
+        stats.visits > 128,
+        "expected z010 under 128-slot TT to exceed table capacity and force evictions (visits={})",
+        stats.visits
+    );
     let mut ctl = Control::new(None, None, Some(5_000_000));
     let (dag, _) = engine
         .extract_proof_dag(&z010, &mut ctl)
@@ -211,6 +216,7 @@ fn tt_engine_def_cap_and_atk_cap_generalization_soundness() {
         // Double-king captures + reverse check under hand transfers
         "4k4/3g5/4P4/9/9/9/9/4r4/4K4 b SG2p 1",
     ];
+    let mut total_dom_hits = 0u64;
     for delay in [true, false] {
         for sfen in lattice_positions {
             let board = Board::from_sfen(sfen).unwrap();
@@ -222,7 +228,9 @@ fn tt_engine_def_cap_and_atk_cap_generalization_soundness() {
             s.set_delayed_interpositions(delay);
             s.set_solve_mode(SolveMode::ProofDagOnly);
 
-            match (expected, s.solve(&board)) {
+            let res = s.solve(&board);
+            total_dom_hits += s.dominance_hits();
+            match (expected, res) {
                 (OracleVerdict::Mate(_), DfpnResult::Mate { .. }) => {
                     let dag = s
                         .last_proof_dag()
@@ -245,5 +253,67 @@ fn tt_engine_def_cap_and_atk_cap_generalization_soundness() {
                 ),
             }
         }
+    }
+    // Also verify a hand-transferring mate (z010 + shrunk defender hand) actually engages dominance.
+    for sfen in [
+        "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+        "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn16p 1",
+    ] {
+        let board = Board::from_sfen(sfen).unwrap();
+        let mut s = DfpnSolver::new(200_000);
+        s.set_use_tt_engine(true);
+        s.set_tt_mb(1);
+        s.set_use_dominance(true);
+        s.set_delayed_interpositions(true);
+        s.set_solve_mode(SolveMode::ProofDagOnly);
+        match s.solve(&board) {
+            DfpnResult::Mate { .. } => {
+                total_dom_hits += s.dominance_hits();
+                let dag = s.last_proof_dag().unwrap();
+                assert_eq!(
+                    check_proof_dag_for_controlled(
+                        &board,
+                        dag,
+                        board.turn,
+                        &mut Control::unlimited()
+                    ),
+                    Ok(true)
+                );
+            }
+            other => panic!("expected Mate on {sfen}, got {other:?}"),
+        }
+    }
+    assert!(
+        total_dom_hits > 0,
+        "expected bi-directional dominance to engage on lattice suite"
+    );
+}
+
+#[test]
+fn dfpn_default_configuration_is_unchanged() {
+    use rust_tsume::dfpn::EstMode;
+    use rust_tsume::shortest::{DisproofSeedPolicy, MinimizationPolicy};
+
+    let mut s = DfpnSolver::new(200_000);
+    assert_eq!(s.est_mode(), EstMode::Legacy);
+    assert!(!s.delayed_interpositions());
+    assert!(!s.use_tt_engine());
+    assert_eq!(s.tt_mb(), 256);
+    assert_eq!(s.solve_mode(), SolveMode::Full);
+    assert_eq!(s.minimization_policy(), MinimizationPolicy::ProofDagGuided);
+    assert_eq!(s.disproof_seed_policy(), DisproofSeedPolicy::Off);
+
+    let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    match s.solve(&z076) {
+        DfpnResult::Mate { pv, pv_minimal, .. } => {
+            assert!(pv_minimal);
+            assert_eq!(pv.len(), 3);
+            let dag = s.last_proof_dag().unwrap();
+            assert_eq!(
+                check_proof_dag_for_controlled(&z076, dag, z076.turn, &mut Control::unlimited()),
+                Ok(true)
+            );
+        }
+        other => panic!("expected default Mate on z076, got {other:?}"),
     }
 }
