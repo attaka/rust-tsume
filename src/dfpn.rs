@@ -1764,6 +1764,49 @@ impl DfpnSolver {
                             ) || post_ctl.check_now().is_err()
                             {
                                 self.aborted = true;
+                                // Salvage a verified improvement: when the
+                                // bounded loop was cut by the deadline after
+                                // at least one iteration produced an
+                                // independently verified proof strictly
+                                // better than the incoming bound, keep that
+                                // proof (as a non-minimal Mate) instead of
+                                // discarding it. This mirrors the
+                                // node-budget stop path below. Soundness:
+                                // `best_proof` passed
+                                // `check_proof_dag_for` +
+                                // `verify_proof_dag_covering` inside the
+                                // minimization loop, and `pv_minimal` stays
+                                // false. The mudaai finish runs under a
+                                // fresh node-budgeted control (the shared
+                                // deadline has already passed); an external
+                                // cancel still aborts it via `stop_arc`,
+                                // and any control error degrades to
+                                // `Unknown` as before.
+                                if let (Some(bp), Some(pv2)) =
+                                    (best_proof.as_ref(), best_pv.as_ref())
+                                {
+                                    if visits > 0 && best_plies < ub {
+                                        self.last_proven_bound = Some(best_plies);
+                                        self.last_covering_proof_dag = Some(Arc::clone(bp));
+                                        self.last_proof_dag = Some(Arc::clone(bp));
+                                        let mut salvage_ctl =
+                                            Control::new(stop_arc.as_deref(), None, Some(200_000));
+                                        let _ = self.ppt.insert_dag_controlled(
+                                            board,
+                                            Arc::clone(bp),
+                                            self.attacker_color,
+                                            &mut salvage_ctl,
+                                        );
+                                        return self.finish_with_mudaai(
+                                            board,
+                                            pv2.clone(),
+                                            false,
+                                            visits,
+                                            nodes,
+                                            &mut salvage_ctl,
+                                        );
+                                    }
+                                }
                                 return DfpnResult::Unknown { visits, nodes };
                             }
                             if let Some(bp) = best_proof {
