@@ -857,6 +857,7 @@ fn certified_acyclic_seeds_positive_shogi_disproofs_and_respects_cancellation() 
     let board = Board::from_sfen("9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1").unwrap();
 
     let mut s_cert = DfpnSolver::new(200_000);
+    s_cert.set_use_tt_engine(false);
     s_cert.set_est_config(3, 0, false); // Canonical Config A (3/0/0)
     s_cert.set_disproof_seed_policy(DisproofSeedPolicy::CertifiedAcyclic);
     let cert_pv = match s_cert.solve(&board) {
@@ -875,6 +876,7 @@ fn certified_acyclic_seeds_positive_shogi_disproofs_and_respects_cancellation() 
     };
 
     let mut s_off = DfpnSolver::new(200_000);
+    s_off.set_use_tt_engine(false);
     s_off.set_disproof_seed_policy(DisproofSeedPolicy::Off);
     match s_off.solve(&board) {
         DfpnResult::Mate { pv, pv_minimal, .. } => {
@@ -887,6 +889,7 @@ fn certified_acyclic_seeds_positive_shogi_disproofs_and_respects_cancellation() 
 
     // Cancelled solver under CertifiedAcyclic must yield Unknown, never Mate/NoMate.
     let mut s_cancel = DfpnSolver::new(200_000);
+    s_cancel.set_use_tt_engine(false);
     s_cancel.set_disproof_seed_policy(DisproofSeedPolicy::CertifiedAcyclic);
     let stop = Arc::new(AtomicBool::new(true));
     s_cancel.set_cancellation(Some(stop), None);

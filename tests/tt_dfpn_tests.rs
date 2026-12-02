@@ -299,15 +299,16 @@ fn tt_engine_def_cap_and_atk_cap_generalization_soundness() {
 }
 
 #[test]
-fn dfpn_default_configuration_is_unchanged() {
+fn dfpn_default_configuration_is_the_verified_tt_engine() {
     use rust_tsume::dfpn::EstMode;
     use rust_tsume::shortest::{DisproofSeedPolicy, MinimizationPolicy};
 
     let mut s = DfpnSolver::new(200_000);
     assert_eq!(s.est_mode(), EstMode::Legacy);
     assert!(!s.delayed_interpositions());
-    assert!(!s.use_tt_engine());
-    assert_eq!(s.tt_mb(), 256);
+    assert!(s.use_tt_engine());
+    assert_eq!(s.tt_mb(), rust_tsume::dfpn::DEFAULT_TT_MB);
+    assert_eq!(s.tt_mb(), 64);
     assert_eq!(s.solve_mode(), SolveMode::Full);
     assert_eq!(s.minimization_policy(), MinimizationPolicy::ProofDagGuided);
     assert_eq!(s.disproof_seed_policy(), DisproofSeedPolicy::Off);

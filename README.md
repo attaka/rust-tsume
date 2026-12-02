@@ -7,6 +7,7 @@ Rustで書かれた詰将棋ソルバー。df-pn（proof-number / disproof-numbe
 ## 特徴
 
 - **df-pn探索**：局面グラフの共有、末端推定（限定探索による証明数・反証数の初期値）、遅延展開、優越関係による反証の移転
+- **検証済みTTエンジン（既定）**：固定メモリ8-way TT の df-pn+ で、Mate/NoMate は独立リプレイ検証済みの証明書（`ProofDag` / `DisproofCertificate`）を伴う。`RT_TT_ENGINE=0` で legacy エンジンに切り替え
 - **無駄合の意味論**（`SEMANTICS.md`）：無駄合排除／無駄合許容の2モード。合駒は手数基準で1手ずつ判定し、延命に効く合駒（中合）は手数に数えて手順に残す
 - **証明書**：詰みの証明を全応手を列挙したAND/OR木として構築し、探索を使わない独立チェッカーで検証できる（`src/proof.rs`）。証明駒による証明の再利用にも対応（`src/proofpieces.rs`）
 - **作意照合**（`--sakui`）：作意手順が無駄合込みで詰むこと、他の受けがすべて詰むこと、攻め方の別手に余詰がないことを照合する
@@ -62,7 +63,7 @@ position sfen <SFEN>
 go mate 60000
 ```
 
-探索は `go mate`（ミリ秒）／`go depth`／`go nodes` に対応する。応答は `checkmate <手順>`、`checkmate nomate`（不詰の証明ができた場合のみ）、`checkmate timeout` のいずれかで、未証明を nomate と返すことはない。`USI_Hash` などのオプションは `setoption` で設定する。
+探索は `go mate`（ミリ秒）／`go depth`／`go nodes` に対応する。応答は `checkmate <手順>`、`checkmate nomate`（不詰の証明ができた場合のみ）、`checkmate timeout` のいずれかで、未証明を nomate と返すことはない。`USI_Hash`（MiB）は検証済みTTエンジンのテーブルサイズで、優先順位は **`USI_Hash` > `RT_TT_MB` > 既定 64MiB**。`USI_Hash` は `setoption` で設定する。
 
 ### 環境変数（実験・研究用）
 
@@ -70,8 +71,8 @@ go mate 60000
 
 | 変数 | 既定 | 意味 |
 | --- | --- | --- |
-| `RT_TT_ENGINE` | `0` | `1` で固定メモリ8-way TT の df-pn+ エンジン（証明書検証付き）を使う |
-| `RT_TT_MB` | `256` | `RT_TT_ENGINE=1` 時の TT サイズ（MiB） |
+| `RT_TT_ENGINE` | `1` | `0` / `false` で legacy エンジンに切り替え。既定は証明書検証付き TT |
+| `RT_TT_MB` | `64` | TT サイズ（MiB）。USI では `USI_Hash` が優先 |
 | `RT_EST_MODE` | `legacy` | 末端推定モード（`legacy` / `static` / `adaptive`） |
 | `RT_EST_DEPTH` | `3` | 末端推定の深さ |
 | `RT_EST_BUDGET` | `1200` | 末端推定のノード予算 |
