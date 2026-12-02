@@ -161,6 +161,23 @@ pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
 /// [`verify_sakui`] with an explicit per-alternative node budget
 /// (exposed so tests can exercise the `Unknown` path without a
 /// position that needs millions of nodes).
+/// Nominal (mudaai-filtered) plies remaining from ply `i`.
+///
+/// The alternative search must use the composed line's *nominal* length.
+/// Using the raw input length lets a futile interposition add plies and
+/// turns a longer non-unique line into a false tsumekawari (review P2).
+fn nominal_remaining(positions: &[Board], line: &[Move], i: usize) -> usize {
+    if i % 2 == 0 {
+        let (filtered, _) = crate::mudaai::filter_pv(&positions[i], &line[i..]);
+        filtered.len().saturating_sub(1)
+    } else if i + 1 < line.len() {
+        let (filtered, _) = crate::mudaai::filter_pv(&positions[i + 1], &line[i + 1..]);
+        filtered.len()
+    } else {
+        0
+    }
+}
+
 pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> SakuiReport {
     let line_valid = verify_line_modulo(board, line);
     if !line_valid {
@@ -185,7 +202,7 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
     let mut attackers = Vec::new();
     for i in 0..line.len() {
         let pos = &positions[i];
-        let remaining_after = line.len() - i - 1;
+        let remaining_after = nominal_remaining(&positions, line, i);
         if i % 2 == 1 {
             let alts: Vec<Move> = legal_moves(pos)
                 .into_iter()
