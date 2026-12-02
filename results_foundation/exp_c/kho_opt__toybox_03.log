@@ -1,0 +1,19 @@
+id name KomoringHeights  1.1.0 64AVX2
+id author by yaneurao , komori-n
+option name Threads type spin default 4 min 1 max 127
+option name MultiPV type spin default 1 min 1 max 800
+option name USI_Hash type spin default 4096 min 1 max 33554432
+option name WriteDebugLog type string default 
+option name GenerateAllLegalMoves type check default true
+option name NodesLimit type spin default 0 min 0 max 9223372036854775807
+option name PvInterval type spin default 1000 min 0 max 1000000
+option name RootIsAndNodeIfChecked type check default false
+option name MudaaiPrune type check default false
+option name TsumePv type check default true
+option name ScoreCalculation type combo default Ponanza var None var Dn var MinusPn var Ponanza
+option name PostSearchLevel type combo default MinLength var None var UpperBound var MinLength
+usiok
+readyok
+info time 3 nodes 716 nps 238666 hashfull 0 depth 0 seldepth 11 score mate 11 string # 1st result: mate in 11(upper_bound:11)
+info time 3 nodes 716 nps 238666 hashfull 0 currmove L*5b score mate 11 depth 1 seldepth 11 pv L*5b 5a4a B*3b 4a3a 3b2a+ 3a2a L*2b 2a3a L*3b 3a4a L*4b
+checkmate L*5b 5a4a B*3b 4a3a 3b2a+ 3a2a L*2b 2a3a L*3b 3a4a L*4b

@@ -1,0 +1,31 @@
+id name YaneuraOuMateEngine 9.80git 64AVX2
+id author yaneurao
+option name Threads type spin default 4 min 1 max 1024
+option name NumaPolicy type string default auto
+option name USI_Ponder type check default false
+option name Stochastic_Ponder type check default false
+option name DepthLimit type spin default 0 min 0 max 2147483647
+option name NodesLimit type spin default 0 min 0 max 9223372036854775807
+option name DebugLogFile type string default <empty>
+option name USI_Hash type spin default 1024 min 1 max 33554432
+option name PvInterval type spin default 1000 min 0 max 100000
+option name SolverType type combo default 32bitNodeSolver var 32bitNodeSolver var 64bitNodeSolver
+usiok
+info string Using 1 thread
+info string DfPn memory allocation , USI_Hash = 1024 [MB]
+readyok
+info time 1010 nodes 585955 nps 580153 hashfull 47 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 2021 nodes 1222413 nps 604855 hashfull 100 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 3023 nodes 2088675 nps 690927 hashfull 175 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 4132 nodes 3270882 nps 791597 hashfull 283 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 5133 nodes 4264583 nps 830816 hashfull 377 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 6135 nodes 5361025 nps 873842 hashfull 483 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 7136 nodes 6364462 nps 891880 hashfull 577 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 8137 nodes 7455516 nps 916248 hashfull 675 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 9142 nodes 8255990 nps 903083 hashfull 749 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 10143 nodes 9302979 nps 917182 hashfull 845 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 11177 nodes 10302904 nps 921795 hashfull 932 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info time 12082 nodes 11124628 nps 920760 hashfull 999 pv 3d6g B*5d 2d5d N*6d 7f7d 8d9e 7d9d 9e8f B*7e 8f8g 9d9g 8g8h P*8i 8h7i 7e5g P*6h 6g6h 7i8i 6h7i
+info string Out Of Memory.
+checkmate none
+# go->checkmate wall_ms=12103
