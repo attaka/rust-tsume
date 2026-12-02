@@ -12,6 +12,8 @@ fn derives_a_unique_mate_in_one() {
             assert!(d.report.holds);
             assert!(d.analysis.line_valid);
             assert!(!d.flags.tsumekawari);
+            assert!(d.flags.defender_unique);
+            assert!(d.flags.strict_unique);
             assert!(!d.flags.surplus);
         }
         other => panic!("expected Derived, got {other:?}"),
@@ -25,6 +27,7 @@ fn reports_an_ambiguous_sakui() {
         SakuiOutcome::Derived(d) => {
             assert!(!d.unique, "G*1b and G*2b both mate: {d:?}");
             assert!(d.flags.tsumekawari);
+            assert!(!d.flags.strict_unique);
             assert!(
                 d.analysis.plies[0]
                     .alternatives

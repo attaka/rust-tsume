@@ -37,10 +37,10 @@ rust-tsumeは、詰将棋の正解を発見し、その成立理由を証明し�
 | 1. 速度・健全性・メモリ・解題 | 検証済みTTが既定。Stage 2 (50) 33→44解、z206 12.8s。独立検証・fault injection あり | 実装済み（継続改善） |
 | 2. 無駄合の根拠付き判定 | `SEMANTICS.md`、`mudaai::filter_pv`、`mate_modulo` で判定。判定理由の出力は部分的 | 部分実装 |
 | 3. 作意の復元（解答非参照） | 証明の最長応手線から名目手順を導出（`derive_sakui`）し、全応手・代替手・一意性を返す。同長の防御変化や非限定の分類は未実装 | 部分実装 |
-| 4. 余詰・非限定・変化・駒余り | `derive_sakui` が `SakuiFlags`（余詰・変化・駒余り・一意性）を返し、`equal_length_variations` が同長の防御変化を抽出する。非限定の分類は部分実装 | 部分実装 |
+| 4. 余詰・非限定・変化・駒余り | `derive_sakui` が `SakuiFlags`（余詰・変化・駒余り・strict_unique）を返し、攻方の余詰と同長の防御変化を分離する。非限定の分類は部分実装 | 部分実装 |
 | 5. 各手の成立理由の説明 | `--explain` が証明 DAG を全応手つきの木として展開し、`analyze_line` と `render_analysis` が各手の代替手を Yes/No/Unknown・継続手数つきで説明する。説明文は英語ラベルの初版 | 部分実装 |
 | 6. 独立検証器 | `ProofDag` と `DisproofCertificate` のリプレイ検証を実装 | 実装済み |
-| 7. 超長編・高難度 | z206 (43手) 解題。okamura-2004 (59手) は 120s で Unknown | 部分実装 |
+| 7. 超長編・高難度 | z206 (43手) は 12.8s。okamura-2004 (59手) は Full 300s / ProofDagOnly 300s とも Unknown（proof_ms 263s / 270s） | 部分実装 |
 | 8. 構想・手筋・芸術的特徴の解析 | `line_features` が捨て駒・打・成・駒余り・分岐の構造的特徴を抽出する。芸術的解釈・構想の自動分析は未実装 | 部分実装 |
 
 この表は実測と実装状況のみを記録する。仮説・研究計画は `ROADMAP.md`、`LONG_MATE_ROADMAP.md`、`SOUNDNESS.md` に分けて扱う。
