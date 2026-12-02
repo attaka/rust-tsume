@@ -1,0 +1,31 @@
+=== INT2 chain start 2026-12-02T05:24:58+00:00 HEAD=ed0f05a4be70d07445358079f58de3868ff2b5a0 branch=research/int1-z206-main
+--- contention snapshot (top CPU processes)
+USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
+root        2295 93.8  0.1  15900 13140 ?        R    05:23   1:23 ./target/release/examples/antichain_eval seed17 B
+root         706 13.8  5.3 1807404 438284 ?      Sl   05:22   0:20 /opt/hatch/bin/hatch daemon --runtime-cell-leader=2501
+root         761  0.8  0.0  30436  8088 ?        Sl   05:22   0:00 /opt/hatch/bin/hatch-execd --runtime-cell-leader=2501
+root           1  0.1  0.1  21076 11984 ?        Ss   05:22   0:00 /usr/lib/systemd/systemd
+root          17  0.0  0.1  33972  9792 ?        Ss   05:22   0:00 /usr/lib/systemd/systemd-journald
+root        2293  0.0  0.0   4344  3480 ?        S    05:23   0:00 /bin/bash --norc --noprofile -c umask 0007; ls /usr/bin/time 2>&1; cd ~/workspace/shogi/rust-tsume-c11-closure && time ./target/release/examples/antichain_eval seed17 B
+root        2540  0.0  0.0   4344  2188 ?        S    05:24   0:00 /bin/bash --norc --noprofile -c umask 0007; cd ~/workspace/shogi/rust-tsume-int1-main && rm -f int2_raw_results.txt && nohup bash int2_run.sh > int2_run.log 2>&1 & echo "launched pid $!"
+=== stage full start 2026-12-02T05:24:58+00:00
+INT2	stage=full	verdict=mate	pv_minimal=true	total_ms=862075	pvlen=43	pv_strict_ok=false	pv_modulo_ok=true	filtered_len=43	removed_pairs=0	proven_bound=49	visits=75682	nodes=50527	est_nodes=6229990	proof_ms=210715	refine_ms=650877.3	root_dag_nodes=2466	cov_ub=49	cov_pvlen=49	ss_iters=2	ss_bounded_visits=120740	ss_bounded_nodes=95343	ss_proof_hits=178	ss_disproof_hits=3033	ss_ghi_aborts=0	ss_ghi_repairs=3	ss_proof_entries=3893	ss_disproof_entries=32670	peak_rss_kb=135024	pv=7g8g 7f8h+ 9i8h 6e7g+ 8h7g 5d6f 5b4c+ 3a4c 5a4b 3c4b 9h9b 9a9b N*5d 4b5b N*4d 5b5c G*5b 5c5d 5f6e 5d6e 6g6f 6e5d 6f6e 5d6e 6i6h 5h6h 5g6f 6e5d P*5e 4c5e 6f5e 5d4c 5e5d 4c5d N*6f 5d4c N*5e 4c3c 4d3b+ 2a3b 5e4c+ 3b4c 6f5d
+=== stage full end rc=0 2026-12-02T05:39:21+00:00
+=== stage dag49 start 2026-12-02T05:39:21+00:00
+INT2	stage=dag49	has_dag=false	dag_nodes=0	cov_ub=-1	cov_pvlen=-1	nodes_used=15925760	build_calls=15925759	memo_hits=3021783	stop_reason=Some(Deadline)	total_ms=1200302	peak_rss_kb=5144804
+=== stage dag49 end rc=0 2026-12-02T05:59:22+00:00
+=== stage solver47 start 2026-12-02T05:59:22+00:00
+INT2	stage=solver47	verdict=unknown	nodes=8641536	total_ms=1200032	peak_rss_kb=524400
+=== stage solver47 end rc=0 2026-12-02T06:19:22+00:00
+=== stage nominal43 start 2026-12-02T06:19:22+00:00
+INT2	stage=nominal43	verdict=unknown	nodes=73489408	total_ms=900007	peak_rss_kb=407212
+=== stage nominal43 end rc=0 2026-12-02T06:34:22+00:00
+=== stage nominal41 start 2026-12-02T06:34:22+00:00
+INT2	stage=nominal41	verdict=unknown	nodes=61360128	total_ms=900009	peak_rss_kb=407244
+=== stage nominal41 end rc=0 2026-12-02T06:49:22+00:00
+=== stage verify47 start 2026-12-02T06:49:22+00:00
+INT1	stage=verify47	result=Ok(true)	total_ms=315467	disproven_len=47	ctl_nodes=13507721	peak_rss_kb=181816
+=== stage verify47 end rc=0 2026-12-02T06:54:37+00:00
+=== stage sakui start 2026-12-02T06:54:37+00:00
+=== stage sakui end rc=124 2026-12-02T07:19:37+00:00
+=== INT2 chain done 2026-12-02T07:19:37+00:00
