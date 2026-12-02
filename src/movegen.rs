@@ -1,36 +1,93 @@
 use crate::board::{file_of, make_sq, rank_of, Board, Move, Square};
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 
-fn step_offsets(kind: PieceKind, color: Color) -> Vec<(i32, i32)> {
-    let f = color.forward();
+const STEP_PAWN_B: &[(i32, i32)] = &[(0, -1)];
+const STEP_PAWN_W: &[(i32, i32)] = &[(0, 1)];
+const STEP_KNIGHT_B: &[(i32, i32)] = &[(-1, -2), (1, -2)];
+const STEP_KNIGHT_W: &[(i32, i32)] = &[(-1, 2), (1, 2)];
+const STEP_SILVER_B: &[(i32, i32)] = &[(0, -1), (-1, -1), (1, -1), (-1, 1), (1, 1)];
+const STEP_SILVER_W: &[(i32, i32)] = &[(0, 1), (-1, 1), (1, 1), (-1, -1), (1, -1)];
+const STEP_GOLD_B: &[(i32, i32)] = &[(0, -1), (-1, -1), (1, -1), (-1, 0), (1, 0), (0, 1)];
+const STEP_GOLD_W: &[(i32, i32)] = &[(0, 1), (-1, 1), (1, 1), (-1, 0), (1, 0), (0, -1)];
+const STEP_KING: &[(i32, i32)] = &[
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+    (-1, 0),
+    (1, 0),
+    (-1, 1),
+    (0, 1),
+    (1, 1),
+];
+const STEP_HORSE: &[(i32, i32)] = &[(-1, 0), (1, 0), (0, -1), (0, 1)];
+const STEP_DRAGON: &[(i32, i32)] = &[(-1, -1), (1, -1), (-1, 1), (1, 1)];
+
+const SLIDE_LANCE_B: &[(i32, i32)] = &[(0, -1)];
+const SLIDE_LANCE_W: &[(i32, i32)] = &[(0, 1)];
+const SLIDE_BISHOP: &[(i32, i32)] = &[(-1, -1), (1, -1), (-1, 1), (1, 1)];
+const SLIDE_ROOK: &[(i32, i32)] = &[(-1, 0), (1, 0), (0, -1), (0, 1)];
+
+#[inline]
+fn step_offsets(kind: PieceKind, color: Color) -> &'static [(i32, i32)] {
+    let black = color == Color::Black;
     match kind {
-        PieceKind::Pawn => vec![(0, f)],
-        PieceKind::Knight => vec![(-1, 2 * f), (1, 2 * f)],
-        PieceKind::Silver => vec![(0, f), (-1, f), (1, f), (-1, -f), (1, -f)],
-        k if k.is_gold_like() => vec![(0, f), (-1, f), (1, f), (-1, 0), (1, 0), (0, -f)],
-        PieceKind::King => vec![
-            (-1, -1),
-            (0, -1),
-            (1, -1),
-            (-1, 0),
-            (1, 0),
-            (-1, 1),
-            (0, 1),
-            (1, 1),
-        ],
-        PieceKind::Horse => vec![(-1, 0), (1, 0), (0, -1), (0, 1)],
-        PieceKind::Dragon => vec![(-1, -1), (1, -1), (-1, 1), (1, 1)],
-        _ => vec![],
+        PieceKind::Pawn => {
+            if black { STEP_PAWN_B } else { STEP_PAWN_W }
+        }
+        PieceKind::Knight => {
+            if black { STEP_KNIGHT_B } else { STEP_KNIGHT_W }
+        }
+        PieceKind::Silver => {
+            if black { STEP_SILVER_B } else { STEP_SILVER_W }
+        }
+        k if k.is_gold_like() => {
+            if black { STEP_GOLD_B } else { STEP_GOLD_W }
+        }
+        PieceKind::King => STEP_KING,
+        PieceKind::Horse => STEP_HORSE,
+        PieceKind::Dragon => STEP_DRAGON,
+        _ => &[],
     }
 }
 
-fn slide_dirs(kind: PieceKind, color: Color) -> Vec<(i32, i32)> {
-    let f = color.forward();
+#[inline]
+fn slide_dirs(kind: PieceKind, color: Color) -> &'static [(i32, i32)] {
     match kind {
-        PieceKind::Lance => vec![(0, f)],
-        PieceKind::Bishop | PieceKind::Horse => vec![(-1, -1), (1, -1), (-1, 1), (1, 1)],
-        PieceKind::Rook | PieceKind::Dragon => vec![(-1, 0), (1, 0), (0, -1), (0, 1)],
-        _ => vec![],
+        PieceKind::Lance => {
+            if color == Color::Black { SLIDE_LANCE_B } else { SLIDE_LANCE_W }
+        }
+        PieceKind::Bishop | PieceKind::Horse => SLIDE_BISHOP,
+        PieceKind::Rook | PieceKind::Dragon => SLIDE_ROOK,
+        _ => &[],
+    }
+}
+
+#[inline]
+fn for_each_piece_dest(board: &Board, sq: Square, piece: Piece, mut f: impl FnMut(Square)) {
+    let (f0, r0) = (file_of(sq), rank_of(sq));
+    for &(df, dr) in step_offsets(piece.kind, piece.color) {
+        if let Some(to) = make_sq(f0 + df, r0 + dr) {
+            if !board.squares[to as usize].is_some_and(|p| p.color == piece.color) {
+                f(to);
+            }
+        }
+    }
+    for &(df, dr) in slide_dirs(piece.kind, piece.color) {
+        let (mut cf, mut cr) = (f0, r0);
+        loop {
+            cf += df;
+            cr += dr;
+            let Some(to) = make_sq(cf, cr) else { break };
+            match board.squares[to as usize] {
+                None => f(to),
+                Some(p) => {
+                    if p.color != piece.color {
+                        f(to);
+                    }
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -39,32 +96,7 @@ fn slide_dirs(kind: PieceKind, color: Color) -> Vec<(i32, i32)> {
 /// here (attack detection needs to include the king square).
 pub fn piece_destinations(board: &Board, sq: Square, piece: Piece) -> Vec<Square> {
     let mut out = Vec::new();
-    let (f0, r0) = (file_of(sq), rank_of(sq));
-    for (df, dr) in step_offsets(piece.kind, piece.color) {
-        if let Some(to) = make_sq(f0 + df, r0 + dr) {
-            match board.squares[to as usize] {
-                Some(p) if p.color == piece.color => {}
-                _ => out.push(to),
-            }
-        }
-    }
-    for (df, dr) in slide_dirs(piece.kind, piece.color) {
-        let (mut f, mut r) = (f0, r0);
-        loop {
-            f += df;
-            r += dr;
-            let Some(to) = make_sq(f, r) else { break };
-            match board.squares[to as usize] {
-                None => out.push(to),
-                Some(p) => {
-                    if p.color != piece.color {
-                        out.push(to);
-                    }
-                    break;
-                }
-            }
-        }
-    }
+    for_each_piece_dest(board, sq, piece, |to| out.push(to));
     out
 }
 
@@ -148,9 +180,12 @@ pub fn is_attacked(board: &Board, target: Square, by: Color) -> bool {
             return false;
         }
     }
-    for sq in 0..81u8 {
+    let mut bb = board.occ(by);
+    while bb != 0 {
+        let sq = bb.trailing_zeros() as Square;
+        bb &= bb - 1;
         if let Some(p) = board.squares[sq as usize] {
-            if p.color == by && piece_attacks_square(board, sq, p, target) {
+            if piece_attacks_square(board, sq, p, target) {
                 return true;
             }
         }
@@ -229,21 +264,21 @@ fn drop_square_ok(board: &Board, mover: Color, hk: HandKind, to: Square) -> bool
 fn pseudo_legal_board_moves(board: &Board) -> Vec<Move> {
     let mover = board.turn;
     let mut out = Vec::new();
-    for sq in 0..81u8 {
+    let mut bb = board.occ(mover);
+    while bb != 0 {
+        let sq = bb.trailing_zeros() as Square;
+        bb &= bb - 1;
         let Some(piece) = board.squares[sq as usize] else {
             continue;
         };
-        if piece.color != mover {
-            continue;
-        }
-        for to in piece_destinations(board, sq, piece) {
+        for_each_piece_dest(board, sq, piece, |to| {
             if let Some(dest) = board.squares[to as usize] {
                 if dest.kind == PieceKind::King {
-                    continue; // cannot capture the king
+                    return; // cannot capture the king
                 }
             }
             push_move_variants(&mut out, sq, to, piece);
-        }
+        });
     }
     out
 }
@@ -281,9 +316,12 @@ fn pseudo_legal_moves(board: &Board) -> Vec<Move> {
 /// Squares of `by`-coloured pieces that attack `target`.
 pub fn attackers_of(board: &Board, target: Square, by: Color) -> Vec<Square> {
     let mut out = Vec::new();
-    for sq in 0..81u8 {
+    let mut bb = board.occ(by);
+    while bb != 0 {
+        let sq = bb.trailing_zeros() as Square;
+        bb &= bb - 1;
         if let Some(p) = board.squares[sq as usize] {
-            if p.color == by && piece_attacks_square(board, sq, p, target) {
+            if piece_attacks_square(board, sq, p, target) {
                 out.push(sq);
             }
         }
@@ -311,37 +349,46 @@ pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
     if checkers.is_empty() {
         return (legal_moves(board), inter);
     }
-    let legal = |mv: &Move| !in_check(&board.apply(*mv), mover);
+    let mut work = board.clone();
+    let has_opp_king = board.king_sq(mover.opp()).is_some();
+    let mut is_legal = |mv: Move| -> bool {
+        let u = work.make_move(mv);
+        let ok = !in_check(&work, mover);
+        work.unmake_move(mv, u);
+        ok
+    };
     // King moves (real defences).
     let king_piece = board.squares[ksq as usize].unwrap();
-    for to in piece_destinations(board, ksq, king_piece) {
+    for &(df, dr) in step_offsets(king_piece.kind, king_piece.color) {
+        let Some(to) = make_sq(file_of(ksq) + df, rank_of(ksq) + dr) else {
+            continue;
+        };
         if let Some(dest) = board.squares[to as usize] {
-            if dest.kind == PieceKind::King {
+            if dest.color == mover || dest.kind == PieceKind::King {
                 continue;
             }
         }
         let mv = Move { from: Some(ksq), to, promote: false, drop_kind: None };
-        if legal(&mv) {
+        if is_legal(mv) {
             real.push(mv);
         }
     }
     if checkers.len() == 1 {
         let csq = checkers[0];
         let cpiece = board.squares[csq as usize].unwrap();
+        let occ_mover = board.occ(mover) & !(1u128 << ksq);
+        let mut cands = Vec::with_capacity(2);
         // Captures of the checking piece (real defences).
-        for sq in 0..81u8 {
-            if sq == ksq {
-                continue;
-            }
+        let mut bb = occ_mover;
+        while bb != 0 {
+            let sq = bb.trailing_zeros() as Square;
+            bb &= bb - 1;
             let Some(p) = board.squares[sq as usize] else { continue };
-            if p.color != mover {
-                continue;
-            }
             if piece_attacks_square(board, sq, p, csq) {
-                let mut cands = Vec::new();
+                cands.clear();
                 push_move_variants(&mut cands, sq, csq, p);
-                for mv in cands {
-                    if legal(&mv) {
+                for &mv in &cands {
+                    if is_legal(mv) {
                         real.push(mv);
                     }
                 }
@@ -363,19 +410,16 @@ pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
                 if bsq == ksq {
                     break;
                 }
-                for sq in 0..81u8 {
-                    if sq == ksq {
-                        continue;
-                    }
+                let mut bb = occ_mover;
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as Square;
+                    bb &= bb - 1;
                     let Some(p) = board.squares[sq as usize] else { continue };
-                    if p.color != mover {
-                        continue;
-                    }
                     if piece_attacks_square(board, sq, p, bsq) {
-                        let mut cands = Vec::new();
+                        cands.clear();
                         push_move_variants(&mut cands, sq, bsq, p);
-                        for mv in cands {
-                            if legal(&mv) {
+                        for &mv in &cands {
+                            if is_legal(mv) {
                                 inter.push(mv);
                             }
                         }
@@ -388,16 +432,15 @@ pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
                     if !drop_square_ok(board, mover, hk, bsq) {
                         continue;
                     }
-                    // A drop can never expose the own king, but a
-                    // pawn drop that mates the attacker's king
-                    // (reverse check) is uchifuzume and illegal.
+                    // A drop can never expose the own king, and only a pawn drop
+                    // when the opponent has a king can commit uchifuzume.
                     let mv = Move {
                         from: None,
                         to: bsq,
                         promote: false,
                         drop_kind: Some(hk.to_piece_kind()),
                     };
-                    if !is_uchifuzume(board, mv) {
+                    if hk != HandKind::Pawn || !has_opp_king || !is_uchifuzume(board, mv) {
                         inter.push(mv);
                     }
                 }
@@ -431,9 +474,117 @@ pub fn captures_on(board: &Board, target: Square) -> Vec<Move> {
 }
 
 /// Does the side to move (in check) have any evasion?
+/// Short-circuits on the first legal evasion instead of allocating all
+/// interpositions and captures.
 pub fn any_evasion(board: &Board) -> bool {
-    let (real, inter) = evasion_moves(board);
-    !real.is_empty() || !inter.is_empty()
+    let mover = board.turn;
+    let Some(ksq) = board.king_sq(mover) else {
+        return false;
+    };
+    let checkers = attackers_of(board, ksq, mover.opp());
+    if checkers.is_empty() {
+        return !legal_moves(board).is_empty();
+    }
+    let mut work = board.clone();
+    let has_opp_king = board.king_sq(mover.opp()).is_some();
+    let mut is_legal = |mv: Move| -> bool {
+        let u = work.make_move(mv);
+        let ok = !in_check(&work, mover);
+        work.unmake_move(mv, u);
+        ok
+    };
+    let king_piece = board.squares[ksq as usize].unwrap();
+    for &(df, dr) in step_offsets(king_piece.kind, king_piece.color) {
+        let Some(to) = make_sq(file_of(ksq) + df, rank_of(ksq) + dr) else {
+            continue;
+        };
+        if let Some(dest) = board.squares[to as usize] {
+            if dest.color == mover || dest.kind == PieceKind::King {
+                continue;
+            }
+        }
+        let mv = Move { from: Some(ksq), to, promote: false, drop_kind: None };
+        if is_legal(mv) {
+            return true;
+        }
+    }
+    if checkers.len() == 1 {
+        let csq = checkers[0];
+        let cpiece = board.squares[csq as usize].unwrap();
+        let occ_mover = board.occ(mover) & !(1u128 << ksq);
+        let mut cands = Vec::with_capacity(2);
+        let mut bb = occ_mover;
+        while bb != 0 {
+            let sq = bb.trailing_zeros() as Square;
+            bb &= bb - 1;
+            let Some(p) = board.squares[sq as usize] else { continue };
+            if piece_attacks_square(board, sq, p, csq) {
+                cands.clear();
+                push_move_variants(&mut cands, sq, csq, p);
+                for &mv in &cands {
+                    if is_legal(mv) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if matches!(
+            cpiece.kind,
+            PieceKind::Lance
+                | PieceKind::Bishop
+                | PieceKind::Rook
+                | PieceKind::Horse
+                | PieceKind::Dragon
+        ) {
+            let df = (file_of(ksq) - file_of(csq)).signum();
+            let dr = (rank_of(ksq) - rank_of(csq)).signum();
+            let (mut f, mut r) = (file_of(csq) + df, rank_of(csq) + dr);
+            while let Some(bsq) = make_sq(f, r) {
+                if bsq == ksq {
+                    break;
+                }
+                // Check non-pawn drops first (O(1): cannot expose king or be uchifuzume).
+                for hk in HandKind::ALL {
+                    if board.hand(mover)[hk as usize] == 0 {
+                        continue;
+                    }
+                    if !drop_square_ok(board, mover, hk, bsq) {
+                        continue;
+                    }
+                    if hk != HandKind::Pawn || !has_opp_king {
+                        return true;
+                    }
+                    let mv = Move {
+                        from: None,
+                        to: bsq,
+                        promote: false,
+                        drop_kind: Some(PieceKind::Pawn),
+                    };
+                    if !is_uchifuzume(board, mv) {
+                        return true;
+                    }
+                }
+                let mut bb = occ_mover;
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as Square;
+                    bb &= bb - 1;
+                    let Some(p) = board.squares[sq as usize] else { continue };
+                    if piece_attacks_square(board, sq, p, bsq) {
+                        cands.clear();
+                        push_move_variants(&mut cands, sq, bsq, p);
+                        for &mv in &cands {
+                            if is_legal(mv) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                f += df;
+                r += dr;
+            }
+        }
+    }
+    false
 }
 
 /// Is `mv` a pawn-drop mate (打ち歩詰め)? Only a pawn drop can be:
@@ -484,15 +635,22 @@ pub fn is_mated(board: &Board) -> bool {
 
 /// Squares from which a dropped `kind` piece of `mover` would attack
 /// the king on `ksq` (path to the king clear by construction).
-fn drop_check_squares(board: &Board, kind: PieceKind, ksq: Square, mover: Color) -> Vec<Square> {
-    let mut out = Vec::new();
+fn drop_check_squares(
+    board: &Board,
+    kind: PieceKind,
+    ksq: Square,
+    mover: Color,
+) -> ([Square; 16], usize) {
+    let mut out = [0u8; 16];
+    let mut len = 0usize;
     let (kf, kr) = (file_of(ksq), rank_of(ksq));
     match kind {
         PieceKind::Pawn | PieceKind::Knight | PieceKind::Silver | PieceKind::Gold => {
-            for (df, dr) in step_offsets(kind, mover) {
+            for &(df, dr) in step_offsets(kind, mover) {
                 if let Some(s) = make_sq(kf - df, kr - dr) {
                     if board.squares[s as usize].is_none() {
-                        out.push(s);
+                        out[len] = s;
+                        len += 1;
                     }
                 }
             }
@@ -504,31 +662,34 @@ fn drop_check_squares(board: &Board, kind: PieceKind, ksq: Square, mover: Color)
                 if board.squares[s as usize].is_some() {
                     break;
                 }
-                out.push(s);
+                out[len] = s;
+                len += 1;
                 rank -= f;
             }
         }
         PieceKind::Bishop => {
-            for (df, dr) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            for &(df, dr) in SLIDE_BISHOP {
                 let (mut f, mut r) = (kf + df, kr + dr);
                 while let Some(s) = make_sq(f, r) {
                     if board.squares[s as usize].is_some() {
                         break;
                     }
-                    out.push(s);
+                    out[len] = s;
+                    len += 1;
                     f += df;
                     r += dr;
                 }
             }
         }
         PieceKind::Rook => {
-            for (df, dr) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            for &(df, dr) in SLIDE_ROOK {
                 let (mut f, mut r) = (kf + df, kr + dr);
                 while let Some(s) = make_sq(f, r) {
                     if board.squares[s as usize].is_some() {
                         break;
                     }
-                    out.push(s);
+                    out[len] = s;
+                    len += 1;
                     f += df;
                     r += dr;
                 }
@@ -536,7 +697,66 @@ fn drop_check_squares(board: &Board, kind: PieceKind, ksq: Square, mover: Color)
         }
         _ => {}
     }
-    out
+    (out, len)
+}
+
+/// True if defender (`board.turn`, in check) could legally interpose with a
+/// dropped piece of kind `hk` (ignoring whether `hk` is currently in hand).
+pub(crate) fn can_drop_interposition_of_kind(board: &Board, hk: HandKind) -> bool {
+    let mover = board.turn;
+    let Some(ksq) = board.king_sq(mover) else {
+        return false;
+    };
+    let checkers = attackers_of(board, ksq, mover.opp());
+    if checkers.len() != 1 {
+        return false;
+    }
+    let csq = checkers[0];
+    let Some(cpiece) = board.squares[csq as usize] else {
+        return false;
+    };
+    if !matches!(
+        cpiece.kind,
+        PieceKind::Lance
+            | PieceKind::Bishop
+            | PieceKind::Rook
+            | PieceKind::Horse
+            | PieceKind::Dragon
+    ) {
+        return false;
+    }
+    let df = (file_of(ksq) - file_of(csq)).signum();
+    let dr = (rank_of(ksq) - rank_of(csq)).signum();
+    let (mut f, mut r) = (file_of(csq) + df, rank_of(csq) + dr);
+    while let Some(bsq) = make_sq(f, r) {
+        if bsq == ksq {
+            break;
+        }
+        if drop_square_ok(board, mover, hk, bsq) {
+            return true;
+        }
+        f += df;
+        r += dr;
+    }
+    false
+}
+
+/// True if attacker (`board.turn`) could legally deliver check by dropping a
+/// piece of kind `hk` (ignoring whether `hk` is currently in hand).
+pub(crate) fn can_drop_check_of_kind(board: &Board, hk: HandKind) -> bool {
+    let mover = board.turn;
+    let opp = mover.opp();
+    let Some(ksq) = board.king_sq(opp) else {
+        return false;
+    };
+    let kind = hk.to_piece_kind();
+    let (squares, len) = drop_check_squares(board, kind, ksq, mover);
+    for &to in &squares[..len] {
+        if drop_square_ok(board, mover, hk, to) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Checking moves for the attacker (side to move), with uchifuzume
@@ -546,43 +766,67 @@ fn drop_check_squares(board: &Board, kind: PieceKind, ksq: Square, mover: Color)
 pub fn checking_moves(board: &Board) -> Vec<Move> {
     let mover = board.turn;
     let opp = mover.opp();
+    let own_has_king = board.king_sq(mover).is_some();
+    let mut work = board.clone();
     let mut out = Vec::new();
-    for mv in pseudo_legal_board_moves(board) {
-        let next = board.apply(mv);
-        if in_check(&next, mover) {
+    let mut cands = Vec::with_capacity(2);
+
+    let mut bb = board.occ(mover);
+    while bb != 0 {
+        let sq = bb.trailing_zeros() as Square;
+        bb &= bb - 1;
+        let Some(piece) = board.squares[sq as usize] else {
             continue;
-        }
-        if !in_check(&next, opp) {
-            continue;
-        }
-        out.push(mv);
+        };
+        for_each_piece_dest(board, sq, piece, |to| {
+            if let Some(dest) = board.squares[to as usize] {
+                if dest.kind == PieceKind::King {
+                    return;
+                }
+            }
+            cands.clear();
+            push_move_variants(&mut cands, sq, to, piece);
+            for &mv in &cands {
+                let u = work.make_move(mv);
+                let legal = !own_has_king || !in_check(&work, mover);
+                let gives_check = legal && in_check(&work, opp);
+                work.unmake_move(mv, u);
+                if gives_check {
+                    out.push(mv);
+                }
+            }
+        });
     }
+
     if let Some(ksq) = board.king_sq(opp) {
         for hk in HandKind::ALL {
             if board.hand(mover)[hk as usize] == 0 {
                 continue;
             }
             let kind = hk.to_piece_kind();
-            let mut squares = drop_check_squares(board, kind, ksq, mover);
-            squares.sort_unstable();
-            squares.dedup();
-            for to in squares {
+            let (squares, len) = drop_check_squares(board, kind, ksq, mover);
+            for &to in &squares[..len] {
                 if !drop_square_ok(board, mover, hk, to) {
                     continue;
                 }
-                let mv = Move { from: None, to, promote: false, drop_kind: Some(kind) };
-                let next = board.apply(mv);
-                if in_check(&next, mover) {
+                let mv = Move {
+                    from: None,
+                    to,
+                    promote: false,
+                    drop_kind: Some(kind),
+                };
+                if !own_has_king && kind != PieceKind::Pawn {
+                    out.push(mv);
                     continue;
                 }
-                if !in_check(&next, opp) {
-                    continue;
+                let u = work.make_move(mv);
+                let legal = !own_has_king || !in_check(&work, mover);
+                let gives_check = legal && in_check(&work, opp);
+                let uchi = gives_check && kind == PieceKind::Pawn && is_mated(&work);
+                work.unmake_move(mv, u);
+                if gives_check && !uchi {
+                    out.push(mv);
                 }
-                // uchifuzume: pawn-drop mate is forbidden
-                if kind == PieceKind::Pawn && is_mated(&next) {
-                    continue;
-                }
-                out.push(mv);
             }
         }
     }
