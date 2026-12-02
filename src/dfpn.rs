@@ -152,6 +152,88 @@ enum NodeState {
     Terminal,
 }
 
+/// Purpose-built open-addressing graph index: position hash ->
+/// arena index (L2 P2). The key is already a Zobrist hash, so the
+/// std `HashMap`'s SipHash re-hash of every key was pure overhead.
+/// Linear probing over a power-of-two table; an empty slot is marked
+/// by `vals[i] == usize::MAX` (arena indices never reach it).
+/// `insert` keeps `HashMap` semantics (an existing key's value is
+/// replaced). Call sites never remove or iterate, so no tombstones
+/// are needed; the full-Board equality backstop on hits lives at the
+/// call site in `make_child` and is unchanged.
+struct GraphIndex {
+    keys: Vec<u64>,
+    vals: Vec<usize>,
+    mask: usize,
+    len: usize,
+}
+
+impl GraphIndex {
+    fn new() -> Self {
+        let cap = 1024usize;
+        GraphIndex {
+            keys: vec![0; cap],
+            vals: vec![usize::MAX; cap],
+            mask: cap - 1,
+            len: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.vals.fill(usize::MAX);
+        self.len = 0;
+    }
+
+    fn get(&self, key: &u64) -> Option<&usize> {
+        let mut i = (*key as usize) & self.mask;
+        loop {
+            let v = self.vals[i];
+            if v == usize::MAX {
+                return None;
+            }
+            if self.keys[i] == *key {
+                return Some(&self.vals[i]);
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    fn insert(&mut self, key: u64, val: usize) {
+        // Grow at 70% load before probing so the probe below always
+        // terminates.
+        if (self.len + 1) * 10 > (self.mask + 1) * 7 {
+            self.grow();
+        }
+        let mut i = (key as usize) & self.mask;
+        loop {
+            if self.vals[i] == usize::MAX {
+                self.keys[i] = key;
+                self.vals[i] = val;
+                self.len += 1;
+                return;
+            }
+            if self.keys[i] == key {
+                self.vals[i] = val;
+                return;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let cap = (self.mask + 1) * 2;
+        let old_keys = std::mem::replace(&mut self.keys, vec![0; cap]);
+        let old_vals = std::mem::replace(&mut self.vals, vec![usize::MAX; cap]);
+        self.mask = cap - 1;
+        self.len = 0;
+        for (k, v) in old_keys.into_iter().zip(old_vals) {
+            if v != usize::MAX {
+                self.insert(k, v);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Node {
     board: Board,
@@ -222,7 +304,7 @@ pub struct DfpnSolver {
     nodes: Vec<Node>,
     /// Graph index: full position hash -> arena index. Every created
     /// node is registered here except path-repetition leaves.
-    index: HashMap<u64, usize>,
+    index: GraphIndex,
     /// Arena indices on the current recursion stack; never selected
     /// for descent (cycle guard for the graph structure).
     on_path: std::collections::HashSet<usize>,
@@ -853,7 +935,7 @@ impl DfpnSolver {
     pub fn new(visit_budget: u64) -> DfpnSolver {
         DfpnSolver {
             nodes: Vec::new(),
-            index: HashMap::new(),
+            index: GraphIndex::new(),
             on_path: std::collections::HashSet::new(),
             tt: HashMap::new(),
             dom: HashMap::new(),
