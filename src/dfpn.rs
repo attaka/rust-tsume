@@ -1240,24 +1240,38 @@ impl DfpnSolver {
                             pv_minimal: false,
                         };
                     }
+                    // Exact-DAG recovery gets its own step budget,
+                    // separate from the lookup's. The lookup above has
+                    // already spent steps on `verify_proof_dag_covering`
+                    // (a full DAG traversal); sharing one budget made
+                    // this strict check run out of steps on large DAGs
+                    // and silently degrade the cache hit to a
+                    // proof-less refinement (Issue #65). The deadline
+                    // and stop flag remain shared, so the overall
+                    // time bound is unchanged.
+                    let mut exact_ctl = Control::new(
+                        self.stop.as_deref(),
+                        self.deadline,
+                        Some(self.visit_budget.min(500_000)),
+                    );
                     let exact_dag = match check_proof_dag_for_controlled(
                         board,
                         &dag,
                         self.attacker_color,
-                        &mut root_ctl,
+                        &mut exact_ctl,
                     ) {
                         Ok(true) => Some(dag),
                         Ok(false) => match specialize_proof_dag_for_controlled(
                             board,
                             &dag,
                             self.attacker_color,
-                            &mut root_ctl,
+                            &mut exact_ctl,
                         ) {
                             Ok(Some(spec)) => match check_proof_dag_for_controlled(
                                 board,
                                 &spec,
                                 self.attacker_color,
-                                &mut root_ctl,
+                                &mut exact_ctl,
                             ) {
                                 Ok(true) => Some(Arc::new(spec)),
                                 Ok(false) => None,
