@@ -692,3 +692,144 @@ fn dfpn_proof_dag_memory_accounting_handles_shared_and_distinct_arcs() {
         empty_arena.estimated_bytes() + exact_dist.estimated_bytes() + cov_dist.estimated_bytes()
     );
 }
+
+#[test]
+fn any_evasion_short_circuit_matches_evasion_moves() {
+    use rust_tsume::movegen::{any_evasion, evasion_moves};
+
+    let sfens = [
+        // In check, mate in 0 (bare head gold with backup)
+        "4k4/4G4/4P4/9/9/9/9/9/9 w - 1",
+        // In check, only capture/king/interposition evasions
+        "9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1",
+        "9/9/9/4k4/9/9/4R4/9/9 w gsnlp 1",
+        // Uchifuzume: pawn drop gives check that must NOT allow pawn-drop evasion
+        "4k4/9/4P4/9/9/9/9/9/9 w R - 1",
+        // Not in check (fallback to legal_moves)
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+        // Double check
+        "4k4/9/4R4/9/9/9/9/9/9 w p 1",
+    ];
+    for sfen in sfens {
+        let board = Board::from_sfen(sfen).unwrap();
+        let (real, inter) = evasion_moves(&board);
+        assert_eq!(
+            any_evasion(&board),
+            !real.is_empty() || !inter.is_empty(),
+            "any_evasion mismatch on {sfen}"
+        );
+    }
+}
+
+#[test]
+fn est_mode_static_adaptive_and_delayed_interpositions_soundness() {
+    use rust_tsume::control::Control;
+    use rust_tsume::dfpn::{EstMode, SolveMode};
+    use rust_tsume::oracle::{oracle_solve, OracleVerdict};
+    use rust_tsume::proof::{check_proof_dag_for_controlled, verify_proof_dag_covering};
+
+    let oracle_positions = [
+        // Mate in 1
+        "4k4/9/4P4/9/9/9/9/9/9 b G 1",
+        // NoMate bare king with pawn (uchifuzume forbidden)
+        "4k4/9/9/9/9/9/9/9/9 b P 1",
+        // Checkless no-mate
+        "9/9/9/9/4k4/9/9/9/9 b - 1",
+        // Interposition-heavy bounded NoMate
+        "3pkp3/9/3p1p3/9/4R4/9/9/9/9 b G2p 1",
+        // 3-ply mate with checkless decoy
+        "9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1",
+    ];
+
+    for (mode, delay) in [
+        (EstMode::Static, false),
+        (EstMode::Static, true),
+        (EstMode::Adaptive, true),
+    ] {
+        for sfen in oracle_positions {
+            let board = Board::from_sfen(sfen).unwrap();
+            let (expected, _) = oracle_solve(&board, 20_000);
+            let mut s = DfpnSolver::new(20_000);
+            s.set_est_mode(mode);
+            s.set_delayed_interpositions(delay);
+            s.set_solve_mode(SolveMode::ProofDagOnly);
+            match (expected, s.solve(&board)) {
+                (OracleVerdict::Mate(_), DfpnResult::Mate { pv, .. }) => {
+                    assert!(!pv.is_empty());
+                    let dag = s
+                        .last_proof_dag()
+                        .expect("ProofDagOnly Mate must attach strict ProofDag");
+                    assert_eq!(
+                        check_proof_dag_for_controlled(
+                            &board,
+                            dag,
+                            board.turn,
+                            &mut Control::unlimited()
+                        ),
+                        Ok(true)
+                    );
+                    assert!(verify_proof_dag_covering(
+                        &board,
+                        dag,
+                        board.turn,
+                        &mut Control::unlimited()
+                    )
+                    .is_ok());
+                }
+                (OracleVerdict::NoMate, DfpnResult::NoMate { .. }) => {}
+                (OracleVerdict::Unknown, DfpnResult::Unknown { .. }) => {}
+                (exp, got) => panic!("parity mismatch for {mode:?}/delay={delay} on {sfen}: expected {exp:?}, got {got:?}"),
+            }
+        }
+
+        // Full minimization & strict DAG verification on z076 and z010-family small mate
+        let z076 =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let mut s_full = DfpnSolver::new(500_000);
+        s_full.set_est_mode(mode);
+        s_full.set_delayed_interpositions(delay);
+        match s_full.solve(&z076) {
+            DfpnResult::Mate { pv, pv_minimal, .. } => {
+                assert!(pv_minimal);
+                assert_eq!(pv.len(), 3);
+                let dag = s_full.last_proof_dag().unwrap();
+                assert_eq!(
+                    check_proof_dag_for_controlled(
+                        &z076,
+                        dag,
+                        z076.turn,
+                        &mut Control::unlimited()
+                    ),
+                    Ok(true)
+                );
+            }
+            other => {
+                panic!("expected z076 minimal Mate under {mode:?}/delay={delay}, got {other:?}")
+            }
+        }
+    }
+}
+
+#[test]
+fn est_mode_static_and_delayed_interpositions_respect_cancellation() {
+    use rust_tsume::dfpn::EstMode;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let board = Board::from_sfen("9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1").unwrap();
+    for (mode, delay) in [(EstMode::Static, true), (EstMode::Adaptive, true)] {
+        let mut s = DfpnSolver::new(1_000_000);
+        s.set_est_mode(mode);
+        s.set_delayed_interpositions(delay);
+        let stop = Arc::new(AtomicBool::new(true));
+        s.set_cancellation(Some(stop), None);
+        assert!(matches!(s.solve(&board), DfpnResult::Unknown { .. }));
+
+        let mut s_dl = DfpnSolver::new(1_000_000);
+        s_dl.set_est_mode(mode);
+        s_dl.set_delayed_interpositions(delay);
+        s_dl.set_cancellation(None, Some(Instant::now() - Duration::from_millis(5)));
+        assert!(matches!(s_dl.solve(&board), DfpnResult::Unknown { .. }));
+    }
+}

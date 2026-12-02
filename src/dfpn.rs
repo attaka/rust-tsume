@@ -56,10 +56,10 @@
 //! avoidance). Estimates that used a repetition leaf are likewise
 //! marked history-dependent.
 
-use crate::board::{Board, Move, Z_SQ, Z_TURN};
+use crate::board::{file_of, make_sq, rank_of, Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
-use crate::movegen::{checking_moves, evasion_moves, is_mated};
-use crate::piece::{Color, Piece};
+use crate::movegen::{checking_moves, evasion_moves, is_mated, piece_attacks_square};
+use crate::piece::{Color, Piece, PieceKind};
 use crate::proof::{
     build_proof_dag_for_with_control, check_proof_dag_for_controlled, copy_subdag_into,
     specialize_proof_dag_for_controlled, Proof, ProofDag, ProofId,
@@ -89,6 +89,20 @@ const DEFAULT_CERTIFIED_SEED_MAX_BUDGET: u64 = 50_000;
 /// inconsistent estimate (large dn with pn > 0) can never stall or
 /// fabricate a parent's threshold decision.
 const EST_CLAMP: u32 = 1_000_000;
+
+/// How `DfpnSolver` computes initial `(pn, dn)` priors on newly created nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EstMode {
+    /// Existing bounded recursive AND/OR estimation search (`estimate()`).
+    #[default]
+    Legacy,
+    /// O(1) KomoringHeights-style static df-pn+ liberty/support heuristics plus
+    /// fast short-circuit terminal `is_mated` check on AND children.
+    Static,
+    /// Adaptive: `Static` on open/high-hand positions (`>= 8` total hand pieces),
+    /// shallow `(depth=1, budget=64)` estimation on tight low-hand positions.
+    Adaptive,
+}
 
 /// Post-proof behaviour after df-pn finds a mate (PR #6 Review #2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -236,6 +250,14 @@ pub struct DfpnSolver {
     /// over 99.5% of proof time while many created children are
     /// never visited at all.
     est_lazy: bool,
+    /// Initial `(pn, dn)` mode (`Legacy`, `Static`, or `Adaptive`).
+    est_mode: EstMode,
+    /// Group and defer redundant AND-node drop interpositions behind one
+    /// cheapest representative drop per blocking square (Phase T-2).
+    delayed_interpositions: bool,
+    /// For AND nodes under `delayed_interpositions`: index in `moves` where
+    /// deferred redundant interpositions begin.
+    and_inter_start: HashMap<usize, usize>,
     t_estimate_ns: u64,
     t_expand_ns: u64,
     t_apply_ns: u64,
@@ -299,6 +321,10 @@ pub struct DfpnSolver {
     /// Proof-pieces cache (証明駒): persists across `solve` calls
     /// on this instance, unlike the per-search state above.
     ppt: ProofPieces,
+    /// Opt-in fixed-memory compact TT stack-based df-pn+ engine (Phase T-3/T-4).
+    use_tt_engine: bool,
+    /// Transposition table size in MiB when `use_tt_engine` is enabled.
+    tt_mb: usize,
 }
 
 /// Independent resource cap for root fallback `build_proof_for_with_control`
@@ -355,7 +381,7 @@ pub struct SolveTimings {
     pub total_us: u64,
 }
 
-fn sat_add(a: u32, b: u32) -> u32 {
+pub(crate) fn sat_add(a: u32, b: u32) -> u32 {
     a.saturating_add(b).min(INF)
 }
 
@@ -369,6 +395,229 @@ pub(crate) fn gen_moves(board: &Board, attacker: bool) -> Vec<Move> {
         real.extend(inters);
         real
     }
+}
+
+pub(crate) fn count_attackers_on(board: &Board, target: u8, by: Color) -> u32 {
+    let mut n = 0u32;
+    let mut bb = board.occ(by);
+    while bb != 0 {
+        let sq = bb.trailing_zeros() as u8;
+        bb &= bb - 1;
+        if let Some(p) = board.squares[sq as usize] {
+            if piece_attacks_square(board, sq, p, target) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn total_hand_pieces(board: &Board) -> u32 {
+    board.hand_black.iter().copied().map(u32::from).sum::<u32>()
+        + board.hand_white.iter().copied().map(u32::from).sum::<u32>()
+}
+
+/// KomoringHeights-inspired O(1) df-pn+ initial `(pn, dn)` for a newly created
+/// AND node (`child_board`, defender in check after attacker move `mv`).
+pub(crate) fn static_eval_and(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
+    const UNIT: u32 = 2;
+    let atk_color = def_color.opp();
+    let mut pn = UNIT;
+    let mut dn = UNIT;
+    let to = mv.to;
+    let atk_sup = count_attackers_on(parent, to, atk_color) + u32::from(mv.from.is_none());
+    let def_sup = count_attackers_on(parent, to, def_color);
+    if def_sup >= 2 {
+        pn += UNIT;
+    }
+    if atk_sup > def_sup {
+        dn += UNIT;
+    } else if let Some(cap) = parent.squares[to as usize] {
+        if matches!(
+            cap.kind,
+            PieceKind::Gold
+                | PieceKind::Silver
+                | PieceKind::Tokin
+                | PieceKind::PromotedLance
+                | PieceKind::PromotedKnight
+                | PieceKind::PromotedSilver
+                | PieceKind::Bishop
+                | PieceKind::Rook
+                | PieceKind::Horse
+                | PieceKind::Dragon
+        ) {
+            dn += UNIT;
+        } else {
+            pn += UNIT;
+        }
+    } else {
+        pn += UNIT;
+    }
+    if let Some(ksq) = child.king_sq(def_color) {
+        let kf = file_of(ksq);
+        let kr = rank_of(ksq);
+        let moved_pc = child.squares[to as usize];
+        let mut escapes = 0u32;
+        for df in -1..=1 {
+            for dr in -1..=1 {
+                if df == 0 && dr == 0 {
+                    continue;
+                }
+                let Some(nsq) = make_sq(kf + df, kr + dr) else {
+                    continue;
+                };
+                if child.squares[nsq as usize].is_some_and(|p| p.color == def_color) {
+                    continue;
+                }
+                if moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, nsq)) {
+                    continue;
+                }
+                escapes += 1;
+            }
+        }
+        if escapes <= 1 {
+            dn += UNIT;
+        } else if escapes >= 4 {
+            pn += UNIT;
+        }
+        let tf = file_of(to);
+        let tr = rank_of(to);
+        if ((tf - kf).abs() > 1 || (tr - kr).abs() > 1)
+            && (mv.from.is_none() || moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, ksq)))
+        {
+            pn += UNIT;
+        }
+    }
+    (pn, dn)
+}
+
+/// O(1) df-pn+ initial `(pn, dn)` for a newly created OR node (`child_board`,
+/// attacker to move after defender evasion `mv`).
+pub(crate) fn static_eval_or(parent: &Board, mv: Move, child: &Board, def_color: Color) -> (u32, u32) {
+    let atk_color = def_color.opp();
+    if parent.squares[mv.to as usize].is_some() {
+        return (4, 2);
+    }
+    if mv.from == parent.king_sq(def_color) {
+        let tf = file_of(mv.to);
+        let tr = rank_of(mv.to);
+        let mut escapes = 0u32;
+        for df in -1..=1 {
+            for dr in -1..=1 {
+                if df == 0 && dr == 0 {
+                    continue;
+                }
+                let Some(nsq) = make_sq(tf + df, tr + dr) else {
+                    continue;
+                };
+                if !child.squares[nsq as usize].is_some_and(|p| p.color == def_color) {
+                    escapes += 1;
+                }
+            }
+        }
+        return if escapes >= 4 {
+            (4, 2)
+        } else if escapes <= 1 {
+            (2, 4)
+        } else {
+            (2, 2)
+        };
+    }
+    let atk_sup = count_attackers_on(parent, mv.to, atk_color);
+    let def_sup = count_attackers_on(parent, mv.to, def_color) + u32::from(mv.from.is_none());
+    if atk_sup < def_sup {
+        (4, 2)
+    } else {
+        (2, 4)
+    }
+}
+
+/// Order attacker checking moves so tight/high-pressure checks (adjacent,
+/// captures, promotions, strong drops) appear in the earliest expansion batches.
+pub(crate) fn order_checking_moves(board: &Board, moves: &mut [Move]) {
+    let def_color = board.turn.opp();
+    let Some(ksq) = board.king_sq(def_color) else {
+        return;
+    };
+    let kf = file_of(ksq);
+    let kr = rank_of(ksq);
+    moves.sort_by_cached_key(|&mv| {
+        let df = (file_of(mv.to) - kf).abs();
+        let dr = (rank_of(mv.to) - kr).abs();
+        let dist = df.max(dr);
+        let not_capture = i32::from(board.squares[mv.to as usize].is_none());
+        let not_prom = i32::from(!mv.promote);
+        let drop_pen = match mv.drop_kind {
+            None => 0,
+            Some(PieceKind::Gold | PieceKind::Silver) => 1,
+            Some(PieceKind::Rook | PieceKind::Bishop) => 2,
+            Some(_) => 3,
+        };
+        (dist > 1, not_capture, dist, not_prom, drop_pen)
+    });
+}
+
+fn interposition_piece_rank(mv: Move) -> u8 {
+    match mv.drop_kind {
+        Some(PieceKind::Pawn) => 0,
+        Some(PieceKind::Lance) => 1,
+        Some(PieceKind::Knight) => 2,
+        Some(PieceKind::Silver) => 3,
+        Some(PieceKind::Gold) => 4,
+        Some(PieceKind::Bishop) => 5,
+        Some(PieceKind::Rook) => 6,
+        _ => 7,
+    }
+}
+
+/// Partition AND-node evasions into eager moves (`real` + one cheapest
+/// representative drop per blocking square + board interpositions) and
+/// redundant deferred interpositions (Phase T-2). Returns `(ordered, defer_start)`.
+pub(crate) fn build_delayed_evasions(
+    board: &Board,
+    mut real: Vec<Move>,
+    mut inter: Vec<Move>,
+) -> (Vec<Move>, usize) {
+    if inter.len() <= 1 {
+        real.extend(inter);
+        let len = real.len();
+        return (real, len);
+    }
+    let ksq = board.king_sq(board.turn);
+    inter.sort_by_cached_key(|&mv| {
+        let dist = ksq.map_or(0, |k| (file_of(mv.to) - file_of(k)).abs().max((rank_of(mv.to) - rank_of(k)).abs()));
+        (
+            mv.from.is_none(), // board interpositions before drop interpositions
+            dist,
+            mv.to,
+            interposition_piece_rank(mv),
+            u8::from(!mv.promote),
+        )
+    });
+    let mut reps = Vec::with_capacity(inter.len());
+    let mut deferred = Vec::new();
+    let mut seen_drop_sq = [false; 81];
+    let mut seen_board_pair: Vec<(u8, u8)> = Vec::new();
+    for mv in inter {
+        if let Some(from) = mv.from {
+            let pair = (from, mv.to);
+            if seen_board_pair.contains(&pair) {
+                deferred.push(mv);
+            } else {
+                seen_board_pair.push(pair);
+                reps.push(mv);
+            }
+        } else if !seen_drop_sq[mv.to as usize] {
+            seen_drop_sq[mv.to as usize] = true;
+            reps.push(mv);
+        } else {
+            deferred.push(mv);
+        }
+    }
+    real.extend(reps);
+    let defer_start = real.len();
+    real.extend(deferred);
+    (real, defer_start)
 }
 
 /// Board-only key (squares + turn, hands excluded) for the dominance
@@ -614,6 +863,20 @@ impl DfpnSolver {
             est_lazy: std::env::var("RT_EST_LAZY")
                 .map(|v| v == "1" || v == "true")
                 .unwrap_or(false),
+            est_mode: match std::env::var("RT_EST_MODE")
+                .ok()
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("static") => EstMode::Static,
+                Some("adaptive") => EstMode::Adaptive,
+                _ => EstMode::Legacy,
+            },
+            delayed_interpositions: std::env::var("RT_DELAYED_INTER")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            and_inter_start: HashMap::new(),
             t_estimate_ns: 0,
             t_expand_ns: 0,
             t_apply_ns: 0,
@@ -652,6 +915,13 @@ impl DfpnSolver {
             disproof_seed_budget: None,
             last_shortest_stats: None,
             ppt: ProofPieces::new(),
+            use_tt_engine: std::env::var("RT_TT_ENGINE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            tt_mb: std::env::var("RT_TT_MB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(256),
         }
     }
 
@@ -691,6 +961,38 @@ impl DfpnSolver {
         self.est_depth = depth;
         self.est_budget = budget;
         self.est_lazy = lazy;
+    }
+
+    pub fn set_est_mode(&mut self, mode: EstMode) {
+        self.est_mode = mode;
+    }
+
+    pub fn est_mode(&self) -> EstMode {
+        self.est_mode
+    }
+
+    pub fn set_delayed_interpositions(&mut self, on: bool) {
+        self.delayed_interpositions = on;
+    }
+
+    pub fn delayed_interpositions(&self) -> bool {
+        self.delayed_interpositions
+    }
+
+    pub fn set_use_tt_engine(&mut self, on: bool) {
+        self.use_tt_engine = on;
+    }
+
+    pub fn use_tt_engine(&self) -> bool {
+        self.use_tt_engine
+    }
+
+    pub fn set_tt_mb(&mut self, mb: usize) {
+        self.tt_mb = mb.max(1);
+    }
+
+    pub fn tt_mb(&self) -> usize {
+        self.tt_mb
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
@@ -852,6 +1154,7 @@ impl DfpnSolver {
         self.tt.clear();
         self.dom.clear();
         self.proven_leaves.clear();
+        self.and_inter_start.clear();
         self.proof_dag = ProofDag::new();
         self.last_proof_dag = None;
         self.last_covering_proof_dag = None;
@@ -1003,6 +1306,9 @@ impl DfpnSolver {
                 }
             }
         }
+        if self.use_tt_engine {
+            return self.solve_inner_tt(board);
+        }
         let root = self.nodes.len();
         self.nodes.push(Node {
             board: board.clone(),
@@ -1134,6 +1440,115 @@ impl DfpnSolver {
             DfpnResult::NoMate { visits, nodes }
         } else {
             DfpnResult::Unknown { visits, nodes }
+        }
+    }
+
+    fn solve_inner_tt(&mut self, board: &Board) -> DfpnResult {
+        use crate::proof::verify_proof_dag_covering;
+        use crate::tt_dfpn::{verify_disproof_certificate, TtSolver, TtVerifiedVerdict};
+
+        let mut engine = TtSolver::new(self.tt_mb);
+        engine.configure(
+            self.use_dominance,
+            self.delayed_interpositions,
+            self.visit_budget,
+            self.stop.clone(),
+            self.deadline,
+        );
+        // Verified boundary: definite verdicts are only accepted together
+        // with a certificate that passed an independent replay-based
+        // verifier inside `solve_verified`. The disproof certificate is
+        // additionally re-verified here before it may become a
+        // user-facing `NoMate`. Anything uncertified downgrades to
+        // `Unknown`.
+        let stop_arc0 = self.stop.clone();
+        let mut solve_ctl = Control::new(stop_arc0.as_deref(), self.deadline, None);
+        let Ok(vstats) = engine.solve_verified(board, &mut solve_ctl) else {
+            self.aborted = solve_ctl.is_aborted_externally();
+            return DfpnResult::Unknown {
+                visits: 0,
+                nodes: 0,
+            };
+        };
+        let stats = vstats.raw;
+        self.last_proof_ms = stats.proof_ms;
+        self.last_timings.proof_search_us = stats.proof_us;
+        self.max_depth = stats.max_depth;
+        self.dominance_hits = stats.dom_proof_hits + stats.dom_disproof_hits;
+        let visits = stats.visits;
+        let nodes = stats.tt_entries;
+
+        match vstats.verdict {
+            TtVerifiedVerdict::NoMate(cert) => {
+                let stop_arc = self.stop.clone();
+                let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+                match verify_disproof_certificate(board, &cert, &mut post_ctl) {
+                    Ok(true) => DfpnResult::NoMate { visits, nodes },
+                    _ => {
+                        self.aborted = post_ctl.is_aborted_externally();
+                        DfpnResult::Unknown { visits, nodes }
+                    }
+                }
+            }
+            TtVerifiedVerdict::Unknown => {
+                self.aborted = true;
+                DfpnResult::Unknown { visits, nodes }
+            }
+            TtVerifiedVerdict::Mate(dag_arc) => {
+                let t_pv = Instant::now();
+                let stop_arc = self.stop.clone();
+                let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+                let dag = &*dag_arc;
+                let Ok(true) = check_proof_dag_for_controlled(
+                    board,
+                    dag,
+                    self.attacker_color,
+                    &mut post_ctl,
+                ) else {
+                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    self.aborted = post_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown { visits, nodes };
+                };
+                let Ok(Some(vp)) =
+                    verify_proof_dag_covering(board, dag, self.attacker_color, &mut post_ctl)
+                else {
+                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    self.aborted = post_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown { visits, nodes };
+                };
+                self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                if !verify_pv(board, &vp.pv) {
+                    return DfpnResult::Unknown { visits, nodes };
+                }
+                self.last_proven_bound = Some(vp.upper_bound);
+                self.last_timings.proof_dag_nodes = dag.len();
+                self.last_timings.proof_dag_bytes = dag.estimated_bytes();
+                if self.solve_mode == SolveMode::ProofOnly {
+                    return DfpnResult::Mate {
+                        pv: vp.pv,
+                        visits,
+                        nodes,
+                        pv_minimal: false,
+                    };
+                }
+                self.last_covering_proof_dag = Some(Arc::clone(&dag_arc));
+                self.last_proof_dag = Some(Arc::clone(&dag_arc));
+                let _ = self.ppt.insert_dag_controlled(
+                    board,
+                    dag_arc,
+                    self.attacker_color,
+                    &mut post_ctl,
+                );
+                if self.solve_mode == SolveMode::ProofDagOnly {
+                    return DfpnResult::Mate {
+                        pv: vp.pv,
+                        visits,
+                        nodes,
+                        pv_minimal: false,
+                    };
+                }
+                self.refine_mate(board, vp.pv, ProvenBound::Known(vp.upper_bound), visits, nodes)
+            }
         }
     }
 
@@ -1604,6 +2019,21 @@ impl DfpnSolver {
         );
     }
 
+    fn should_use_static_eval(&self, board: &Board) -> bool {
+        match self.est_mode {
+            EstMode::Legacy => false,
+            EstMode::Static => true,
+            EstMode::Adaptive => total_hand_pieces(board) >= 8,
+        }
+    }
+
+    fn effective_est_params(&self, board: &Board) -> (usize, u64) {
+        match self.est_mode {
+            EstMode::Adaptive if total_hand_pieces(board) < 8 => (1, 64),
+            _ => (self.est_depth, self.est_budget),
+        }
+    }
+
     /// Run the initial estimation once, with profiling and node
     /// accounting under `Control`. `path` holds the ancestors of
     /// `board` (excluding `board` itself).
@@ -1613,8 +2043,20 @@ impl DfpnSolver {
         attacker: bool,
         path: Vec<u64>,
     ) -> (u32, u32, Option<EstWitness>, bool) {
+        let (depth, budget) = self.effective_est_params(board);
+        self.run_estimate_with(board, attacker, path, depth, budget)
+    }
+
+    fn run_estimate_with(
+        &mut self,
+        board: &Board,
+        attacker: bool,
+        path: Vec<u64>,
+        depth: usize,
+        budget: u64,
+    ) -> (u32, u32, Option<EstWitness>, bool) {
         let stop_arc = self.stop.clone();
-        let mut ctl = Control::new(stop_arc.as_deref(), self.deadline, Some(self.est_budget));
+        let mut ctl = Control::new(stop_arc.as_deref(), self.deadline, Some(budget));
         let mut path = path;
         let t_est = if self.prof {
             Some(Instant::now())
@@ -1624,7 +2066,7 @@ impl DfpnSolver {
         let r = estimate(
             board,
             attacker,
-            self.est_depth,
+            depth,
             self.keep_proofs,
             &mut ctl,
             &mut path,
@@ -1763,7 +2205,23 @@ impl DfpnSolver {
         } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
             pn = tpn;
             dn = tdn;
-            if pn == 0 && self.est_lazy {
+            if self.should_use_static_eval(&child_board) {
+                if pn == 0 && !attacker && is_mated(&child_board) {
+                    self.record_estimate_witness(
+                        cidx,
+                        EstWitness {
+                            pv: Vec::new(),
+                            upper_bound: 0,
+                            proof: if self.keep_proofs {
+                                Some(Proof::Mated)
+                            } else {
+                                None
+                            },
+                        },
+                    );
+                    terminal = true;
+                }
+            } else if pn == 0 && self.est_lazy {
                 // Defer the line-recovery estimation to the first
                 // visit (it may never be needed).
                 estimated = false;
@@ -1784,6 +2242,32 @@ impl DfpnSolver {
             pn = INF;
             dn = 0;
             terminal = true;
+        } else if self.should_use_static_eval(&child_board) {
+            if !attacker {
+                if is_mated(&child_board) {
+                    self.record_estimate_witness(
+                        cidx,
+                        EstWitness {
+                            pv: Vec::new(),
+                            upper_bound: 0,
+                            proof: if self.keep_proofs {
+                                Some(Proof::Mated)
+                            } else {
+                                None
+                            },
+                        },
+                    );
+                    pn = 0;
+                    dn = INF;
+                    terminal = true;
+                } else {
+                    (pn, dn) =
+                        static_eval_and(&parent_board, mv, &child_board, self.attacker_color.opp());
+                }
+            } else {
+                (pn, dn) =
+                    static_eval_or(&parent_board, mv, &child_board, self.attacker_color.opp());
+            }
         } else if self.est_lazy {
             // Lazy estimation: keep pn = dn = 1 for now; the
             // detailed estimation runs on first visit.
@@ -1820,9 +2304,27 @@ impl DfpnSolver {
     }
 
     /// Delayed expansion: create up to `BATCH` further children of
-    /// node `idx`, in move order.
+    /// node `idx`, in move order (capped before `and_inter_start`, and 1 at a
+    /// time once inside deferred redundant interpositions).
     fn create_batch(&mut self, idx: usize) {
-        for _ in 0..BATCH {
+        let limit = if !self.nodes[idx].attacker {
+            if let Some(&defer_start) = self.and_inter_start.get(&idx) {
+                let cur_len = match &self.nodes[idx].state {
+                    NodeState::Expanded { children, .. } => children.len(),
+                    _ => 0,
+                };
+                if cur_len < defer_start {
+                    BATCH.min(defer_start - cur_len)
+                } else {
+                    1
+                }
+            } else {
+                BATCH
+            }
+        } else {
+            BATCH
+        };
+        for _ in 0..limit {
             if self.aborted {
                 break;
             }
@@ -1892,7 +2394,29 @@ impl DfpnSolver {
             } else {
                 None
             };
-            let moves = gen_moves(&board, attacker);
+            let (moves, defer_start_opt) = if attacker {
+                let mut mvs = gen_moves(&board, true);
+                if self.est_mode != EstMode::Legacy {
+                    order_checking_moves(&board, &mut mvs);
+                }
+                (mvs, None)
+            } else if self.delayed_interpositions {
+                let (real, inter) = evasion_moves(&board);
+                if real.is_empty() && inter.is_empty() {
+                    if let Some(t) = t_exp {
+                        self.t_expand_ns += t.elapsed().as_nanos() as u64;
+                    }
+                    self.nodes[idx].pn = 0;
+                    self.nodes[idx].dn = INF;
+                    self.nodes[idx].state = NodeState::Terminal;
+                    return;
+                }
+                let (ordered, defer_start) = build_delayed_evasions(&board, real, inter);
+                let opt = (defer_start < ordered.len()).then_some(defer_start);
+                (ordered, opt)
+            } else {
+                (gen_moves(&board, false), None)
+            };
             if let Some(t) = t_exp {
                 self.t_expand_ns += t.elapsed().as_nanos() as u64;
             }
@@ -1907,6 +2431,9 @@ impl DfpnSolver {
                 self.nodes[idx].state = NodeState::Terminal;
                 return;
             }
+            if let Some(ds) = defer_start_opt {
+                self.and_inter_start.insert(idx, ds);
+            }
             self.nodes[idx].state = NodeState::Expanded {
                 moves,
                 children: Vec::new(),
@@ -1914,7 +2441,8 @@ impl DfpnSolver {
             self.create_batch(idx);
         }
 
-        // Main loop. Uncreated children count as virtual pn = dn = 1.
+        // Main loop. Uncreated children count as virtual pn = dn = 1 (or
+        // max(deferred/8, 1) pn-only penalty for deferred AND interpositions).
         loop {
             if self.aborted {
                 return;
@@ -1925,6 +2453,16 @@ impl DfpnSolver {
                 _ => return,
             };
             let pending = moves_len - children.len();
+            let eager_pending = if !attacker {
+                self.and_inter_start
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(moves_len)
+                    .saturating_sub(children.len())
+            } else {
+                pending
+            };
+            let deferred_pending = pending.saturating_sub(eager_pending);
 
             // Aggregate over created children plus virtuals.
             let (pn_n, dn_n) = if attacker {
@@ -1938,13 +2476,21 @@ impl DfpnSolver {
                 }
                 (pn_min, dn_sum)
             } else {
-                let mut dn_min = if pending > 0 { 1 } else { INF };
-                let mut pn_sum = pending as u32;
+                let mut dn_min = if eager_pending > 0 { 1 } else { INF };
+                let defer_pen = if deferred_pending > 0 {
+                    (deferred_pending as u32).div_ceil(8)
+                } else {
+                    0
+                };
+                let mut pn_sum = (eager_pending as u32).saturating_add(defer_pen);
                 for &(_, c) in &children {
                     if self.nodes[c].dn < dn_min {
                         dn_min = self.nodes[c].dn;
                     }
                     pn_sum = sat_add(pn_sum, self.nodes[c].pn);
+                }
+                if deferred_pending > 0 && dn_min == INF {
+                    dn_min = 1;
                 }
                 (pn_sum, dn_min)
             };
@@ -1967,7 +2513,7 @@ impl DfpnSolver {
 
             // Best expandable child by the selection key (OR: pn,
             // AND: dn), and the second-smallest key over all created
-            // children and the virtual value.
+            // children and the eager virtual value.
             let key = |s: &Self, c: usize| {
                 if attacker {
                     s.nodes[c].pn
@@ -1990,17 +2536,19 @@ impl DfpnSolver {
                     best = c;
                 }
             }
-            // While uncreated children pin the node's value (their
-            // virtual 1 is at least as good as every created child),
-            // creating more of them is the productive step.
-            if pending > 0 && (best == usize::MAX || best_key > 1) {
+            // While eager uncreated children pin the node's value (or all
+            // created children are settled/cycles while moves remain),
+            // creating more children is the productive step.
+            if (eager_pending > 0 && (best == usize::MAX || best_key > 1))
+                || (pending > 0 && best == usize::MAX)
+            {
                 self.create_batch(idx);
                 continue;
             }
             if best == usize::MAX {
                 break; // nothing expandable and nothing pending
             }
-            let mut second_val = if pending > 0 { 1 } else { INF };
+            let mut second_val = if eager_pending > 0 { 1 } else { INF };
             for &(_, c) in &children {
                 if c == best {
                     continue;
@@ -2024,9 +2572,9 @@ impl DfpnSolver {
             };
             if bpn >= thpn_c || bdn >= thdn_c {
                 // The selected child cannot progress under these
-                // thresholds (possible only while virtual children pin
-                // the aggregates); create more children if any remain.
-                if pending > 0 {
+                // thresholds (possible only while eager virtual children
+                // pin the aggregates); create more eager children if any.
+                if eager_pending > 0 {
                     self.create_batch(idx);
                     continue;
                 }
