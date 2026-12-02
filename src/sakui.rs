@@ -85,7 +85,7 @@ impl Ctx {
 /// Attacker to move: is there a forced mate within `plies` plies,
 /// counting the end modulo mudaai? `Yes` = proven mate, `No` =
 /// proven no mate within `plies`, `Unknown` = budget exhausted.
-fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
+fn attacker_mates(board: &mut Board, plies: usize, ctx: &mut Ctx) -> Verdict {
     if plies == 0 {
         return Verdict::No;
     }
@@ -99,8 +99,13 @@ fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
     }
     let mut saw_unknown = false;
     for mv in checking_moves(board) {
-        let child = board.apply(mv);
-        match defender_fails(&child, plies - 1, ctx) {
+        // make/unmake instead of a 240-byte Board clone per node
+        // (Stage 6 fastpath, rebuilt on current main): the board is
+        // restored exactly before the next sibling is tried.
+        let undo = board.make_move(mv);
+        let verdict = defender_fails(board, plies - 1, ctx);
+        board.unmake_move(mv, undo);
+        match verdict {
             Verdict::Yes => {
                 ctx.memo.insert(key, Verdict::Yes);
                 return Verdict::Yes;
@@ -119,7 +124,7 @@ fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
 /// Defender to move (in check): does every defence end in mate within
 /// `plies` further plies (modulo mudaai at the end)? Same three-valued
 /// contract as [`attacker_mates`].
-fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
+fn defender_fails(board: &mut Board, plies: usize, ctx: &mut Ctx) -> Verdict {
     if is_mated(board) {
         return Verdict::Yes;
     }
@@ -140,8 +145,10 @@ fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
     }
     let mut saw_unknown = false;
     for d in legal_moves(board) {
-        let child = board.apply(d);
-        match attacker_mates(&child, plies - 1, ctx) {
+        let undo = board.make_move(d);
+        let verdict = attacker_mates(board, plies - 1, ctx);
+        board.unmake_move(d, undo);
+        match verdict {
             Verdict::Yes => {}
             Verdict::No => return Verdict::No,
             Verdict::Unknown => saw_unknown = true,
@@ -195,9 +202,10 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             let mut mating = 0;
             let mut unknown = 0;
             for alt in &alts {
-                let child = pos.apply(*alt);
+                let mut child = pos.clone();
+                child.make_move(*alt);
                 let mut ctx = Ctx::new(budget);
-                match attacker_mates(&child, remaining_after, &mut ctx) {
+                match attacker_mates(&mut child, remaining_after, &mut ctx) {
                     Verdict::Yes => mating += 1,
                     Verdict::No => {}
                     Verdict::Unknown => unknown += 1,
@@ -219,9 +227,10 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             let mut mating = 0;
             let mut unknown = 0;
             for alt in &alts {
-                let child = pos.apply(*alt);
+                let mut child = pos.clone();
+                child.make_move(*alt);
                 let mut ctx = Ctx::new(budget);
-                match defender_fails(&child, remaining_after, &mut ctx) {
+                match defender_fails(&mut child, remaining_after, &mut ctx) {
                     Verdict::Yes => mating += 1,
                     Verdict::No => {}
                     Verdict::Unknown => unknown += 1,
