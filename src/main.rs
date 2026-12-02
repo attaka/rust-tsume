@@ -2,7 +2,7 @@ use rust_tsume::board::Board;
 use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
 
 const USAGE: &str = "\
-usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--explain] [--sakui \"<USI moves>\"] [--max-plies N] [--node-limit N]
+usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--explain] [--analyze] [--sakui \"<USI moves>\"] [--max-plies N] [--node-limit N]
        rust-tsume --kif-to-usi <KIF file>
        rust-tsume [usi|--usi]";
 
@@ -85,6 +85,7 @@ fn main() {
     let mut use_dfpn = false;
     let mut proof_only = false;
     let mut explain = false;
+    let mut analyze = false;
     let mut sakui_line: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
@@ -108,6 +109,10 @@ fn main() {
                 use_dfpn = true;
                 i += 1;
             }
+            "--analyze" => {
+                analyze = true;
+                i += 1;
+            }
             "--sakui" => {
                 sakui_line = Some(take_value(&args, &mut i, "--sakui").to_string());
             }
@@ -124,6 +129,9 @@ fn main() {
         eprintln!("SFEN error: {e}");
         std::process::exit(2);
     });
+    if analyze && sakui_line.is_none() {
+        die("--analyze requires --sakui");
+    }
     if let Some(line_str) = sakui_line {
         use rust_tsume::board::Move;
         let mut line: Vec<Move> = Vec::new();
@@ -151,6 +159,10 @@ fn main() {
             );
         }
         println!("sakui holds: {}", report.holds);
+        if analyze {
+            let analysis = rust_tsume::sakui::analyze_line(&board, &line, 2_000_000);
+            print!("{}", rust_tsume::sakui::render_analysis(&analysis));
+        }
         return;
     }
     if use_dfpn {
