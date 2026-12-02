@@ -1,0 +1,3 @@
+problem	id	earlier_exact_event	parent_event	depth	move	attacker	pre_pn	pre_dn	post_pn	post_dn	settled	expansions	history_blocks	repetitions	pre_history	post_history	eligible_gap	visits	outcome	parent_sfen	child_sfen
+z010	201	178	72	6	5f5g+	1	1	171	0	1000000000	0	0	0	0	1	1	1	1	threshold	9/9/9/1lll5/2SN+rSL2/4pk1S1/6N2/2gB+R4/1N2+B4 w 17pns3g 1	9/9/9/1lll5/2SN+rSL2/5k1S1/4+p1N2/2gB+R4/1N2+B4 b 17pns3g 1
+lone-rook-cycle	13	6		1	5i5g	0	5000036	1	1000000000	0	0	1	0	0	1	1	994999964	4	threshold	9/9/9/9/4k4/9/9/9/4R4 b - 1	9/9/9/9/4k4/9/4R4/9/9 w - 1

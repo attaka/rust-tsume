@@ -1,0 +1,30 @@
+   Compiling rust-tsume v0.1.0 (/tmp/stagnation-independent/checkout)
+    Finished `release` profile [optimized] target(s) in 5.08s
+     Running unittests src/lib.rs (target/release/build/rust-tsume/b6672c742eec57f0/out/rust_tsume-b6672c742eec57f0)
+
+running 5 tests
+test dfpn::independent_observer_checks::cancellation_deadline_and_arena_exit_keep_unknown ... cancelled observe=false result=Unknown { visits: 0, nodes: 0 }
+cancelled observe=true result=Unknown { visits: 0, nodes: 0 }
+deadline observe=false result=Unknown { visits: 0, nodes: 0 }
+deadline observe=true result=Unknown { visits: 0, nodes: 0 }
+arena_cap observe=false result=Unknown { visits: 2, nodes: 7 }
+arena_cap observe=true result=Unknown { visits: 2, nodes: 7 }
+ok
+test dfpn::independent_observer_checks::capped_trace_matches_independent_order_prefix_and_counts_calls ... capped visits=105001 recorded=100000 dropped=5000 counters=Counters { expansions: 79017, candidates: 443304, settled: 114, tt_lookups: 379217, tt_hits: 29, tt_replacements: 25542, index_hits: 64129, history_blocks: 44, repetitions: 2 }
+ok
+test dfpn::independent_observer_checks::exact_oracle_and_proof_dag_cross_checks ... black-mate oracle=Mate(1) states=9 solver=Mate { pv: [Move { from: None, to: 7, promote: false, drop_kind: Some(Gold) }], visits: 1, nodes: 7, pv_minimal: false } counters=Counters { expansions: 1, candidates: 6, settled: 1, tt_lookups: 6, tt_hits: 0, tt_replacements: 0, index_hits: 0, history_blocks: 0, repetitions: 0 }
+white-mate oracle=Mate(1) states=9 solver=Mate { pv: [Move { from: None, to: 63, promote: false, drop_kind: Some(Gold) }], visits: 1, nodes: 7, pv_minimal: false } counters=Counters { expansions: 1, candidates: 6, settled: 1, tt_lookups: 6, tt_hits: 0, tt_replacements: 0, index_hits: 0, history_blocks: 0, repetitions: 0 }
+bare-gold oracle=NoMate states=1401 solver=NoMate { visits: 1, nodes: 7 } counters=Counters { expansions: 1, candidates: 6, settled: 6, tt_lookups: 6, tt_hits: 0, tt_replacements: 0, index_hits: 0, history_blocks: 0, repetitions: 0 }
+rook-cycle oracle=NoMate states=6966 solver=Unknown { visits: 18, nodes: 37 } counters=Counters { expansions: 9, candidates: 41, settled: 6, tt_lookups: 36, tt_hits: 0, tt_replacements: 0, index_hits: 5, history_blocks: 0, repetitions: 0 }
+z076 ProofDagOnly observe=false DAG-nodes=230 upper-bound=Some(9)
+z076 ProofDagOnly observe=true DAG-nodes=230 upper-bound=Some(9)
+ok
+test dfpn::independent_observer_checks::fixed_selection_order_and_exact_edge_replay ... bounded visits=501 events=500 verdict=Unknown { visits: 501, nodes: 963 }
+z076 visits=54 events=53 verdict=Mate { pv: [Move { from: Some(38), to: 11, promote: true, drop_kind: None }, Move { from: Some(30), to: 31, promote: false, drop_kind: None }, Move { from: Some(47), to: 49, promote: false, drop_kind: None }, Move { from: None, to: 55, promote: false, drop_kind: Some(Pawn) }, Move { from: Some(63), to: 55, promote: false, drop_kind: None }, Move { from: None, to: 47, promote: false, drop_kind: Some(Pawn) }, Move { from: Some(55), to: 47, promote: false, drop_kind: None }, Move { from: None, to: 39, promote: false, drop_kind: Some(Lance) }, Move { from: Some(47), to: 39, promote: false, drop_kind: None }], visits: 54, nodes: 276, pv_minimal: false }
+cycle visits=44 events=43 verdict=Unknown { visits: 44, nodes: 72 }
+ok
+test dfpn::independent_observer_checks::selected_child_poll_reports_cancellation ... selected child at visit 64: cancelled
+selected child at visit 64: deadline
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 2.60s
