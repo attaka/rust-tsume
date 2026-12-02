@@ -142,6 +142,25 @@ fn hand_key(color: Color, hk: HandKind, count: u8) -> u64 {
     Z_HAND[(color == Color::White) as usize][hk as usize][count as usize]
 }
 
+/// Board-only hash pair for an arbitrary squares/turn snapshot; identical
+/// to [`Board::compute_board_hashes`] for the same position. Used by
+/// `ExactBoardKey::board_hashes` (proof.rs) for the BoundedTtDfpn seed.
+pub(crate) fn board_hashes_from_squares(squares: &[Option<Piece>; 81], turn: Color) -> (u64, u64) {
+    let mut h1 = 0u64;
+    let mut h2 = 0u64;
+    for sq in 0..81u8 {
+        if let Some(p) = squares[sq as usize] {
+            h1 ^= piece_key(p, sq);
+            h2 ^= piece_key2(p, sq);
+        }
+    }
+    if turn == Color::White {
+        h1 ^= Z_TURN;
+        h2 ^= Z_TURN2;
+    }
+    (h1, h2)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MoveUndo {
     prev_hash: u64,
@@ -491,6 +510,67 @@ impl Board {
             captured,
             prev_king_sq,
         }
+    }
+
+    /// Compute the hashes the board *would* have after `mv`, plus the piece
+    /// `mv` would capture, without mutating the board. The returned tuple is
+    /// `(hash, board_hash, board_hash2, captured)` and is exactly equal to
+    /// the state after `make_move(mv)` (verified by unit test against
+    /// `make_move` over the foundation corpus). Ported from the Stage 6
+    /// board API for the BoundedTtDfpn transposition table.
+    pub fn peek_move_hashes(&self, mv: Move) -> (u64, u64, u64, Option<Piece>) {
+        let mover = self.turn;
+        let mut h = self.hash;
+        let mut bh1 = self.board_hash;
+        let mut bh2 = self.board_hash2;
+        let mut captured = None;
+        match mv.from {
+            None => {
+                let kind = mv.drop_kind.unwrap();
+                let hk = kind.as_hand_kind().unwrap();
+                let before = self.hand(mover)[hk as usize];
+                h ^= hand_key(mover, hk, before);
+                h ^= hand_key(mover, hk, before - 1);
+                let piece = Piece { kind, color: mover };
+                h ^= piece_key(piece, mv.to);
+                bh1 ^= piece_key(piece, mv.to);
+                bh2 ^= piece_key2(piece, mv.to);
+            }
+            Some(from) => {
+                let mut piece = self.squares[from as usize].unwrap();
+                h ^= piece_key(piece, from);
+                bh1 ^= piece_key(piece, from);
+                bh2 ^= piece_key2(piece, from);
+                captured = self.squares[mv.to as usize];
+                if let Some(cap) = captured {
+                    h ^= piece_key(cap, mv.to);
+                    bh1 ^= piece_key(cap, mv.to);
+                    bh2 ^= piece_key2(cap, mv.to);
+                    if let Some(hk) = cap.kind.as_hand_kind() {
+                        let before = self.hand(mover)[hk as usize];
+                        h ^= hand_key(mover, hk, before);
+                        h ^= hand_key(mover, hk, before + 1);
+                    }
+                }
+                if mv.promote {
+                    piece.kind = piece.kind.promoted().unwrap();
+                }
+                h ^= piece_key(piece, mv.to);
+                bh1 ^= piece_key(piece, mv.to);
+                bh2 ^= piece_key2(piece, mv.to);
+            }
+        }
+        h ^= Z_TURN;
+        bh1 ^= Z_TURN;
+        bh2 ^= Z_TURN2;
+        (h, bh1, bh2, captured)
+    }
+
+    /// The `board_hash` the board would have after `mv` (see
+    /// [`Board::peek_move_hashes`]).
+    #[inline]
+    pub fn peek_board_hash(&self, mv: Move) -> u64 {
+        self.peek_move_hashes(mv).1
     }
 
     /// Roll back a move made by [`Board::make_move`], restoring exact prior state.
