@@ -7,6 +7,26 @@
 use crate::board::{Board, Move};
 use crate::sakui::{analyze_line, Verdict};
 
+/// Structural themes derived from [`LineFeatures`]. This is an
+/// interpretation of measured facts, not a proof or an artistic judgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    /// The line uses drops (打).
+    Drop,
+    /// The line contains a promotion (成).
+    Promotion,
+    /// An attacker piece is captured by the immediate defence (捨て駒).
+    Sacrifice,
+    /// An attacker alternative also mates (余詰 / 非限定).
+    NonUnique,
+    /// A defender alternative also mates (変化).
+    Variation,
+    /// The attacker keeps pieces at the mating leaf (駒余り).
+    Surplus,
+    /// At least 21 plies (長編).
+    LongMate,
+}
+
 /// Factual shape of a composed line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineFeatures {
@@ -97,5 +117,34 @@ pub fn line_features(board: &Board, line: &[Move], alt_budget: u64) -> LineFeatu
         mating_alternatives,
         variations,
         surplus,
+    }
+}
+
+impl LineFeatures {
+    /// Themes implied by the measured features. Interpretation only.
+    pub fn themes(&self) -> Vec<Theme> {
+        let mut out = Vec::new();
+        if self.drops > 0 {
+            out.push(Theme::Drop);
+        }
+        if self.promotions > 0 {
+            out.push(Theme::Promotion);
+        }
+        if self.sacrifices > 0 {
+            out.push(Theme::Sacrifice);
+        }
+        if self.mating_alternatives > 0 {
+            out.push(Theme::NonUnique);
+        }
+        if self.variations > 0 {
+            out.push(Theme::Variation);
+        }
+        if self.surplus {
+            out.push(Theme::Surplus);
+        }
+        if self.plies >= 21 {
+            out.push(Theme::LongMate);
+        }
+        out
     }
 }

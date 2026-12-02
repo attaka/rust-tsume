@@ -1,5 +1,5 @@
 use rust_tsume::board::Board;
-use rust_tsume::features::line_features;
+use rust_tsume::features::{line_features, Theme};
 
 fn line(s: &str) -> Vec<rust_tsume::board::Move> {
     s.split_whitespace()
@@ -17,6 +17,9 @@ fn mate_in_one_features() {
     assert_eq!(f.promotions, 0);
     assert_eq!(f.sacrifices, 0);
     assert!(!f.surplus);
+    let themes = f.themes();
+    assert!(themes.contains(&Theme::Drop));
+    assert!(!themes.contains(&Theme::Sacrifice));
 }
 
 #[test]
@@ -24,6 +27,7 @@ fn ambiguous_position_reports_mating_alternatives() {
     let board = Board::from_sfen("8k/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
     let f = line_features(&board, &line("G*1b"), 2_000_000);
     assert!(f.mating_alternatives >= 1, "features: {f:?}");
+    assert!(f.themes().contains(&Theme::NonUnique));
 }
 
 #[test]

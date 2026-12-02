@@ -41,6 +41,6 @@ rust-tsumeは、詰将棋の正解を発見し、その成立理由を証明し�
 | 5. 各手の成立理由の説明 | `--explain` が証明 DAG を全応手つきの木として展開し、`analyze_line` と `render_analysis` が各手の代替手を Yes/No/Unknown・継続手数つきで説明する。説明文は英語ラベルの初版 | 部分実装 |
 | 6. 独立検証器 | `ProofDag` と `DisproofCertificate` のリプレイ検証を実装 | 実装済み |
 | 7. 超長編・高難度 | z206 (43手) は 12.8s。okamura-2004 (59手) は 300s で Unknown（TT は visits 100M/109M で枯渇、legacy lazy は arena 3M・est_nodes 336M）。詳細は `bench/results/okamura_2004_attempts.md` | 部分実装 |
-| 8. 構想・手筋・芸術的特徴の解析 | `line_features` が捨て駒・打・成・駒余り・分岐の構造的特徴を抽出する。芸術的解釈・構想の自動分析は未実装 | 部分実装 |
+| 8. 構想・手筋・芸術的特徴の解析 | `line_features` の構造的特徴と `themes()`（打・成・捨て駒・余詰・変化・駒余り・長編）を抽出する。芸術的解釈・構想の自動分析は未実装 | 部分実装 |
 
 この表は実測と実装状況のみを記録する。仮説・研究計画は `ROADMAP.md`、`LONG_MATE_ROADMAP.md`、`SOUNDNESS.md` に分けて扱う。
