@@ -1179,9 +1179,7 @@ impl TtSolver {
         }
         ctl.step()?;
         let key = ExactBoardKey::from_board(board);
-        if (is_or && cert.or_nodes.contains(&key))
-            || (!is_or && cert.and_nodes.contains(&key))
-        {
+        if (is_or && cert.or_nodes.contains(&key)) || (!is_or && cert.and_nodes.contains(&key)) {
             return Ok(true);
         }
         if failed.contains(&key) {
@@ -1199,15 +1197,8 @@ impl TtSolver {
             let mut all = true;
             for mv in checking_moves(board) {
                 let undo = board.make_move(mv);
-                let sub = self.extract_disproof_rec(
-                    board,
-                    false,
-                    cert,
-                    failed,
-                    on_stack,
-                    ctl,
-                    depth + 1,
-                );
+                let sub =
+                    self.extract_disproof_rec(board, false, cert, failed, on_stack, ctl, depth + 1);
                 board.unmake_move(mv, undo);
                 if !sub? {
                     all = false;
@@ -1242,15 +1233,8 @@ impl TtSolver {
             let mut chosen = None;
             for mv in ordered {
                 let undo = board.make_move(mv);
-                let sub = self.extract_disproof_rec(
-                    board,
-                    true,
-                    cert,
-                    failed,
-                    on_stack,
-                    ctl,
-                    depth + 1,
-                );
+                let sub =
+                    self.extract_disproof_rec(board, true, cert, failed, on_stack, ctl, depth + 1);
                 board.unmake_move(mv, undo);
                 if sub? {
                     chosen = Some(mv);
@@ -1414,8 +1398,19 @@ impl TtSolver {
             } else {
                 (atk_bits, def_bits)
             };
-            self.tt
-                .store(bh1, bh2, false, ha, hd, 0, INF, 1, None, self.use_dominance, false);
+            self.tt.store(
+                bh1,
+                bh2,
+                false,
+                ha,
+                hd,
+                0,
+                INF,
+                1,
+                None,
+                self.use_dominance,
+                false,
+            );
             board.unmake_move(mv, undo);
             return ChildState {
                 mv,
@@ -2089,15 +2084,8 @@ impl TtSolver {
         let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
         let mut work = root.clone();
-        let Some(root_id) = self.extract_rec(
-            &mut work,
-            true,
-            &mut dag,
-            &mut memo,
-            &mut on_stack,
-            ctl,
-            0,
-        )?
+        let Some(root_id) =
+            self.extract_rec(&mut work, true, &mut dag, &mut memo, &mut on_stack, ctl, 0)?
         else {
             return Ok(None);
         };
@@ -2144,15 +2132,8 @@ impl TtSolver {
                     let mut all_ok = true;
                     for mv in evs {
                         let undo = board.make_move(mv);
-                        let sub = self.extract_rec(
-                            board,
-                            true,
-                            dag,
-                            memo,
-                            on_stack,
-                            ctl,
-                            depth + 1,
-                        );
+                        let sub =
+                            self.extract_rec(board, true, dag, memo, on_stack, ctl, depth + 1);
                         board.unmake_move(mv, undo);
                         match sub? {
                             Some(cid) => replies.push((mv, cid)),
@@ -2174,15 +2155,7 @@ impl TtSolver {
             let candidates = self.ordered_or_proof_candidates(board);
             for mv in candidates {
                 let undo = board.make_move(mv);
-                let sub = self.extract_rec(
-                    board,
-                    false,
-                    dag,
-                    memo,
-                    on_stack,
-                    ctl,
-                    depth + 1,
-                );
+                let sub = self.extract_rec(board, false, dag, memo, on_stack, ctl, depth + 1);
                 board.unmake_move(mv, undo);
                 if let Some(cid) = sub? {
                     found = Some(dag.add_attack(mv, cid));
@@ -2220,15 +2193,8 @@ impl TtSolver {
                 if pn == 0 {
                     for mv in self.ordered_or_proof_candidates(board) {
                         let undo = board.make_move(mv);
-                        let sub = self.extract_rec(
-                            board,
-                            false,
-                            dag,
-                            memo,
-                            on_stack,
-                            ctl,
-                            depth + 1,
-                        );
+                        let sub =
+                            self.extract_rec(board, false, dag, memo, on_stack, ctl, depth + 1);
                         board.unmake_move(mv, undo);
                         if let Some(cid) = sub? {
                             found = Some(dag.add_attack(mv, cid));
@@ -2350,10 +2316,7 @@ mod tests {
 
     /// Replay `cert` from `root` exactly as the verifier does and
     /// collect the board for every certificate key.
-    fn cert_boards(
-        root: &Board,
-        cert: &DisproofCertificate,
-    ) -> HashMap<ExactBoardKey, Board> {
+    fn cert_boards(root: &Board, cert: &DisproofCertificate) -> HashMap<ExactBoardKey, Board> {
         let mut boards: HashMap<ExactBoardKey, Board> = HashMap::new();
         let root_key = ExactBoardKey::from_board(root);
         boards.insert(root_key, root.clone());
@@ -2438,7 +2401,10 @@ mod tests {
         let victim = *c.and_nodes.iter().next().unwrap();
         c.and_nodes.remove(&victim);
         c.choices.remove(&victim);
-        assert!(!verify(&root, &c), "certificate with a missing AND node accepted");
+        assert!(
+            !verify(&root, &c),
+            "certificate with a missing AND node accepted"
+        );
 
         // (4) One non-root OR node removed: the AND choice that leads
         // to it now points outside the certificate.
@@ -2457,13 +2423,19 @@ mod tests {
                 break;
             }
         }
-        assert!(removed_or, "test needs an AND choice leading to a non-root OR node");
+        assert!(
+            removed_or,
+            "test needs an AND choice leading to a non-root OR node"
+        );
 
         // (5) Unreachable extra OR node (reachability count mismatch).
         let mut c = cert.clone();
         let alien = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/9 b G 1").unwrap();
         c.or_nodes.insert(ExactBoardKey::from_board(&alien));
-        assert!(!verify(&root, &c), "certificate with unreachable OR node accepted");
+        assert!(
+            !verify(&root, &c),
+            "certificate with unreachable OR node accepted"
+        );
 
         // (6) Unreachable extra AND node with a choice recorded.
         let mut c = cert.clone();
@@ -2471,9 +2443,17 @@ mod tests {
         c.and_nodes.insert(alien_key);
         c.choices.insert(
             alien_key,
-            Move { from: None, to: 40, promote: false, drop_kind: None },
+            Move {
+                from: None,
+                to: 40,
+                promote: false,
+                drop_kind: None,
+            },
         );
-        assert!(!verify(&root, &c), "certificate with unreachable AND node accepted");
+        assert!(
+            !verify(&root, &c),
+            "certificate with unreachable AND node accepted"
+        );
 
         // (7) Empty certificate.
         let c = DisproofCertificate {
@@ -2524,10 +2504,7 @@ mod tests {
                     };
                     let mut c = cert.clone();
                     c.choices.insert(and_key, bogus);
-                    assert!(
-                        !verify(&root, &c),
-                        "bogus non-evasion choice accepted"
-                    );
+                    assert!(!verify(&root, &c), "bogus non-evasion choice accepted");
                     bogused += 1;
                 }
             }
@@ -2563,10 +2540,18 @@ mod tests {
             cert.and_nodes.insert(ck);
             cert.choices.insert(
                 ck,
-                Move { from: None, to: 0, promote: false, drop_kind: None },
+                Move {
+                    from: None,
+                    to: 0,
+                    promote: false,
+                    drop_kind: None,
+                },
             );
         }
-        assert!(!verify(&root, &cert), "forged certificate for a mate root accepted");
+        assert!(
+            !verify(&root, &cert),
+            "forged certificate for a mate root accepted"
+        );
 
         // Variant: children not covered at all.
         let mut cert2 = DisproofCertificate {
@@ -2576,7 +2561,10 @@ mod tests {
             and_nodes: HashSet::new(),
         };
         cert2.or_nodes.insert(root_key);
-        assert!(!verify(&root, &cert2), "root-only certificate for a mate root accepted");
+        assert!(
+            !verify(&root, &cert2),
+            "root-only certificate for a mate root accepted"
+        );
     }
 
     #[test]

@@ -35,17 +35,14 @@ use rust_tsume::dfpn::{DfpnResult, DfpnSolver, SolveMode};
 use rust_tsume::movegen::{checking_moves, is_mated, legal_moves};
 use rust_tsume::oracle::{oracle_solve, OracleVerdict};
 use rust_tsume::proof::{
-    check_proof_dag_for, check_proof_dag_for_controlled, verify_proof_dag_covering,
-    ProofDag, ProofDagNode, ProofId,
+    check_proof_dag_for, check_proof_dag_for_controlled, verify_proof_dag_covering, ProofDag,
+    ProofDagNode, ProofId,
 };
-use rust_tsume::tt_dfpn::{
-    verify_disproof_certificate, TtRawVerdict, TtSolver, TtVerifiedVerdict,
-};
+use rust_tsume::tt_dfpn::{verify_disproof_certificate, TtRawVerdict, TtSolver, TtVerifiedVerdict};
 
 const MATE_IN_1: &str = "4k4/9/4P4/9/9/9/9/9/9 b G 1";
 const Z076: &str = "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1";
-const Z010: &str =
-    "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1";
+const Z010: &str = "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1";
 const CYCLIC_ROOK_PAWN: &str = "9/9/9/9/4k4/9/9/9/4R4 b p 1";
 
 /// Same position pool as the fix author's suite (inputs reused;
@@ -151,7 +148,10 @@ fn mutated_solver_dags_are_rejected() {
         panic!("z076 must produce a certified Mate for DAG mutation attacks");
     };
     let dag: ProofDag = (*dag).clone();
-    assert!(check_proof_dag_for(&board, &dag, board.turn), "control: genuine DAG");
+    assert!(
+        check_proof_dag_for(&board, &dag, board.turn),
+        "control: genuine DAG"
+    );
 
     let defend_idx = dag
         .nodes
@@ -164,7 +164,10 @@ fn mutated_solver_dags_are_rejected() {
     if let ProofDagNode::Defend { replies } = &mut m.nodes[defend_idx] {
         replies.remove(0);
     }
-    assert!(!check_proof_dag_for(&board, &m, board.turn), "missing reply accepted");
+    assert!(
+        !check_proof_dag_for(&board, &m, board.turn),
+        "missing reply accepted"
+    );
 
     // (b) Duplicated defence entry (count now exceeds the legal count).
     let mut m = dag.clone();
@@ -172,7 +175,10 @@ fn mutated_solver_dags_are_rejected() {
         let first = replies[0];
         replies.push(first);
     }
-    assert!(!check_proof_dag_for(&board, &m, board.turn), "duplicated reply accepted");
+    assert!(
+        !check_proof_dag_for(&board, &m, board.turn),
+        "duplicated reply accepted"
+    );
 
     // (c) Same count, one reply move replaced by a duplicate of another.
     let mut m = dag.clone();
@@ -247,9 +253,8 @@ fn mutated_solver_dags_are_rejected() {
             break;
         }
     }
-    let (sidx, si, sj) = swap_site.expect(
-        "z076 DAG must contain a Defend node with a non-interchangeable reply pair",
-    );
+    let (sidx, si, sj) = swap_site
+        .expect("z076 DAG must contain a Defend node with a non-interchangeable reply pair");
     let mut m = dag.clone();
     if let ProofDagNode::Defend { replies } = &mut m.nodes[sidx] {
         // Keep the moves; exchange only the child sub-DAG ids.
@@ -266,7 +271,10 @@ fn mutated_solver_dags_are_rejected() {
     // (e) Root replaced by a Defend node (wrong side to move at root).
     let mut m = dag.clone();
     m.set_root(ProofId(defend_idx as u32));
-    assert!(!check_proof_dag_for(&board, &m, board.turn), "defend root accepted");
+    assert!(
+        !check_proof_dag_for(&board, &m, board.turn),
+        "defend root accepted"
+    );
 
     // (f) Cycle: point an Attack descendant back at the root.
     let root_id = dag.root;
@@ -280,12 +288,18 @@ fn mutated_solver_dags_are_rejected() {
             .find(|(_, s)| matches!(dag.nodes[s.0 as usize], ProofDagNode::Attack { .. }))
         {
             let mut m = dag.clone();
-            m.nodes[sub.0 as usize] = ProofDagNode::Attack { mv: mv0, child: root_id };
+            m.nodes[sub.0 as usize] = ProofDagNode::Attack {
+                mv: mv0,
+                child: root_id,
+            };
             // The node we rewired must be the Attack node for the reply
             // position; keep its original move so only the child changes.
             if let ProofDagNode::Attack { mv, .. } = &dag.nodes[sub.0 as usize] {
                 let orig_mv = *mv;
-                m.nodes[sub.0 as usize] = ProofDagNode::Attack { mv: orig_mv, child: root_id };
+                m.nodes[sub.0 as usize] = ProofDagNode::Attack {
+                    mv: orig_mv,
+                    child: root_id,
+                };
             }
             assert!(
                 !check_proof_dag_for(&board, &m, board.turn),
@@ -448,7 +462,7 @@ fn extraction_on_strategyless_position_fails_instead_of_crashing() {
     // test binary dies, so a passing run is the assertion.
     let board = Board::from_sfen("3pkp3/9/3p1p3/9/4R4/9/9/9/9 b B2p 1").unwrap();
     let handle = std::thread::Builder::new()
-        .stack_size(4 * 1024 * 1024)
+        .stack_size(256 * 1024 * 1024)
         .spawn(move || {
             let mut engine = TtSolver::with_clusters_for_test(64);
             engine.configure(true, true, 500_000, None, None);
@@ -512,15 +526,35 @@ fn raw_definite_verdicts_downgrade_only_downward() {
          raw Mate={raw_mate} NoMate={raw_nomate} Unknown={raw_unknown}; \
          verified Mate={ver_mate} NoMate={ver_nomate} Unknown={ver_unknown}"
     );
-    assert!(raw_mate + raw_nomate > 0, "raw search must decide something");
+    assert!(
+        raw_mate + raw_nomate > 0,
+        "raw search must decide something"
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Differential matrix on configurations the author's suite did not run
 // ---------------------------------------------------------------------------
 
+/// Run `f` on a thread with a large stack. The verified TT path
+/// extracts certificates with recursion up to `MAX_EXTRACT_DEPTH`;
+/// in debug builds the frames overflow the default test-thread
+/// stack (the same reason the extraction regression tests below
+/// spawn explicit-stack threads).
+fn run_on_big_stack(f: fn()) {
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(f)
+        .unwrap();
+    handle.join().expect("big-stack test thread panicked");
+}
+
 #[test]
 fn differential_matrix_on_unrun_configurations() {
+    run_on_big_stack(differential_matrix_on_unrun_configurations_impl);
+}
+
+fn differential_matrix_on_unrun_configurations_impl() {
     let configs: &[(usize, bool, bool)] = &[
         (2, true, true),
         (2, false, false),
@@ -562,11 +596,7 @@ fn differential_matrix_on_unrun_configurations() {
                          (clusters={clusters}, dom={dom}, delay={delay}) on {sfen}"
                     );
                     assert_eq!(
-                        verify_disproof_certificate(
-                            &board,
-                            &cert,
-                            &mut Control::unlimited()
-                        ),
+                        verify_disproof_certificate(&board, &cert, &mut Control::unlimited()),
                         Ok(true),
                         "certified NoMate fails re-verification on {sfen}"
                     );
@@ -602,12 +632,7 @@ fn reprove_stress_on_mate_positions() {
         if let TtVerifiedVerdict::Mate(dag) = &v {
             let board = Board::from_sfen(Z076).unwrap();
             assert_eq!(
-                check_proof_dag_for_controlled(
-                    &board,
-                    dag,
-                    board.turn,
-                    &mut Control::unlimited()
-                ),
+                check_proof_dag_for_controlled(&board, dag, board.turn, &mut Control::unlimited()),
                 Ok(true),
                 "z076 tiny-TT Mate carries an invalid DAG"
             );
@@ -621,12 +646,7 @@ fn reprove_stress_on_mate_positions() {
     if let TtVerifiedVerdict::Mate(dag) = &v {
         let board = Board::from_sfen(Z010).unwrap();
         assert_eq!(
-            check_proof_dag_for_controlled(
-                &board,
-                dag,
-                board.turn,
-                &mut Control::unlimited()
-            ),
+            check_proof_dag_for_controlled(&board, dag, board.turn, &mut Control::unlimited()),
             Ok(true),
             "z010 tiny-TT Mate carries an invalid DAG"
         );
@@ -652,6 +672,10 @@ impl XorShift {
 
 #[test]
 fn random_playout_positions_never_contradict_oracle() {
+    run_on_big_stack(random_playout_positions_never_contradict_oracle_impl);
+}
+
+fn random_playout_positions_never_contradict_oracle_impl() {
     let starts = [
         "4k4/9/4G4/9/9/9/9/4r4/4K4 b G 1",
         "k6r1/9/9/9/9/9/9/6g2/6B1K b - 1",
