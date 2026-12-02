@@ -933,6 +933,23 @@ pub struct GraphDfpn<'a> {
     /// within a round; final certification remains the
     /// soundness gate, staleness costs hits only.
     req_store: Vec<Option<[Vec<Vec<usize>>; 2]>>,
+    /// (struct_version, invalidations) at the last
+    /// refresh_req_store; Req lookups skip the store
+    /// when the arena has structurally changed since
+    /// (review P2 staleness guard).
+    req_store_snap: (u64, u64),
+    pub req_store_refreshes: u64,
+    pub req_store_nonconverged: u64,
+    pub req_stale_skips: u64,
+    pub req_us: u128,
+    /// Set by incl_lookup: the hit came through the
+    /// Req arm. Req hits are never trust-marked
+    /// (review P2: the two shortcuts must not compose).
+    incl_via_req: bool,
+    /// Test-only override of the refresh sweep cap
+    /// (None = default 100; Some(0) forces the
+    /// non-convergence path deterministically).
+    req_sweep_cap: Option<usize>,
     /// Cycle 11 profiling: Req-inclusion candidate tests.
     pub req_checks: u64,
     /// Cycle 11 profiling: entries with a stored Req at
@@ -1050,6 +1067,19 @@ pub struct GraphDfpn<'a> {
 
 /// Cycle 11: sorted-set subset test (both inputs are
 /// sorted, deduplicated signature vectors).
+/// Normalized form of a signature for the INCLUSION
+/// machinery (review P4): sorted, deduplicated. The
+/// exact sharing key keeps its raw form (path order is
+/// part of its identity); only inclusion comparisons
+/// and the keyed index use this normalized set, so
+/// is_subset's sorted-input precondition always holds.
+fn norm_sig(v: &[usize]) -> Vec<usize> {
+    let mut out = v.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 fn is_subset(a: &[usize], b: &[usize]) -> bool {
     if a.len() > b.len() {
         return false;
@@ -1119,6 +1149,13 @@ impl<'a> GraphDfpn<'a> {
             cert_incl_blind_always: false,
             cert_req_reuse: false,
             req_store: Vec::new(),
+            req_store_snap: (0, 0),
+            req_store_refreshes: 0,
+            req_store_nonconverged: 0,
+            req_stale_skips: 0,
+            req_us: 0,
+            incl_via_req: false,
+            req_sweep_cap: None,
             req_checks: 0,
             req_certs_stored: 0,
             req_sets_stored: 0,
@@ -1330,6 +1367,7 @@ impl<'a> GraphDfpn<'a> {
         sig_new: &[usize],
         path: &[usize],
     ) -> Option<usize> {
+        self.incl_via_req = false;
         if gid >= self.keyed_by_gid.len() {
             return None;
         }
@@ -1337,6 +1375,16 @@ impl<'a> GraphDfpn<'a> {
         // keyed entries for a decided candidate whose
         // persisted Req set fits inside the new path.
         if self.cert_req_reuse {
+            // Review P2: the store is a snapshot of the
+            // arena at refresh time. Any structural
+            // change since (merge, child-link rewrite,
+            // masking change) invalidates it wholesale
+            // until the next refresh.
+            if (self.struct_version, self.invalidations) != self.req_store_snap {
+                self.req_stale_skips += 1;
+                return None;
+            }
+            let rt = std::time::Instant::now();
             let pathset: std::collections::HashSet<usize> =
                 path.iter().copied().collect();
             let list = self.keyed_by_gid[gid].clone();
@@ -1357,10 +1405,13 @@ impl<'a> GraphDfpn<'a> {
                         .iter()
                         .any(|a| a.iter().all(|x| pathset.contains(x)))
                     {
+                        self.req_us += rt.elapsed().as_micros();
+                        self.incl_via_req = true;
                         return Some(idx);
                     }
                 }
             }
+            self.req_us += rt.elapsed().as_micros();
             return None;
         }
         let rev = self.cert_incl_reuse_rev;
@@ -1440,12 +1491,17 @@ impl<'a> GraphDfpn<'a> {
                 || self.cert_incl_blind
                 || self.cert_req_reuse
             {
+                let sig_incl = norm_sig(&key.1);
                 let t = std::time::Instant::now();
-                let cand = self.incl_lookup(gid, &key.1, path);
+                let cand = self.incl_lookup(gid, &sig_incl, path);
                 self.incl_us += t.elapsed().as_micros();
                 if let Some(idx) = cand {
                     self.incl_hits += 1;
-                    if self.cert_incl_trust {
+                    // Review P2: a Req-arm hit is justified
+                    // by the persisted store, not by this
+                    // entry's own links; never let the
+                    // trust shortcut certify it later.
+                    if self.cert_incl_trust && !self.incl_via_req {
                         self.trusted
                             .insert(idx, (self.struct_version, self.invalidations));
                     }
@@ -1454,7 +1510,7 @@ impl<'a> GraphDfpn<'a> {
             }
             let idx = self.fresh_node(gid);
             self.mat_news += 1;
-            self.keyed_insert(gid, &key.1, idx);
+            self.keyed_insert(gid, &norm_sig(&key.1), idx);
             self.shared.insert(key, idx);
             return idx;
         }
@@ -2002,10 +2058,16 @@ impl<'a> GraphDfpn<'a> {
     /// for all decided entries. Same operator as
     /// dag_certify (base cases, combination, discharge,
     /// minimization, caps), iterated over the arena in
-    /// descending order to a fixpoint; any overflow or
-    /// non-convergence degrades to "no stored Req"
-    /// (fewer reuse hits, never a false acceptance —
-    /// certification still gates every verdict).
+    /// descending order to a fixpoint; any overflow
+    /// degrades that entry to "no stored Req". If the
+    /// sweep cap is exhausted WITHOUT convergence, the
+    /// whole store is cleared (review P1: the previous
+    /// code stored the intermediate state despite this
+    /// comment; intermediate antichains are genuine
+    /// derivations, so storing them would still be
+    /// acceptance-safe, but the conservative contract
+    /// is kept and the event is counted in
+    /// req_store_nonconverged).
     fn refresh_req_store(&mut self) {
         const CAP: usize = 16;
         const CROSS_CAP: usize = 64;
@@ -2058,7 +2120,10 @@ impl<'a> GraphDfpn<'a> {
             }
             out
         };
-        for _sweep in 0..100 {
+        self.req_store_refreshes += 1;
+        let sweep_cap = self.req_sweep_cap.unwrap_or(100);
+        let mut converged = false;
+        for _sweep in 0..sweep_cap {
             let mut changed = false;
             for v in (0..n).rev() {
                 let node = self.arena[v].clone();
@@ -2132,8 +2197,19 @@ impl<'a> GraphDfpn<'a> {
                 }
             }
             if !changed {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            self.req_store_nonconverged += 1;
+            for slot in self.req_store.iter_mut() {
+                *slot = None;
+            }
+            self.req_certs_stored = 0;
+            self.req_sets_stored = 0;
+            self.req_store_snap = (self.struct_version, self.invalidations);
+            return;
         }
         let mut certs = 0u64;
         let mut sets = 0u64;
@@ -2149,6 +2225,7 @@ impl<'a> GraphDfpn<'a> {
         }
         self.req_certs_stored = certs;
         self.req_sets_stored = sets;
+        self.req_store_snap = (self.struct_version, self.invalidations);
     }
 
     fn validate_decided(&mut self) {
@@ -2706,6 +2783,15 @@ impl<'a> GraphDfpn<'a> {
     }
     /// Cycle 11: enable the UNSOUND reverse inclusion
     /// (positive control for the counterexample hunt).
+    /// Test-only: override the refresh_req_store sweep
+    /// cap (the default is 100). Passing 0 forces the
+    /// non-convergence path deterministically; used by
+    /// the review-P1 regression test.
+    pub fn set_req_sweep_cap_override(&mut self, cap: usize) {
+        self.req_sweep_cap = Some(cap);
+    }
+
+    #[cfg(feature = "research-unsound")]
     pub fn set_cert_incl_reuse_rev(&mut self, on: bool) {
         self.cert_incl_reuse_rev = on;
     }
@@ -2716,21 +2802,25 @@ impl<'a> GraphDfpn<'a> {
     }
     /// Cycle 11 adversarial test: trust reused entries
     /// as certified (certificate transfer).
+    #[cfg(feature = "research-unsound")]
     pub fn set_cert_incl_trust(&mut self, on: bool) {
         self.cert_incl_trust = on;
     }
     /// Cycle 11 adversarial test: honor trust marks
     /// across graph updates (naive arm).
+    #[cfg(feature = "research-unsound")]
     pub fn set_cert_incl_trust_naive(&mut self, on: bool) {
         self.cert_incl_trust_naive = on;
     }
     /// Cycle 11 positive control: signature-blind reuse
     /// of decided entries (limiting case).
+    #[cfg(feature = "research-unsound")]
     pub fn set_cert_incl_blind(&mut self, on: bool) {
         self.cert_incl_blind = on;
     }
     /// Cycle 11 positive control: gid-only sharing on
     /// every materialize (bogus-value formation arm).
+    #[cfg(feature = "research-unsound")]
     pub fn set_cert_incl_blind_always(&mut self, on: bool) {
         self.cert_incl_blind_always = on;
     }

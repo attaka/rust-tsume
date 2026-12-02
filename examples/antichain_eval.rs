@@ -69,6 +69,9 @@ struct Agg {
     rchecks: u64,
     certs: u64,
     sets: u64,
+    req_us: u128,
+    stale: u64,
+    nonconv: u64,
 }
 
 fn run(corpus: &[Graph], variant: &str, budget: u64) -> Agg {
@@ -87,8 +90,14 @@ fn run(corpus: &[Graph], variant: &str, budget: u64) -> Agg {
         a.sigs += s.sig_count;
         a.ichecks += s.incl_checks;
         a.rchecks += s.req_checks;
-        a.certs = a.certs.max(s.req_certs_stored);
-        a.sets = a.sets.max(s.req_sets_stored);
+        // Review P5: certificate counts are summed over
+        // graphs (each graph contributes its final
+        // store size); a max hid the aggregate load.
+        a.certs += s.req_certs_stored;
+        a.sets += s.req_sets_stored;
+        a.req_us += s.req_us;
+        a.stale += s.req_stale_skips;
+        a.nonconv += s.req_store_nonconverged;
         match (v, truth) {
             (GVerdict::NoMate, Some(_)) => a.fn_ += 1,
             (GVerdict::Mate, None) => a.fm += 1,
@@ -106,9 +115,9 @@ fn line(label: &str, variant: &str, a: &Agg) {
         0.0
     };
     println!(
-        "{label} {variant}: FN={} FM={} unk={} visits={} arena={} certs={} sets={} sig_checks={} req_checks={} hit_rate={:.3} wall_ms={}",
+        "{label} {variant}: FN={} FM={} unk={} visits={} arena={} certs={} sets={} sig_checks={} req_checks={} hit_rate={:.3} req_us={} stale={} nonconv={} wall_ms={}",
         a.fn_, a.fm, a.unk, a.visits, a.arena, a.certs, a.sets,
-        a.ichecks, a.rchecks, rate, a.ms
+        a.ichecks, a.rchecks, rate, a.req_us, a.stale, a.nonconv, a.ms
     );
 }
 
@@ -147,6 +156,36 @@ fn main() {
             let a = run(&corpus, variant, 20_000);
             line("adv900/900 n=26 seeds0-23 b20k", variant, &a);
         }
+        return;
+    }
+    if mode == "dense1" || mode == "adv1" {
+        // Single-graph cell for per-seed timeout control
+        // (E18 completion): the monolithic corpora run
+        // stalls on walk-certifier cliff seeds.
+        let variant = args.get(2).map(|v| v.as_str()).unwrap_or("A");
+        let seed: u64 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let cfg = if mode == "dense1" {
+            GenConfig {
+                nodes: 30,
+                alternating: true,
+                forward_edge_permille: 250,
+                back_edge_permille: 900,
+                mate_leaf_permille: 150,
+                duplicate_edges: false,
+            }
+        } else {
+            GenConfig {
+                nodes: 26,
+                alternating: true,
+                forward_edge_permille: 900,
+                back_edge_permille: 900,
+                mate_leaf_permille: 150,
+                duplicate_edges: false,
+            }
+        };
+        let g = vec![gen_graph(seed, &cfg)];
+        let a = run(&g, variant, 20_000);
+        line(mode, variant, &a);
         return;
     }
     let ghi: Vec<Graph> = (0..800u64).map(|s| gen_ghi_biased(s, 0)).collect();

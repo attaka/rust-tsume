@@ -278,3 +278,157 @@ theorem accept_mono {d : Deriv} {A B : Anc}
 #print axioms valid_mono
 #print axioms req_iff
 #print axioms accept_mono
+
+/- ## Antichain minimization (formalization sequence, item 1)
+
+The solver stores each Req family minimized to an
+antichain. This section proves that minimization
+preserves the acceptance predicate exactly — in both
+directions — for an arbitrary family of ancestor sets.
+`minL` is a specification-level minimizer (it keeps a
+⊆-minimal representative below every element); the
+Rust `minimize` additionally caps the family size,
+which degrades acceptance in the safe direction only
+(fewer acceptances, covered by req_sound). -/
+
+-- Classical decidability for the specification-level
+-- minimizer below (its conditions are propositions
+-- without computable decision procedures).
+open Classical
+
+/-- Remove every set that is a superset of `S`. -/
+noncomputable def dropSup (S : Anc) : List Anc → List Anc
+  | [] => []
+  | T :: ts => if SubL S T then dropSup S ts else T :: dropSup S ts
+
+theorem mem_dropSup_of {S T : Anc} {ts : List Anc}
+    (h : T ∈ dropSup S ts) : T ∈ ts ∧ ¬ SubL S T := by
+  induction ts generalizing T with
+  | nil => simp [dropSup] at h
+  | cons u ts ih =>
+      by_cases hc : SubL S u
+      · simp only [dropSup, if_pos hc] at h
+        obtain ⟨h1, h2⟩ := ih h
+        exact ⟨List.mem_cons.mpr (Or.inr h1), h2⟩
+      · simp only [dropSup, if_neg hc] at h
+        cases List.mem_cons.mp h with
+        | inl hT =>
+            subst hT
+            exact ⟨List.mem_cons.mpr (Or.inl rfl), hc⟩
+        | inr hT =>
+            obtain ⟨h1, h2⟩ := ih hT
+            exact ⟨List.mem_cons.mpr (Or.inr h1), h2⟩
+
+theorem mem_dropSup {S T : Anc} {ts : List Anc}
+    (h : T ∈ ts) (hn : ¬ SubL S T) : T ∈ dropSup S ts := by
+  induction ts with
+  | nil => simp at h
+  | cons u ts ih =>
+      by_cases hc : SubL S u
+      · simp only [dropSup, if_pos hc]
+        cases List.mem_cons.mp h with
+        | inl hT => exact absurd (hT ▸ hc) hn
+        | inr hT => exact ih hT
+      · simp only [dropSup, if_neg hc]
+        cases List.mem_cons.mp h with
+        | inl hT =>
+            subst hT
+            exact List.mem_cons.mpr (Or.inl rfl)
+        | inr hT => exact List.mem_cons.mpr (Or.inr (ih hT))
+
+/-- Minimization to ⊆-minimal representatives: scan
+from the right; a set is kept only if no already-kept
+set is below it, and keeping it drops its supersets. -/
+noncomputable def minL : List Anc → List Anc
+  | [] => []
+  | S :: ss =>
+      if (∃ T ∈ minL ss, SubL T S) then minL ss
+      else S :: dropSup S (minL ss)
+
+/-- Every element of the minimized family was in the
+original family. -/
+theorem minL_subset : ∀ {ss : List Anc} {T : Anc},
+    T ∈ minL ss → T ∈ ss := by
+  intro ss
+  induction ss with
+  | nil => intro T h; simp [minL] at h
+  | cons S ss ih =>
+      intro T h
+      by_cases hc : ∃ U ∈ minL ss, SubL U S
+      · simp only [minL, if_pos hc] at h
+        exact List.mem_cons.mpr (Or.inr (ih h))
+      · simp only [minL, if_neg hc] at h
+        cases List.mem_cons.mp h with
+        | inl hT =>
+            subst hT
+            exact List.mem_cons.mpr (Or.inl rfl)
+        | inr hT =>
+            exact List.mem_cons.mpr
+              (Or.inr (ih (mem_dropSup_of hT).1))
+
+/-- Every element of the original family has a kept
+representative below it. -/
+theorem minL_covers : ∀ {ss : List Anc} {S : Anc},
+    S ∈ ss → ∃ T ∈ minL ss, SubL T S := by
+  intro ss
+  induction ss with
+  | nil => intro S h; simp at h
+  | cons S ss ih =>
+      intro x hx
+      by_cases hc : ∃ U ∈ minL ss, SubL U S
+      · have hdef : minL (S :: ss) = minL ss := by
+          simp only [minL, if_pos hc]
+        cases List.mem_cons.mp hx with
+        | inl hxS =>
+            refine ⟨hc.choose, ?_, ?_⟩
+            · rw [hdef]; exact hc.choose_spec.1
+            · rw [hxS]; exact hc.choose_spec.2
+        | inr hxS =>
+            obtain ⟨T, hT, hsub⟩ := ih hxS
+            refine ⟨T, ?_, hsub⟩
+            rw [hdef]; exact hT
+      · have hdef : minL (S :: ss) = S :: dropSup S (minL ss) := by
+          simp only [minL, if_neg hc]
+        cases List.mem_cons.mp hx with
+        | inl hxS =>
+            refine ⟨S, ?_, ?_⟩
+            · rw [hdef]; exact List.mem_cons.mpr (Or.inl rfl)
+            · rw [hxS]; exact subL_refl S
+        | inr hxS =>
+            obtain ⟨T, hT, hsub⟩ := ih hxS
+            by_cases hST : SubL S T
+            · refine ⟨S, ?_, subL_trans hST hsub⟩
+              rw [hdef]; exact List.mem_cons.mpr (Or.inl rfl)
+            · refine ⟨T, ?_, hsub⟩
+              rw [hdef]
+              exact List.mem_cons.mpr (Or.inr (mem_dropSup hT hST))
+
+/-- Acceptance by a family of ancestor sets. -/
+def Accept (ss : List Anc) (A : Anc) : Prop :=
+  ∃ S ∈ ss, SubL S A
+
+/-- **Minimization preserves acceptance** (both
+directions). -/
+theorem accept_minL {ss : List Anc} {A : Anc} :
+    Accept (minL ss) A ↔ Accept ss A := by
+  constructor
+  · rintro ⟨S, hS, hsub⟩
+    exact ⟨S, minL_subset hS, hsub⟩
+  · rintro ⟨S, hS, hsub⟩
+    obtain ⟨T, hT, hTS⟩ := minL_covers hS
+    exact ⟨T, hT, subL_trans hTS hsub⟩
+
+/-- Acceptance by the minimized Req family of a
+derivation is exactly validity (T2 after
+minimization). -/
+theorem accept_minL_req {d : Deriv} {A : Anc} :
+    Accept (minL (reqL d)) A ↔ Valid d A := by
+  constructor
+  · intro h
+    obtain ⟨S, hS, hsub⟩ := accept_minL.mp h
+    exact valid_mono (req_sound _ _ hS) hsub
+  · intro h
+    exact accept_minL.mpr (req_complete _ _ h)
+
+#print axioms accept_minL
+#print axioms accept_minL_req

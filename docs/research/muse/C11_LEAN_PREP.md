@@ -179,3 +179,33 @@ their own formalization; they are listed so the gap is explicit:
   (Cycles 3–11), i.e. experimental evidence, NOT on Layer 1.
 - Any future claim of the form "Lean proves the solver sound"
   requires all of Layer 2 and is explicitly not made here.
+
+## Status update (2026-12-02, after the independent review of 9b1a3c9f)
+
+Implemented in `lean/C11Monotonicity.lean` (compiles
+clean, core Lean 4.24, no Mathlib): T1 (`valid_mono`,
+zero axioms), T2 (`req_sound` + `req_complete` =
+`req_iff`; propext/Quot.sound only), `accept_mono`.
+
+Agreed formalization sequence (reviewer's order):
+1. **Antichain minimization preserves acceptance —
+   DONE.** `minL` / `dropSup` with `minL_subset` and
+   `minL_covers`, giving `accept_minL`
+   (`Accept (minL ss) A ↔ Accept ss A`) and
+   `accept_minL_req` (minimized Req acceptance =
+   validity). Axioms: propext, Classical.choice,
+   Quot.sound — no sorryAx. `minL` is a
+   specification-level minimizer; the Rust `minimize`
+   also caps family size, which only removes
+   acceptances (safe direction, via req_sound).
+2. Discharge soundness (reqAt) — next; still the
+   Layer 1 gap noted above.
+3. Proof/Disproof separation by types.
+4. Capped fixpoint soundness.
+5. Fixed-derivation vs mutable-arena correspondence
+   (the bridge; see REVIEW_RESPONSE_C11.md P2 for the
+   Rust-side invalidation audit that this must match).
+6. Soundness against the game-graph semantics.
+
+Items 2–6 remain unproven. Nothing here upgrades
+Layer 1 to a solver soundness claim.

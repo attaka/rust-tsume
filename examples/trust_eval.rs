@@ -49,6 +49,15 @@ fn run(corpus: &[Graph], variant: &str) -> (u32, u32, u32, u128, u64, u64) {
             "always_notrust" => {
                 s.set_cert_incl_blind_always(true);
             }
+            "req_trust_naive" => {
+                s.set_cert_req_reuse(true);
+                s.set_cert_incl_trust(true);
+                s.set_cert_incl_trust_naive(true);
+            }
+            "req_trust_epoch" => {
+                s.set_cert_req_reuse(true);
+                s.set_cert_incl_trust(true);
+            }
             "blind_trust_naive" => {
                 s.set_cert_incl_blind(true);
                 s.set_cert_incl_trust(true);
@@ -103,6 +112,8 @@ fn main() {
             "blind_trust_epoch",
             "always_trust_naive",
             "always_notrust",
+            "req_trust_naive",
+            "req_trust_epoch",
         ] {
             let (fn_, fm, unk, ms, hits, fires) = run(corpus, variant);
             println!("{label} {variant}: FN={fn_} FM={fm} unk={unk} hits={hits} fires={fires} wall_ms={ms}");
