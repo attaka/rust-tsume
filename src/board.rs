@@ -250,6 +250,20 @@ impl Board {
     }
 
     pub fn from_sfen(sfen: &str) -> Result<Board, String> {
+        Self::from_sfen_impl(sfen, true)
+    }
+
+    /// Parse an SFEN **without** the board+hands material check.
+    ///
+    /// For internal synthetic corpora (benchmarks, hash property tests)
+    /// whose positions are intentionally impossible. Never use this for
+    /// untrusted input; [`Board::from_sfen`] is the safe entry point.
+    #[doc(hidden)]
+    pub fn from_sfen_unchecked(sfen: &str) -> Result<Board, String> {
+        Self::from_sfen_impl(sfen, false)
+    }
+
+    fn from_sfen_impl(sfen: &str, check_material: bool) -> Result<Board, String> {
         let parts: Vec<&str> = sfen.split_whitespace().collect();
         if parts.len() < 3 {
             return Err(format!("SFEN needs at least 3 fields: {sfen}"));
@@ -360,7 +374,9 @@ impl Board {
                 board.hand_mut(color)[hk as usize] = total as u8;
             }
         }
-        validate_material(&board)?;
+        if check_material {
+            validate_material(&board)?;
+        }
         board.hash = board.compute_hash();
         let (bh1, bh2) = board.compute_board_hashes();
         board.board_hash = bh1;

@@ -361,8 +361,11 @@ fn covering_verification_updates_longest_line_when_hand_shrinks() {
     // With 2p in hand, K5i4h answered by 1g1h is 6 plies (P*2h -> 1h2h -> P*3h -> 2h3h),
     // while 6e5g is 4 plies (5f5g -> 6f5h -> 5g5h). With 0p in hand, K5i4h drops
     // to 2 plies while 6e5g stays 4 plies.
-    let with_2p = Board::from_sfen("K3p4/9/9/9/3n5/3n+R1SS1/7BR/9/2GSkN2R w 2p 1").unwrap();
-    let no_p = Board::from_sfen("K3p4/9/9/9/3n5/3n+R1SS1/7BR/9/2GSkN2R w - 1").unwrap();
+    // Synthetic proof-reuse position (two rooks plus a dragon), so the
+    // material check is intentionally skipped.
+    let with_2p =
+        Board::from_sfen_unchecked("K3p4/9/9/9/3n5/3n+R1SS1/7BR/9/2GSkN2R w 2p 1").unwrap();
+    let no_p = Board::from_sfen_unchecked("K3p4/9/9/9/3n5/3n+R1SS1/7BR/9/2GSkN2R w - 1").unwrap();
     let r_1g1h = Move::from_usi("1g1h").unwrap();
     let mut replies = Vec::new();
     for mv in legal_moves(&with_2p) {

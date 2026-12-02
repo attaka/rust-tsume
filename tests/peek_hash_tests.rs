@@ -18,7 +18,9 @@ fn peek_move_hashes_match_make_move_on_corpus() {
         let _name = cols.next();
         let _category = cols.next();
         let Some(sfen) = cols.next() else { continue };
-        let board = Board::from_sfen(sfen).expect("corpus SFEN parses");
+        // The foundation corpus includes synthetic, materially impossible
+        // positions; the property under test is hash consistency, not legality.
+        let board = Board::from_sfen_unchecked(sfen).expect("corpus SFEN parses");
         positions += 1;
         for mv in legal_moves(&board) {
             let (h, bh1, bh2, captured) = board.peek_move_hashes(mv);
@@ -40,7 +42,7 @@ fn peek_move_hashes_match_make_move_on_corpus() {
                 "board_hash2 mismatch after {mv:?} in {sfen}"
             );
             // Peeking must not have mutated the original board.
-            assert_eq!(board.hash, Board::from_sfen(sfen).unwrap().hash);
+            assert_eq!(board.hash, Board::from_sfen_unchecked(sfen).unwrap().hash);
             moves_checked += 1;
         }
     }
