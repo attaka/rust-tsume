@@ -221,10 +221,12 @@ impl Solver {
         self.fail_memo.clear();
         self.futile_cache.clear();
         self.rep_events = 0;
+        // One node budget spans all iterative-deepening passes (review P2:
+        // go nodes N used to reset the counter per depth).
+        self.nodes = 0;
         let mut depth = 1;
         let mut last_nodes = 0;
         while depth <= max_plies {
-            self.nodes = 0;
             self.aborted = false;
             let mut path = HashSet::new();
             path.insert(board.key());
