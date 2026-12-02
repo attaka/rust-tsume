@@ -126,6 +126,9 @@ mod tests {
             .unwrap();
         let board = Board::from_sfen(sfen).unwrap();
         let mut engine = DfpnSolver::new(100);
+        // Frontier hints live in the legacy engine; the verified TT
+        // engine is the default since PR-C and does not use them.
+        engine.set_use_tt_engine(false);
         engine.set_proof_only(true);
         assert!(matches!(engine.solve(&board), DfpnResult::Mate { .. }));
         assert!(engine.estimate_movegen_counts().1 > 0);

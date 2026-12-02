@@ -384,6 +384,8 @@ fn dfpn_frontier_witness_coexists_with_direct_proof_dag_on_z076() {
 
     let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let mut s = DfpnSolver::new(2_000_000);
+    // Frontier witness hints are a legacy-engine feature.
+    s.set_use_tt_engine(false);
     s.set_root_rebuild_budget(RootRebuildBudget {
         max_nodes: 0,
         max_ms: None,
