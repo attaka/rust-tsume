@@ -107,3 +107,34 @@ fn valid_solve_still_succeeds() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("dfpn mate in 1"), "stdout: {stdout}");
 }
+
+#[test]
+fn truncated_kif_exits_two() {
+    let path = std::env::temp_dir().join("rust-tsume-cli-truncated.kif");
+    std::fs::write(&path, "1 ５\n").expect("write KIF");
+    let out = run(&["--kif-to-usi", path.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("KIF parse error"));
+}
+
+#[test]
+fn invalid_position_does_not_crash_usi() {
+    let out = run_with_stdin(
+        &[],
+        "usi\nisready\nposition sfen 8k/9/4p4/9/4p4/9/4R4/9/K8 b 18P 1 moves 5g5e 1a1b 5e5c\nquit\n",
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("position error"), "stdout: {stdout}");
+    assert!(!stdout.contains("panicked"), "stdout: {stdout}");
+}

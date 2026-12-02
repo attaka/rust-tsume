@@ -93,7 +93,9 @@ pub fn sakui_line_from_kif(text: &str) -> Result<Vec<Move>, String> {
             prev_to.ok_or("同 with no previous move")?
         } else {
             let f = fw_digit(chars[pos]).ok_or_else(|| format!("bad file in {rest}"))?;
-            let r = kanji_rank(chars[pos + 1])
+            let r = chars
+                .get(pos + 1)
+                .and_then(|&c| kanji_rank(c))
                 .ok_or_else(|| format!("bad rank in {rest}"))?;
             pos += 2;
             (f, r)
@@ -101,25 +103,26 @@ pub fn sakui_line_from_kif(text: &str) -> Result<Vec<Move>, String> {
         pos = skip_spaces(&chars, pos);
         // Piece name (two-char promoted names first).
         let tail: String = chars[pos..].iter().collect();
-        let (piece_len, first_piece_char) = if tail.starts_with("成香")
-            || tail.starts_with("成桂")
-            || tail.starts_with("成銀")
-        {
-            (2usize, '成')
-        } else {
-            (1usize, tail.chars().next().ok_or("missing piece")?)
-        };
+        let (piece_len, first_piece_char) =
+            if tail.starts_with("成香") || tail.starts_with("成桂") || tail.starts_with("成銀")
+            {
+                (2usize, '成')
+            } else {
+                (1usize, tail.chars().next().ok_or("missing piece")?)
+            };
         pos += piece_len;
         // Suffixes and origin: scan the remaining text of this move.
         let after: String = chars[pos..].iter().collect();
         let is_drop = after.contains('打');
         let promote = after.starts_with('成');
         let usi = if is_drop {
-            let letter = drop_letter(first_piece_char)
-                .ok_or_else(|| "bad drop piece".to_string())?;
+            let letter =
+                drop_letter(first_piece_char).ok_or_else(|| "bad drop piece".to_string())?;
             format!("{}*{}{}", letter, dfile, rank_letter(drank))
         } else {
-            let open = after.find('(').ok_or_else(|| format!("no origin in {rest}"))?;
+            let open = after
+                .find('(')
+                .ok_or_else(|| format!("no origin in {rest}"))?;
             let close = after.find(')').ok_or("unclosed origin")?;
             let inner = &after[open + 1..close];
             let mut it = inner.chars();
