@@ -1,5 +1,6 @@
 pub mod board;
 pub mod control;
+pub mod derive;
 pub mod dfpn;
 pub mod explain;
 pub mod kif;
