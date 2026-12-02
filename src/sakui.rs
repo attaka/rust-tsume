@@ -236,9 +236,7 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             });
         }
     }
-    let holds = line_valid
-        && defences.iter().all(|d| d.ok)
-        && attackers.iter().all(|a| a.ok);
+    let holds = line_valid && defences.iter().all(|d| d.ok) && attackers.iter().all(|a| a.ok);
     SakuiReport {
         line_valid,
         defences,
