@@ -1,0 +1,47 @@
+=== ENV ===
+CPU(s):                                  2
+Model name:                              Intel(R) Xeon(R) CPU @ 2.20GHz
+2
+MemTotal:       13286932 kB
+MemAvailable:   12260096 kB
+Linux c2d6231e9587 6.6.159+ #1 SMP Thu Oct 22 03:07:54 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+
+extract 0.0s rc=0
+AGENTS.md
+bench
+Cargo.lock
+Cargo.toml
+DESIGN.md
+docs
+examples
+GHI.md
+HANDOFF.md
+LONG_MATE_ROADMAP.md
+
+installing rustup...
+rustup install 18.1s rc=0
+known_linux_gnu
+CFLAGS_x86_64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=CFLAGS_x86_64-unknown-linux-gnu
+CFLAGS_x86_64-unknown-linux-gnu = None
+info: downloading installer
+info: profile set to minimal
+info: default host tuple is x86_64-unknown-linux-gnu
+info: syncing channel updates for stable-x86_64-unknown-linux-gnu
+info: latest update on 2026-11-27 for version 1.100.1 (20ddd0171 2026-11-25)
+info: downloading 3 components
+info: default toolchain set to stable-x86_64-unknown-linux-gnu
+
+=== TOOLCHAIN ===
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+=== BUILD 18.3s rc=0 ===
+   Compiling rust-tsume v0.1.0 (/content/rt)
+    Finished `release` profile [optimized] target(s) in 18.32s
+
+=== SMOKE (config=tt, limit 60s each) ===
+z076 wall=0.2s :: BENCH1	phase=cold	min_policy=guided	disproof_seed=off	est_mode=legacy	delayed_inter=0	tt_engine=1	min_iters=1	min_visits=72	min_proof_hits=12	min_disproof_hits=0	min_ghi_aborts=0	min_ghi_repairs=0	min_seeded_disproofs=0	est_generated=0	frontier_hits=0	verdict=mate	pvlen=3	proven_bound=9	pv_minimal=1	root_rebuild_nodes=50000	root_rebuild_ms_cap=-1	keep_proofs=1	has_exact_dag=1	proof_ms=16	total_ms=228	post_ms=212	root_pp_ms=0.01	harvest_extract_ms=0.00	harvest_verify_ms=0.00	root_rebuild_ms=0.00	root_verify_ms=0.00	rebuild_used_nodes=0	rebuild_calls=0	rebuild_memo_hits=0	rebuild_clone_calls=0	rebuild_clone_nodes=0	rebuild_clone_ms=0.00	rebuild_movegen_ms=0.00	rebuild_sfen_ms=0.00	rebuild_stop=none	pv_extract_ms=5.40	refine_andor_ms=67.39	mudaai_filter_ms=0.48	pp_harvested=0	pp_root_rebuilt=0	root_extracted_direct=0	proof_dag_nodes=181	proof_dag_bytes=7980	est_proofs_stored=0	warm_pp_hit=0	est_nodes=0	max_depth=14	visits=2688	nodes=1427	dom_hits=715	pp_hits=0	peak_rss_kb=167552
+z047 wall=3.3s :: BENCH1	phase=cold	min_policy=guided	disproof_seed=off	est_mode=legacy	delayed_inter=0	tt_engine=1	min_iters=1	min_visits=3461	min_proof_hits=11	min_disproof_hits=10	min_ghi_aborts=0	min_ghi_repairs=6	min_seeded_disproofs=0	est_generated=0	frontier_hits=0	verdict=mate	pvlen=7	proven_bound=11	pv_minimal=1	root_rebuild_nodes=50000	root_rebuild_ms_cap=-1	keep_proofs=1	has_exact_dag=1	proof_ms=236	total_ms=3264	post_ms=3028	root_pp_ms=0.00	harvest_extract_ms=0.00	harvest_verify_ms=0.00	root_rebuild_ms=0.00	root_verify_ms=0.00	rebuild_used_nodes=0	rebuild_calls=0	rebuild_memo_hits=0	rebuild_clone_calls=0	rebuild_clone_nodes=0	rebuild_clone_ms=0.00	rebuild_movegen_ms=0.00	rebuild_sfen_ms=0.00	rebuild_stop=none	pv_extract_ms=11.64	refine_andor_ms=2848.26	mudaai_filter_ms=1.44	pp_harvested=0	pp_root_rebuilt=0	root_extracted_direct=0	proof_dag_nodes=242	proof_dag_bytes=8340	est_proofs_stored=0	warm_pp_hit=0	est_nodes=0	max_depth=17	visits=38874	nodes=18214	dom_hits=4312	pp_hits=0	peak_rss_kb=177300
+z147 wall=42.7s :: BENCH1	phase=cold	min_policy=guided	disproof_seed=off	est_mode=legacy	delayed_inter=0	tt_engine=1	min_iters=1	min_visits=43280	min_proof_hits=754	min_disproof_hits=112	min_ghi_aborts=0	min_ghi_repairs=3	min_seeded_disproofs=0	est_generated=0	frontier_hits=0	verdict=mate	pvlen=7	proven_bound=29	pv_minimal=1	root_rebuild_nodes=50000	root_rebuild_ms_cap=-1	keep_proofs=1	has_exact_dag=1	proof_ms=5935	total_ms=42728	post_ms=36793	root_pp_ms=0.00	harvest_extract_ms=0.00	harvest_verify_ms=0.00	root_rebuild_ms=0.00	root_verify_ms=0.00	rebuild_used_nodes=0	rebuild_calls=0	rebuild_memo_hits=0	rebuild_clone_calls=0	rebuild_clone_nodes=0	rebuild_clone_ms=0.00	rebuild_movegen_ms=0.00	rebuild_sfen_ms=0.00	rebuild_stop=none	pv_extract_ms=4908.23	refine_andor_ms=23398.54	mudaai_filter_ms=12.07	pp_harvested=0	pp_root_rebuilt=0	root_extracted_direct=0	proof_dag_nodes=152767	proof_dag_bytes=7984896	est_proofs_stored=0	warm_pp_hit=0	est_nodes=0	max_depth=39	visits=1011984	nodes=153679	dom_hits=887916	pp_hits=0	peak_rss_kb=373428
+z038 wall=60.0s :: BENCH1	phase=cold	min_policy=guided	disproof_seed=off	est_mode=legacy	delayed_inter=0	tt_engine=1	min_iters=1	min_visits=94048	min_proof_hits=15	min_disproof_hits=370	min_ghi_aborts=0	min_ghi_repairs=3	min_seeded_disproofs=0	est_generated=0	frontier_hits=0	verdict=unknown	pvlen=-1	proven_bound=23	pv_minimal=0	root_rebuild_nodes=50000	root_rebuild_ms_cap=-1	keep_proofs=1	has_exact_dag=1	proof_ms=2217	total_ms=60038	post_ms=57821	root_pp_ms=0.00	harvest_extract_ms=0.00	harvest_verify_ms=0.00	root_rebuild_ms=0.00	root_verify_ms=0.00	rebuild_used_nodes=0	rebuild_calls=0	rebuild_memo_hits=0	rebuild_clone_calls=0	rebuild_clone_nodes=0	rebuild_clone_ms=0.00	rebuild_movegen_ms=0.00	rebuild_sfen_ms=0.00	rebuild_stop=none	pv_extract_ms=8.45	refine_andor_ms=57642.37	mudaai_filter_ms=0.00	pp_harvested=0	pp_root_rebuilt=0	root_extracted_direct=0	proof_dag_nodes=206	proof_dag_bytes=7896	est_proofs_stored=0	warm_pp_hit=0	est_nodes=0	max_depth=28	visits=310356	nodes=133866	dom_hits=23314	pp_hits=0	peak_rss_kb=332428
