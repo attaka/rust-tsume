@@ -169,7 +169,14 @@ fn do_bench(corpus: &[Pos], reps: usize) {
         let board = Board::from_sfen(&p.sfen).unwrap_or_else(|e| panic!("{}: {}", p.name, e));
         let b = board.clone();
         let (ns, al) = bench_op(reps, move || checking_moves(&b).len() as u64);
-        println!("{}\t{}\tchecking_moves\t{:.1}\t{}\t{}", p.name, p.category, ns, al, black_box(0));
+        println!(
+            "{}\t{}\tchecking_moves\t{:.1}\t{}\t{}",
+            p.name,
+            p.category,
+            ns,
+            al,
+            black_box(0)
+        );
         let b = board.clone();
         let in_chk = in_check(&board, board.turn);
         if in_chk {
@@ -177,11 +184,17 @@ fn do_bench(corpus: &[Pos], reps: usize) {
                 let (r, i) = evasion_moves(&b);
                 (r.len() + i.len()) as u64
             });
-            println!("{}\t{}\tevasion_moves\t{:.1}\t{}\t0", p.name, p.category, ns, al);
+            println!(
+                "{}\t{}\tevasion_moves\t{:.1}\t{}\t0",
+                p.name, p.category, ns, al
+            );
         }
         let b = board.clone();
         let (ns, al) = bench_op(reps, move || legal_moves(&b).len() as u64);
-        println!("{}\t{}\tlegal_moves\t{:.1}\t{}\t0", p.name, p.category, ns, al);
+        println!(
+            "{}\t{}\tlegal_moves\t{:.1}\t{}\t0",
+            p.name, p.category, ns, al
+        );
         let b = board.clone();
         let (ns, al) = bench_op(reps, move || in_check(&b, b.turn) as u64);
         println!("{}\t{}\tin_check\t{:.1}\t{}\t0", p.name, p.category, ns, al);
@@ -189,7 +202,10 @@ fn do_bench(corpus: &[Pos], reps: usize) {
         if let Some(ksq) = board.king_sq(board.turn.opp()) {
             let b = board.clone();
             let (ns, al) = bench_op(reps, move || attackers_of(&b, ksq, b.turn).len() as u64);
-            println!("{}\t{}\tattackers_of_oppking\t{:.1}\t{}\t0", p.name, p.category, ns, al);
+            println!(
+                "{}\t{}\tattackers_of_oppking\t{:.1}\t{}\t0",
+                p.name, p.category, ns, al
+            );
         }
         // make/unmake: Phase T = make_move/unmake_move pair (FOUNDATION_MAKE_UNMAKE)
         let first = legal_moves(&board).into_iter().next();
@@ -201,20 +217,29 @@ fn do_bench(corpus: &[Pos], reps: usize) {
                 b.unmake_move(mv, undo);
                 h
             });
-            println!("{}\t{}\tmake_unmake\t{:.1}\t{}\t0", p.name, p.category, ns, al);
+            println!(
+                "{}\t{}\tmake_unmake\t{:.1}\t{}\t0",
+                p.name, p.category, ns, al
+            );
         }
         let b = board.clone();
-        let (ns, al) = bench_op(reps, move || {
-            let h = b.compute_hash();
-            h
-        });
-        println!("{}\t{}\tcompute_hash_full\t{:.1}\t{}\t0", p.name, p.category, ns, al);
+        let (ns, al) = bench_op(reps, move || b.compute_hash());
+        println!(
+            "{}\t{}\tcompute_hash_full\t{:.1}\t{}\t0",
+            p.name, p.category, ns, al
+        );
         let b = board.clone();
         let (ns, al) = bench_op(reps, move || mate_in_1(&b) as u64);
-        println!("{}\t{}\tmate_in_1_scan\t{:.1}\t{}\t0", p.name, p.category, ns, al);
+        println!(
+            "{}\t{}\tmate_in_1_scan\t{:.1}\t{}\t0",
+            p.name, p.category, ns, al
+        );
         let b = board.clone();
         let (ns, al) = bench_op(reps, move || any_evasion(&b) as u64);
-        println!("{}\t{}\tany_evasion\t{:.1}\t{}\t0", p.name, p.category, ns, al);
+        println!(
+            "{}\t{}\tany_evasion\t{:.1}\t{}\t0",
+            p.name, p.category, ns, al
+        );
         let _ = Color::Black;
     }
 }
