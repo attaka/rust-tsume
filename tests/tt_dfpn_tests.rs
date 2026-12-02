@@ -228,7 +228,8 @@ fn tt_engine_def_cap_and_atk_cap_generalization_soundness() {
     let mut total_dom_hits = 0u64;
     for delay in [true, false] {
         for sfen in lattice_positions {
-            let board = Board::from_sfen(sfen).unwrap();
+            // Synthetic dominance-lattice positions (e.g. five golds).
+            let board = Board::from_sfen_unchecked(sfen).unwrap();
             let (expected, _) = oracle_solve(&board, 25_000);
             let mut s = DfpnSolver::new(100_000);
             s.set_use_tt_engine(true);
