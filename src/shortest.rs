@@ -18,6 +18,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[path = "shortest_tt.rs"]
+pub(crate) mod shortest_tt;
+
 const EST_DEPTH: usize = 3;
 const EST_BUDGET: u64 = 1200;
 const EST_CLAMP: u32 = 1_000_000;
@@ -229,6 +232,10 @@ impl SharedBounds {
         self.attacker
     }
 
+    pub(crate) fn use_dominance(&self) -> bool {
+        self.use_dominance
+    }
+
     /// Verify `board` cannot force mate for `self.attacker` within `dlen` plies
     /// (for finite `dlen`: via an isolated path-independent bounded search; for
     /// `MateLen::UNBOUNDED`: only when `board.turn == self.attacker` has zero legal
@@ -427,6 +434,9 @@ impl SharedBounds {
     }
 }
 
+// Payloads are consumed by `BoundedDfpn::extract_proof_dag`, retained for
+// the arena engine's verifier role (see the note on `extract_proof_dag`).
+#[allow(dead_code)]
 #[derive(Clone)]
 enum BoundedLeafProof {
     Mated,
@@ -739,6 +749,9 @@ struct BoundedDfpn<'a, 'c> {
     est_nodes: u64,
     proof_reuse_hits: u64,
     disproof_reuse_hits: u64,
+    // Read by the minimization loop before the BoundedTtDfpn port; the TT
+    // engine folds path-guard aborts into its `hd` result flag instead.
+    #[allow(dead_code)]
     ghi_aborts: u64,
     ghi_repairs: u64,
     aborted: bool,
@@ -1405,6 +1418,11 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
         }
     }
 
+    // Retained: `BoundedDfpn` still serves as the isolated verifier inside
+    // `SharedBounds::record_verified_disproof`; its extraction path is no
+    // longer on the minimization hot path since the BoundedTtDfpn port
+    // (the TT engine extracts through `shortest_tt::BoundedTtDfpn`).
+    #[allow(dead_code)]
     fn extract_proof_dag(&self, ctl: &mut Control) -> Result<Option<ProofDag>, StopReason> {
         struct ExtractCtx<'e, 'c> {
             out: &'e mut ProofDag,
@@ -1548,6 +1566,24 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
             None => Ok(None),
         }
     }
+}
+
+/// Number of clusters for the per-iteration bounded-search TT
+/// (`BoundedTtDfpn`). Defaults to the historical `1 << 15` (≈12 MiB);
+/// overridable via `RT_MIN_TT_CLUSTERS` (a power-of-two cluster count)
+/// for capacity experiments. TT capacity only affects search efficiency:
+/// extracted proofs and disproofs are independently verified, and bounded
+/// disproofs are never widened, so this knob cannot change verdicts.
+fn min_tt_clusters() -> usize {
+    use std::sync::OnceLock;
+    static CLUSTERS: OnceLock<usize> = OnceLock::new();
+    *CLUSTERS.get_or_init(|| {
+        std::env::var("RT_MIN_TT_CLUSTERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 64 && n.is_power_of_two())
+            .unwrap_or(1 << 15)
+    })
 }
 
 /// Convenience wrapper creating a fresh [`SharedBounds`] with dominance enabled.
@@ -1726,9 +1762,23 @@ pub fn minimize_strict_mate_with_bounds(
         let rem = MateLen::from_plies(target_plies);
         stats.iterations += 1;
 
-        let mut solver = BoundedDfpn::new(board, true, rem, bounds, use_guidance, ctl);
-        // Re-allow learned proof reuse inside `KhBoundedDfpn` for subproofs
-        // produced during shortening (only initial_proof indexing was skipped in KH).
+        // BoundedTtDfpn (Stage 6 port, `shortest_tt.rs`): cluster-TT bounded
+        // df-pn+ replacing the per-call BoundedDfpn arena for both the
+        // KhBoundedDfpn and ProofDagGuided policies (`use_guidance` still
+        // selects proof-DAG seeding). Soundness mapping vs the arena engine:
+        // - `res.hd` (history-dependent result, e.g. derived through a
+        //   repetition cut on the current path) plays the role of a
+        //   non-empty root `rep_deps`: such a disproof is never promoted to
+        //   a path-independent ExactMinimal conclusion below.
+        // - Bounded disproofs stay bounded: the TT stores
+        //   `disproven_len < UNBOUNDED` as a finite bound only, and seeding
+        //   copies SharedBounds entries verbatim (never widened).
+        // - Proof soundness does not rely on the TT search: extracted DAGs
+        //   go through the same independent check/verify below.
+        let mut tt = shortest_tt::BoundedTt::with_clusters(min_tt_clusters());
+        shortest_tt::seed_bounds_into_tt(bounds, &mut tt, use_guidance);
+        let mut solver = shortest_tt::BoundedTtDfpn::new(&mut tt, bounds, use_guidance, ctl);
+        let res = solver.solve(board, true, rem);
         let (
             pn,
             dn,
@@ -1742,21 +1792,22 @@ pub fn minimize_strict_mate_with_bounds(
             g_aborts,
             g_repairs,
         ) = {
-            if solver.nodes[0].state != NodeState::Terminal && !solver.aborted {
-                solver.search(0, INF, INF);
-            }
             (
-                solver.nodes[0].pn,
-                solver.nodes[0].dn,
-                solver.stop_reason,
-                solver.nodes[0].rep_deps.clone(),
+                res.pn,
+                res.dn,
+                res.stop_reason,
+                if res.hd {
+                    vec![(0usize, ExactBoardKey::from_board(board))]
+                } else {
+                    Vec::new()
+                },
                 solver.visits,
-                solver.nodes.len(),
-                solver.est_nodes,
+                solver.stored_entries(),
+                0,
                 solver.proof_reuse_hits,
                 solver.disproof_reuse_hits,
-                solver.ghi_aborts,
-                solver.ghi_repairs,
+                0,
+                0,
             )
         };
         stats.bounded_visits += visits;
@@ -1780,9 +1831,9 @@ pub fn minimize_strict_mate_with_bounds(
         }
 
         if pn == 0 {
-            let mut ext_ctl = solver.ctl.sub_budget(1_000_000);
-            let extracted = solver.extract_proof_dag(&mut ext_ctl);
-            solver.ctl.absorb_child(&ext_ctl);
+            // Extraction steps the solver's own control internally
+            // (BoundedTtDfpn::extract_proof_dag takes no separate budget).
+            let extracted = solver.extract_proof_dag(board, rem);
             let dag = match extracted {
                 Ok(Some(d)) => Arc::new(d),
                 Ok(None) => {
@@ -1892,16 +1943,13 @@ pub fn minimize_strict_mate_with_bounds(
                 }
             }
         } else if dn == 0 {
-            // Item 4 invariant: internal cycles anchored at `my_depth == 0` are
-            // eliminated (`d.0 < 0` is always false) because a cycle back to the
-            // root on attacker-escapes-to-cycle means all root-reachable repetitions
-            // genuinely belong to the subproblem rooted at 0 (no external ancestor).
-            // Cross-path pollution between sibling subtrees is prevented dynamically by
-            // `rep_deps_match_path` unsharing/repair (`ghi_repairs`).
-            debug_assert!(
-                root_reps.is_empty(),
-                "root rep_deps must be empty at my_depth == 0"
-            );
+            // Item 4 invariant (arena BoundedDfpn): internal cycles anchored
+            // at `my_depth == 0` are eliminated, so root rep_deps were always
+            // empty there. For BoundedTtDfpn the equivalent signal is
+            // `res.hd`: a root disproof derived through a repetition cut on
+            // the current path is history-dependent and is represented here
+            // as a non-empty `root_reps`, which takes the same safe
+            // Incomplete exit instead of promoting to ExactMinimal.
             if !root_reps.is_empty() {
                 stats.ghi_aborts += 1;
                 stats.disproof_entries = solver.bounds.disproof_entries();

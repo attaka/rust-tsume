@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const EST_CLAMP: u32 = 1_000_000;
-const MAX_HAND: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
+pub(crate) const MAX_HAND: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
 
 /// Maximum recursion depth (in AND/OR node levels) for certificate
 /// extraction (`extract_rec` / `extract_disproof_rec`). Extraction is
@@ -88,11 +88,38 @@ fn hand_kind_index(hk: HandKind) -> usize {
     hk as usize
 }
 
+/// Adjust a packed hand for the mover side after playing `mv`: a drop
+/// decrements the dropped kind, a capture increments the captured kind.
+/// Ported from the Stage 6 tt_dfpn for the BoundedTtDfpn table.
+#[inline]
+pub(crate) fn adjust_packed_hand_forward(bits: u32, mv: Move, captured: Option<Piece>) -> u32 {
+    if mv.from.is_none() {
+        if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
+            let idx = hk as usize;
+            let shift = HAND_SHIFTS[idx];
+            let mask = u32::from(HAND_MASKS[idx]);
+            if ((bits >> shift) & mask) > 0 {
+                return bits - (1u32 << shift);
+            }
+        }
+    } else if let Some(cap) = captured {
+        if let Some(hk) = cap.kind.as_hand_kind() {
+            let idx = hk as usize;
+            let shift = HAND_SHIFTS[idx];
+            let mask = u32::from(HAND_MASKS[idx]);
+            if ((bits >> shift) & mask) < mask {
+                return bits + (1u32 << shift);
+            }
+        }
+    }
+    bits
+}
+
 /// Pack a `Move` into `u16` (`0` means `None`).
 /// Bits `0..7`: `to` (0..81), `7..14`: `from` (0..81) or `81 + drop_hk`,
 /// `14`: promote, `15`: valid (`1`).
 #[inline]
-fn pack_move(mv: Option<Move>) -> u16 {
+pub(crate) fn pack_move(mv: Option<Move>) -> u16 {
     let Some(m) = mv else {
         return 0;
     };
@@ -112,7 +139,7 @@ fn pack_move(mv: Option<Move>) -> u16 {
 }
 
 #[inline]
-fn unpack_move(raw: u16) -> Option<Move> {
+pub(crate) fn unpack_move(raw: u16) -> Option<Move> {
     if (raw & (1u16 << 15)) == 0 {
         return None;
     }
@@ -543,7 +570,11 @@ fn filter_mirror_duplicate_checks(moves: Vec<Move>) -> Vec<Move> {
 /// Adjust a mover-hand bound (`atk_need` or `atk_cap`) backward across an OR
 /// move `mv` played from `parent` (where `captured` is the piece originally at `mv.to`).
 #[inline]
-fn adjust_atk_hand_back_or(mv: Move, captured: Option<Piece>, child_atk: [u8; 7]) -> [u8; 7] {
+pub(crate) fn adjust_atk_hand_back_or(
+    mv: Move,
+    captured: Option<Piece>,
+    child_atk: [u8; 7],
+) -> [u8; 7] {
     let mut hand = child_atk;
     if mv.from.is_none() {
         if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
@@ -562,7 +593,11 @@ fn adjust_atk_hand_back_or(mv: Move, captured: Option<Piece>, child_atk: [u8; 7]
 /// Adjust a defender-hand bound (`def_cap` or `def_need`) backward across an
 /// AND evasion `mv` played from `parent` (where `captured` was at `mv.to`).
 #[inline]
-fn adjust_def_hand_back_and(mv: Move, captured: Option<Piece>, child_def: [u8; 7]) -> [u8; 7] {
+pub(crate) fn adjust_def_hand_back_and(
+    mv: Move,
+    captured: Option<Piece>,
+    child_def: [u8; 7],
+) -> [u8; 7] {
     let mut hand = child_def;
     if mv.from.is_none() {
         if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
@@ -579,7 +614,7 @@ fn adjust_def_hand_back_and(mv: Move, captured: Option<Piece>, child_def: [u8; 7
 }
 
 /// Upward-generalized defender proof cap at a checkmated AND leaf.
-fn proof_def_cap_at_mated(board: &Board, cur_def: &[u8; 7]) -> [u8; 7] {
+pub(crate) fn proof_def_cap_at_mated(board: &Board, cur_def: &[u8; 7]) -> [u8; 7] {
     let mut cap = [0u8; 7];
     for (k, &hk) in HandKind::ALL.iter().enumerate() {
         cap[k] = if cur_def[k] > 0 || !can_drop_interposition_of_kind(board, hk) {
@@ -593,7 +628,7 @@ fn proof_def_cap_at_mated(board: &Board, cur_def: &[u8; 7]) -> [u8; 7] {
 
 /// O(1) static df-pn+ initial `(pn, dn)` for a newly created AND child
 /// (`child` is post-move; `captured` is `undo.captured`) without cloning `parent`.
-fn static_eval_and_post(
+pub(crate) fn static_eval_and_post(
     child: &Board,
     mv: Move,
     captured: Option<Piece>,
@@ -674,7 +709,7 @@ fn static_eval_and_post(
 /// O(1) static df-pn+ initial `(pn, dn)` for a newly created OR child
 /// (`child` is post-evasion; `captured` is `undo.captured`, `was_king_move` was
 /// checked before `make_move`).
-fn static_eval_or_post(
+pub(crate) fn static_eval_or_post(
     child: &Board,
     mv: Move,
     captured: Option<Piece>,

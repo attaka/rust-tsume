@@ -226,9 +226,14 @@ pub struct DfpnSolver {
     /// Graph index: full position hash -> arena index. Every created
     /// node is registered here except path-repetition leaves.
     index: HashMap<u64, usize>,
-    /// Arena indices on the current recursion stack; never selected
-    /// for descent (cycle guard for the graph structure).
-    on_path: std::collections::HashSet<usize>,
+    /// On-path marks for arena indices on the current recursion
+    /// stack; never selected for descent (cycle guard for the graph
+    /// structure). A stamp vector replaces the former
+    /// `HashSet<usize>` (L2 P3): entry sets the mark, exit clears it,
+    /// which is exactly the set's insert/remove pairing here (a node
+    /// on the path is never re-entered, and every entry is paired
+    /// with an exit in `dfpn`).
+    path_stamp: Vec<u32>,
     tt: HashMap<u64, (u32, u32)>,
     dom: HashMap<u64, Vec<DomEntry>>,
     /// Proven-leaf witnesses and their separate forced-mate upper bounds
@@ -857,7 +862,7 @@ impl DfpnSolver {
         DfpnSolver {
             nodes: Vec::new(),
             index: HashMap::new(),
-            on_path: std::collections::HashSet::new(),
+            path_stamp: Vec::new(),
             tt: HashMap::new(),
             dom: HashMap::new(),
             proven_leaves: HashMap::new(),
@@ -1178,7 +1183,7 @@ impl DfpnSolver {
         // deliberately preserved.
         self.nodes.clear();
         self.index.clear();
-        self.on_path.clear();
+        self.path_stamp.fill(0);
         self.tt.clear();
         self.dom.clear();
         self.proven_leaves.clear();
@@ -1791,6 +1796,49 @@ impl DfpnSolver {
                             ) || post_ctl.check_now().is_err()
                             {
                                 self.aborted = true;
+                                // Salvage a verified improvement: when the
+                                // bounded loop was cut by the deadline after
+                                // at least one iteration produced an
+                                // independently verified proof strictly
+                                // better than the incoming bound, keep that
+                                // proof (as a non-minimal Mate) instead of
+                                // discarding it. This mirrors the
+                                // node-budget stop path below. Soundness:
+                                // `best_proof` passed
+                                // `check_proof_dag_for` +
+                                // `verify_proof_dag_covering` inside the
+                                // minimization loop, and `pv_minimal` stays
+                                // false. The mudaai finish runs under a
+                                // fresh node-budgeted control (the shared
+                                // deadline has already passed); an external
+                                // cancel still aborts it via `stop_arc`,
+                                // and any control error degrades to
+                                // `Unknown` as before.
+                                if let (Some(bp), Some(pv2)) =
+                                    (best_proof.as_ref(), best_pv.as_ref())
+                                {
+                                    if visits > 0 && best_plies < ub {
+                                        self.last_proven_bound = Some(best_plies);
+                                        self.last_covering_proof_dag = Some(Arc::clone(bp));
+                                        self.last_proof_dag = Some(Arc::clone(bp));
+                                        let mut salvage_ctl =
+                                            Control::new(stop_arc.as_deref(), None, Some(200_000));
+                                        let _ = self.ppt.insert_dag_controlled(
+                                            board,
+                                            Arc::clone(bp),
+                                            self.attacker_color,
+                                            &mut salvage_ctl,
+                                        );
+                                        return self.finish_with_mudaai(
+                                            board,
+                                            pv2.clone(),
+                                            false,
+                                            visits,
+                                            nodes,
+                                            &mut salvage_ctl,
+                                        );
+                                    }
+                                }
                                 return DfpnResult::Unknown { visits, nodes };
                             }
                             if let Some(bp) = best_proof {
@@ -1997,9 +2045,12 @@ impl DfpnSolver {
         if self.path.len() > self.max_depth {
             self.max_depth = self.path.len();
         }
-        self.on_path.insert(idx);
+        if self.path_stamp.len() <= idx {
+            self.path_stamp.resize(idx + 1, 0);
+        }
+        self.path_stamp[idx] = 1;
         self.dfpn_inner(idx, thpn, thdn);
-        self.on_path.remove(&idx);
+        self.path_stamp[idx] = 0;
         self.path.pop();
     }
 
@@ -2156,14 +2207,16 @@ impl DfpnSolver {
     /// transposition table, dominance (disproof only), and the
     /// initial-estimation search.
     fn make_child(&mut self, parent: usize, mv: Move) -> usize {
-        let parent_board = self.nodes[parent].board.clone();
         let attacker = !self.nodes[parent].attacker;
         let t_app = if self.prof {
             Some(Instant::now())
         } else {
             None
         };
-        let child_board = parent_board.apply(mv);
+        // Single clone + in-place make_move (L2 P5): `Board::apply`
+        // would clone a second time. The resulting board is identical.
+        let mut child_board = self.nodes[parent].board.clone();
+        child_board.make_move(mv);
         if let Some(t) = t_app {
             self.t_apply_ns += t.elapsed().as_nanos() as u64;
         }
@@ -2202,6 +2255,20 @@ impl DfpnSolver {
         // position proves it on the spot, preserving its certificate.
         let ppt_entry = if self.path.contains(&child_board.hash) {
             None
+        } else if self.ppt.is_empty() {
+            // L2 P4 fast path: an empty proof-pieces table can never
+            // return advice, so skip the key construction and map
+            // lookup. The full lookup's first action is
+            // `ctl.check_now()`; reproduce its stop behaviour exactly
+            // (Cancelled/Deadline mark the search aborted).
+            let mut child_ctl = Control::new(self.stop.as_deref(), self.deadline, Some(100_000));
+            match child_ctl.check_now() {
+                Err(StopReason::Cancelled | StopReason::Deadline) => {
+                    self.aborted = true;
+                    None
+                }
+                _ => None,
+            }
         } else {
             let mut child_ctl = Control::new(self.stop.as_deref(), self.deadline, Some(100_000));
             match self
@@ -2306,12 +2373,20 @@ impl DfpnSolver {
                     dn = INF;
                     terminal = true;
                 } else {
-                    (pn, dn) =
-                        static_eval_and(&parent_board, mv, &child_board, self.attacker_color.opp());
+                    (pn, dn) = static_eval_and(
+                        &self.nodes[parent].board,
+                        mv,
+                        &child_board,
+                        self.attacker_color.opp(),
+                    );
                 }
             } else {
-                (pn, dn) =
-                    static_eval_or(&parent_board, mv, &child_board, self.attacker_color.opp());
+                (pn, dn) = static_eval_or(
+                    &self.nodes[parent].board,
+                    mv,
+                    &child_board,
+                    self.attacker_color.opp(),
+                );
             }
         } else if self.est_lazy {
             // Lazy estimation: keep pn = dn = 1 for now; the
@@ -2493,31 +2568,49 @@ impl DfpnSolver {
                 return;
             }
             let attacker = self.nodes[idx].attacker;
-            let (moves_len, children) = match &self.nodes[idx].state {
-                NodeState::Expanded { moves, children } => (moves.len(), children.clone()),
+            let (moves_len, n_children) = match &self.nodes[idx].state {
+                NodeState::Expanded { moves, children } => (moves.len(), children.len()),
                 _ => return,
             };
-            let pending = moves_len - children.len();
+            // Index-based child access (L2 P3): re-borrow the child
+            // list per element instead of cloning it once per
+            // iteration. Within a pass the list cannot change (growth
+            // goes through `create_batch` / `dfpn`, after which the
+            // loop recomputes the lengths), so traversal order and
+            // tie-breaking are unchanged.
+            let child_at = |s: &Self, i: usize| -> usize {
+                match &s.nodes[idx].state {
+                    NodeState::Expanded { children, .. } => children[i].1,
+                    _ => unreachable!(),
+                }
+            };
+            let pending = moves_len - n_children;
             let eager_pending = if !attacker {
                 self.and_inter_start
                     .get(&idx)
                     .copied()
                     .unwrap_or(moves_len)
-                    .saturating_sub(children.len())
+                    .saturating_sub(n_children)
             } else {
                 pending
             };
             let deferred_pending = pending.saturating_sub(eager_pending);
 
-            // Aggregate over created children plus virtuals.
+            // Aggregate over created children plus virtuals. The
+            // history-dependence scan is fused into the same pass
+            // (L2 P3): it reads the same child fields and its result
+            // is only consumed after the aggregation completes.
+            let mut any_hd = false;
             let (pn_n, dn_n) = if attacker {
                 let mut pn_min = if pending > 0 { 1 } else { INF };
                 let mut dn_sum = pending as u32;
-                for &(_, c) in &children {
+                for i in 0..n_children {
+                    let c = child_at(self, i);
                     if self.nodes[c].pn < pn_min {
                         pn_min = self.nodes[c].pn;
                     }
                     dn_sum = sat_add(dn_sum, self.nodes[c].dn);
+                    any_hd |= self.nodes[c].history_dependent;
                 }
                 (pn_min, dn_sum)
             } else {
@@ -2528,11 +2621,13 @@ impl DfpnSolver {
                     0
                 };
                 let mut pn_sum = (eager_pending as u32).saturating_add(defer_pen);
-                for &(_, c) in &children {
+                for i in 0..n_children {
+                    let c = child_at(self, i);
                     if self.nodes[c].dn < dn_min {
                         dn_min = self.nodes[c].dn;
                     }
                     pn_sum = sat_add(pn_sum, self.nodes[c].pn);
+                    any_hd |= self.nodes[c].history_dependent;
                 }
                 if deferred_pending > 0 && dn_min == INF {
                     dn_min = 1;
@@ -2546,10 +2641,7 @@ impl DfpnSolver {
             // history-dependent after this node linked it (through
             // another parent's exploration) marks this node too
             // (Phase 0-B propagation check).
-            if children
-                .iter()
-                .any(|&(_, c)| self.nodes[c].history_dependent)
-            {
+            if any_hd {
                 self.nodes[idx].history_dependent = true;
             }
             if pn_n >= thpn || dn_n >= thdn {
@@ -2568,11 +2660,12 @@ impl DfpnSolver {
             };
             let mut best = usize::MAX;
             let mut best_key = INF;
-            for &(_, c) in &children {
+            for i in 0..n_children {
+                let c = child_at(self, i);
                 if self.nodes[c].state == NodeState::Terminal {
                     continue;
                 }
-                if self.on_path.contains(&c) {
+                if self.path_stamp.get(c).copied().unwrap_or(0) != 0 {
                     continue; // graph cycle guard: never re-enter an ancestor
                 }
                 let k = key(self, c);
@@ -2594,7 +2687,8 @@ impl DfpnSolver {
                 break; // nothing expandable and nothing pending
             }
             let mut second_val = if eager_pending > 0 { 1 } else { INF };
-            for &(_, c) in &children {
+            for i in 0..n_children {
+                let c = child_at(self, i);
                 if c == best {
                     continue;
                 }
