@@ -1,0 +1,5 @@
+problem,trace,returncode,external_timeout,wall_seconds,verdict,visits,est_nodes,max_depth,total_ms,peak_rss_kb,recorded,dropped,near_visits,near_share
+okamura-2004,0,0,0,30.006439715998567,unknown,3455,15767942,10,30000,7052,,,,
+okamura-2004,1,0,0,30.014529392999975,unknown,3474,15859092,10,30004,8204,3473,0,0,0.0
+tajima-1999,0,0,0,30.020626088000427,unknown,89812,4603454,43,30002,19072,,,,
+tajima-1999,1,0,0,30.162244212999212,unknown,90826,4656410,43,30052,43988,90825,0,0,0.0
