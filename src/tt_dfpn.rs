@@ -23,8 +23,8 @@ use crate::movegen::{
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 use crate::proof::{ExactBoardKey, ProofDag, ProofId};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const EST_CLAMP: u32 = 1_000_000;
@@ -315,23 +315,6 @@ impl TtTable {
     }
 
     #[inline]
-    fn lookup(
-        &self,
-        board: &Board,
-        attacker_color: Color,
-        is_or: bool,
-        use_dominance: bool,
-    ) -> LookupHit {
-        self.lookup_keys(
-            board.board_hash,
-            board.board_hash2,
-            pack_hand(board.hand(attacker_color)),
-            pack_hand(board.hand(attacker_color.opp())),
-            is_or,
-            use_dominance,
-        )
-    }
-
     fn lookup_keys(
         &self,
         key_lo: u64,
@@ -341,56 +324,15 @@ impl TtTable {
         is_or: bool,
         use_dominance: bool,
     ) -> LookupHit {
-        let cluster = &self.clusters[self.cluster_idx(key_lo)];
-        let mut exact_slot: Option<TtEntry> = None;
-        for &e in cluster {
-            if !e.valid() || e.key_lo != key_lo || e.key_hi != key_hi || e.is_or() != is_or {
-                continue;
-            }
-            if use_dominance {
-                if e.pn == 0 && hand_geq(cur_atk, e.hand_atk) && hand_geq(e.hand_def, cur_def) {
-                    return LookupHit::Proven {
-                        proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
-                        best_mv: e.best_mv(),
-                        via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
-                    };
-                }
-                if e.dn == 0 && hand_geq(e.hand_atk, cur_atk) && hand_geq(cur_def, e.hand_def) {
-                    return LookupHit::Disproven {
-                        atk_cap: unpack_hand(e.hand_atk),
-                        def_need: unpack_hand(e.hand_def),
-                        via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
-                    };
-                }
-            }
-            if e.hand_atk == cur_atk && e.hand_def == cur_def {
-                exact_slot = Some(e);
-            }
-        }
-
-        if let Some(e) = exact_slot {
-            if e.pn == 0 {
-                return LookupHit::Proven {
-                    proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
-                    best_mv: e.best_mv(),
-                    via_dom: false,
-                };
-            }
-            if e.dn == 0 {
-                return LookupHit::Disproven {
-                    atk_cap: unpack_hand(e.hand_atk),
-                    def_need: unpack_hand(e.hand_def),
-                    via_dom: false,
-                };
-            }
-            return LookupHit::Exact {
-                pn: e.pn,
-                dn: e.dn,
-                best_mv: e.best_mv(),
-            };
-        }
-
-        LookupHit::Miss
+        cluster_lookup_keys(
+            &self.clusters[self.cluster_idx(key_lo)],
+            key_lo,
+            key_hi,
+            cur_atk,
+            cur_def,
+            is_or,
+            use_dominance,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -409,106 +351,27 @@ impl TtTable {
     ) {
         let gen = self.generation;
         let idx = self.cluster_idx(key_lo);
-        let cluster = &mut self.clusters[idx];
-
-        let mut empty_slot: Option<usize> = None;
-        let mut worst_slot: usize = 0;
-        let mut worst_prio: u64 = u64::MAX;
-
-        for (i, e) in cluster.iter_mut().enumerate() {
-            if !e.valid() {
-                if empty_slot.is_none() {
-                    empty_slot = Some(i);
-                }
-                continue;
-            }
-            if e.key_lo == key_lo && e.key_hi == key_hi && e.is_or() == is_or {
-                if e.hand_atk == hand_atk && e.hand_def == hand_def {
-                    if (e.pn == 0 && pn > 0) || (e.dn == 0 && dn > 0) {
-                        return;
-                    }
-                    if e.pn == 0 && pn == 0 && e.best_mv().is_some() {
-                        e.amount = e.amount.max(amount);
-                        return;
-                    }
-                    let kept_mv = best_mv.or_else(|| e.best_mv());
-                    e.pn = pn;
-                    e.dn = dn;
-                    e.amount = if e.generation() == gen {
-                        e.amount.max(amount)
-                    } else {
-                        amount
-                    };
-                    e.meta = TtEntry::pack_meta(is_or, gen, kept_mv);
-                    return;
-                }
-                if use_dominance {
-                    if pn == 0 && e.pn == 0 {
-                        if hand_geq(hand_atk, e.hand_atk) && hand_geq(e.hand_def, hand_def) {
-                            return;
-                        }
-                        if hand_geq(e.hand_atk, hand_atk) && hand_geq(hand_def, e.hand_def) {
-                            let kept_mv = best_mv.or_else(|| e.best_mv());
-                            *e = TtEntry {
-                                key_lo,
-                                key_hi,
-                                hand_atk,
-                                hand_def,
-                                pn: 0,
-                                dn: INF,
-                                amount: e.amount.max(amount),
-                                meta: TtEntry::pack_meta(is_or, gen, kept_mv),
-                            };
-                            return;
-                        }
-                    }
-                    if dn == 0 && e.dn == 0 {
-                        if hand_geq(e.hand_atk, hand_atk) && hand_geq(hand_def, e.hand_def) {
-                            return;
-                        }
-                        if hand_geq(hand_atk, e.hand_atk) && hand_geq(e.hand_def, hand_def) {
-                            *e = TtEntry {
-                                key_lo,
-                                key_hi,
-                                hand_atk,
-                                hand_def,
-                                pn: INF,
-                                dn: 0,
-                                amount: e.amount.max(amount),
-                                meta: TtEntry::pack_meta(is_or, gen, best_mv),
-                            };
-                            return;
-                        }
-                    }
-                }
-            }
-            let is_term = u64::from(e.pn == 0 || e.dn == 0);
-            let same_gen = u64::from(e.generation() == gen);
-            let prio = (is_term << 40) | (same_gen << 39) | u64::from(e.amount);
-            if prio < worst_prio {
-                worst_prio = prio;
-                worst_slot = i;
-            }
-        }
-
-        let target = if let Some(slot) = empty_slot {
-            self.stored_entries += 1;
-            slot
-        } else {
-            worst_slot
-        };
-        cluster[target] = TtEntry {
+        let (reset_dce_slot, added) = cluster_store(
+            &mut self.clusters[idx],
+            gen,
             key_lo,
             key_hi,
+            is_or,
             hand_atk,
             hand_def,
             pn,
             dn,
             amount,
-            meta: TtEntry::pack_meta(is_or, gen, best_mv),
-        };
-        if !self.dce_aux.is_empty() {
-            self.dce_aux[idx][target] = DceAux::default();
+            best_mv,
+            use_dominance,
+        );
+        if added {
+            self.stored_entries += 1;
+        }
+        if let Some(target) = reset_dce_slot {
+            if !self.dce_aux.is_empty() {
+                self.dce_aux[idx][target] = DceAux::default();
+            }
         }
     }
 
@@ -604,6 +467,488 @@ impl TtTable {
                 return;
             }
         }
+    }
+}
+
+#[inline]
+fn cluster_lookup_keys(
+    cluster: &Cluster,
+    key_lo: u64,
+    key_hi: u64,
+    cur_atk: u32,
+    cur_def: u32,
+    is_or: bool,
+    use_dominance: bool,
+) -> LookupHit {
+    let mut exact_slot: Option<TtEntry> = None;
+    for &e in cluster {
+        if !e.valid() || e.key_lo != key_lo || e.key_hi != key_hi || e.is_or() != is_or {
+            continue;
+        }
+        if use_dominance {
+            if e.pn == 0 && hand_geq(cur_atk, e.hand_atk) && hand_geq(e.hand_def, cur_def) {
+                return LookupHit::Proven {
+                    proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
+                    best_mv: e.best_mv(),
+                    via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
+                };
+            }
+            if e.dn == 0 && hand_geq(e.hand_atk, cur_atk) && hand_geq(cur_def, e.hand_def) {
+                return LookupHit::Disproven {
+                    atk_cap: unpack_hand(e.hand_atk),
+                    def_need: unpack_hand(e.hand_def),
+                    via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
+                };
+            }
+        }
+        if e.hand_atk == cur_atk && e.hand_def == cur_def {
+            exact_slot = Some(e);
+        }
+    }
+
+    if let Some(e) = exact_slot {
+        if e.pn == 0 {
+            return LookupHit::Proven {
+                proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
+                best_mv: e.best_mv(),
+                via_dom: false,
+            };
+        }
+        if e.dn == 0 {
+            return LookupHit::Disproven {
+                atk_cap: unpack_hand(e.hand_atk),
+                def_need: unpack_hand(e.hand_def),
+                via_dom: false,
+            };
+        }
+        return LookupHit::Exact {
+            pn: e.pn,
+            dn: e.dn,
+            best_mv: e.best_mv(),
+        };
+    }
+
+    LookupHit::Miss
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cluster_store(
+    cluster: &mut Cluster,
+    gen: u8,
+    key_lo: u64,
+    key_hi: u64,
+    is_or: bool,
+    hand_atk: u32,
+    hand_def: u32,
+    pn: u32,
+    dn: u32,
+    amount: u32,
+    best_mv: Option<Move>,
+    use_dominance: bool,
+) -> (Option<usize>, bool) {
+    let mut empty_slot: Option<usize> = None;
+    let mut worst_slot: usize = 0;
+    let mut worst_prio: u64 = u64::MAX;
+
+    for (i, e) in cluster.iter_mut().enumerate() {
+        if !e.valid() {
+            if empty_slot.is_none() {
+                empty_slot = Some(i);
+            }
+            continue;
+        }
+        if e.key_lo == key_lo && e.key_hi == key_hi && e.is_or() == is_or {
+            if e.hand_atk == hand_atk && e.hand_def == hand_def {
+                if (e.pn == 0 && pn > 0) || (e.dn == 0 && dn > 0) {
+                    return (None, false);
+                }
+                if e.pn == 0 && pn == 0 && e.best_mv().is_some() {
+                    e.amount = e.amount.max(amount);
+                    return (None, false);
+                }
+                let kept_mv = best_mv.or_else(|| e.best_mv());
+                e.pn = pn;
+                e.dn = dn;
+                e.amount = if e.generation() == gen {
+                    e.amount.max(amount)
+                } else {
+                    amount
+                };
+                e.meta = TtEntry::pack_meta(is_or, gen, kept_mv);
+                return (None, false);
+            }
+            if use_dominance {
+                if pn == 0 && e.pn == 0 {
+                    if hand_geq(hand_atk, e.hand_atk) && hand_geq(e.hand_def, hand_def) {
+                        return (None, false);
+                    }
+                    if hand_geq(e.hand_atk, hand_atk) && hand_geq(hand_def, e.hand_def) {
+                        let kept_mv = best_mv.or_else(|| e.best_mv());
+                        *e = TtEntry {
+                            key_lo,
+                            key_hi,
+                            hand_atk,
+                            hand_def,
+                            pn: 0,
+                            dn: INF,
+                            amount: e.amount.max(amount),
+                            meta: TtEntry::pack_meta(is_or, gen, kept_mv),
+                        };
+                        return (None, false);
+                    }
+                }
+                if dn == 0 && e.dn == 0 {
+                    if hand_geq(e.hand_atk, hand_atk) && hand_geq(hand_def, e.hand_def) {
+                        return (None, false);
+                    }
+                    if hand_geq(hand_atk, e.hand_atk) && hand_geq(e.hand_def, hand_def) {
+                        *e = TtEntry {
+                            key_lo,
+                            key_hi,
+                            hand_atk,
+                            hand_def,
+                            pn: INF,
+                            dn: 0,
+                            amount: e.amount.max(amount),
+                            meta: TtEntry::pack_meta(is_or, gen, best_mv),
+                        };
+                        return (None, false);
+                    }
+                }
+            }
+        }
+        let is_term = u64::from(e.pn == 0 || e.dn == 0);
+        let same_gen = u64::from(e.generation() == gen);
+        let prio = (is_term << 40) | (same_gen << 39) | u64::from(e.amount);
+        if prio < worst_prio {
+            worst_prio = prio;
+            worst_slot = i;
+        }
+    }
+
+    let (target, added) = if let Some(slot) = empty_slot {
+        (slot, true)
+    } else {
+        (worst_slot, false)
+    };
+    cluster[target] = TtEntry {
+        key_lo,
+        key_hi,
+        hand_atk,
+        hand_def,
+        pn,
+        dn,
+        amount,
+        meta: TtEntry::pack_meta(is_or, gen, best_mv),
+    };
+    (Some(target), added)
+}
+
+/// Sharded mutex-protected shared transposition table for parallel df-pn+.
+struct SharedTt {
+    shards: Vec<Mutex<Vec<Cluster>>>,
+    shard_mask: usize,
+    shard_shift: u32,
+    cluster_mask: usize,
+    generation: AtomicU8,
+    stored_entries: AtomicUsize,
+}
+
+impl SharedTt {
+    fn with_cluster_pow2(num_clusters: usize) -> Self {
+        let num_clusters = num_clusters.next_power_of_two().max(1);
+        let num_shards = num_clusters.min(4096);
+        let shard_len = num_clusters / num_shards;
+        let shards = (0..num_shards)
+            .map(|_| Mutex::new(vec![[TtEntry::default(); CLUSTER_WAYS]; shard_len]))
+            .collect();
+        Self {
+            shards,
+            shard_mask: num_shards - 1,
+            shard_shift: num_shards.trailing_zeros(),
+            cluster_mask: num_clusters - 1,
+            generation: AtomicU8::new(0),
+            stored_entries: AtomicUsize::new(0),
+        }
+    }
+
+    fn clear(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        for shard in &self.shards {
+            let mut g = shard.lock().unwrap();
+            for c in g.iter_mut() {
+                for e in c.iter_mut() {
+                    *e = TtEntry::default();
+                }
+            }
+        }
+        self.stored_entries.store(0, Ordering::Relaxed);
+    }
+
+    fn stored_entries(&self) -> usize {
+        self.stored_entries.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn shard_loc(&self, key_lo: u64) -> (usize, usize) {
+        let cidx = (key_lo as usize) & self.cluster_mask;
+        (cidx & self.shard_mask, cidx >> self.shard_shift)
+    }
+}
+
+trait TtBackend {
+    #[inline]
+    fn lookup(
+        &self,
+        board: &Board,
+        attacker_color: Color,
+        is_or: bool,
+        use_dominance: bool,
+    ) -> LookupHit {
+        self.lookup_keys(
+            board.board_hash,
+            board.board_hash2,
+            pack_hand(board.hand(attacker_color)),
+            pack_hand(board.hand(attacker_color.opp())),
+            is_or,
+            use_dominance,
+        )
+    }
+
+    fn lookup_keys(
+        &self,
+        key_lo: u64,
+        key_hi: u64,
+        cur_atk: u32,
+        cur_def: u32,
+        is_or: bool,
+        use_dominance: bool,
+    ) -> LookupHit;
+
+    #[allow(clippy::too_many_arguments)]
+    fn store(
+        &mut self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+        pn: u32,
+        dn: u32,
+        amount: u32,
+        best_mv: Option<Move>,
+        use_dominance: bool,
+    );
+
+    fn lookup_dce_sum_mask(
+        &self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+    ) -> u64;
+
+    fn lookup_dce_node(
+        &self,
+        key_lo: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+    ) -> Option<(u32, u32, u64, u32, u32)>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_dce_meta(
+        &mut self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+        parent: Option<(u64, u32, u32)>,
+        sum_mask: u64,
+    );
+}
+
+impl TtBackend for TtTable {
+    #[inline]
+    fn lookup_keys(
+        &self,
+        key_lo: u64,
+        key_hi: u64,
+        cur_atk: u32,
+        cur_def: u32,
+        is_or: bool,
+        use_dominance: bool,
+    ) -> LookupHit {
+        TtTable::lookup_keys(self, key_lo, key_hi, cur_atk, cur_def, is_or, use_dominance)
+    }
+
+    #[inline]
+    fn store(
+        &mut self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+        pn: u32,
+        dn: u32,
+        amount: u32,
+        best_mv: Option<Move>,
+        use_dominance: bool,
+    ) {
+        TtTable::store(
+            self,
+            key_lo,
+            key_hi,
+            is_or,
+            hand_atk,
+            hand_def,
+            pn,
+            dn,
+            amount,
+            best_mv,
+            use_dominance,
+        );
+    }
+
+    #[inline]
+    fn lookup_dce_sum_mask(
+        &self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+    ) -> u64 {
+        TtTable::lookup_dce_sum_mask(self, key_lo, key_hi, is_or, hand_atk, hand_def)
+    }
+
+    #[inline]
+    fn lookup_dce_node(
+        &self,
+        key_lo: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+    ) -> Option<(u32, u32, u64, u32, u32)> {
+        TtTable::lookup_dce_node(self, key_lo, is_or, hand_atk, hand_def)
+    }
+
+    #[inline]
+    fn store_dce_meta(
+        &mut self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+        parent: Option<(u64, u32, u32)>,
+        sum_mask: u64,
+    ) {
+        TtTable::store_dce_meta(
+            self, key_lo, key_hi, is_or, hand_atk, hand_def, parent, sum_mask,
+        );
+    }
+}
+
+impl TtBackend for &SharedTt {
+    #[inline]
+    fn lookup_keys(
+        &self,
+        key_lo: u64,
+        key_hi: u64,
+        cur_atk: u32,
+        cur_def: u32,
+        is_or: bool,
+        use_dominance: bool,
+    ) -> LookupHit {
+        let (sidx, lidx) = self.shard_loc(key_lo);
+        let g = self.shards[sidx].lock().unwrap();
+        cluster_lookup_keys(
+            &g[lidx],
+            key_lo,
+            key_hi,
+            cur_atk,
+            cur_def,
+            is_or,
+            use_dominance,
+        )
+    }
+
+    #[inline]
+    fn store(
+        &mut self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+        pn: u32,
+        dn: u32,
+        amount: u32,
+        best_mv: Option<Move>,
+        use_dominance: bool,
+    ) {
+        let (sidx, lidx) = self.shard_loc(key_lo);
+        let gen = self.generation.load(Ordering::Relaxed);
+        let (_, added) = {
+            let mut g = self.shards[sidx].lock().unwrap();
+            cluster_store(
+                &mut g[lidx],
+                gen,
+                key_lo,
+                key_hi,
+                is_or,
+                hand_atk,
+                hand_def,
+                pn,
+                dn,
+                amount,
+                best_mv,
+                use_dominance,
+            )
+        };
+        if added {
+            self.stored_entries.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn lookup_dce_sum_mask(
+        &self,
+        _key_lo: u64,
+        _key_hi: u64,
+        _is_or: bool,
+        _hand_atk: u32,
+        _hand_def: u32,
+    ) -> u64 {
+        u64::MAX
+    }
+
+    #[inline]
+    fn lookup_dce_node(
+        &self,
+        _key_lo: u64,
+        _is_or: bool,
+        _hand_atk: u32,
+        _hand_def: u32,
+    ) -> Option<(u32, u32, u64, u32, u32)> {
+        None
+    }
+
+    #[inline]
+    fn store_dce_meta(
+        &mut self,
+        _key_lo: u64,
+        _key_hi: u64,
+        _is_or: bool,
+        _hand_atk: u32,
+        _hand_def: u32,
+        _parent: Option<(u64, u32, u32)>,
+        _sum_mask: u64,
+    ) {
     }
 }
 
@@ -883,6 +1228,9 @@ pub struct TtSearchStats {
 
 pub struct TtSolver {
     tt: TtTable,
+    shared_tt: Option<SharedTt>,
+    tt_clusters: usize,
+    threads: usize,
     attacker_color: Color,
     use_dominance: bool,
     delayed_interpositions: bool,
@@ -891,22 +1239,17 @@ pub struct TtSolver {
     visit_budget: u64,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
-    visits: u64,
-    max_depth: usize,
-    dom_proof_hits: u64,
-    dom_disproof_hits: u64,
-    dce_triggers: u64,
-    aborted: bool,
-    path: Vec<u64>,
-    dce_stack: Vec<DceFrame>,
-    dce_child_pool: Vec<(u64, u32, u32)>,
-    lemmas: LemmaTable,
 }
 
 impl TtSolver {
     pub fn new(tt_mb: usize) -> Self {
+        let tt = TtTable::with_mb(tt_mb);
+        let tt_clusters = tt.clusters.len();
         Self {
-            tt: TtTable::with_mb(tt_mb),
+            tt,
+            shared_tt: None,
+            tt_clusters,
+            threads: 1,
             attacker_color: Color::Black,
             use_dominance: true,
             delayed_interpositions: true,
@@ -915,23 +1258,26 @@ impl TtSolver {
             visit_budget: 100_000_000,
             stop: None,
             deadline: None,
-            visits: 0,
-            max_depth: 0,
-            dom_proof_hits: 0,
-            dom_disproof_hits: 0,
-            dce_triggers: 0,
-            aborted: false,
-            path: Vec::with_capacity(256),
-            dce_stack: Vec::with_capacity(256),
-            dce_child_pool: Vec::with_capacity(2048),
-            lemmas: LemmaTable::new(),
         }
     }
 
     pub fn with_clusters_for_test(clusters_pow2: usize) -> Self {
-        let mut s = Self::new(1);
-        s.tt = TtTable::with_clusters_for_test(clusters_pow2);
-        s
+        let tt = TtTable::with_clusters_for_test(clusters_pow2);
+        let tt_clusters = tt.clusters.len();
+        Self {
+            tt,
+            shared_tt: None,
+            tt_clusters,
+            threads: 1,
+            attacker_color: Color::Black,
+            use_dominance: true,
+            delayed_interpositions: true,
+            double_count_elim: false,
+            use_lemmas: false,
+            visit_budget: 100_000_000,
+            stop: None,
+            deadline: None,
+        }
     }
 
     pub fn set_double_count_elim(&mut self, on: bool) {
@@ -943,6 +1289,10 @@ impl TtSolver {
 
     pub fn set_use_lemmas(&mut self, on: bool) {
         self.use_lemmas = on;
+    }
+
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
     }
 
     pub fn configure(
@@ -975,46 +1325,366 @@ impl TtSolver {
     }
 
     pub fn solve(&mut self, board: &Board) -> TtSearchStats {
-        self.tt.clear();
-        self.lemmas.clear();
         self.attacker_color = board.turn;
-        self.visits = 0;
-        self.max_depth = 0;
-        self.dom_proof_hits = 0;
-        self.dom_disproof_hits = 0;
-        self.dce_triggers = 0;
-        self.aborted = false;
-        self.path.clear();
-        self.dce_stack.clear();
-        self.dce_child_pool.clear();
+        if self.threads <= 1 {
+            self.shared_tt = None;
+            if self.tt.clusters.len() != self.tt_clusters {
+                self.tt = TtTable::with_cluster_pow2(self.tt_clusters);
+                if self.double_count_elim {
+                    self.tt.enable_dce();
+                }
+            }
+            self.tt.clear();
+            let t0 = Instant::now();
+            let mut worker = Worker::new(
+                &mut self.tt,
+                self.attacker_color,
+                self.use_dominance,
+                self.delayed_interpositions,
+                self.double_count_elim,
+                self.use_lemmas,
+                self.visit_budget,
+                self.stop.as_ref(),
+                self.deadline,
+                None,
+                0,
+            );
+            let mut work = board.clone();
+            let (pn, dn, hd, _, _) = worker.search_node(&mut work, true, INF, INF, None);
+            let elapsed = t0.elapsed();
 
-        let mut work = board.clone();
-        let t0 = Instant::now();
-        let (pn, dn, hd, _, _) = self.search_node(&mut work, true, INF, INF, None);
-        let elapsed = t0.elapsed();
+            let verdict = if worker.aborted {
+                TtVerdict::Unknown
+            } else if pn == 0 {
+                TtVerdict::Mate
+            } else if dn == 0 && !hd {
+                TtVerdict::NoMate
+            } else {
+                TtVerdict::Unknown
+            };
+            let visits = worker.visits;
+            let max_depth = worker.max_depth;
+            let dom_proof_hits = worker.dom_proof_hits;
+            let dom_disproof_hits = worker.dom_disproof_hits;
+            let dce_triggers = worker.dce_triggers;
+            let lemma_stores = worker.lemmas.stores;
+            let lemma_hits = worker.lemmas.hits;
 
-        let verdict = if self.aborted {
-            TtVerdict::Unknown
-        } else if pn == 0 {
-            TtVerdict::Mate
-        } else if dn == 0 && !hd {
-            TtVerdict::NoMate
+            TtSearchStats {
+                verdict,
+                visits,
+                tt_entries: self.tt.stored_entries(),
+                max_depth,
+                dom_proof_hits,
+                dom_disproof_hits,
+                dce_triggers,
+                lemma_stores,
+                lemma_hits,
+                proof_ms: elapsed.as_millis(),
+                proof_us: elapsed.as_micros() as u64,
+            }
         } else {
-            TtVerdict::Unknown
-        };
+            if self.shared_tt.is_none() {
+                self.tt = TtTable::with_clusters_for_test(1);
+                self.shared_tt = Some(SharedTt::with_cluster_pow2(self.tt_clusters));
+            }
+            let shared = self.shared_tt.as_ref().unwrap();
+            shared.clear();
 
-        TtSearchStats {
-            verdict,
-            visits: self.visits,
-            tt_entries: self.tt.stored_entries(),
-            max_depth: self.max_depth,
-            dom_proof_hits: self.dom_proof_hits,
-            dom_disproof_hits: self.dom_disproof_hits,
-            dce_triggers: self.dce_triggers,
-            lemma_stores: self.lemmas.stores,
-            lemma_hits: self.lemmas.hits,
-            proof_ms: elapsed.as_millis(),
-            proof_us: elapsed.as_micros() as u64,
+            let t0 = Instant::now();
+            if self.cancelled() {
+                let elapsed = t0.elapsed();
+                return TtSearchStats {
+                    verdict: TtVerdict::Unknown,
+                    visits: 0,
+                    tt_entries: 0,
+                    max_depth: 0,
+                    dom_proof_hits: 0,
+                    dom_disproof_hits: 0,
+                    dce_triggers: 0,
+                    lemma_stores: 0,
+                    lemma_hits: 0,
+                    proof_ms: elapsed.as_millis(),
+                    proof_us: elapsed.as_micros() as u64,
+                };
+            }
+
+            let num_workers = self.threads.min(self.visit_budget.max(1) as usize).max(1);
+            let ctrl = SharedSearchCtrl {
+                found_stop: AtomicBool::new(false),
+                global_visits: AtomicU64::new(0),
+                visit_budget: self.visit_budget,
+                ext_stop: self.stop.clone(),
+                deadline: self.deadline,
+            };
+            let use_dominance = self.use_dominance;
+            let delayed_inter = self.delayed_interpositions;
+            let use_lemmas = self.use_lemmas;
+            let visit_budget = self.visit_budget;
+            let stop_ref = self.stop.as_ref();
+            let deadline = self.deadline;
+            let attacker_color = self.attacker_color;
+
+            let results: Vec<(TtVerdict, u64, usize, u64, u64, u64, u64)> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(num_workers);
+                    for tid in 0..num_workers {
+                        let ctrl_ref = &ctrl;
+                        handles.push(s.spawn(move || {
+                            let mut backend = shared;
+                            let mut worker = Worker::new(
+                                &mut backend,
+                                attacker_color,
+                                use_dominance,
+                                delayed_inter,
+                                false,
+                                use_lemmas,
+                                visit_budget,
+                                stop_ref,
+                                deadline,
+                                Some(ctrl_ref),
+                                tid,
+                            );
+                            let mut work = board.clone();
+                            let (pn, dn, hd, _, _) =
+                                worker.search_node(&mut work, true, INF, INF, None);
+                            let v = if worker.aborted {
+                                TtVerdict::Unknown
+                            } else if pn == 0 {
+                                ctrl_ref.found_stop.store(true, Ordering::Release);
+                                TtVerdict::Mate
+                            } else if dn == 0 && !hd {
+                                ctrl_ref.found_stop.store(true, Ordering::Release);
+                                TtVerdict::NoMate
+                            } else {
+                                TtVerdict::Unknown
+                            };
+                            (
+                                v,
+                                worker.visits,
+                                worker.max_depth,
+                                worker.dom_proof_hits,
+                                worker.dom_disproof_hits,
+                                worker.lemmas.stores,
+                                worker.lemmas.hits,
+                            )
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+
+            let elapsed = t0.elapsed();
+            let mut verdict = TtVerdict::Unknown;
+            let mut total_visits = 0u64;
+            let mut max_depth = 0usize;
+            let mut dom_proof_hits = 0u64;
+            let mut dom_disproof_hits = 0u64;
+            let mut lemma_stores = 0u64;
+            let mut lemma_hits = 0u64;
+
+            for (v, vis, md, dp, dd, ls, lh) in results {
+                if v == TtVerdict::Mate {
+                    verdict = TtVerdict::Mate;
+                } else if v == TtVerdict::NoMate && verdict != TtVerdict::Mate {
+                    verdict = TtVerdict::NoMate;
+                }
+                total_visits += vis;
+                max_depth = max_depth.max(md);
+                dom_proof_hits += dp;
+                dom_disproof_hits += dd;
+                lemma_stores += ls;
+                lemma_hits += lh;
+            }
+
+            TtSearchStats {
+                verdict,
+                visits: total_visits,
+                tt_entries: shared.stored_entries(),
+                max_depth,
+                dom_proof_hits,
+                dom_disproof_hits,
+                dce_triggers: 0,
+                lemma_stores,
+                lemma_hits,
+                proof_ms: elapsed.as_millis(),
+                proof_us: elapsed.as_micros() as u64,
+            }
+        }
+    }
+
+    /// Re-extract a strictly acyclic `ProofDag` rooted at `root` from the TT,
+    /// re-proving any evicted or cyclic subtrees inside the same TT on demand.
+    pub fn extract_proof_dag(
+        &mut self,
+        root: &Board,
+        ctl: &mut Control,
+    ) -> Result<Option<(ProofDag, ProofId)>, StopReason> {
+        let mut dag = ProofDag::new();
+        let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
+        let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+        let mut work = root.clone();
+        let root_id = if self.threads > 1 {
+            let Some(shared) = self.shared_tt.as_ref() else {
+                return Ok(None);
+            };
+            let mut backend = shared;
+            let mut worker = Worker::new(
+                &mut backend,
+                self.attacker_color,
+                self.use_dominance,
+                self.delayed_interpositions,
+                false,
+                self.use_lemmas,
+                u64::MAX,
+                self.stop.as_ref(),
+                self.deadline,
+                None,
+                0,
+            );
+            worker.extract_rec(&mut work, true, &mut dag, &mut memo, &mut on_stack, ctl)?
+        } else {
+            let mut worker = Worker::new(
+                &mut self.tt,
+                self.attacker_color,
+                self.use_dominance,
+                self.delayed_interpositions,
+                self.double_count_elim,
+                self.use_lemmas,
+                u64::MAX,
+                self.stop.as_ref(),
+                self.deadline,
+                None,
+                0,
+            );
+            worker.extract_rec(&mut work, true, &mut dag, &mut memo, &mut on_stack, ctl)?
+        };
+        let Some(root_id) = root_id else {
+            return Ok(None);
+        };
+        dag.set_root(root_id);
+        Ok(Some((dag, root_id)))
+    }
+}
+
+struct SharedSearchCtrl {
+    found_stop: AtomicBool,
+    global_visits: AtomicU64,
+    visit_budget: u64,
+    ext_stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+}
+
+struct Worker<'a, T: TtBackend> {
+    tt: &'a mut T,
+    attacker_color: Color,
+    use_dominance: bool,
+    delayed_interpositions: bool,
+    double_count_elim: bool,
+    use_lemmas: bool,
+    visit_budget: u64,
+    stop: Option<&'a Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+    shared_ctrl: Option<&'a SharedSearchCtrl>,
+    tid: usize,
+    rng: u64,
+    visits: u64,
+    last_flushed_visits: u64,
+    max_depth: usize,
+    dom_proof_hits: u64,
+    dom_disproof_hits: u64,
+    dce_triggers: u64,
+    aborted: bool,
+    path: Vec<u64>,
+    dce_stack: Vec<DceFrame>,
+    dce_child_pool: Vec<(u64, u32, u32)>,
+    lemmas: LemmaTable,
+}
+
+impl<'a, T: TtBackend> Worker<'a, T> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        tt: &'a mut T,
+        attacker_color: Color,
+        use_dominance: bool,
+        delayed_interpositions: bool,
+        double_count_elim: bool,
+        use_lemmas: bool,
+        visit_budget: u64,
+        stop: Option<&'a Arc<AtomicBool>>,
+        deadline: Option<Instant>,
+        shared_ctrl: Option<&'a SharedSearchCtrl>,
+        tid: usize,
+    ) -> Self {
+        Self {
+            tt,
+            attacker_color,
+            use_dominance,
+            delayed_interpositions,
+            double_count_elim,
+            use_lemmas,
+            visit_budget,
+            stop,
+            deadline,
+            shared_ctrl,
+            tid,
+            rng: (tid as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0x517C_C1B7_2722_0A95),
+            visits: 0,
+            last_flushed_visits: 0,
+            max_depth: 0,
+            dom_proof_hits: 0,
+            dom_disproof_hits: 0,
+            dce_triggers: 0,
+            aborted: false,
+            path: Vec::with_capacity(256),
+            dce_stack: Vec::with_capacity(256),
+            dce_child_pool: Vec::with_capacity(if double_count_elim { 2048 } else { 0 }),
+            lemmas: LemmaTable::new(),
+        }
+    }
+
+    #[inline]
+    fn cancelled_external(stop: Option<&Arc<AtomicBool>>, deadline: Option<Instant>) -> bool {
+        if let Some(flag) = stop {
+            if flag.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn step_and_check_cancel(&mut self) -> bool {
+        self.visits += 1;
+        if let Some(ctrl) = self.shared_ctrl {
+            let flush_mask = if ctrl.visit_budget < 8192 { 0 } else { 255 };
+            if self.visits == 1 || (self.visits & flush_mask) == 0 {
+                let delta = self.visits - self.last_flushed_visits;
+                self.last_flushed_visits = self.visits;
+                let total = ctrl.global_visits.fetch_add(delta, Ordering::Relaxed) + delta;
+                if total > ctrl.visit_budget
+                    || ctrl.found_stop.load(Ordering::Relaxed)
+                    || Self::cancelled_external(ctrl.ext_stop.as_ref(), ctrl.deadline)
+                {
+                    self.aborted = true;
+                    return true;
+                }
+            }
+            false
+        } else if self.visits > self.visit_budget
+            || ((self.visits == 1 || self.visits.is_multiple_of(64))
+                && Self::cancelled_external(self.stop, self.deadline))
+        {
+            self.aborted = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1457,11 +2127,7 @@ impl TtSolver {
         thdn: u32,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
     ) -> SearchNodeOut {
-        self.visits += 1;
-        if self.visits > self.visit_budget
-            || ((self.visits == 1 || self.visits.is_multiple_of(64)) && self.cancelled())
-        {
-            self.aborted = true;
+        if self.step_and_check_cancel() {
             return (1, 1, false, None, None);
         }
 
@@ -2057,21 +2723,67 @@ impl TtSolver {
             }
 
             let mut best_i: Option<usize> = None;
-            let mut best_key = (INF, true);
-            for (i, c) in children.iter().enumerate() {
-                if c.pn == 0 || c.dn == 0 || c.reprove_blocked || self.path.contains(&c.hash) {
-                    continue;
+            if self.tid == 0 || reprove_avoid.is_some() {
+                let mut best_key = (INF, true);
+                for (i, c) in children.iter().enumerate() {
+                    if c.pn == 0 || c.dn == 0 || c.reprove_blocked || self.path.contains(&c.hash) {
+                        continue;
+                    }
+                    let k = if is_or { c.pn } else { c.dn };
+                    let not_hint = if use_dce {
+                        Some(c.mv) != hint_mv
+                    } else {
+                        false
+                    };
+                    let cand = (k, not_hint);
+                    if cand < best_key {
+                        best_key = cand;
+                        best_i = Some(i);
+                    }
                 }
-                let k = if is_or { c.pn } else { c.dn };
-                let not_hint = if use_dce {
-                    Some(c.mv) != hint_mv
-                } else {
-                    false
-                };
-                let cand = (k, not_hint);
-                if cand < best_key {
-                    best_key = cand;
-                    best_i = Some(i);
+            } else {
+                let thphi = if is_or { thpn } else { thdn };
+                let mut min_k = INF;
+                for c in children.iter() {
+                    if c.pn == 0 || c.dn == 0 || c.reprove_blocked || self.path.contains(&c.hash) {
+                        continue;
+                    }
+                    let k = if is_or { c.pn } else { c.dn };
+                    if k < min_k {
+                        min_k = k;
+                    }
+                }
+                if min_k < INF {
+                    self.rng = self
+                        .rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let allow_band = if (self.rng >> 62) == 0 {
+                        min_k.saturating_add(2).min(thphi.saturating_sub(1))
+                    } else {
+                        min_k
+                    };
+                    let mut best_score = (INF, u64::MAX);
+                    for (i, c) in children.iter().enumerate() {
+                        if c.pn == 0
+                            || c.dn == 0
+                            || c.reprove_blocked
+                            || self.path.contains(&c.hash)
+                        {
+                            continue;
+                        }
+                        let k = if is_or { c.pn } else { c.dn };
+                        if k > allow_band && k > min_k {
+                            continue;
+                        }
+                        let h = self.rng ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        let eff_k = if k <= allow_band { min_k } else { k };
+                        let score = (eff_k, h);
+                        if score < best_score {
+                            best_score = score;
+                            best_i = Some(i);
+                        }
+                    }
                 }
             }
 
@@ -2122,6 +2834,11 @@ impl TtSolver {
             }
 
             let (bpn, bdn) = (children[best_i].pn, children[best_i].dn);
+            let eff_second = if self.tid > 0 {
+                second_val.max(if is_or { bpn } else { bdn })
+            } else {
+                second_val
+            };
             let (thpn_c, thdn_c) = if use_dce {
                 let best_in_sum = best_i < 64 && ((frame_sum_mask >> best_i) & 1) != 0;
                 if is_or {
@@ -2132,7 +2849,7 @@ impl TtSolver {
                     } else {
                         thdn.saturating_sub(sum_except_best)
                     };
-                    (thpn.min(sat_add(second_val, 1)), c_thdn)
+                    (thpn.min(sat_add(eff_second, 1)), c_thdn)
                 } else {
                     let c_thpn = if thpn >= INF {
                         INF
@@ -2141,17 +2858,17 @@ impl TtSolver {
                     } else {
                         thpn.saturating_sub(sum_except_best)
                     };
-                    (c_thpn, thdn.min(sat_add(second_val, 1)))
+                    (c_thpn, thdn.min(sat_add(eff_second, 1)))
                 }
             } else if is_or {
                 (
-                    thpn.min(sat_add(second_val, 1)),
+                    thpn.min(sat_add(eff_second, 1)),
                     sat_add(thdn.saturating_sub(dn_n), bdn),
                 )
             } else {
                 (
                     sat_add(thpn.saturating_sub(pn_n), bpn),
-                    thdn.min(sat_add(second_val, 1)),
+                    thdn.min(sat_add(eff_second, 1)),
                 )
             };
 
@@ -2318,26 +3035,6 @@ impl TtSolver {
         out
     }
 
-    /// Re-extract a strictly acyclic `ProofDag` rooted at `root` from the TT,
-    /// re-proving any evicted or cyclic subtrees inside the same TT on demand.
-    pub fn extract_proof_dag(
-        &mut self,
-        root: &Board,
-        ctl: &mut Control,
-    ) -> Result<Option<(ProofDag, ProofId)>, StopReason> {
-        let mut dag = ProofDag::new();
-        let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
-        let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
-        let mut work = root.clone();
-        let Some(root_id) =
-            self.extract_rec(&mut work, true, &mut dag, &mut memo, &mut on_stack, ctl)?
-        else {
-            return Ok(None);
-        };
-        dag.set_root(root_id);
-        Ok(Some((dag, root_id)))
-    }
-
     fn extract_rec(
         &mut self,
         board: &mut Board,
@@ -2400,15 +3097,19 @@ impl TtSolver {
             }
             if found.is_none() {
                 let saved_budget = self.visit_budget;
-                let saved_stop = self.stop.clone();
+                let saved_stop = self.stop;
                 let saved_deadline = self.deadline;
                 let saved_aborted = self.aborted;
                 let saved_visits = self.visits;
+                let saved_last_flushed = self.last_flushed_visits;
+                let saved_ctrl = self.shared_ctrl;
                 let saved_path = std::mem::take(&mut self.path);
 
                 let rem_budget = ctl.remaining_budget().unwrap_or(2_000_000).min(2_000_000);
                 self.visit_budget = rem_budget;
                 self.visits = 0;
+                self.last_flushed_visits = 0;
+                self.shared_ctrl = None;
                 self.aborted = false;
                 let (pn, _, _, _, _) = self.search_node(board, true, INF, INF, Some(on_stack));
                 let reprove_aborted = self.aborted;
@@ -2419,6 +3120,8 @@ impl TtSolver {
                 self.deadline = saved_deadline;
                 self.aborted = saved_aborted;
                 self.visits = saved_visits;
+                self.last_flushed_visits = saved_last_flushed;
+                self.shared_ctrl = saved_ctrl;
 
                 if reprove_aborted {
                     if let Err(r) = ctl.check_now() {

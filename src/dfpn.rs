@@ -334,6 +334,8 @@ pub struct DfpnSolver {
     /// Last `lemma_stores` / `lemma_hits` counters from `TtSolver`.
     last_tt_lemma_stores: u64,
     last_tt_lemma_hits: u64,
+    /// Number of worker threads when `use_tt_engine` is enabled (`RT_TT_THREADS`, default 1).
+    tt_threads: usize,
 }
 
 /// Independent resource cap for root fallback `build_proof_for_with_control`
@@ -940,6 +942,11 @@ impl DfpnSolver {
                 .unwrap_or(false),
             last_tt_lemma_stores: 0,
             last_tt_lemma_hits: 0,
+            tt_threads: std::env::var("RT_TT_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1)
+                .max(1),
         }
     }
 
@@ -1035,6 +1042,14 @@ impl DfpnSolver {
 
     pub fn last_tt_lemma_counts(&self) -> (u64, u64) {
         (self.last_tt_lemma_stores, self.last_tt_lemma_hits)
+    }
+
+    pub fn set_tt_threads(&mut self, threads: usize) {
+        self.tt_threads = threads.max(1);
+    }
+
+    pub fn tt_threads(&self) -> usize {
+        self.tt_threads
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
@@ -1499,6 +1514,7 @@ impl DfpnSolver {
         );
         engine.set_double_count_elim(self.tt_dce);
         engine.set_use_lemmas(self.tt_lemmas);
+        engine.set_threads(self.tt_threads);
         let stats = engine.solve(board);
         self.last_proof_ms = stats.proof_ms;
         self.last_timings.proof_search_us = stats.proof_us;

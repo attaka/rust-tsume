@@ -497,3 +497,77 @@ fn tt_engine_lemmas_engage_and_are_sound() {
         "expected LemmaTable to store (>0) and hit (>0) lemmas, got stores={total_stores} hits={total_hits}"
     );
 }
+
+#[test]
+fn tt_engine_parallel_shared_tt_soundness_and_cancellation() {
+    // 1. Parallel 4-thread Mate + strict ProofDag verification on z010, z027, toybox_03.
+    for sfen in [
+        "4k4/9/PPPPPPPPP/9/9/9/9/9/9 b B4L2rb4g4s4n9p 1",
+        "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+        "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+    ] {
+        let board = Board::from_sfen(sfen).unwrap();
+        let mut s = DfpnSolver::new(5_000_000);
+        s.set_use_tt_engine(true);
+        s.set_tt_mb(4);
+        s.set_tt_threads(4);
+        s.set_delayed_interpositions(true);
+        s.set_solve_mode(SolveMode::ProofDagOnly);
+
+        match s.solve(&board) {
+            DfpnResult::Mate { pv, .. } => {
+                assert!(!pv.is_empty());
+                let dag = s
+                    .last_proof_dag()
+                    .expect("parallel ProofDagOnly Mate must attach strict ProofDag");
+                assert_eq!(
+                    check_proof_dag_for_controlled(
+                        &board,
+                        dag,
+                        board.turn,
+                        &mut Control::unlimited()
+                    ),
+                    Ok(true)
+                );
+                assert!(verify_proof_dag_covering(
+                    &board,
+                    dag,
+                    board.turn,
+                    &mut Control::unlimited()
+                )
+                .is_ok());
+            }
+            other => panic!("expected 4-thread Mate on {sfen}, got {other:?}"),
+        }
+    }
+
+    // 2. True bounded NoMate with checks stays NoMate with 4 threads.
+    let nomate = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b G 1").unwrap();
+    let mut s_nm = DfpnSolver::new(200_000);
+    s_nm.set_use_tt_engine(true);
+    s_nm.set_tt_mb(2);
+    s_nm.set_tt_threads(4);
+    s_nm.set_solve_mode(SolveMode::ProofDagOnly);
+    assert!(matches!(s_nm.solve(&nomate), DfpnResult::NoMate { .. }));
+
+    // 3. Cancellation & deadline respected under parallel search.
+    let okamura = Board::from_sfen("4k4/9/9/9/9/9/9/9/9 b B4G2S9P2rb2s4n4l9p 1").unwrap();
+    let mut s_stop = DfpnSolver::new(10_000_000);
+    s_stop.set_use_tt_engine(true);
+    s_stop.set_tt_mb(2);
+    s_stop.set_tt_threads(4);
+    s_stop.set_solve_mode(SolveMode::ProofDagOnly);
+    let stop = Arc::new(AtomicBool::new(true));
+    s_stop.set_cancellation(Some(stop), None);
+    assert!(matches!(s_stop.solve(&okamura), DfpnResult::Unknown { .. }));
+
+    s_stop.set_cancellation(None, Some(Instant::now() - Duration::from_millis(1)));
+    assert!(matches!(s_stop.solve(&okamura), DfpnResult::Unknown { .. }));
+
+    // Tiny budget=1 never emits NoMate falsely.
+    let mut s_tiny = DfpnSolver::new(1);
+    s_tiny.set_use_tt_engine(true);
+    s_tiny.set_tt_mb(1);
+    s_tiny.set_tt_threads(4);
+    assert!(matches!(s_tiny.solve(&nomate), DfpnResult::Unknown { .. }));
+}
