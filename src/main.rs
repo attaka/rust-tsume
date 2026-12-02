@@ -2,7 +2,7 @@ use rust_tsume::board::Board;
 use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
 
 const USAGE: &str = "\
-usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--sakui \"<USI moves>\"] [--max-plies N] [--node-limit N]
+usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--explain] [--sakui \"<USI moves>\"] [--max-plies N] [--node-limit N]
        rust-tsume --kif-to-usi <KIF file>
        rust-tsume [usi|--usi]";
 
@@ -26,6 +26,16 @@ fn parse_value<T: std::str::FromStr>(args: &[String], i: &mut usize, flag: &str)
     let raw = take_value(args, i, flag);
     raw.parse()
         .unwrap_or_else(|_| die(&format!("invalid value for {flag}: {raw}")))
+}
+
+fn print_explanation(board: &Board, solver: &rust_tsume::dfpn::DfpnSolver) {
+    match solver.last_proof_dag() {
+        Some(dag) => match rust_tsume::explain::explain_proof(board, dag, board.turn) {
+            Ok(explanation) => print!("{}", rust_tsume::explain::render(&explanation)),
+            Err(e) => eprintln!("explain error: {e}"),
+        },
+        None => eprintln!("explain: no proof DAG retained (use Full mode, not --proof-only)"),
+    }
 }
 
 fn main() {
@@ -74,6 +84,7 @@ fn main() {
     let mut node_limit: u64 = 2_000_000;
     let mut use_dfpn = false;
     let mut proof_only = false;
+    let mut explain = false;
     let mut sakui_line: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
@@ -87,6 +98,13 @@ fn main() {
                 // `--proof-only` alone from silently running the
                 // AND/OR solver instead.
                 proof_only = true;
+                use_dfpn = true;
+                i += 1;
+            }
+            "--explain" => {
+                // Explanations are derived from the proof DAG, so this
+                // implies the df-pn path.
+                explain = true;
                 use_dfpn = true;
                 i += 1;
             }
@@ -181,6 +199,9 @@ fn main() {
                             usi_f.join(" ")
                         );
                     }
+                }
+                if explain {
+                    print_explanation(&board, &solver);
                 }
             }
             DfpnResult::NoMate { visits, nodes } => {

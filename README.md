@@ -49,6 +49,9 @@ cargo run --release -- "<SFEN>" --dfpn
 # 証明のみ（最短化と無駄合除去を行わない。--dfpn を含む）
 cargo run --release -- "<SFEN>" --proof-only
 
+# 証明から説明を生成（全応手つきの木。--dfpn を含む）
+cargo run --release -- "<SFEN>" --dfpn --explain
+
 # 作意照合
 cargo run --release -- "<SFEN>" --sakui "<USI形式の作意手順>"
 
