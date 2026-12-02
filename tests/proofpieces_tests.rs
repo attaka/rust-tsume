@@ -272,12 +272,12 @@ fn proof_pieces_incomplete_tree_not_reused() {
     assert!(pp.lookup(&board, Color::Black).is_none());
 }
 
-/// Plan 0-3: the dominance conditions alone would transfer the
-/// W2 proof to the same position with a *smaller* defender hand
-/// (1 pawn instead of 2) -- one extracted line does mate -- but
-/// the stored tree no longer validates there (its subtrees rely
-/// on a second interposition), so reuse is refused and the caller
-/// falls back to search.
+// Plan 0-3: the dominance conditions alone would transfer the
+// W2 proof to the same position with a *smaller* defender hand
+// (1 pawn instead of 2) -- one extracted line does mate -- but
+// the stored tree no longer validates there (its subtrees rely
+// on a second interposition), so reuse is refused and the caller
+// falls back to search.
 
 /// Phase 0.1-2: the line extracted on reuse is the stored tree's
 /// longest line (the defender's longest replies), not whichever
@@ -294,7 +294,9 @@ fn proof_pieces_lookup_extracts_the_longest_line() {
     assert_eq!(proof_plies(&tree), 9);
     let mut ppt = ProofPieces::new();
     ppt.insert(&board, tree, Color::Black);
-    let (line, bound) = ppt.lookup(&board, Color::Black).expect("reuse must succeed");
+    let (line, bound) = ppt
+        .lookup(&board, Color::Black)
+        .expect("reuse must succeed");
     assert_eq!(bound, 9);
     assert_eq!(
         line.len(),
@@ -370,8 +372,7 @@ fn covering_verification_updates_longest_line_when_hand_shrinks() {
             Proof::Attack {
                 mv: r_1g1h,
                 child: Box::new(
-                    build_proof_for(&after_check, Color::Black, 4)
-                        .expect("4-ply mate after 1g1h"),
+                    build_proof_for(&after_check, Color::Black, 4).expect("4-ply mate after 1g1h"),
                 ),
             }
         } else {

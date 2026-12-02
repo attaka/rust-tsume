@@ -1,0 +1,5 @@
+problem,config,verdict,pvlen,proven_bound,pv_minimal,total_ms,peak_rss_kb
+okamura-2004,legacy,unknown,-1,-1,0,120000,95920
+okamura-2004,tt64,unknown,-1,-1,0,120000,44160
+muso_030_shinkyoku,legacy,mate,29,29,1,5835,101136
+muso_030_shinkyoku,tt64,mate,29,29,1,5651,141280

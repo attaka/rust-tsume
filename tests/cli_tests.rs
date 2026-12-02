@@ -1,0 +1,109 @@
+//! CLI contract tests for the `rust-tsume` binary.
+//!
+//! These pin the exit codes and user-facing behaviour of argument
+//! validation so regressions ("unknown option silently ignored",
+//! "missing value panics") fail CI instead of needing manual checks.
+
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+const SFEN: &str = "4k4/9/4P4/9/9/9/9/9/4K4 b G 1";
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rust-tsume"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn rust-tsume")
+}
+
+fn run_with_stdin(args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-tsume"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rust-tsume");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(input.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for rust-tsume")
+}
+
+fn assert_exit_2(output: &Output, context: &str) {
+    assert_eq!(output.status.code(), Some(2), "{context}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("usage:"),
+        "{context}: stderr should print usage, got {stderr:?}"
+    );
+}
+
+#[test]
+fn help_exits_zero_and_prints_usage() {
+    let out = run(&["--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("usage:"));
+}
+
+#[test]
+fn missing_option_values_are_rejected() {
+    for args in [
+        vec!["--kif-to-usi"],
+        vec![SFEN, "--max-plies"],
+        vec![SFEN, "--node-limit"],
+        vec![SFEN, "--sakui"],
+    ] {
+        let out = run(&args);
+        assert_exit_2(&out, &format!("{args:?}"));
+    }
+}
+
+#[test]
+fn invalid_numeric_value_is_rejected() {
+    assert_exit_2(&run(&[SFEN, "--node-limit", "abc"]), "--node-limit abc");
+    assert_exit_2(&run(&[SFEN, "--max-plies", "1.5"]), "--max-plies 1.5");
+}
+
+#[test]
+fn unreadable_kif_file_is_rejected() {
+    let missing = std::env::temp_dir().join("rust-tsume-cli-test-missing.kif");
+    let _ = std::fs::remove_file(&missing);
+    let out = run(&["--kif-to-usi", missing.to_str().expect("utf-8 path")]);
+    assert_exit_2(&out, "unreadable KIF");
+}
+
+#[test]
+fn unknown_options_are_rejected_in_every_mode() {
+    assert_exit_2(&run(&["--bogus"]), "leading --bogus");
+    assert_exit_2(&run(&[SFEN, "--bogus"]), "trailing --bogus");
+    // USI mode and KIF mode used to ignore everything after the first
+    // recognised argument.
+    assert_exit_2(&run(&["--usi", "--bogus"]), "usi --bogus");
+    assert_exit_2(&run(&["usi", "--bogus"]), "usi --bogus (bare)");
+    assert_exit_2(
+        &run(&["--kif-to-usi", "whatever.kif", "--bogus"]),
+        "kif + --bogus",
+    );
+}
+
+#[test]
+fn bare_invocation_starts_usi_mode() {
+    let out = run_with_stdin(&[], "usi\nquit\n");
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("id name rust-tsume"), "stdout: {stdout}");
+    assert!(stdout.contains("usiok"), "stdout: {stdout}");
+}
+
+#[test]
+fn valid_solve_still_succeeds() {
+    let out = run(&[SFEN, "--dfpn", "--node-limit", "100000"]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("dfpn mate in 1"), "stdout: {stdout}");
+}
