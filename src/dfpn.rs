@@ -329,6 +329,11 @@ pub struct DfpnSolver {
     tt_dce: bool,
     /// Last `dce_triggers` counter from `TtSolver`.
     last_tt_dce_triggers: u64,
+    /// Enable partial-board `ProofFootprint` + `LemmaTable` reuse in `TtSolver` (`RT_TT_LEMMAS=1`).
+    tt_lemmas: bool,
+    /// Last `lemma_stores` / `lemma_hits` counters from `TtSolver`.
+    last_tt_lemma_stores: u64,
+    last_tt_lemma_hits: u64,
 }
 
 /// Independent resource cap for root fallback `build_proof_for_with_control`
@@ -930,6 +935,11 @@ impl DfpnSolver {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             last_tt_dce_triggers: 0,
+            tt_lemmas: std::env::var("RT_TT_LEMMAS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            last_tt_lemma_stores: 0,
+            last_tt_lemma_hits: 0,
         }
     }
 
@@ -1013,6 +1023,18 @@ impl DfpnSolver {
 
     pub fn last_tt_dce_triggers(&self) -> u64 {
         self.last_tt_dce_triggers
+    }
+
+    pub fn set_tt_lemmas(&mut self, on: bool) {
+        self.tt_lemmas = on;
+    }
+
+    pub fn tt_lemmas(&self) -> bool {
+        self.tt_lemmas
+    }
+
+    pub fn last_tt_lemma_counts(&self) -> (u64, u64) {
+        (self.last_tt_lemma_stores, self.last_tt_lemma_hits)
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
@@ -1476,12 +1498,15 @@ impl DfpnSolver {
             self.deadline,
         );
         engine.set_double_count_elim(self.tt_dce);
+        engine.set_use_lemmas(self.tt_lemmas);
         let stats = engine.solve(board);
         self.last_proof_ms = stats.proof_ms;
         self.last_timings.proof_search_us = stats.proof_us;
         self.max_depth = stats.max_depth;
         self.dominance_hits = stats.dom_proof_hits + stats.dom_disproof_hits;
         self.last_tt_dce_triggers = stats.dce_triggers;
+        self.last_tt_lemma_stores = stats.lemma_stores;
+        self.last_tt_lemma_hits = stats.lemma_hits;
         let visits = stats.visits;
         let nodes = stats.tt_entries;
 

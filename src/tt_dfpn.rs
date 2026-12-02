@@ -10,9 +10,15 @@ use crate::control::{Control, StopReason};
 use crate::dfpn::{
     build_delayed_evasions, count_attackers_on, gen_moves, order_checking_moves, sat_add, INF,
 };
+use crate::footprint::{
+    adjust_max_and_hand_before_and_move, and_node_closure_mask, backprop_or_footprint, between_bb,
+    compute_checkmate_leaf_footprint, intersect_max_and_hand, merge_proof_hand,
+    record_interposition_constraints, sq_bit, Footprint, LemmaTable, MAX_HAND as FP_MAX_HAND,
+    MAX_LEMMA_PIECES, MAX_MASK_POPCOUNT,
+};
 use crate::movegen::{
     can_drop_check_of_kind, can_drop_interposition_of_kind, checking_moves, evasion_moves,
-    is_mated, piece_attacks_square,
+    is_mated, legal_moves, piece_attacks_square,
 };
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 use crate::proof::{ExactBoardKey, ProofDag, ProofId};
@@ -869,6 +875,8 @@ pub struct TtSearchStats {
     pub dom_proof_hits: u64,
     pub dom_disproof_hits: u64,
     pub dce_triggers: u64,
+    pub lemma_stores: u64,
+    pub lemma_hits: u64,
     pub proof_ms: u128,
     pub proof_us: u64,
 }
@@ -879,6 +887,7 @@ pub struct TtSolver {
     use_dominance: bool,
     delayed_interpositions: bool,
     double_count_elim: bool,
+    use_lemmas: bool,
     visit_budget: u64,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
@@ -891,6 +900,7 @@ pub struct TtSolver {
     path: Vec<u64>,
     dce_stack: Vec<DceFrame>,
     dce_child_pool: Vec<(u64, u32, u32)>,
+    lemmas: LemmaTable,
 }
 
 impl TtSolver {
@@ -901,6 +911,7 @@ impl TtSolver {
             use_dominance: true,
             delayed_interpositions: true,
             double_count_elim: false,
+            use_lemmas: false,
             visit_budget: 100_000_000,
             stop: None,
             deadline: None,
@@ -913,6 +924,7 @@ impl TtSolver {
             path: Vec::with_capacity(256),
             dce_stack: Vec::with_capacity(256),
             dce_child_pool: Vec::with_capacity(2048),
+            lemmas: LemmaTable::new(),
         }
     }
 
@@ -927,6 +939,10 @@ impl TtSolver {
         if on {
             self.tt.enable_dce();
         }
+    }
+
+    pub fn set_use_lemmas(&mut self, on: bool) {
+        self.use_lemmas = on;
     }
 
     pub fn configure(
@@ -960,6 +976,7 @@ impl TtSolver {
 
     pub fn solve(&mut self, board: &Board) -> TtSearchStats {
         self.tt.clear();
+        self.lemmas.clear();
         self.attacker_color = board.turn;
         self.visits = 0;
         self.max_depth = 0;
@@ -994,9 +1011,158 @@ impl TtSolver {
             dom_proof_hits: self.dom_proof_hits,
             dom_disproof_hits: self.dom_disproof_hits,
             dce_triggers: self.dce_triggers,
+            lemma_stores: self.lemmas.stores,
+            lemma_hits: self.lemmas.hits,
             proof_ms: elapsed.as_millis(),
             proof_us: elapsed.as_micros() as u64,
         }
+    }
+
+    fn extract_footprint_from_tt(
+        &self,
+        board: &mut Board,
+        is_or: bool,
+        budget: &mut usize,
+        visited: &mut Vec<u64>,
+    ) -> Footprint {
+        if *budget == 0
+            || board.king_sq(self.attacker_color).is_some()
+            || visited.contains(&board.hash)
+        {
+            return Footprint::invalid();
+        }
+        *budget -= 1;
+        visited.push(board.hash);
+
+        let out = if is_or {
+            if let Some(fp) = self.lemmas.lookup_fp(board, self.attacker_color) {
+                fp
+            } else {
+                let hint_mv =
+                    match self
+                        .tt
+                        .lookup(board, self.attacker_color, true, self.use_dominance)
+                    {
+                        LookupHit::Proven { best_mv, .. } | LookupHit::Exact { best_mv, .. } => {
+                            best_mv
+                        }
+                        _ => None,
+                    };
+                let mut checks = checking_moves(board);
+                if let Some(hmv) = hint_mv {
+                    if let Some(pos) = checks.iter().position(|&m| m == hmv) {
+                        checks.swap(0, pos);
+                    }
+                }
+                let mut found = Footprint::invalid();
+                for mv in checks {
+                    if mv.drop_kind == Some(PieceKind::Pawn) {
+                        continue;
+                    }
+                    let undo = board.make_move(mv);
+                    let child_fp = if is_mated(board) {
+                        compute_checkmate_leaf_footprint(board, self.attacker_color)
+                    } else if matches!(
+                        self.tt
+                            .lookup(board, self.attacker_color, false, self.use_dominance),
+                        LookupHit::Proven { .. }
+                    ) {
+                        self.extract_footprint_from_tt(board, false, budget, visited)
+                    } else {
+                        Footprint::invalid()
+                    };
+                    board.unmake_move(mv, undo);
+                    if child_fp.valid {
+                        found = backprop_or_footprint(board, self.attacker_color, mv, child_fp);
+                        if found.valid {
+                            break;
+                        }
+                    }
+                }
+                found
+            }
+        } else if is_mated(board) {
+            compute_checkmate_leaf_footprint(board, self.attacker_color)
+        } else {
+            let legal = legal_moves(board);
+            if legal.is_empty() {
+                Footprint::invalid()
+            } else {
+                let mut escaped_to_bb = 0u128;
+                let mut merged_mask = 0u128;
+                let mut merged_no_or_pfiles = 0u16;
+                let mut merged_req_and_pfiles = 0u16;
+                let mut merged_hand = [0u8; 7];
+                let mut merged_max_and_hand = FP_MAX_HAND;
+                let mut ok = true;
+
+                for mv in legal {
+                    if let Some(from) = mv.from {
+                        if board.squares[from as usize].is_some_and(|p| p.kind == PieceKind::King) {
+                            escaped_to_bb |= sq_bit(mv.to);
+                        }
+                    }
+                    let undo = board.make_move(mv);
+                    let mut child_fp = self.extract_footprint_from_tt(board, true, budget, visited);
+                    board.unmake_move(mv, undo);
+
+                    if !child_fp.valid
+                        || !adjust_max_and_hand_before_and_move(
+                            board,
+                            mv,
+                            &mut child_fp.max_and_hand,
+                        )
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if mv.drop_kind == Some(PieceKind::Pawn) {
+                        child_fp.req_and_pawn_files &= !(1u16 << (file_of(mv.to) as u32));
+                    }
+
+                    merged_mask |= child_fp.mask | sq_bit(mv.to);
+                    if let Some(from) = mv.from {
+                        merged_mask |= sq_bit(from) | between_bb(from, mv.to);
+                    }
+                    merged_no_or_pfiles |= child_fp.no_or_pawn_files;
+                    merged_req_and_pfiles |= child_fp.req_and_pawn_files;
+                    merged_hand = merge_proof_hand(merged_hand, child_fp.proof_hand);
+                    merged_max_and_hand =
+                        intersect_max_and_hand(merged_max_and_hand, child_fp.max_and_hand);
+
+                    if merged_mask.count_ones() > MAX_MASK_POPCOUNT {
+                        ok = false;
+                        break;
+                    }
+                }
+
+                if ok {
+                    record_interposition_constraints(
+                        board,
+                        self.attacker_color,
+                        &mut merged_max_and_hand,
+                        &mut merged_req_and_pfiles,
+                    );
+                    merged_mask |= and_node_closure_mask(board, self.attacker_color, escaped_to_bb);
+                    let valid = merged_mask.count_ones() <= MAX_MASK_POPCOUNT
+                        && (board.occ_all() & merged_mask).count_ones() as usize
+                            <= MAX_LEMMA_PIECES;
+                    Footprint {
+                        mask: merged_mask,
+                        no_or_pawn_files: merged_no_or_pfiles,
+                        req_and_pawn_files: merged_req_and_pfiles,
+                        proof_hand: merged_hand,
+                        max_and_hand: merged_max_and_hand,
+                        valid,
+                    }
+                } else {
+                    Footprint::invalid()
+                }
+            }
+        };
+
+        visited.pop();
+        out
     }
 
     fn eliminate_double_count(
@@ -1353,6 +1519,32 @@ impl TtSolver {
         } else {
             None
         };
+
+        if self.use_lemmas && is_or && reprove_avoid.is_none() {
+            if let Some(lemma) = self.lemmas.lookup(board, self.attacker_color) {
+                let proof_hand = lemma.proof_hand;
+                let max_and = lemma.max_and_hand;
+                let best_mv = lemma.best_mv;
+                let (ha, hd) = if self.use_dominance {
+                    (pack_hand(&proof_hand), pack_hand(&max_and))
+                } else {
+                    (cur_atk_bits, cur_def_bits)
+                };
+                self.tt.store(
+                    board.board_hash,
+                    board.board_hash2,
+                    true,
+                    ha,
+                    hd,
+                    0,
+                    INF,
+                    1,
+                    Some(best_mv),
+                    self.use_dominance,
+                );
+                return (0, INF, false, Some((proof_hand, max_and)), None);
+            }
+        }
 
         if !is_or && is_mated(board) {
             let atk_need = [0u8; 7];
@@ -1722,6 +1914,30 @@ impl TtSolver {
                     win_mv,
                     self.use_dominance,
                 );
+                if self.use_lemmas
+                    && reprove_avoid.is_none()
+                    && is_or
+                    && amount >= 4
+                    && board.king_sq(self.attacker_color).is_none()
+                {
+                    if let Some(bmv) = win_mv {
+                        if bmv.drop_kind != Some(PieceKind::Pawn)
+                            && self.lemmas.lookup_fp(board, self.attacker_color).is_none()
+                        {
+                            let mut budget = 48usize;
+                            let mut visited = Vec::with_capacity(48);
+                            let fp = self.extract_footprint_from_tt(
+                                board,
+                                true,
+                                &mut budget,
+                                &mut visited,
+                            );
+                            if fp.valid {
+                                self.lemmas.store(board, self.attacker_color, fp, bmv);
+                            }
+                        }
+                    }
+                }
                 return (0, INF, false, Some((atk_need, def_cap)), None);
             }
 

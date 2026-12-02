@@ -405,3 +405,95 @@ fn tt_engine_double_count_elim_engages_and_is_sound() {
         "expected DoubleCountElimination to trigger at least once on confluent mates"
     );
 }
+
+#[test]
+fn tt_engine_lemmas_engage_and_are_sound() {
+    // 1. Oracle parity across mate, no-mate, cycles, double-king with LemmaTable enabled.
+    let positions = [
+        "4k4/9/4P4/9/9/9/9/9/9 b G 1",
+        "4k4/9/9/9/9/9/9/9/9 b P 1",
+        "9/9/9/9/4k4/9/9/9/9 b - 1",
+        "4k4/9/4P4/9/9/9/9/9/9 b 2G 1",
+        "3pkp3/9/3p1p3/9/4R4/9/9/9/9 b B2p 1",
+        "9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1",
+        "9/9/9/9/9/9/4p4/9/4K4 w g 1",
+        "3pkp3/9/4P4/9/9/9/9/3r5/4K4 b G 1",
+    ];
+    for sfen in positions {
+        let board = Board::from_sfen(sfen).unwrap();
+        let (expected, _) = oracle_solve(&board, 20_000);
+        let mut s = DfpnSolver::new(50_000);
+        s.set_use_tt_engine(true);
+        s.set_tt_mb(1);
+        s.set_tt_lemmas(true);
+        s.set_delayed_interpositions(true);
+        s.set_solve_mode(SolveMode::ProofDagOnly);
+
+        match (expected, s.solve(&board)) {
+            (OracleVerdict::Mate(_), DfpnResult::Mate { .. }) => {
+                let dag = s
+                    .last_proof_dag()
+                    .expect("Mate must attach strict ProofDag");
+                assert_eq!(
+                    check_proof_dag_for_controlled(
+                        &board,
+                        dag,
+                        board.turn,
+                        &mut Control::unlimited()
+                    ),
+                    Ok(true)
+                );
+            }
+            (OracleVerdict::NoMate, DfpnResult::NoMate { .. }) => {}
+            (OracleVerdict::Unknown, DfpnResult::Unknown { .. }) => {}
+            (exp, got) => panic!("Lemma parity mismatch on {sfen}: expected {exp:?}, got {got:?}"),
+        }
+    }
+
+    // 2. Engagement check (F17): single-king multi-branch mates store AND hit lemmas,
+    //    and still produce independently verified strict ProofDags.
+    let mut total_stores = 0u64;
+    let mut total_hits = 0u64;
+    for sfen in [
+        "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+        "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+        "9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1",
+    ] {
+        let board = Board::from_sfen(sfen).unwrap();
+        let mut s = DfpnSolver::new(2_000_000);
+        s.set_use_tt_engine(true);
+        s.set_tt_mb(4);
+        s.set_tt_lemmas(true);
+        s.set_delayed_interpositions(true);
+        s.set_solve_mode(SolveMode::ProofDagOnly);
+        match s.solve(&board) {
+            DfpnResult::Mate { .. } => {
+                let (st, ht) = s.last_tt_lemma_counts();
+                total_stores += st;
+                total_hits += ht;
+                let dag = s.last_proof_dag().unwrap();
+                assert_eq!(
+                    check_proof_dag_for_controlled(
+                        &board,
+                        dag,
+                        board.turn,
+                        &mut Control::unlimited()
+                    ),
+                    Ok(true)
+                );
+                assert!(verify_proof_dag_covering(
+                    &board,
+                    dag,
+                    board.turn,
+                    &mut Control::unlimited()
+                )
+                .is_ok());
+            }
+            other => panic!("expected Mate with LemmaTable on {sfen}, got {other:?}"),
+        }
+    }
+    assert!(
+        total_stores > 0 && total_hits > 0,
+        "expected LemmaTable to store (>0) and hit (>0) lemmas, got stores={total_stores} hits={total_hits}"
+    );
+}

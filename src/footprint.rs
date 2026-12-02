@@ -796,11 +796,34 @@ impl LemmaTable {
     }
 
     pub fn lookup(&mut self, board: &Board, attacker: Color) -> Option<&ProofLemma> {
+        let idx = self.find_match_idx(board, attacker)?;
+        let ksq = board.king_sq(attacker.opp())?;
+        let bucket = &mut self.buckets[Self::bucket_idx(attacker, ksq)];
+        bucket.items[idx].hit_count = bucket.items[idx].hit_count.saturating_add(1);
+        self.hits += 1;
+        Some(&bucket.items[idx])
+    }
+
+    pub fn lookup_fp(&self, board: &Board, attacker: Color) -> Option<Footprint> {
+        let idx = self.find_match_idx(board, attacker)?;
+        let ksq = board.king_sq(attacker.opp())?;
+        let lemma = &self.buckets[Self::bucket_idx(attacker, ksq)].items[idx];
+        Some(Footprint {
+            mask: lemma.mask,
+            no_or_pawn_files: lemma.no_or_pawn_files,
+            req_and_pawn_files: lemma.req_and_pawn_files,
+            proof_hand: lemma.proof_hand,
+            max_and_hand: lemma.max_and_hand,
+            valid: true,
+        })
+    }
+
+    fn find_match_idx(&self, board: &Board, attacker: Color) -> Option<usize> {
         if board.turn != attacker || board.king_sq(attacker).is_some() {
             return None;
         }
         let ksq = board.king_sq(attacker.opp())?;
-        let bucket = &mut self.buckets[Self::bucket_idx(attacker, ksq)];
+        let bucket = &self.buckets[Self::bucket_idx(attacker, ksq)];
         if bucket.items.is_empty() {
             return None;
         }
@@ -812,7 +835,6 @@ impl LemmaTable {
         let mut or_pfiles = 0u16;
         let mut and_pfiles = 0u16;
 
-        let mut hit_idx: Option<usize> = None;
         for (i, lemma) in bucket.items.iter().enumerate() {
             if !hand_geq_arr(cur_atk, &lemma.proof_hand)
                 || !hand_geq_arr(&lemma.max_and_hand, cur_def)
@@ -842,18 +864,10 @@ impl LemmaTable {
                 }
             }
             if exact {
-                hit_idx = Some(i);
-                break;
+                return Some(i);
             }
         }
-
-        if let Some(i) = hit_idx {
-            bucket.items[i].hit_count = bucket.items[i].hit_count.saturating_add(1);
-            self.hits += 1;
-            Some(&bucket.items[i])
-        } else {
-            None
-        }
+        None
     }
 
     pub fn store(&mut self, board: &Board, attacker: Color, fp: Footprint, best_mv: Move) -> bool {
