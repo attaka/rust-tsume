@@ -42,3 +42,43 @@ Evaluated across all 8 problems in `bench/problems_phase_t.tsv` (`okamura-2004`,
    - `okamura-2004` runs at **`281,397 visits/s`** (`est% = 1.7%`, `max_depth = 54`) until hitting `arena_cap = 3,000,002` in **`3.46s`** (`696.1 MB` RSS).
 4. **Shared Failure Mode on `z147` (7 moves!) and `okamura-2004`**:
    - No tested Stage 1 configuration (`A..G`) solved `z147` or `okamura-2004` within 30s (`0/19` solves on both), because without KH/shtsume-style **O(1) static `(pn, dn)` + 1-ply mate detection (T-1)** and **interposition drop collapsing (T-2)**, long-range check drops inflate defender `pn` / consume the `3M`-node heap arena before finding/proving the mate line.
+
+---
+
+## Stage 2: T-1 (`EstMode::Static` / `Adaptive` + `any_evasion`) & T-2 (`delayed_interpositions`) Ablation (`bench/results/phase_t_stage2.csv`, `ProofDagOnly`, 30s deadline)
+
+Tested on commit `e0ac0f3` (`git_dirty=0`, 8 problems × 5 configs = 40 runs). Every solved `mate` (32/32) passed independent `ProofDag` verification (`has_exact_dag=1`).
+
+### 1. Summary Table (`stage2` policy)
+
+| Config | `est_mode` | `delay` | Solved | Verified Exact DAG | `z027` ms | `z147` ms | `z206` ms | `z010` ms | `muso_030` ms | `toybox_01` ms | `toybox_03` ms | `okamura` `visits/s` | `okamura` `est%` | `okamura` `max_depth` | `okamura` `nodes` / RSS / time |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `A` (`3/0/0`) | `legacy` | 0 | 6/8 | 6/6 | **1636** | _unknown_ (5538, cap 3.00M) | 3232 | 26 | 14 | **0** | 34 | 252,573 | 1.6% | 54 | 3,000,002 / 777.2 MB / 3866 ms |
+| `B` (`1/300/0`) | `legacy` | 0 | 6/8 | 6/6 | 10694 | _unknown_ (30000, timeout) | 13634 | 165 | 136 | **0** | 154 | 15,855 | 95.0% | **57** | 1,022,354 / 343.5 MB / 30000 ms |
+| `T1_static` | `static` | 0 | 6/8 | 6/6 | 3639 | _unknown_ (6760, cap 3.00M) | 1948 | 15 | 11 | **0** | 11 | 334,064 | 0.0% | 55 | 3,000,002 / 833.4 MB / 3404 ms |
+| `T1_T2_static_delay` | `static` | 1 | **7/8** | **7/7** | 2612 | **3444** (`pv=29`, `dag=9.14MB`) | **550** | 9 | **6** | **0** | **10** | **347,041** | 0.0% | 55 | 3,000,004 / 876.0 MB / 3426 ms |
+| `T1_T2_adaptive_delay` | `adaptive` | 1 | **7/8** | **7/7** | 2860 | **3486** (`pv=29`, `dag=9.14MB`) | **541** | **8** | 7 | **0** | **10** | 329,809 | 0.0% | 55 | 3,000,004 / 875.6 MB / 3605 ms |
+
+### 2. Per-Problem Node & Resource Breakdown (`T1_T2_static_delay` vs `A` and `B`)
+
+- **`z147` (breakthrough: `0/19` solved in Stage 1 -> solved in 3.44s)**:
+  - `A`: `unknown` at `5,538 ms`, `3,000,001` nodes (`2,034,529` visits), `658.0 MB` RSS (`arena_cap` hit).
+  - `B`: `unknown` at `30,000 ms`, `1,027,094` nodes (`1,152,801` visits), `est%=91.3%` (`est_nodes/s=259,883`, `est_proofs/s=1,653`), `338.8 MB` RSS.
+  - `T1_static` (no `T-2` delay): `unknown` at `6,760 ms`, `3,000,002` nodes (`2,672,635` visits), `757.8 MB` RSS — confirms `T-1` static eval alone still blows through the 3M arena on uncollapsed interposition drops.
+  - **`T1_T2_static_delay`**: **`mate` in `3,444 ms`**, `738,792` visits (`214,516 visits/s`), `1,602,782` nodes, `max_depth=35`, `pvlen=29`, `proof_dag_bytes=9,141,984`, `682.1 MB` RSS, `has_exact_dag=1`.
+- **`z206`**:
+  - `B` (`13,634 ms`, `294,735` nodes) -> `A` (`3,232 ms`, `1,349,194` nodes) -> `T1_static` (`1,948 ms`, `652,707` nodes) -> **`T1_T2_static_delay` (`550 ms`, `191,342` nodes, `115,324` visits, `61.4 MB` RSS, `has_exact_dag=1`)** — **24.8x faster than `B` and 5.9x faster than `A`**.
+- **`z027`**:
+  - `A` (`1,636 ms`, `1,353,760` nodes, `pvlen=17`) vs `T1_static` (`3,639 ms`, `2,472,774` nodes, `pvlen=13`) vs `T1_T2_static_delay` (`2,612 ms`, `1,656,669` nodes, `pvlen=13`, `537.9 MB` RSS). `T-2` saves ~1.0s over `T1_static`, though `static_eval_and` / check ordering expands ~22% more nodes than `A` on `z027`.
+- **Quick suite (`z010`, `muso_030_shinkyoku`, `toybox_01`, `toybox_03`)**:
+  - `T1_T2_static_delay` solves all four in **`0–10 ms`** (`z010`: `9 ms`, `muso_030`: `6 ms`, `toybox_01`: `0 ms`, `toybox_03`: `10 ms`), `16–25x` faster than `B`.
+- **`T1_T2_adaptive_delay`**:
+  - Because all 8 benchmark problems start with `total_hand >= 8`, `Adaptive` selects `EstMode::Static` throughout and reproduces the exact visit/node counts of `T1_T2_static_delay`.
+
+### 3. Diagnosis of Remaining Failure: `okamura-2004` (59 moves)
+
+- `T1_T2_static_delay` increases `okamura-2004` speed to **`347,041 visits/s`** (`0.0%` estimate time), reaching `max_depth=55`, **but terminates in `3,426 ms` upon hitting the hardcoded `arena_cap = 3,000,000` (`nodes=3,000,004`, `peak_rss_mb=876.0 MB`)**, wasting ~26.6s of a 30s budget (~292 B/node in memory).
+- Even at ~1.5–1.8M nps with 256 MB GC tables, reference C++ solvers (`KomoringHeights`, `FootprintTsume`, `shtsume`) do not solve `okamura-2004` within 30s single-threaded. Overcoming `okamura-2004` requires **Stage 3 (T-3 + T-4)**:
+  1. **T-3 In-search Proof/Disproof Hand Dominance + Double-Count Elimination** (prune dominated defender hand states *during* df-pn rather than only re-checking `dom_hits` on exact hits, and fix `min_dag` / confluence `pn` inflation).
+  2. **T-4 Memory & Arena Efficiency**: remove the `3.4s / 3M node` heap explosion via compact node representation / stale subtree eviction or garbage collection under a memory/time cap, so the solver can utilize longer runs (`30s–300s+`) cleanly without exhausting RAM.
+
