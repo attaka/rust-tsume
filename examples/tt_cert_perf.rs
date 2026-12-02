@@ -3,8 +3,11 @@
 //! certified TT path compare with the non-TT DfpnSolver?
 //!
 //! Method: release build, fresh solver per measurement, wall time of
-//! raw `TtSolver::solve` vs `TtSolver::solve_verified` on identical
-//! configurations, plus a `DfpnSolver` (ProofDagOnly) reference.
+//! raw `TtSolver::solve_unverified` vs `TtSolver::solve_verified` on
+//! identical configurations, plus a `DfpnSolver` (ProofDagOnly)
+//! reference. The raw search is research-only API (feature
+//! `research-tt-raw`, finding F5), so build with:
+//! `cargo run --release --features research-tt-raw --example tt_cert_perf`
 //! Run only on an otherwise idle machine; contended numbers are
 //! reference values, not measurements (see TT_ADVERSARIAL_REVIEW.md).
 use std::time::Instant;
@@ -48,7 +51,7 @@ fn main() {
         let mut e = TtSolver::with_clusters_for_test(64);
         e.configure(true, true, 2_000_000, None, None);
         let t0 = Instant::now();
-        let raw = e.solve(&board);
+        let raw = e.solve_unverified(&board);
         let raw_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let mut e = TtSolver::with_clusters_for_test(64);

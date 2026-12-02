@@ -750,6 +750,13 @@ type SearchNodeOut = (
 /// presented to a consumer as a definite verdict. Use
 /// [`TtSolver::solve_verified`] for verdicts that carry an independently
 /// verified certificate ([`TtVerifiedVerdict`]).
+///
+/// Public-scope restriction (finding F5): in the default build no
+/// public entry point returns this verdict as the outcome of a search.
+/// It is reachable only as diagnostic data inside [`TtVerifiedStats`]
+/// (what the raw search claimed, for downgrade accounting) and through
+/// the feature-gated research entry point
+/// `TtSolver::solve_unverified` (feature `research-tt-raw`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TtRawVerdict {
     Mate,
@@ -817,6 +824,10 @@ pub enum TtVerifiedVerdict {
 pub struct TtVerifiedStats {
     pub verdict: TtVerifiedVerdict,
     /// The underlying raw (unverified) search outcome and statistics.
+    /// Diagnostic data only: it records what the raw search claimed
+    /// (used for downgrade accounting and performance measurement) and
+    /// is **not** a verdict; `verdict` is the only determination in
+    /// this struct.
     pub raw: TtSearchStats,
 }
 
@@ -964,11 +975,13 @@ impl TtSolver {
         false
     }
 
-    /// Raw TT search. The returned verdict is **unverified**
-    /// ([`TtRawVerdict`]); definite raw verdicts must not be consumed as
-    /// determinations. For a verified boundary use
-    /// [`TtSolver::solve_verified`].
-    pub fn solve(&mut self, board: &Board) -> TtSearchStats {
+    /// Raw TT search (crate-internal). The verdict in the returned
+    /// stats is **unverified** ([`TtRawVerdict`]); definite raw
+    /// verdicts must not be consumed as determinations. The public
+    /// boundary is [`TtSolver::solve_verified`]; research code reaches
+    /// this search through `solve_unverified` (feature
+    /// `research-tt-raw`).
+    fn solve(&mut self, board: &Board) -> TtSearchStats {
         self.tt.clear();
         self.attacker_color = board.turn;
         self.visits = 0;
@@ -1024,6 +1037,43 @@ impl TtSolver {
         ctl: &mut Control,
     ) -> Result<TtVerifiedStats, StopReason> {
         let raw = self.solve(board);
+        self.certify_raw(board, raw, ctl)
+    }
+
+    /// TEST-ONLY fault injection (feature `fault-injection`, never
+    /// enabled in production builds): run the genuine raw search, then
+    /// lie about its verdict and hand the falsified outcome to the same
+    /// certification path [`TtSolver::solve_verified`] uses. This
+    /// simulates the failure the verified boundary exists to contain —
+    /// a wrong raw `Mate` / `NoMate` — and lets tests prove, at the
+    /// public API boundary, that the falsified claim cannot escape as
+    /// a definite verdict: certification either produces a genuine
+    /// certificate for the claimed direction or downgrades to
+    /// `Unknown` (see `tests/tt_fault_injection_tests.rs`).
+    #[cfg(feature = "fault-injection")]
+    pub fn solve_verified_with_injected_raw_verdict(
+        &mut self,
+        board: &Board,
+        injected: TtRawVerdict,
+        ctl: &mut Control,
+    ) -> Result<TtVerifiedStats, StopReason> {
+        let mut raw = self.solve(board);
+        raw.verdict = injected;
+        self.certify_raw(board, raw, ctl)
+    }
+
+    /// Certification half of [`TtSolver::solve_verified`]: turn a raw
+    /// search outcome into a verified verdict by extracting the
+    /// certificate for the claimed direction and passing it through
+    /// the independent replay-based verifiers. Any certification
+    /// failure downgrades to [`TtVerifiedVerdict::Unknown`]; a control
+    /// abort propagates as `Err` (callers map it to `Unknown`).
+    fn certify_raw(
+        &mut self,
+        board: &Board,
+        raw: TtSearchStats,
+        ctl: &mut Control,
+    ) -> Result<TtVerifiedStats, StopReason> {
         let verdict = match raw.verdict {
             TtRawVerdict::Mate => match self.extract_proof_dag(board, ctl)? {
                 Some((dag, _root_id)) => {
@@ -1056,6 +1106,22 @@ impl TtSolver {
             TtRawVerdict::Unknown => TtVerifiedVerdict::Unknown,
         };
         Ok(TtVerifiedStats { verdict, raw })
+    }
+
+    /// Research-only access to the raw, unverified TT search
+    /// ([`TtSearchStats`] carrying a [`TtRawVerdict`]).
+    ///
+    /// This entry point exists for benchmarks and differential studies
+    /// that need to observe what the TT search claims *before*
+    /// certification (e.g. `examples/tt_cert_perf.rs`). It is behind
+    /// the `research-tt-raw` feature so that the default public API of
+    /// this crate returns only verified verdicts
+    /// ([`TtSolver::solve_verified`]); a raw `Mate` / `NoMate` is never
+    /// a determination and must not be presented to consumers as one
+    /// (finding F5).
+    #[cfg(feature = "research-tt-raw")]
+    pub fn solve_unverified(&mut self, board: &Board) -> TtSearchStats {
+        self.solve(board)
     }
 
     /// Extract a positional defender strategy (see

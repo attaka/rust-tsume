@@ -15,6 +15,7 @@
 use rust_tsume::board::Board;
 use rust_tsume::control::Control;
 use rust_tsume::dfpn::{DfpnResult, DfpnSolver, SolveMode};
+use rust_tsume::mudaai::verify_line_modulo;
 use rust_tsume::oracle::{oracle_solve, OracleVerdict};
 use rust_tsume::proof::check_proof_dag_for_controlled;
 use rust_tsume::tt_dfpn::{
@@ -32,7 +33,11 @@ const CORPUS: &[&str] = &[
     "4k4/9/9/9/9/9/9/9/9 b P 1",
     // Checkless no-mate
     "9/9/9/9/4k4/9/9/9/9 b - 1",
-    // Interposition-heavy bounded NoMate
+    // Interposition-heavy: strict Mate in 5, nominal Mate in 3
+    // (modulo futile interpositions). Corrected per finding F3: an
+    // earlier annotation called this "bounded NoMate", which was
+    // wrong on both counts; the lengths are pinned by
+    // `interposition_position_is_strict_mate_5_nominal_3` below.
     "3pkp3/9/3p1p3/9/4R4/9/9/9/9 b B2p 1",
     // 3-ply mate with checkless decoy
     "9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1",
@@ -300,6 +305,46 @@ fn dfpn_tt_nomate_is_certified_in_every_solve_mode() {
             DfpnResult::NoMate { .. } | DfpnResult::Unknown { .. } => {}
             got => panic!("TT path in mode {mode:?} returned {got:?} on a NoMate position"),
         }
+    }
+}
+
+#[test]
+fn interposition_position_is_strict_mate_5_nominal_3() {
+    // Finding F3 regression pin. The corpus position below was
+    // annotated "bounded NoMate"; its ground truth (independent
+    // adversarial review, 2026-12-02) is a strict mate in 5 plies
+    // whose nominal length — modulo futile interpositions — is 3
+    // plies. The two numbers are pinned separately so the
+    // strict/nominal distinction cannot silently collapse again.
+    let board = Board::from_sfen("3pkp3/9/3p1p3/9/4R4/9/9/9/9 b B2p 1").unwrap();
+
+    // Strict shortest: the oracle verdict is the exact forced-mate
+    // length under mudaai-allowing rules (AGENTS.md §1, item 2.4).
+    // The position's graph is small (4,659 nodes at cap 5M in the
+    // review), so a 100k cap decides it with wide margin.
+    let (verdict, nodes) = oracle_solve(&board, 100_000);
+    assert_eq!(
+        verdict,
+        OracleVerdict::Mate(5),
+        "strict shortest mate must be 5 plies (oracle nodes={nodes})"
+    );
+
+    // Nominal shortest: the Full-mode solver returns a PV confirmed
+    // minimal modulo futile interpositions; its length pins the
+    // nominal value, and the line itself must verify modulo.
+    let mut s = DfpnSolver::new(2_000_000);
+    match s.solve(&board) {
+        DfpnResult::Mate {
+            pv, pv_minimal, ..
+        } => {
+            assert_eq!(pv.len(), 3, "nominal mate length must be 3 plies");
+            assert!(pv_minimal, "nominal PV must be confirmed minimal");
+            assert!(
+                verify_line_modulo(&board, &pv),
+                "nominal PV must verify modulo futile interpositions"
+            );
+        }
+        other => panic!("expected Mate from DfpnSolver Full, got {other:?}"),
     }
 }
 

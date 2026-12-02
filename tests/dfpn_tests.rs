@@ -735,7 +735,9 @@ fn est_mode_static_adaptive_and_delayed_interpositions_soundness() {
         "4k4/9/9/9/9/9/9/9/9 b P 1",
         // Checkless no-mate
         "9/9/9/9/4k4/9/9/9/9 b - 1",
-        // Interposition-heavy bounded NoMate
+        // Interposition-heavy sibling of the F3 position: Mate in 1
+        // (oracle, 13 nodes). Corrected per finding F3; was
+        // mislabelled "bounded NoMate".
         "3pkp3/9/3p1p3/9/4R4/9/9/9/9 b G2p 1",
         // 3-ply mate with checkless decoy
         "9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1",

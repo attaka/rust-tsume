@@ -312,8 +312,15 @@ fn disproof_certificate_does_not_transfer_across_hands_or_turn() {
     let mut engine = TtSolver::with_clusters_for_test(64);
     engine.configure(true, true, 500_000, None, None);
     // Production gating: raw search first, extraction after raw
-    // NoMate under a bounded control.
-    assert_eq!(engine.solve(&board).verdict, TtRawVerdict::NoMate);
+    // NoMate under a bounded control. (F5: the raw search is
+    // crate-internal now, so the raw precondition is read from the
+    // verified run's diagnostic raw stats, which wrap the identical
+    // deterministic search; extraction below then re-runs on the same
+    // engine state.)
+    let v = engine
+        .solve_verified(&board, &mut Control::unlimited())
+        .expect("verified solve must not abort under an unlimited control");
+    assert_eq!(v.raw.verdict, TtRawVerdict::NoMate);
     let cert = engine
         .extract_disproof_certificate(&board, &mut Control::new(None, None, Some(1_000_000)))
         .expect("extraction must not abort")
@@ -378,11 +385,16 @@ fn cancelled_or_deadline_tt_paths_return_only_unknown() {
         "past-deadline TT solve must be Unknown"
     );
 
-    // Raw engine with a pre-set stop flag: raw verdict itself is Unknown.
+    // Raw engine with a pre-set stop flag: raw verdict itself is
+    // Unknown (read via the verified run's raw stats, finding F5).
     let stop = Arc::new(AtomicBool::new(true));
     let mut engine = TtSolver::with_clusters_for_test(16);
     engine.configure(true, true, 2_000_000, Some(stop), None);
-    assert_eq!(engine.solve(&board).verdict, TtRawVerdict::Unknown);
+    let v = engine
+        .solve_verified(&board, &mut Control::unlimited())
+        .expect("verified solve must not abort under an unlimited control");
+    assert_eq!(v.raw.verdict, TtRawVerdict::Unknown);
+    assert!(matches!(v.verdict, TtVerifiedVerdict::Unknown));
 }
 
 #[test]
@@ -404,7 +416,10 @@ fn certification_aborts_on_exhausted_control() {
     let board = Board::from_sfen(CYCLIC_ROOK_PAWN).unwrap();
     let mut engine = TtSolver::with_clusters_for_test(64);
     engine.configure(true, true, 500_000, None, None);
-    assert_eq!(engine.solve(&board).verdict, TtRawVerdict::NoMate);
+    let v = engine
+        .solve_verified(&board, &mut Control::unlimited())
+        .expect("verified solve must not abort under an unlimited control");
+    assert_eq!(v.raw.verdict, TtRawVerdict::NoMate);
     let cert = engine
         .extract_disproof_certificate(&board, &mut Control::new(None, None, Some(1_000_000)))
         .unwrap()
@@ -458,7 +473,11 @@ fn raw_definite_verdicts_downgrade_only_downward() {
         let board = Board::from_sfen(sfen).unwrap();
         let mut e1 = TtSolver::with_clusters_for_test(8);
         e1.configure(true, true, 100_000, None, None);
-        let raw = e1.solve(&board).verdict;
+        let raw = e1
+            .solve_verified(&board, &mut Control::unlimited())
+            .expect("verified solve must not abort under an unlimited control")
+            .raw
+            .verdict;
         let mut e2 = TtSolver::with_clusters_for_test(8);
         e2.configure(true, true, 100_000, None, None);
         let ver = e2
