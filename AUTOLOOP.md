@@ -34,8 +34,13 @@ budget get `needs-human` even when CI is green.
       `tests/ghi_counterexample_family_tests.rs` over the shogi hunt family
       (`GHI.md` §6): oracle parity, legacy stopgap downgrade, verified TT
       proof/disproof certificates.
-- [ ] A2 [safe] Instrument `dn == 0 && history_dependent` reuse; assert in tests
-      that it never becomes a definite verdict on another path.
+- [x] A2 [safe] Instrument `dn == 0 && history_dependent` reuse; assert in tests
+      that it never becomes a definite verdict on another path. Added
+      `hd_disproof_blocked` / `hd_disproof_reused` counters and a
+      disproof-reachability audit (`nomate_disproof_touches_history`); new
+      family tests pin that safe mode never reuses a path-dependent
+      `dn == 0`, a definite `NoMate` never rests on one, and the unsafe
+      toggle reproduces the reuse.
 - [ ] A3 [flag] Add `RT_GHI_STRICT=1` path-dependence separation (default
       unchanged; no behavior change without the flag).
 - [ ] A4 [flag] Differential tests strict vs current: z076/z010/z027 plus random
@@ -49,8 +54,8 @@ budget get `needs-human` even when CI is green.
 
 ## State
 
-- iteration: 1
-- last merged: — (A1 open; supervisor merges)
+- iteration: 2
+- last merged: A1 (#61); A2 open for supervisor
 - strikes: 0
 - started: 2026-12-03
 - stop: create `scripts/autoloop/STOP`
@@ -60,6 +65,7 @@ budget get `needs-human` even when CI is green.
 | iter | task | PR | CI | z076 | z010 | z027 | notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | A1 | #61 | local pass | mate 3/bound 9/min 1, 72 ms (legacy) / 40 ms (TT), RSS 4.9/45.9 MB | mate 19/bound 19/min 1, 190 ms / 149 ms, RSS 9.1/50.1 MB | mate 11/bound 11/min 1, 21,198 ms / 3,221 ms, RSS 37.9/63.7 MB | GHI family integration tests; default config, 120 s deadline, `RT_TT_MB=64`; legacy/TT |
+| 2 | A2 | — | local pass | mate 3/bound 9/min 1, 86 ms (legacy) / 41 ms (TT), RSS 4.8/45.8 MB | mate 19/bound 19/min 1, 191 ms / 149 ms, RSS 9.0/49.8 MB | mate 11/bound 11/min 1, 21,316 ms / 3,215 ms, RSS 37.2/63.0 MB | dn==0 HD reuse counters + disproof-reachability audit; same config as iter 1; timings within run-to-run noise |
 
 ## Outage fallback
 

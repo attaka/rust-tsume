@@ -286,6 +286,22 @@ pub struct DfpnSolver {
     /// How often the GHI stopgap refused to share a
     /// history-dependent node during the last search.
     hd_unshared: u64,
+    /// GHI instrumentation (A2): a definite disproof (`dn == 0`) that
+    /// carries the `history_dependent` flag was offered for reuse on
+    /// another path, and the stopgap refused it.
+    hd_disproof_blocked: u64,
+    /// GHI instrumentation (A2): such a path-dependent disproof was
+    /// actually reused. Stays zero with the stopgap enabled; non-zero
+    /// only through the test-only `ghi_unsafe` toggle.
+    hd_disproof_reused: u64,
+    /// GHI instrumentation (A2): a `dn == 0` transposition-table value
+    /// was used while the arena node for the same board was flagged
+    /// `history_dependent` and `dn == 0` -- the stale-flag exposure
+    /// tracked in `GHI.md` §3. A tripwire, not a proof of unsoundness.
+    hd_disproof_tt_stale: u64,
+    /// Arena index of the last search's root. `None` before any search
+    /// and when the verdict came from a cache without an arena.
+    last_arena_root: Option<usize>,
     /// Testing only: disable the GHI stopgap (share
     /// history-dependent nodes, trust history-dependent disproofs)
     /// to reproduce the pre-stopgap behaviour when hunting for GHI
@@ -906,6 +922,10 @@ impl DfpnSolver {
             max_depth: 0,
             last_proof_ms: 0,
             hd_unshared: 0,
+            hd_disproof_blocked: 0,
+            hd_disproof_reused: 0,
+            hd_disproof_tt_stale: 0,
+            last_arena_root: None,
             ghi_unsafe: false,
             use_dominance: true,
             dominance_hits: 0,
@@ -962,6 +982,69 @@ impl DfpnSolver {
 
     pub fn hd_unshared(&self) -> u64 {
         self.hd_unshared
+    }
+
+    /// GHI instrumentation (A2): how often a `dn == 0` node carrying the
+    /// `history_dependent` flag was offered for reuse on another path and
+    /// the stopgap refused it.
+    pub fn hd_disproof_blocked(&self) -> u64 {
+        self.hd_disproof_blocked
+    }
+
+    /// GHI instrumentation (A2): how often a `dn == 0` node carrying the
+    /// `history_dependent` flag was actually reused on another path.
+    /// Must stay zero with the stopgap enabled.
+    pub fn hd_disproof_reused(&self) -> u64 {
+        self.hd_disproof_reused
+    }
+
+    /// GHI instrumentation (A2): how often a `dn == 0` transposition-table
+    /// value was used while the arena node for the same board was
+    /// `history_dependent` with `dn == 0` (stale-flag exposure,
+    /// `GHI.md` §3).
+    pub fn hd_disproof_tt_stale(&self) -> u64 {
+        self.hd_disproof_tt_stale
+    }
+
+    /// GHI audit (A2): does the arena disproof behind the last search
+    /// reach a `history_dependent` node?
+    ///
+    /// Walks only the children that contribute to a `dn == 0`
+    /// (disproof) value: all `dn == 0` children of an OR node, any
+    /// `dn == 0` child of an AND node. This is stronger than the root
+    /// flag alone: it also exposes the stale-flag residual documented in
+    /// `GHI.md` §3, where a finished node keeps a value computed before
+    /// one of its children became history-dependent. A definite
+    /// `NoMate` must never return `true` here.
+    pub fn nomate_disproof_touches_history(&self) -> bool {
+        let Some(root) = self.last_arena_root else {
+            return false;
+        };
+        let Some(root_node) = self.nodes.get(root) else {
+            return false;
+        };
+        if root_node.dn != 0 {
+            return false;
+        }
+        let mut stack = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(i) = stack.pop() {
+            if !seen.insert(i) {
+                continue;
+            }
+            let node = &self.nodes[i];
+            if node.history_dependent {
+                return true;
+            }
+            if let NodeState::Expanded { children, .. } = &node.state {
+                for &(_, c) in children {
+                    if self.nodes[c].dn == 0 {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn set_ghi_unsafe_for_testing(&mut self, on: bool) {
@@ -1193,6 +1276,10 @@ impl DfpnSolver {
         self.est_nodes = 0;
         self.max_depth = 0;
         self.hd_unshared = 0;
+        self.hd_disproof_blocked = 0;
+        self.hd_disproof_reused = 0;
+        self.hd_disproof_tt_stale = 0;
+        self.last_arena_root = None;
         self.dominance_hits = 0;
         self.aborted = false;
         self.last_proof_ms = 0;
@@ -1348,6 +1435,7 @@ impl DfpnSolver {
             estimated: false,
         });
         self.index.insert(board.hash, root);
+        self.last_arena_root = Some(root);
         let t0 = Instant::now();
         self.dfpn(root, INF, INF);
         let t_proof = t0.elapsed();
@@ -2174,10 +2262,23 @@ impl DfpnSolver {
                 {
                     hash_collision = true;
                 } else if self.nodes[existing].history_dependent && !self.ghi_unsafe {
+                    if self.nodes[existing].dn == 0 {
+                        // A2: a definite disproof whose value may have
+                        // been produced under another path was offered
+                        // for reuse; the stopgap refuses it.
+                        self.hd_disproof_blocked += 1;
+                    }
                     self.nodes[parent].history_dependent = true;
                     self.hd_unshared += 1;
                     share_blocked_hd = true;
                 } else {
+                    if self.nodes[existing].history_dependent && self.nodes[existing].dn == 0 {
+                        // A2: reachable only through the test-only
+                        // unsafe toggle (safe mode took the branch
+                        // above). Counted so tests can assert the
+                        // guarded path is the one in production.
+                        self.hd_disproof_reused += 1;
+                    }
                     self.n_links += 1;
                     return existing;
                 }
@@ -2236,6 +2337,17 @@ impl DfpnSolver {
         } else if let Some(&(tpn, tdn)) = self.tt.get(&child_board.hash) {
             pn = tpn;
             dn = tdn;
+            if tdn == 0
+                && self
+                    .index
+                    .get(&child_board.hash)
+                    .is_some_and(|&i| self.nodes[i].history_dependent && self.nodes[i].dn == 0)
+            {
+                // A2: the TT entry was stored before the arena node for
+                // this board was flagged history-dependent (stale-flag
+                // residual, GHI.md §3).
+                self.hd_disproof_tt_stale += 1;
+            }
             if self.should_use_static_eval(&child_board) {
                 if pn == 0 && !attacker && is_mated(&child_board) {
                     self.record_estimate_witness(
