@@ -1,0 +1,10 @@
+problem,stated,config,mode,threads,tt_mb,deadline_ms,verdict,pvlen,proven_bound,pv_minimal,proof_ms,post_ms,total_ms,visits,vps,nodes,max_depth,min_iters,min_visits,min_proof_hits,min_disproof_hits,has_exact_dag,proof_dag_nodes,proof_dag_bytes,peak_rss_kb
+zuko_100_kotobuki,611,rt_8T_1024M_init,proof_dag_only,8,1024,60000,mate,635,635,0,6299,286,6585,24070260,3821282,3083003,637,0,0,0,0,1,8687,460896,678032
+zuko_100_kotobuki,611,rt_8T_1024M_full,full,8,1024,240000,unknown,-1,635,0,6361,233740,240101,24610568,3868977,3240309,637,3,290483808,27553187,124319208,1,9379,466332,863408
+hard_fg01_minusR,0,rt_8T_1024M_default,proof_dag_only,8,1024,120000,unknown,-1,-1,0,5375,264,5639,37629097,7000762,460085,35,0,0,0,0,0,1,24,660656
+hard_fg01_minusR,0,rt_8T_1024M_cycle,proof_dag_only,8,1024,120000,nomate,-1,-1,0,1371,184,1555,6026342,4395581,467601,37,0,0,0,0,0,1,24,910160
+hard_fg02_minusB,0,rt_8T_1024M_default,proof_dag_only,8,1024,120000,nomate,-1,-1,0,78,195,273,344212,4412974,74039,45,0,0,0,0,0,1,24,1038592
+hard_fg02_minusB,0,rt_8T_1024M_cycle,proof_dag_only,8,1024,120000,nomate,-1,-1,0,80,224,304,354151,4426887,76594,42,0,0,0,0,0,1,24,1085184
+hard_fg04_minusB,0,rt_8T_1024M_default,proof_dag_only,8,1024,120000,unknown,-1,-1,0,4257,177,4434,16192979,3803847,427055,56,0,0,0,0,0,1,24,1144992
+hard_fg04_minusB,0,rt_8T_1024M_cycle,proof_dag_only,8,1024,120000,nomate,-1,-1,0,1051,186,1237,3980364,3787215,420294,53,0,0,0,0,0,1,24,1155536
+okamura-2004,59,rt_8T_1024M_300s,proof_dag_only,8,1024,300000,unknown,-1,-1,0,299829,173,300002,976220928,3255925,16623627,96,0,0,0,0,0,1,24,1159472
