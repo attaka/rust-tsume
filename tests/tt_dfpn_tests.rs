@@ -571,3 +571,93 @@ fn tt_engine_parallel_shared_tt_soundness_and_cancellation() {
     s_tiny.set_tt_threads(4);
     assert!(matches!(s_tiny.solve(&nomate), DfpnResult::Unknown { .. }));
 }
+
+#[test]
+fn tt_engine_cycle_resolve_soundness_and_parity() {
+    // Positions spanning mate with cycle traps, perpetual-check nomate, and checks+captures:
+    let cases = [
+        // Perpetual check nomate (bare rook chasing king on rank 1)
+        ("4k4/9/9/9/9/9/9/9/9 b R 1", OracleVerdict::NoMate),
+        // Mate in 3 with checkless decoy / cycles
+        (
+            "9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1",
+            OracleVerdict::Mate(3),
+        ),
+        //z076: must solve Mate even with cycle resolution active
+        ("6knl/6R2/7pp/7S1/9/9/9/9/9 b G 1", OracleVerdict::Mate(3)),
+        // rook cycle trap: perpetual-check nomate
+        ("4k4/9/9/9/4R4/9/9/9/9 b G 1", OracleVerdict::NoMate),
+    ];
+
+    for threads in [1usize, 4usize] {
+        for (sfen, _) in cases {
+            let board = Board::from_sfen(sfen).unwrap();
+            let (expected, _) = oracle_solve(&board, 40_000);
+            let mut s = DfpnSolver::new(200_000);
+            s.set_use_tt_engine(true);
+            s.set_tt_mb(2);
+            s.set_tt_threads(threads);
+            s.set_tt_cycle_resolve(true);
+            s.set_solve_mode(SolveMode::ProofDagOnly);
+            match (expected, s.solve(&board)) {
+                (OracleVerdict::Mate(_), DfpnResult::Mate { pv, .. }) => {
+                    assert!(!pv.is_empty());
+                    let dag = s.last_proof_dag().expect("strict ProofDag required");
+                    assert_eq!(
+                        check_proof_dag_for_controlled(
+                            &board,
+                            dag,
+                            board.turn,
+                            &mut Control::unlimited()
+                        ),
+                        Ok(true)
+                    );
+                }
+                (OracleVerdict::NoMate, DfpnResult::NoMate { .. }) => {}
+                (OracleVerdict::Unknown, DfpnResult::Unknown { .. }) => {}
+                (exp, got) => panic!(
+                    "cycle_resolve mismatch (threads={threads}) on {sfen}: exp={exp:?} got={got:?}"
+                ),
+            }
+        }
+    }
+
+    // Verify z010 & toybox_03 solve cleanly with strict ProofDag under adaptive DCE and adaptive lemmas.
+    for sfen in [
+        "4k4/9/PPPPPPPPP/9/9/9/9/9/9 b B4L2rb4g4s4n9p 1",
+        "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+    ] {
+        let board = Board::from_sfen(sfen).unwrap();
+        for (dce_ad, lem_ad, cyc) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let mut s = DfpnSolver::new(2_000_000);
+            s.set_use_tt_engine(true);
+            s.set_tt_mb(2);
+            s.set_tt_dce_adaptive(dce_ad);
+            s.set_tt_lemmas_adaptive(lem_ad);
+            s.set_tt_cycle_resolve(cyc);
+            s.set_solve_mode(SolveMode::ProofDagOnly);
+            match s.solve(&board) {
+                DfpnResult::Mate { pv, .. } => {
+                    assert!(!pv.is_empty());
+                    let dag = s.last_proof_dag().expect("ProofDag required");
+                    assert_eq!(
+                        check_proof_dag_for_controlled(
+                            &board,
+                            dag,
+                            board.turn,
+                            &mut Control::unlimited()
+                        ),
+                        Ok(true)
+                    );
+                }
+                other => panic!(
+                    "expected Mate (dce_ad={dce_ad}, lem_ad={lem_ad}, cyc={cyc}) on {sfen}, got {other:?}"
+                ),
+            }
+        }
+    }
+}

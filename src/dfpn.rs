@@ -330,10 +330,16 @@ pub struct DfpnSolver {
     tt_mb: usize,
     /// Enable KomoringHeights-style DoubleCountElimination in `TtSolver` (`RT_TT_DCE=1`).
     tt_dce: bool,
+    /// Enable adaptive gated DoubleCountElimination in `TtSolver` (`RT_TT_DCE_ADAPTIVE=1`).
+    tt_dce_adaptive: bool,
     /// Last `dce_triggers` counter from `TtSolver`.
     last_tt_dce_triggers: u64,
     /// Enable partial-board `ProofFootprint` + `LemmaTable` reuse in `TtSolver` (`RT_TT_LEMMAS=1`).
     tt_lemmas: bool,
+    /// Enable adaptive hit-rate/work-gated `LemmaTable` reuse (`RT_TT_LEMMAS_ADAPTIVE=1`).
+    tt_lemmas_adaptive: bool,
+    /// Enable Muse-safe subtree-internal cycle disproof resolution (`RT_TT_CYCLE_RESOLVE=1`).
+    tt_cycle_resolve: bool,
     /// Last `lemma_stores` / `lemma_hits` counters from `TtSolver`.
     last_tt_lemma_stores: u64,
     last_tt_lemma_hits: u64,
@@ -1034,8 +1040,17 @@ impl DfpnSolver {
             tt_dce: std::env::var("RT_TT_DCE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
+            tt_dce_adaptive: std::env::var("RT_TT_DCE_ADAPTIVE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
             last_tt_dce_triggers: 0,
             tt_lemmas: std::env::var("RT_TT_LEMMAS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            tt_lemmas_adaptive: std::env::var("RT_TT_LEMMAS_ADAPTIVE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            tt_cycle_resolve: std::env::var("RT_TT_CYCLE_RESOLVE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             last_tt_lemma_stores: 0,
@@ -1126,6 +1141,14 @@ impl DfpnSolver {
         self.tt_dce
     }
 
+    pub fn set_tt_dce_adaptive(&mut self, on: bool) {
+        self.tt_dce_adaptive = on;
+    }
+
+    pub fn tt_dce_adaptive(&self) -> bool {
+        self.tt_dce_adaptive
+    }
+
     pub fn last_tt_dce_triggers(&self) -> u64 {
         self.last_tt_dce_triggers
     }
@@ -1136,6 +1159,22 @@ impl DfpnSolver {
 
     pub fn tt_lemmas(&self) -> bool {
         self.tt_lemmas
+    }
+
+    pub fn set_tt_lemmas_adaptive(&mut self, on: bool) {
+        self.tt_lemmas_adaptive = on;
+    }
+
+    pub fn tt_lemmas_adaptive(&self) -> bool {
+        self.tt_lemmas_adaptive
+    }
+
+    pub fn set_tt_cycle_resolve(&mut self, on: bool) {
+        self.tt_cycle_resolve = on;
+    }
+
+    pub fn tt_cycle_resolve(&self) -> bool {
+        self.tt_cycle_resolve
     }
 
     pub fn last_tt_lemma_counts(&self) -> (u64, u64) {
@@ -1611,7 +1650,10 @@ impl DfpnSolver {
             self.deadline,
         );
         engine.set_double_count_elim(self.tt_dce);
+        engine.set_dce_adaptive(self.tt_dce_adaptive);
         engine.set_use_lemmas(self.tt_lemmas);
+        engine.set_lemmas_adaptive(self.tt_lemmas_adaptive);
+        engine.set_cycle_resolve(self.tt_cycle_resolve);
         engine.set_threads(self.tt_threads);
         let stats = engine.solve(board);
         self.last_proof_ms = stats.proof_ms;

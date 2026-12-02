@@ -272,6 +272,7 @@ struct DceFrame {
     sum_mask: u64,
     best_idx: Option<usize>,
     delta_minus_best: u32,
+    loop_iters: u16,
     child_start: usize,
     child_len: usize,
 }
@@ -1247,6 +1248,7 @@ struct ChildState {
     bound_atk: u32,
     bound_def: u32,
     captured: Option<Piece>,
+    min_cyc_depth: u16,
     hd: bool,
     has_bound: bool,
     reprove_blocked: bool,
@@ -1263,13 +1265,65 @@ impl ChildState {
     }
 }
 
-type SearchNodeOut = (
-    u32,
-    u32,
-    bool,
-    Option<([u8; 7], [u8; 7])>,
-    Option<([u8; 7], [u8; 7])>,
-);
+#[derive(Clone, Copy)]
+struct SearchNodeOut {
+    pn: u32,
+    dn: u32,
+    hd: bool,
+    min_cyc_depth: u16,
+    proof_hand: Option<([u8; 7], [u8; 7])>,
+    disproof_hand: Option<([u8; 7], [u8; 7])>,
+}
+
+impl SearchNodeOut {
+    #[inline(always)]
+    const fn unknown() -> Self {
+        Self {
+            pn: 1,
+            dn: 1,
+            hd: false,
+            min_cyc_depth: u16::MAX,
+            proof_hand: None,
+            disproof_hand: None,
+        }
+    }
+
+    #[inline(always)]
+    const fn proven(proof_hand: ([u8; 7], [u8; 7])) -> Self {
+        Self {
+            pn: 0,
+            dn: INF,
+            hd: false,
+            min_cyc_depth: u16::MAX,
+            proof_hand: Some(proof_hand),
+            disproof_hand: None,
+        }
+    }
+
+    #[inline(always)]
+    const fn disproven(disproof_hand: ([u8; 7], [u8; 7])) -> Self {
+        Self {
+            pn: INF,
+            dn: 0,
+            hd: false,
+            min_cyc_depth: u16::MAX,
+            proof_hand: None,
+            disproof_hand: Some(disproof_hand),
+        }
+    }
+
+    #[inline(always)]
+    const fn hd_disproven(min_cyc_depth: u16) -> Self {
+        Self {
+            pn: INF,
+            dn: 0,
+            hd: true,
+            min_cyc_depth,
+            proof_hand: None,
+            disproof_hand: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TtVerdict {
@@ -1302,7 +1356,10 @@ pub struct TtSolver {
     use_dominance: bool,
     delayed_interpositions: bool,
     double_count_elim: bool,
+    dce_adaptive: bool,
     use_lemmas: bool,
+    lemmas_adaptive: bool,
+    cycle_resolve: bool,
     visit_budget: u64,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
@@ -1321,7 +1378,10 @@ impl TtSolver {
             use_dominance: true,
             delayed_interpositions: true,
             double_count_elim: false,
+            dce_adaptive: false,
             use_lemmas: false,
+            lemmas_adaptive: false,
+            cycle_resolve: false,
             visit_budget: 100_000_000,
             stop: None,
             deadline: None,
@@ -1340,7 +1400,10 @@ impl TtSolver {
             use_dominance: true,
             delayed_interpositions: true,
             double_count_elim: false,
+            dce_adaptive: false,
             use_lemmas: false,
+            lemmas_adaptive: false,
+            cycle_resolve: false,
             visit_budget: 100_000_000,
             stop: None,
             deadline: None,
@@ -1354,8 +1417,23 @@ impl TtSolver {
         }
     }
 
+    pub fn set_dce_adaptive(&mut self, on: bool) {
+        self.dce_adaptive = on;
+        if on {
+            self.tt.enable_dce();
+        }
+    }
+
     pub fn set_use_lemmas(&mut self, on: bool) {
         self.use_lemmas = on;
+    }
+
+    pub fn set_lemmas_adaptive(&mut self, on: bool) {
+        self.lemmas_adaptive = on;
+    }
+
+    pub fn set_cycle_resolve(&mut self, on: bool) {
+        self.cycle_resolve = on;
     }
 
     pub fn set_threads(&mut self, threads: usize) {
@@ -1397,7 +1475,7 @@ impl TtSolver {
             self.shared_tt = None;
             if self.tt.clusters.len() != self.tt_clusters {
                 self.tt = TtTable::with_cluster_pow2(self.tt_clusters);
-                if self.double_count_elim {
+                if self.double_count_elim || self.dce_adaptive {
                     self.tt.enable_dce();
                 }
             }
@@ -1409,7 +1487,10 @@ impl TtSolver {
                 self.use_dominance,
                 self.delayed_interpositions,
                 self.double_count_elim,
+                self.dce_adaptive,
                 self.use_lemmas,
+                self.lemmas_adaptive,
+                self.cycle_resolve,
                 self.visit_budget,
                 self.stop.as_ref(),
                 self.deadline,
@@ -1417,14 +1498,14 @@ impl TtSolver {
                 0,
             );
             let mut work = board.clone();
-            let (pn, dn, hd, _, _) = worker.search_node(&mut work, true, INF, INF, None);
+            let res = worker.search_node(&mut work, true, INF, INF, None);
             let elapsed = t0.elapsed();
 
             let verdict = if worker.aborted {
                 TtVerdict::Unknown
-            } else if pn == 0 {
+            } else if res.pn == 0 {
                 TtVerdict::Mate
-            } else if dn == 0 && !hd {
+            } else if res.dn == 0 && !res.hd {
                 TtVerdict::NoMate
             } else {
                 TtVerdict::Unknown
@@ -1487,6 +1568,8 @@ impl TtSolver {
             let use_dominance = self.use_dominance;
             let delayed_inter = self.delayed_interpositions;
             let use_lemmas = self.use_lemmas;
+            let lemmas_adaptive = self.lemmas_adaptive;
+            let cycle_resolve = self.cycle_resolve;
             let visit_budget = self.visit_budget;
             let stop_ref = self.stop.as_ref();
             let deadline = self.deadline;
@@ -1505,7 +1588,10 @@ impl TtSolver {
                                 use_dominance,
                                 delayed_inter,
                                 false,
+                                false,
                                 use_lemmas,
+                                lemmas_adaptive,
+                                cycle_resolve,
                                 visit_budget,
                                 stop_ref,
                                 deadline,
@@ -1513,14 +1599,13 @@ impl TtSolver {
                                 tid,
                             );
                             let mut work = board.clone();
-                            let (pn, dn, hd, _, _) =
-                                worker.search_node(&mut work, true, INF, INF, None);
+                            let res = worker.search_node(&mut work, true, INF, INF, None);
                             let v = if worker.aborted {
                                 TtVerdict::Unknown
-                            } else if pn == 0 {
+                            } else if res.pn == 0 {
                                 ctrl_ref.found_stop.store(true, Ordering::Release);
                                 TtVerdict::Mate
-                            } else if dn == 0 && !hd {
+                            } else if res.dn == 0 && !res.hd {
                                 ctrl_ref.found_stop.store(true, Ordering::Release);
                                 TtVerdict::NoMate
                             } else {
@@ -1601,7 +1686,10 @@ impl TtSolver {
                 self.use_dominance,
                 self.delayed_interpositions,
                 false,
+                false,
                 self.use_lemmas,
+                self.lemmas_adaptive,
+                self.cycle_resolve,
                 u64::MAX,
                 self.stop.as_ref(),
                 self.deadline,
@@ -1616,7 +1704,10 @@ impl TtSolver {
                 self.use_dominance,
                 self.delayed_interpositions,
                 self.double_count_elim,
+                self.dce_adaptive,
                 self.use_lemmas,
+                self.lemmas_adaptive,
+                self.cycle_resolve,
                 u64::MAX,
                 self.stop.as_ref(),
                 self.deadline,
@@ -1647,7 +1738,10 @@ struct Worker<'a, T: TtBackend> {
     use_dominance: bool,
     delayed_interpositions: bool,
     double_count_elim: bool,
+    dce_adaptive: bool,
     use_lemmas: bool,
+    lemmas_adaptive: bool,
+    cycle_resolve: bool,
     visit_budget: u64,
     stop: Option<&'a Arc<AtomicBool>>,
     deadline: Option<Instant>,
@@ -1682,7 +1776,10 @@ impl<'a, T: TtBackend> Worker<'a, T> {
         use_dominance: bool,
         delayed_interpositions: bool,
         double_count_elim: bool,
+        dce_adaptive: bool,
         use_lemmas: bool,
+        lemmas_adaptive: bool,
+        cycle_resolve: bool,
         visit_budget: u64,
         stop: Option<&'a Arc<AtomicBool>>,
         deadline: Option<Instant>,
@@ -1695,7 +1792,10 @@ impl<'a, T: TtBackend> Worker<'a, T> {
             use_dominance,
             delayed_interpositions,
             double_count_elim,
+            dce_adaptive,
             use_lemmas,
+            lemmas_adaptive,
+            cycle_resolve,
             visit_budget,
             stop,
             deadline,
@@ -1714,7 +1814,11 @@ impl<'a, T: TtBackend> Worker<'a, T> {
             path: Vec::with_capacity(256),
             path_counts: [0u16; 256],
             dce_stack: Vec::with_capacity(256),
-            dce_child_pool: Vec::with_capacity(if double_count_elim { 2048 } else { 0 }),
+            dce_child_pool: Vec::with_capacity(if double_count_elim || dce_adaptive {
+                2048
+            } else {
+                0
+            }),
             move_arena: Vec::with_capacity(4096),
             child_arena: Vec::with_capacity(4096),
             scratch_moves: MoveList::new(),
@@ -1979,6 +2083,9 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                             && f.hd == edge.root_hd
                             && f.is_or == edge.root_is_or
                         {
+                            if self.dce_adaptive && (f.loop_iters < 2 || f.delta_minus_best < 4) {
+                                break;
+                            }
                             let mut changed = false;
                             if let Some(bi) = f.best_idx {
                                 if bi < 64 && (f.sum_mask & (1u64 << bi)) != 0 {
@@ -2054,12 +2161,20 @@ impl<'a, T: TtBackend> Worker<'a, T> {
             false
         };
 
-        let on_path =
-            self.path_counts[(child_hash & 255) as usize] != 0 && self.path.contains(&child_hash);
-        if on_path || reprove_blocked {
+        let on_path_idx = if self.path_counts[(child_hash & 255) as usize] != 0 {
+            self.path.iter().position(|&h| h == child_hash)
+        } else {
+            None
+        };
+        if on_path_idx.is_some() || reprove_blocked {
             if let Some(undo) = undo_opt {
                 board.unmake_move(mv, undo);
             }
+            let min_cyc_depth = if reprove_blocked && on_path_idx.is_none() {
+                0
+            } else {
+                on_path_idx.unwrap_or(0).min(u16::MAX as usize - 1) as u16
+            };
             return ChildState {
                 hash: child_hash,
                 board_hash: bh1,
@@ -2072,6 +2187,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                 bound_atk: 0,
                 bound_def: 0,
                 captured: parent_captured,
+                min_cyc_depth,
                 hd: true,
                 has_bound: false,
                 reprove_blocked,
@@ -2109,6 +2225,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     bound_atk: pack_hand(&proof_hand.0),
                     bound_def: pack_hand(&proof_hand.1),
                     captured: parent_captured,
+                    min_cyc_depth: u16::MAX,
                     hd: false,
                     has_bound: true,
                     reprove_blocked,
@@ -2137,6 +2254,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     bound_atk: pack_hand(&atk_cap),
                     bound_def: pack_hand(&def_need),
                     captured: parent_captured,
+                    min_cyc_depth: u16::MAX,
                     hd: false,
                     has_bound: true,
                     reprove_blocked,
@@ -2158,6 +2276,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     bound_atk: 0,
                     bound_def: 0,
                     captured: parent_captured,
+                    min_cyc_depth: u16::MAX,
                     hd: false,
                     has_bound: false,
                     reprove_blocked,
@@ -2200,6 +2319,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                 bound_atk: ha,
                 bound_def: hd,
                 captured: parent_captured,
+                min_cyc_depth: u16::MAX,
                 hd: false,
                 has_bound: true,
                 reprove_blocked,
@@ -2225,6 +2345,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
             bound_atk: 0,
             bound_def: 0,
             captured: parent_captured,
+            min_cyc_depth: u16::MAX,
             hd: false,
             has_bound: false,
             reprove_blocked,
@@ -2240,7 +2361,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
     ) -> SearchNodeOut {
         if self.step_and_check_cancel() {
-            return (1, 1, false, None, None);
+            return SearchNodeOut::unknown();
         }
 
         let bh = board.hash;
@@ -2286,7 +2407,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     if via_dom {
                         self.dom_proof_hits += 1;
                     }
-                    return (0, INF, false, Some(proof_hand), None);
+                    return SearchNodeOut::proven(proof_hand);
                 }
                 LookupHit::Disproven {
                     atk_cap,
@@ -2296,7 +2417,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     if via_dom {
                         self.dom_disproof_hits += 1;
                     }
-                    return (INF, 0, false, None, Some((atk_cap, def_need)));
+                    return SearchNodeOut::disproven((atk_cap, def_need));
                 }
                 LookupHit::Exact { best_mv, .. } => best_mv,
                 LookupHit::Miss => None,
@@ -2305,7 +2426,11 @@ impl<'a, T: TtBackend> Worker<'a, T> {
             None
         };
 
-        if self.use_lemmas && is_or && reprove_avoid.is_none() {
+        let lemmas_on = (self.use_lemmas || self.lemmas_adaptive)
+            && is_or
+            && reprove_avoid.is_none()
+            && (!self.lemmas_adaptive || self.lemmas.stores > 0);
+        if lemmas_on {
             if let Some(lemma) = self.lemmas.lookup(board, self.attacker_color) {
                 let proof_hand = lemma.proof_hand;
                 let max_and = lemma.max_and_hand;
@@ -2327,7 +2452,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     Some(best_mv),
                     self.use_dominance,
                 );
-                return (0, INF, false, Some((proof_hand, max_and)), None);
+                return SearchNodeOut::proven((proof_hand, max_and));
             }
         }
 
@@ -2355,7 +2480,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                 None,
                 self.use_dominance,
             );
-            return (0, INF, false, Some((atk_need, def_cap)), None);
+            return SearchNodeOut::proven((atk_need, def_cap));
         }
 
         let defer_start = if is_or {
@@ -2389,7 +2514,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     None,
                     self.use_dominance,
                 );
-                return (INF, 0, false, None, Some((atk_cap, def_need)));
+                return SearchNodeOut::disproven((atk_cap, def_need));
             }
             if reprove_avoid.is_none() && is_horizontally_symmetric(board) {
                 filter_mirror_duplicate_checks_in_place(&mut self.scratch_moves);
@@ -2422,7 +2547,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     None,
                     self.use_dominance,
                 );
-                return (0, INF, false, Some((atk_need, def_cap)), None);
+                return SearchNodeOut::proven((atk_need, def_cap));
             }
             build_delayed_evasions_into(
                 board,
@@ -2462,12 +2587,12 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     None,
                     self.use_dominance,
                 );
-                return (0, INF, false, Some((atk_need, def_cap)), None);
+                return SearchNodeOut::proven((atk_need, def_cap));
             }
             self.scratch_moves.len()
         };
 
-        let use_dce = self.double_count_elim && reprove_avoid.is_none();
+        let use_dce = (self.double_count_elim || self.dce_adaptive) && reprove_avoid.is_none();
         if !use_dce {
             if let Some(hmv) = hint_mv {
                 let lim = defer_start.min(self.scratch_moves.len());
@@ -2524,6 +2649,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                 sum_mask: init_sum_mask,
                 best_idx: None,
                 delta_minus_best: 0,
+                loop_iters: 0,
                 child_start: dce_pool_start,
                 child_len: initial_awake,
             });
@@ -2579,16 +2705,23 @@ impl<'a, T: TtBackend> Worker<'a, T> {
         dce_parent: Option<(u64, u32, u32)>,
     ) -> SearchNodeOut {
         let mut loop_hd = false;
+        let mut loop_min_cyc = u16::MAX;
+        let my_depth = (self.path.len().saturating_sub(1)).min(u16::MAX as usize - 1) as u16;
         let mut last_best_mv: Option<Move> = hint_mv;
         let mut child_len = self.child_arena.len() - child_start;
 
         loop {
             if self.aborted {
-                return (1, 1, false, None, None);
+                return SearchNodeOut::unknown();
             }
 
             let frame_sum_mask = if use_dce {
-                self.dce_stack.last().map_or(u64::MAX, |f| f.sum_mask)
+                if let Some(f) = self.dce_stack.last_mut() {
+                    f.loop_iters = f.loop_iters.saturating_add(1);
+                    f.sum_mask
+                } else {
+                    u64::MAX
+                }
             } else {
                 u64::MAX
             };
@@ -2773,31 +2906,39 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     win_mv,
                     self.use_dominance,
                 );
-                if self.use_lemmas
-                    && reprove_avoid.is_none()
+                let lemma_store_ok = reprove_avoid.is_none()
                     && is_or
-                    && amount >= 4
                     && board.king_sq(self.attacker_color).is_none()
-                {
+                    && ((self.use_lemmas && amount >= 4)
+                        || (self.lemmas_adaptive
+                            && amount
+                                >= if self.lemmas.stores >= 64
+                                    && self.lemmas.hits * 16 < self.lemmas.stores
+                                {
+                                    128
+                                } else {
+                                    32
+                                }));
+                if lemma_store_ok {
                     if let Some(bmv) = win_mv {
                         if bmv.drop_kind != Some(PieceKind::Pawn)
                             && self.lemmas.lookup_fp(board, self.attacker_color).is_none()
                         {
-                            let mut budget = 48usize;
-                            let mut visited = Vec::with_capacity(48);
+                            let mut budget = if self.lemmas_adaptive { 32 } else { 48 };
+                            let mut visited = Vec::with_capacity(budget);
                             let fp = self.extract_footprint_from_tt(
                                 board,
                                 true,
                                 &mut budget,
                                 &mut visited,
                             );
-                            if fp.valid {
+                            if fp.valid && (!self.lemmas_adaptive || fp.mask.count_ones() <= 24) {
                                 self.lemmas.store(board, self.attacker_color, fp, bmv);
                             }
                         }
                     }
                 }
-                return (0, INF, false, Some((atk_need, def_cap)), None);
+                return SearchNodeOut::proven((atk_need, def_cap));
             }
 
             if dn_n == 0 {
@@ -2851,9 +2992,35 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                                 self.use_dominance,
                             );
                         }
-                        return (INF, 0, false, None, Some((atk_cap, def_need)));
+                        return SearchNodeOut::disproven((atk_cap, def_need));
                     }
-                    return (INF, 0, true, None, None);
+                    let min_c_cyc = children
+                        .iter()
+                        .filter(|c| c.hd)
+                        .map(|c| c.min_cyc_depth)
+                        .min()
+                        .unwrap_or(loop_min_cyc);
+                    if self.cycle_resolve
+                        && reprove_avoid.is_none()
+                        && min_c_cyc >= my_depth
+                        && min_c_cyc < u16::MAX
+                    {
+                        let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                        self.tt.store(
+                            board.board_hash,
+                            board.board_hash2,
+                            true,
+                            cur_atk_bits,
+                            cur_def_bits,
+                            INF,
+                            0,
+                            amount,
+                            None,
+                            false,
+                        );
+                        return SearchNodeOut::disproven((cur_atk, cur_def));
+                    }
+                    return SearchNodeOut::hd_disproven(min_c_cyc);
                 } else {
                     let ri = settled_idx.expect("AND dn==0 must have refuting child");
                     let c = &children[ri];
@@ -2880,10 +3047,30 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                                     self.use_dominance,
                                 );
                             }
-                            return (INF, 0, false, None, Some((c_cap, def_need)));
+                            return SearchNodeOut::disproven((c_cap, def_need));
                         }
                     }
-                    return (INF, 0, true, None, None);
+                    if self.cycle_resolve
+                        && reprove_avoid.is_none()
+                        && c.min_cyc_depth >= my_depth
+                        && c.min_cyc_depth < u16::MAX
+                    {
+                        let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                        self.tt.store(
+                            board.board_hash,
+                            board.board_hash2,
+                            false,
+                            cur_atk_bits,
+                            cur_def_bits,
+                            INF,
+                            0,
+                            amount,
+                            Some(c.mv),
+                            false,
+                        );
+                        return SearchNodeOut::disproven((cur_atk, cur_def));
+                    }
+                    return SearchNodeOut::hd_disproven(c.min_cyc_depth);
                 }
             }
 
@@ -2901,7 +3088,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     last_best_mv,
                     self.use_dominance,
                 );
-                if use_dce {
+                if use_dce && (!self.dce_adaptive || (pn_n >= 8 && dn_n >= 8)) {
                     self.tt.store_dce_meta(
                         board.board_hash,
                         board.board_hash2,
@@ -2912,7 +3099,25 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                         frame_sum_mask,
                     );
                 }
-                return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
+                let out_min_cyc = if loop_hd || any_child_hd {
+                    children
+                        .iter()
+                        .filter(|c| c.hd)
+                        .map(|c| c.min_cyc_depth)
+                        .min()
+                        .unwrap_or(u16::MAX)
+                        .min(loop_min_cyc)
+                } else {
+                    u16::MAX
+                };
+                return SearchNodeOut {
+                    pn: pn_n,
+                    dn: dn_n,
+                    hd: loop_hd || any_child_hd,
+                    min_cyc_depth: out_min_cyc,
+                    proof_hand: None,
+                    disproof_hand: None,
+                };
             }
 
             let mut best_i: Option<usize> = if single_pass {
@@ -3009,7 +3214,21 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     child_len += 1;
                     continue;
                 }
-                return (pn_n, dn_n, true, None, None);
+                let out_min_cyc = children
+                    .iter()
+                    .filter(|c| c.hd)
+                    .map(|c| c.min_cyc_depth)
+                    .min()
+                    .unwrap_or(u16::MAX)
+                    .min(loop_min_cyc);
+                return SearchNodeOut {
+                    pn: pn_n,
+                    dn: dn_n,
+                    hd: true,
+                    min_cyc_depth: out_min_cyc,
+                    proof_hand: None,
+                    disproof_hand: None,
+                };
             }
             let best_i = best_i.unwrap();
 
@@ -3110,50 +3329,75 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                     child_len += 1;
                     continue;
                 }
-                return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
+                let out_min_cyc = if loop_hd || any_child_hd {
+                    children
+                        .iter()
+                        .filter(|c| c.hd)
+                        .map(|c| c.min_cyc_depth)
+                        .min()
+                        .unwrap_or(u16::MAX)
+                        .min(loop_min_cyc)
+                } else {
+                    u16::MAX
+                };
+                return SearchNodeOut {
+                    pn: pn_n,
+                    dn: dn_n,
+                    hd: loop_hd || any_child_hd,
+                    min_cyc_depth: out_min_cyc,
+                    proof_hand: None,
+                    disproof_hand: None,
+                };
             }
 
             if use_dce {
                 let delta_n = if is_or { dn_n } else { pn_n };
                 let bdelta = if is_or { bdn } else { bpn };
-                if let Some(f) = self.dce_stack.last_mut() {
+                let frame_iters = if let Some(f) = self.dce_stack.last_mut() {
                     f.best_idx = Some(best_i);
                     f.delta_minus_best = delta_n.saturating_sub(bdelta);
+                    f.loop_iters
+                } else {
+                    0
+                };
+                if !self.dce_adaptive
+                    || (pn_n >= 8 && dn_n >= 8 && (frame_iters >= 2 || (self.visits & 3) == 0))
+                {
+                    let c = &children[best_i];
+                    let (c_lo, c_ha, c_hd) = (c.board_hash, c.atk_bits, c.def_bits);
+                    self.eliminate_double_count(
+                        (c_lo, c_ha, c_hd),
+                        (board.board_hash, cur_atk_bits, cur_def_bits, is_or),
+                    );
                 }
-                let c = &children[best_i];
-                let (c_lo, c_ha, c_hd) = (c.board_hash, c.atk_bits, c.def_bits);
-                self.eliminate_double_count(
-                    (c_lo, c_ha, c_hd),
-                    (board.board_hash, cur_atk_bits, cur_def_bits, is_or),
-                );
             }
 
             let mv = self.child_arena[child_start + best_i].mv;
             last_best_mv = Some(mv);
             let prev = (bpn, bdn);
             let undo = board.make_move(mv);
-            let (cpn, cdn, chd, cph, cdh) =
-                self.search_node(board, !is_or, thpn_c, thdn_c, reprove_avoid);
+            let cres = self.search_node(board, !is_or, thpn_c, thdn_c, reprove_avoid);
             board.unmake_move(mv, undo);
 
             if self.aborted {
-                return (1, 1, false, None, None);
+                return SearchNodeOut::unknown();
             }
 
             let c_slot = &mut self.child_arena[child_start + best_i];
-            c_slot.pn = cpn;
-            c_slot.dn = cdn;
-            c_slot.hd = chd;
-            if cpn == 0 {
-                if let Some((a, d)) = cph {
+            c_slot.pn = cres.pn;
+            c_slot.dn = cres.dn;
+            c_slot.hd = cres.hd;
+            c_slot.min_cyc_depth = cres.min_cyc_depth;
+            if cres.pn == 0 {
+                if let Some((a, d)) = cres.proof_hand {
                     c_slot.has_bound = true;
                     c_slot.bound_atk = pack_hand(&a);
                     c_slot.bound_def = pack_hand(&d);
                 } else {
                     c_slot.has_bound = false;
                 }
-            } else if cdn == 0 {
-                if let Some((a, d)) = cdh {
+            } else if cres.dn == 0 {
+                if let Some((a, d)) = cres.disproof_hand {
                     c_slot.has_bound = true;
                     c_slot.bound_atk = pack_hand(&a);
                     c_slot.bound_def = pack_hand(&d);
@@ -3163,12 +3407,13 @@ impl<'a, T: TtBackend> Worker<'a, T> {
             } else {
                 c_slot.has_bound = false;
             }
-            if cpn == prev.0 && cdn == prev.1 {
+            if cres.pn == prev.0 && cres.dn == prev.1 {
                 c_slot.reprove_blocked = true;
                 loop_hd = true;
+                loop_min_cyc = loop_min_cyc.min(cres.min_cyc_depth);
             }
 
-            if self.use_dominance && !is_or && cpn == 0 {
+            if self.use_dominance && !is_or && cres.pn == 0 {
                 for j in 0..child_len {
                     if j == best_i {
                         continue;
@@ -3191,13 +3436,14 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                         let sib_mut = &mut self.child_arena[child_start + j];
                         sib_mut.pn = 0;
                         sib_mut.dn = INF;
+                        sib_mut.min_cyc_depth = u16::MAX;
                         sib_mut.hd = false;
                         sib_mut.has_bound = true;
                         sib_mut.bound_atk = pack_hand(&proof_hand.0);
                         sib_mut.bound_def = pack_hand(&proof_hand.1);
                     }
                 }
-            } else if self.use_dominance && is_or && cdn == 0 && !chd {
+            } else if self.use_dominance && is_or && cres.dn == 0 && !cres.hd {
                 for j in 0..child_len {
                     if j == best_i {
                         continue;
@@ -3220,6 +3466,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                         let sib_mut = &mut self.child_arena[child_start + j];
                         sib_mut.pn = INF;
                         sib_mut.dn = 0;
+                        sib_mut.min_cyc_depth = u16::MAX;
                         sib_mut.hd = false;
                         sib_mut.has_bound = true;
                         sib_mut.bound_atk = pack_hand(&atk_cap);
@@ -3352,7 +3599,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                 self.last_flushed_visits = 0;
                 self.shared_ctrl = None;
                 self.aborted = false;
-                let (pn, _, _, _, _) = self.search_node(board, true, INF, INF, Some(on_stack));
+                let res = self.search_node(board, true, INF, INF, Some(on_stack));
                 let reprove_aborted = self.aborted;
 
                 self.path = saved_path;
@@ -3371,7 +3618,7 @@ impl<'a, T: TtBackend> Worker<'a, T> {
                         return Err(r);
                     }
                 }
-                if pn == 0 {
+                if res.pn == 0 {
                     for mv in self.ordered_or_proof_candidates(board) {
                         let undo = board.make_move(mv);
                         let sub = self.extract_rec(board, false, dag, memo, on_stack, ctl);
