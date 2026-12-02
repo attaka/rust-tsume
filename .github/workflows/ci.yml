@@ -42,6 +42,27 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Clippy (research-frontier-witness)
         run: cargo clippy --all-targets --features research-frontier-witness -- -D warnings
+      - name: Verify crate package excludes third-party data
+        shell: bash
+        run: |
+          cargo package --list --quiet > "$RUNNER_TEMP/package-files.txt"
+          if grep -Eq '^(bench|docs|results_foundation)/' "$RUNNER_TEMP/package-files.txt"; then
+            echo "::error::third-party benchmark/research data leaked into the crate package"
+            cat "$RUNNER_TEMP/package-files.txt"
+            exit 1
+          fi
+
+  msrv:
+    name: MSRV (Rust 1.87)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.87.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check MSRV build (default features)
+        run: cargo check --all-targets
+      - name: Check MSRV build (all features)
+        run: cargo check --all-targets --all-features
 
   tests-and-soundness:
     name: Unit, Integration, Proof Verification & Fault Injection
