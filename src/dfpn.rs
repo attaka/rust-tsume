@@ -1337,7 +1337,7 @@ impl DfpnSolver {
             let app = self.t_apply_ns as f64 / 1e9;
             let rest = t_proof.as_secs_f64() - est - exp - app;
             eprintln!(
-                "profile: proof={:.2}s estimate={:.2}s ({} calls) expand_gen={:.2}s apply={:.2}s rest={:.2}s links={}",
+                "profile: proof={:.4}s estimate={:.4}s ({} calls) expand_gen={:.4}s apply={:.4}s rest={:.4}s links={}",
                 t_proof.as_secs_f64(), est, self.n_estimate, exp, app, rest, self.n_links
             );
         }
