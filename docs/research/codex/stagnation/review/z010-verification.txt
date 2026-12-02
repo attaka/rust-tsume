@@ -1,0 +1,10 @@
+   Compiling rust-tsume v0.1.0 (/tmp/stagnation-independent/checkout)
+    Finished `release` profile [optimized] target(s) in 5.31s
+     Running unittests src/lib.rs (target/release/build/rust-tsume/b6672c742eec57f0/out/rust_tsume-b6672c742eec57f0)
+
+running 1 test
+test dfpn::z010_observer_independent_proof_dag ... z010 observe=false visits=345 nodes=573 pv_plies=19 dag_nodes=78 bound=Some(19) direct=true
+z010 observe=true visits=345 nodes=573 pv_plies=19 dag_nodes=78 bound=Some(19) direct=true
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 1.52s

@@ -379,3 +379,43 @@ mod independent_observer_checks {
         );
     }
 }
+
+#[cfg(feature = "research-stagnation")]
+#[test]
+fn z010_observer_independent_proof_dag() {
+    use crate::proof::check_proof_dag;
+    use crate::solver::verify_pv;
+
+    let b =
+        Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1").unwrap();
+    let mut baseline = None;
+    for observe in [false, true] {
+        let mut s = DfpnSolver::new(10_000);
+        s.set_solve_mode(SolveMode::ProofDagOnly);
+        s.set_stagnation_telemetry(observe);
+        s.set_est_config(EST_DEPTH, EST_BUDGET, false);
+        s.set_keep_proofs(true);
+        let result = s.solve(&b);
+        let DfpnResult::Mate {
+            pv,
+            visits,
+            nodes,
+            pv_minimal,
+        } = result
+        else {
+            panic!("z010 requires verified ProofDagOnly mate: {result:?}");
+        };
+        assert!(verify_pv(&b, &pv) && !pv_minimal);
+        let dag = s.last_proof_dag().unwrap();
+        assert!(check_proof_dag(&b, dag));
+        assert_eq!(s.last_timings().refine_andor_us, 0);
+        let bound = s.last_proven_upper_bound();
+        println!("z010 observe={observe} visits={visits} nodes={nodes} pv_plies={} dag_nodes={} bound={bound:?} direct={}", pv.len(), dag.len(), s.last_timings().pp_root_extracted_direct);
+        let result = (pv, visits, nodes, dag.len(), bound);
+        if observe {
+            assert_eq!(baseline, Some(result));
+        } else {
+            baseline = Some(result);
+        }
+    }
+}
