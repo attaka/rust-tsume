@@ -693,6 +693,25 @@ impl ExactBoardKey {
             turn: b.turn,
         }
     }
+
+    /// Board-only hash pair of the keyed position (same values as
+    /// `Board::compute_board_hashes`); used when seeding the BoundedTtDfpn
+    /// transposition table from `SharedBounds`.
+    pub(crate) fn board_hashes(&self) -> (u64, u64) {
+        crate::board::board_hashes_from_squares(&self.squares, self.turn)
+    }
+
+    pub(crate) fn hand_black(&self) -> &[u8; 7] {
+        &self.hand_black
+    }
+
+    pub(crate) fn hand_white(&self) -> &[u8; 7] {
+        &self.hand_white
+    }
+
+    pub(crate) fn turn(&self) -> Color {
+        self.turn
+    }
 }
 
 impl Hash for ExactBoardKey {
