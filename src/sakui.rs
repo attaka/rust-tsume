@@ -334,6 +334,9 @@ pub fn derive_root_mating_moves(board: &Board, max_plies: usize, budget: u64) ->
 pub struct AlternativeVerdict {
     pub mv: Move,
     pub verdict: Verdict,
+    /// Further plies until mate when `verdict == Yes` (the alternative move
+    /// itself is not counted). `None` for No/Unknown and for an unbounded Yes.
+    pub mate_in: Option<usize>,
 }
 
 /// Per-ply explanation of a composed line: the chosen move and the bounded
@@ -344,6 +347,8 @@ pub struct PlyAnalysis {
     pub ply: usize,
     pub attacker: bool,
     pub chosen: Move,
+    /// Further plies until mate after the chosen move (not counting it).
+    pub chosen_mate_in: Option<usize>,
     pub alternatives: Vec<AlternativeVerdict>,
 }
 
@@ -358,6 +363,26 @@ pub struct LineAnalysis {
 /// length. `Yes` alternatives are mate/escape alternatives, so a `Yes` at an
 /// attacker ply is evidence of non-uniqueness (余詰); `No` is the reason the
 /// alternative is rejected. Unknown stays unknown.
+fn min_mate_after_attacker(board: &Board, max_plies: usize, budget: u64) -> Option<usize> {
+    for k in 0..=max_plies {
+        let mut ctx = Ctx::new(budget);
+        if defender_fails(board, k, &mut ctx) == Verdict::Yes {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn min_mate_after_defender(board: &Board, max_plies: usize, budget: u64) -> Option<usize> {
+    for k in 1..=max_plies {
+        let mut ctx = Ctx::new(budget);
+        if attacker_mates(board, k, &mut ctx) == Verdict::Yes {
+            return Some(k);
+        }
+    }
+    None
+}
+
 pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
     if !verify_line_modulo(board, line) {
         return LineAnalysis {
@@ -375,6 +400,12 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
         let pos = &positions[i];
         let attacker = i.is_multiple_of(2);
         let remaining = nominal_remaining(&positions, line, i);
+        let chosen_child = pos.apply(line[i]);
+        let chosen_mate_in = if attacker {
+            min_mate_after_attacker(&chosen_child, remaining, budget)
+        } else {
+            min_mate_after_defender(&chosen_child, remaining, budget)
+        };
         let mut alternatives = Vec::new();
         if attacker {
             for mv in checking_moves(pos) {
@@ -384,7 +415,16 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                 let child = pos.apply(mv);
                 let mut ctx = Ctx::new(budget);
                 let verdict = defender_fails(&child, remaining, &mut ctx);
-                alternatives.push(AlternativeVerdict { mv, verdict });
+                let mate_in = if verdict == Verdict::Yes {
+                    min_mate_after_attacker(&child, remaining, budget)
+                } else {
+                    None
+                };
+                alternatives.push(AlternativeVerdict {
+                    mv,
+                    verdict,
+                    mate_in,
+                });
             }
         } else {
             for mv in legal_moves(pos) {
@@ -394,13 +434,23 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                 let child = pos.apply(mv);
                 let mut ctx = Ctx::new(budget);
                 let verdict = attacker_mates(&child, remaining, &mut ctx);
-                alternatives.push(AlternativeVerdict { mv, verdict });
+                let mate_in = if verdict == Verdict::Yes {
+                    min_mate_after_defender(&child, remaining, budget)
+                } else {
+                    None
+                };
+                alternatives.push(AlternativeVerdict {
+                    mv,
+                    verdict,
+                    mate_in,
+                });
             }
         }
         plies.push(PlyAnalysis {
             ply: i + 1,
             attacker,
             chosen: line[i],
+            chosen_mate_in,
             alternatives,
         });
     }
@@ -408,4 +458,55 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
         line_valid: true,
         plies,
     }
+}
+
+/// Equal-length defender variations: alternative defences whose continuation
+/// mate length equals the chosen defence's continuation. `(ply, move)`.
+pub fn equal_length_variations(analysis: &LineAnalysis) -> Vec<(usize, Move)> {
+    let mut out = Vec::new();
+    for p in &analysis.plies {
+        if p.attacker {
+            continue;
+        }
+        let Some(chosen_len) = p.chosen_mate_in else {
+            continue;
+        };
+        for a in &p.alternatives {
+            if a.verdict == Verdict::Yes && a.mate_in == Some(chosen_len) {
+                out.push((p.ply, a.mv));
+            }
+        }
+    }
+    out
+}
+
+/// Natural-language rendering of a line analysis (goal 5). Measurements and
+/// verdicts only; it never presents an unknown as proven.
+pub fn render_analysis(analysis: &LineAnalysis) -> String {
+    use std::fmt::Write;
+    if !analysis.line_valid {
+        return "line invalid\n".to_string();
+    }
+    let mut out = String::new();
+    for p in &analysis.plies {
+        let side = if p.attacker { "attacker" } else { "defender" };
+        let chosen = match p.chosen_mate_in {
+            Some(n) => format!("{} (mate continues in {n} plies)", p.chosen.to_usi()),
+            None => p.chosen.to_usi().to_string(),
+        };
+        let _ = writeln!(out, "ply {} ({side}): {chosen}", p.ply);
+        for a in &p.alternatives {
+            let desc = match (a.verdict, a.mate_in) {
+                (Verdict::Yes, Some(n)) if p.attacker => {
+                    format!("also mates in {n} plies -- non-unique (余詰)")
+                }
+                (Verdict::Yes, Some(n)) => format!("also mates in {n} plies -- variation (変化)"),
+                (Verdict::Yes, None) => "also mates -- non-unique/variation".to_string(),
+                (Verdict::No, _) => "rejected: no mate within the nominal length".to_string(),
+                (Verdict::Unknown, _) => "unknown (budget exhausted)".to_string(),
+            };
+            let _ = writeln!(out, "  alt {}: {desc}", a.mv.to_usi());
+        }
+    }
+    out
 }
