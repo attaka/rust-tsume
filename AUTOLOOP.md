@@ -65,7 +65,7 @@ budget get `needs-human` even when CI is green.
 | iter | task | PR | CI | z076 | z010 | z027 | notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | A1 | #61 | local pass | mate 3/bound 9/min 1, 72 ms (legacy) / 40 ms (TT), RSS 4.9/45.9 MB | mate 19/bound 19/min 1, 190 ms / 149 ms, RSS 9.1/50.1 MB | mate 11/bound 11/min 1, 21,198 ms / 3,221 ms, RSS 37.9/63.7 MB | GHI family integration tests; default config, 120 s deadline, `RT_TT_MB=64`; legacy/TT |
-| 2 | A2 | — | local pass | mate 3/bound 9/min 1, 86 ms (legacy) / 41 ms (TT), RSS 4.8/45.8 MB | mate 19/bound 19/min 1, 191 ms / 149 ms, RSS 9.0/49.8 MB | mate 11/bound 11/min 1, 21,316 ms / 3,215 ms, RSS 37.2/63.0 MB | dn==0 HD reuse counters + disproof-reachability audit; same config as iter 1; timings within run-to-run noise |
+| 2 | A2 | #69 | local pass | mate 3/bound 9/min 1, 86 ms (legacy) / 41 ms (TT), RSS 4.8/45.8 MB | mate 19/bound 19/min 1, 191 ms / 149 ms, RSS 9.0/49.8 MB | mate 11/bound 11/min 1, 21,316 ms / 3,215 ms, RSS 37.2/63.0 MB | dn==0 HD reuse counters + disproof-reachability audit; same config as iter 1; timings within run-to-run noise |
 
 ## Outage fallback
 
