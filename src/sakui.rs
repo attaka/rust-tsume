@@ -167,7 +167,7 @@ pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
 /// Using the raw input length lets a futile interposition add plies and
 /// turns a longer non-unique line into a false tsumekawari (review P2).
 fn nominal_remaining(positions: &[Board], line: &[Move], i: usize) -> usize {
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         let (filtered, _) = crate::mudaai::filter_pv(&positions[i], &line[i..]);
         filtered.len().saturating_sub(1)
     } else if i + 1 < line.len() {
