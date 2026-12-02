@@ -11,6 +11,8 @@ fn derives_a_unique_mate_in_one() {
             assert_eq!(d.line.len(), 1);
             assert!(d.report.holds);
             assert!(d.analysis.line_valid);
+            assert!(!d.flags.tsumekawari);
+            assert!(!d.flags.surplus);
         }
         other => panic!("expected Derived, got {other:?}"),
     }
@@ -22,6 +24,7 @@ fn reports_an_ambiguous_sakui() {
     match derive_sakui(&board, 100_000, 2_000_000) {
         SakuiOutcome::Derived(d) => {
             assert!(!d.unique, "G*1b and G*2b both mate: {d:?}");
+            assert!(d.flags.tsumekawari);
             assert!(
                 d.analysis.plies[0]
                     .alternatives
@@ -41,4 +44,16 @@ fn nomate_is_reported() {
         derive_sakui(&board, 100_000, 2_000_000),
         SakuiOutcome::NoMate
     ));
+}
+
+#[test]
+fn surplus_hand_is_classified() {
+    // G*5b mates but one gold remains in hand -> 駒余り.
+    let board = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b 2G 1").unwrap();
+    match derive_sakui(&board, 100_000, 2_000_000) {
+        SakuiOutcome::Derived(d) => {
+            assert!(d.flags.surplus, "expected a surplus hand: {d:?}");
+        }
+        other => panic!("expected Derived, got {other:?}"),
+    }
 }

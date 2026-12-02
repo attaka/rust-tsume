@@ -13,6 +13,19 @@ use crate::mudaai;
 use crate::proof::verify_proof_dag_covering;
 use crate::sakui::{analyze_line, verify_sakui, LineAnalysis, SakuiReport, Verdict};
 
+/// Goal 4 classification flags for a derived line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SakuiFlags {
+    /// No attack alternative mates within the nominal length and the line holds.
+    pub unique: bool,
+    /// Some attacker alternative also mates (余詰 / non-uniqueness).
+    pub tsumekawari: bool,
+    /// Some defender alternative also mates (変化).
+    pub variations: bool,
+    /// The attacker still has pieces in hand at the mating leaf (駒余り).
+    pub surplus: bool,
+}
+
 /// A derived composed line and its independent checks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SakuiDerivation {
@@ -23,6 +36,7 @@ pub struct SakuiDerivation {
     /// True only when the line holds and no attacker alternative mates within
     /// the nominal remaining length.
     pub unique: bool,
+    pub flags: SakuiFlags,
     pub report: SakuiReport,
     pub analysis: LineAnalysis,
 }
@@ -52,16 +66,30 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
             let (line, _) = mudaai::filter_pv(board, &vp.pv);
             let report = verify_sakui(board, &line);
             let analysis = analyze_line(board, &line, alt_budget);
-            let unique = report.holds
-                && analysis
-                    .plies
-                    .iter()
-                    .filter(|p| p.attacker)
-                    .all(|p| p.alternatives.iter().all(|a| a.verdict != Verdict::Yes));
+            let tsumekawari = analysis
+                .plies
+                .iter()
+                .filter(|p| p.attacker)
+                .any(|p| p.alternatives.iter().any(|a| a.verdict == Verdict::Yes));
+            let variations = analysis
+                .plies
+                .iter()
+                .filter(|p| !p.attacker)
+                .any(|p| p.alternatives.iter().any(|a| a.verdict == Verdict::Yes));
+            let final_board = line.iter().fold(board.clone(), |b, mv| b.apply(*mv));
+            let surplus = final_board.hand(attacker).iter().any(|&n| n > 0);
+            let unique = report.holds && !tsumekawari;
+            let flags = SakuiFlags {
+                unique,
+                tsumekawari,
+                variations,
+                surplus,
+            };
             SakuiOutcome::Derived(SakuiDerivation {
                 line,
                 bound: vp.upper_bound,
                 unique,
+                flags,
                 report,
                 analysis,
             })
