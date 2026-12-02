@@ -33,3 +33,7 @@ date,cycle,experiment,corpus,metric,value,unit,sha,notes
 2026-12-02,C7,certified-reuse,GHI family 800,false_nomate+unknown,0+0,graphs,8b58e94,visits/arena identical to full-graph SCC oracle
 2026-12-02,C7,certified-reuse,random 1500,unknown,8,graphs,8b58e94,naive incremental FN on GHI family = 400 for contrast
 review-of-C7,adversarial,40000-graphs,0,0,see E7 addendum: soundness survives; wall-clock 9.3x gap at n=30 dense; Unknown gap 27 vs 2 per 1500 at scale
+2026-12-02,E11,cliff-attribution,seed17 n26 fwd900 back900 budget50k,walk_wall,>90 (timeout at 28k visits),s,HEAD,walk certifier cliff: cert_rec 601M at 20k visits ~ arena^1.7
+2026-12-02,E11,cliff-attribution,seed17 n26 fwd900 back900 budget50k,dag_wall,5.2,s,HEAD,same arena scale (1012355 entries): DAG processes the same-size arena fast; arena NOT suppressed
+2026-12-02,E11,cliff-attribution,seed17 n26 fwd900 back900 budget50k,oracle_wall,1.14,s,HEAD,SccConditioned oracle-only run; cert_rec=0; steps=100006 (2.0/visit)
+2026-12-02,E11,cliff-attribution,seed17 n26 fwd900 back900,arena_per_visit,~21,entries/visit,HEAD,signature fragmentation inside a single 26-node SCC (max_scc=26)
