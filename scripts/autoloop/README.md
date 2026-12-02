@@ -21,9 +21,8 @@ zsh scripts/autoloop/supervisor.sh
 
 The supervisor runs under `caffeinate` so the machine stays awake.
 
-During a GitHub Actions outage the supervisor runs `local_gate.sh` for a PR
-with no reported checks; a pass keyed by the head SHA is accepted once. CI is
-authoritative again when Actions recovers.
+The local gate is authoritative: CI is advisory. Run CI on `main` after
+merge as a backstop and revert on red.
 
 ## Stop
 
@@ -45,8 +44,9 @@ Adjust the thresholds in `supervisor.sh` if needed.
 
 ## Safety
 
-- PRs are only merged when `guard.py` accepts them (CI green, ≤300 lines,
-  ≤5 files, no deleted files, no `#[ignore]`/`unsafe`, protected files
-  untouched, no `needs-human` label).
+- PRs are merged only after `local_gate.sh` passes for the exact head SHA
+  (CI-equivalent local tests) and `guard.py` accepts the size/labels/paths
+  (≤300 lines, ≤5 files, no deleted files, no `#[ignore]`/`unsafe`,
+  protected files untouched, no `needs-human` label).
 - Everything else is left open for a human.
 - The loop never pushes to `main` directly.

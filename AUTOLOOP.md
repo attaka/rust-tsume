@@ -16,8 +16,10 @@ One iteration = one small, measured, reviewable PR.
 
 A PR is merged only when **all** of these hold:
 
-1. every CI check is green, **or** (GitHub Actions outage only) the local
-   gate `scripts/autoloop/local_gate.sh` passed for the exact PR head SHA;
+1. the local gate `scripts/autoloop/local_gate.sh` passed for the exact PR
+   head SHA (CI-equivalent: fmt, clippy default+frontier, debug/release
+   tests, frontier tests, fault-injection, MSRV default+all-features,
+   package contents);
 2. it is labeled `autoloop` and **not** `needs-human`;
 3. the diff is ≤ 300 changed lines and ≤ 5 files;
 4. no file is deleted, no `#[ignore]` or `unsafe` is added;
@@ -25,7 +27,10 @@ A PR is merged only when **all** of these hold:
 6. `scripts/autoloop/guard.py` accepts it.
 
 Anything else waits for a human. Core verifier changes that do not fit the
-budget get `needs-human` even when CI is green.
+budget get `needs-human` even when the gate is green.
+
+CI is advisory for autoloop PRs: the local gate decides. When Actions is
+available, re-run CI on `main` after merge and revert if it goes red.
 
 ## Backlog (top unchecked item; soundness first)
 

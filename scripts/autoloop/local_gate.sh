@@ -39,10 +39,16 @@ if [[ -n "$BASE" ]]; then
 fi
 
 cargo clippy --all-targets -- -D warnings || fail clippy
+cargo clippy --all-targets --features research-frontier-witness -- -D warnings || fail clippy-frontier
 cargo test --all-targets || fail debug-tests
 cargo test --release --all-targets || fail release-tests
+cargo test --release --all-targets --features research-frontier-witness || fail frontier-tests
 cargo test --release --features fault-injection --test tt_fault_injection_tests -- --test-threads=1 || fail fault-injection
 cargo +1.87.0 check --all-targets || fail msrv
+cargo +1.87.0 check --all-targets --all-features || fail msrv-all-features
+cargo package --list --quiet --allow-dirty > package-files.txt || fail package-list
+grep -Eq '^(bench|docs|results_foundation)/' package-files.txt && fail package-data
+true
 
 echo "ok $(date -u +%FT%TZ)" > "$OUT"
 echo "local gate passed: $SHA"
