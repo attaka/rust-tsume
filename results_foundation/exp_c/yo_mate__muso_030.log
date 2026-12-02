@@ -1,0 +1,18 @@
+id name YaneuraOuMateEngine 9.80git 64AVX2
+id author yaneurao
+option name Threads type spin default 4 min 1 max 1024
+option name NumaPolicy type string default auto
+option name USI_Ponder type check default false
+option name Stochastic_Ponder type check default false
+option name DepthLimit type spin default 0 min 0 max 2147483647
+option name NodesLimit type spin default 0 min 0 max 9223372036854775807
+option name DebugLogFile type string default <empty>
+option name USI_Hash type spin default 1024 min 1 max 33554432
+option name PvInterval type spin default 1000 min 0 max 100000
+option name SolverType type combo default 32bitNodeSolver var 32bitNodeSolver var 64bitNodeSolver
+usiok
+info string Using 1 thread
+info string DfPn memory allocation , USI_Hash = 256 [MB]
+readyok
+info time 5 nodes 6140 nps 1228000 hashfull 2 pv G*2c 2b2a P*2b 2a3a P*3b 3a4a 4e6c+ P*5b 6c5b 4a5b 6e6c+ 5b4a 6c5b 4a5b 6f6c+ 5b4a 6c5b 4a5b 6g6c+ 5b4a 6c5b 4a5b 6h6b+ 5b4a 6a5a 4b5a 3b3a+ 4a3a 6b3b
+checkmate G*2c 2b2a P*2b 2a3a P*3b 3a4a 4e6c+ P*5b 6c5b 4a5b 6e6c+ 5b4a 6c5b 4a5b 6f6c+ 5b4a 6c5b 4a5b 6g6c+ 5b4a 6c5b 4a5b 6h6b+ 5b4a 6a5a 4b5a 3b3a+ 4a3a 6b3b

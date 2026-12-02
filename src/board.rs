@@ -91,9 +91,8 @@ const fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
     x ^ (x >> 31)
 }
-const fn build_sq_table() -> [[u64; 81]; 28] {
+const fn build_sq_table_seeded(mut seed: u64) -> [[u64; 81]; 28] {
     let mut table = [[0u64; 81]; 28];
-    let mut seed = 0x12345678ABCDEF01u64;
     let mut i = 0;
     while i < 28 {
         let mut j = 0;
@@ -125,16 +124,31 @@ const fn build_hand_table() -> [[[u64; 20]; 7]; 2] {
     }
     table
 }
-pub static Z_SQ: [[u64; 81]; 28] = build_sq_table();
+pub static Z_SQ: [[u64; 81]; 28] = build_sq_table_seeded(0x12345678ABCDEF01u64);
+pub static Z_SQ2: [[u64; 81]; 28] = build_sq_table_seeded(0x9E3779B97F4A7C15u64);
 pub static Z_HAND: [[[u64; 20]; 7]; 2] = build_hand_table();
 pub const Z_TURN: u64 = 0xA0761D6478BD642F;
+pub const Z_TURN2: u64 = 0xE7037ED1A0B428DB;
 
 fn piece_key(piece: Piece, sq: Square) -> u64 {
     let idx = piece.kind.index() * 2 + (piece.color == Color::White) as usize;
     Z_SQ[idx][sq as usize]
 }
+fn piece_key2(piece: Piece, sq: Square) -> u64 {
+    let idx = piece.kind.index() * 2 + (piece.color == Color::White) as usize;
+    Z_SQ2[idx][sq as usize]
+}
 fn hand_key(color: Color, hk: HandKind, count: u8) -> u64 {
     Z_HAND[(color == Color::White) as usize][hk as usize][count as usize]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MoveUndo {
+    prev_hash: u64,
+    prev_board_hash: u64,
+    prev_board_hash2: u64,
+    captured: Option<Piece>,
+    prev_king_sq: [Option<Square>; 2],
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -144,6 +158,10 @@ pub struct Board {
     pub hand_white: [u8; 7],
     pub turn: Color,
     pub hash: u64,
+    pub board_hash: u64,
+    pub board_hash2: u64,
+    king_sq_cache: [Option<Square>; 2],
+    occ: [u128; 2],
 }
 
 impl Board {
@@ -159,14 +177,17 @@ impl Board {
             Color::White => &mut self.hand_white,
         }
     }
+    #[inline]
     pub fn king_sq(&self, color: Color) -> Option<Square> {
-        (0..81u8).find(|&sq| {
-            self.squares[sq as usize]
-                == Some(Piece {
-                    kind: PieceKind::King,
-                    color,
-                })
-        })
+        self.king_sq_cache[(color == Color::White) as usize]
+    }
+    #[inline]
+    pub fn occ(&self, color: Color) -> u128 {
+        self.occ[(color == Color::White) as usize]
+    }
+    #[inline]
+    pub fn occ_all(&self) -> u128 {
+        self.occ[0] | self.occ[1]
     }
 
     pub fn from_sfen(sfen: &str) -> Result<Board, String> {
@@ -180,6 +201,10 @@ impl Board {
             hand_white: [0; 7],
             turn: Color::Black,
             hash: 0,
+            board_hash: 0,
+            board_hash2: 0,
+            king_sq_cache: [None; 2],
+            occ: [0; 2],
         };
         let rows: Vec<&str> = parts[0].split('/').collect();
         if rows.len() != 9 {
@@ -201,7 +226,8 @@ impl Board {
                 let base = PieceKind::from_sfen_char(c)
                     .ok_or_else(|| format!("unknown piece char {c}"))?;
                 let kind = if promote_next {
-                    base.promoted().ok_or_else(|| format!("cannot promote {c}"))?
+                    base.promoted()
+                        .ok_or_else(|| format!("cannot promote {c}"))?
                 } else {
                     base
                 };
@@ -213,6 +239,12 @@ impl Board {
                 };
                 let sq = make_sq(file, rank as i32).ok_or("square out of range")?;
                 board.squares[sq as usize] = Some(Piece { kind, color });
+                board.occ[(color == Color::White) as usize] |= 1u128 << sq;
+                if kind == PieceKind::King
+                    && board.king_sq_cache[(color == Color::White) as usize].is_none()
+                {
+                    board.king_sq_cache[(color == Color::White) as usize] = Some(sq);
+                }
                 file += 1;
             }
             if file != 9 {
@@ -250,8 +282,8 @@ impl Board {
                     }
                     continue;
                 }
-                let hk = HandKind::from_piece_char(c)
-                    .ok_or_else(|| format!("unknown hand char {c}"))?;
+                let hk =
+                    HandKind::from_piece_char(c).ok_or_else(|| format!("unknown hand char {c}"))?;
                 let n = if count == 0 { 1 } else { count };
                 count = 0;
                 let color = if c.is_ascii_uppercase() {
@@ -271,6 +303,9 @@ impl Board {
             }
         }
         board.hash = board.compute_hash();
+        let (bh1, bh2) = board.compute_board_hashes();
+        board.board_hash = bh1;
+        board.board_hash2 = bh2;
         Ok(board)
     }
 
@@ -292,6 +327,24 @@ impl Board {
             h ^= Z_TURN;
         }
         h
+    }
+
+    /// Full 128-bit board-only hash pair (squares + turn, hands excluded);
+    /// `apply` maintains both values incrementally.
+    pub fn compute_board_hashes(&self) -> (u64, u64) {
+        let mut h1 = 0u64;
+        let mut h2 = 0u64;
+        for sq in 0..81u8 {
+            if let Some(p) = self.squares[sq as usize] {
+                h1 ^= piece_key(p, sq);
+                h2 ^= piece_key2(p, sq);
+            }
+        }
+        if self.turn == Color::White {
+            h1 ^= Z_TURN;
+            h2 ^= Z_TURN2;
+        }
+        (h1, h2)
     }
 
     pub fn to_sfen(&self) -> String {
@@ -356,46 +409,134 @@ impl Board {
         out
     }
 
-    /// Apply a (pseudo-legal or legal) move, returning the new board.
-    /// The Zobrist hash is updated incrementally.
-    pub fn apply(&self, mv: Move) -> Board {
-        let mut b = self.clone();
+    /// Apply a (pseudo-legal or legal) move in place, returning a [`MoveUndo`]
+    /// token for zero-allocation rollback via [`Board::unmake_move`].
+    #[inline]
+    pub fn make_move(&mut self, mv: Move) -> MoveUndo {
+        let prev_hash = self.hash;
+        let prev_board_hash = self.board_hash;
+        let prev_board_hash2 = self.board_hash2;
+        let prev_king_sq = self.king_sq_cache;
         let mover = self.turn;
-        let mut h = b.hash;
+        let m_idx = (mover == Color::White) as usize;
+        let mut h = prev_hash;
+        let mut bh1 = prev_board_hash;
+        let mut bh2 = prev_board_hash2;
+        let mut captured = None;
+
         match mv.from {
             None => {
                 let kind = mv.drop_kind.unwrap();
                 let hk = kind.as_hand_kind().unwrap();
-                let before = b.hand(mover)[hk as usize];
+                let before = self.hand(mover)[hk as usize];
                 h ^= hand_key(mover, hk, before);
-                b.hand_mut(mover)[hk as usize] -= 1;
+                self.hand_mut(mover)[hk as usize] -= 1;
                 h ^= hand_key(mover, hk, before - 1);
                 let piece = Piece { kind, color: mover };
-                b.squares[mv.to as usize] = Some(piece);
+                self.squares[mv.to as usize] = Some(piece);
+                self.occ[m_idx] |= 1u128 << mv.to;
                 h ^= piece_key(piece, mv.to);
+                bh1 ^= piece_key(piece, mv.to);
+                bh2 ^= piece_key2(piece, mv.to);
+                if piece.kind == PieceKind::King {
+                    self.king_sq_cache[m_idx] = Some(mv.to);
+                }
             }
             Some(from) => {
-                let mut piece = b.squares[from as usize].take().unwrap();
+                let mut piece = self.squares[from as usize].take().unwrap();
+                self.occ[(piece.color == Color::White) as usize] &= !(1u128 << from);
                 h ^= piece_key(piece, from);
-                if let Some(captured) = b.squares[mv.to as usize] {
-                    h ^= piece_key(captured, mv.to);
-                    if let Some(hk) = captured.kind.as_hand_kind() {
-                        let before = b.hand(mover)[hk as usize];
+                bh1 ^= piece_key(piece, from);
+                bh2 ^= piece_key2(piece, from);
+                captured = self.squares[mv.to as usize];
+                if let Some(cap) = captured {
+                    self.occ[(cap.color == Color::White) as usize] &= !(1u128 << mv.to);
+                    h ^= piece_key(cap, mv.to);
+                    bh1 ^= piece_key(cap, mv.to);
+                    bh2 ^= piece_key2(cap, mv.to);
+                    if cap.kind == PieceKind::King {
+                        self.king_sq_cache[(cap.color == Color::White) as usize] = None;
+                    }
+                    if let Some(hk) = cap.kind.as_hand_kind() {
+                        let before = self.hand(mover)[hk as usize];
                         h ^= hand_key(mover, hk, before);
-                        b.hand_mut(mover)[hk as usize] += 1;
+                        self.hand_mut(mover)[hk as usize] += 1;
                         h ^= hand_key(mover, hk, before + 1);
                     }
                 }
                 if mv.promote {
                     piece.kind = piece.kind.promoted().unwrap();
                 }
-                b.squares[mv.to as usize] = Some(piece);
+                if piece.kind == PieceKind::King {
+                    self.king_sq_cache[(piece.color == Color::White) as usize] = Some(mv.to);
+                }
+                self.squares[mv.to as usize] = Some(piece);
+                self.occ[(piece.color == Color::White) as usize] |= 1u128 << mv.to;
                 h ^= piece_key(piece, mv.to);
+                bh1 ^= piece_key(piece, mv.to);
+                bh2 ^= piece_key2(piece, mv.to);
             }
         }
-        b.turn = mover.opp();
+        self.turn = mover.opp();
         h ^= Z_TURN;
-        b.hash = h;
+        bh1 ^= Z_TURN;
+        bh2 ^= Z_TURN2;
+        self.hash = h;
+        self.board_hash = bh1;
+        self.board_hash2 = bh2;
+        MoveUndo {
+            prev_hash,
+            prev_board_hash,
+            prev_board_hash2,
+            captured,
+            prev_king_sq,
+        }
+    }
+
+    /// Roll back a move made by [`Board::make_move`], restoring exact prior state.
+    #[inline]
+    pub fn unmake_move(&mut self, mv: Move, undo: MoveUndo) {
+        self.turn = self.turn.opp();
+        let mover = self.turn;
+        let m_idx = (mover == Color::White) as usize;
+        match mv.from {
+            None => {
+                self.squares[mv.to as usize] = None;
+                self.occ[m_idx] &= !(1u128 << mv.to);
+                let hk = mv.drop_kind.unwrap().as_hand_kind().unwrap();
+                self.hand_mut(mover)[hk as usize] += 1;
+            }
+            Some(from) => {
+                let mut piece = self.squares[mv.to as usize].take().unwrap();
+                self.occ[(piece.color == Color::White) as usize] &= !(1u128 << mv.to);
+                if mv.promote {
+                    piece.kind = piece
+                        .kind
+                        .as_hand_kind()
+                        .map_or(piece.kind, HandKind::to_piece_kind);
+                }
+                if let Some(cap) = undo.captured {
+                    self.squares[mv.to as usize] = Some(cap);
+                    self.occ[(cap.color == Color::White) as usize] |= 1u128 << mv.to;
+                    if let Some(hk) = cap.kind.as_hand_kind() {
+                        self.hand_mut(mover)[hk as usize] -= 1;
+                    }
+                }
+                self.squares[from as usize] = Some(piece);
+                self.occ[(piece.color == Color::White) as usize] |= 1u128 << from;
+            }
+        }
+        self.hash = undo.prev_hash;
+        self.board_hash = undo.prev_board_hash;
+        self.board_hash2 = undo.prev_board_hash2;
+        self.king_sq_cache = undo.prev_king_sq;
+    }
+
+    /// Apply a (pseudo-legal or legal) move, returning the new board.
+    /// The Zobrist hashes and cached king squares are updated incrementally.
+    pub fn apply(&self, mv: Move) -> Board {
+        let mut b = self.clone();
+        b.make_move(mv);
         b
     }
 

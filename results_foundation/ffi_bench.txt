@@ -1,0 +1,4 @@
+ffi_noop_ns_per_call=3.74
+z010	ffi_count_checks=2	409.5ns	ffi_count_legal=38	764.3ns
+z147	ffi_count_checks=17	589.6ns	ffi_count_legal=43	744.0ns
+okamura-2004	ffi_count_checks=17	296.7ns	ffi_count_legal=312	1846.2ns

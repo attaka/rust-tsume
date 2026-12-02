@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "integration/**"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt-and-clippy:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check rustfmt on touched Rust files
+        shell: bash
+        run: |
+          BASE_REF="${{ github.base_ref }}"
+          if [ -z "$BASE_REF" ]; then
+            BASE_SHA=$(git rev-parse HEAD~1 2>/dev/null || echo "")
+          else
+            git fetch origin "$BASE_REF" --depth=50 || true
+            BASE_SHA=$(git merge-base HEAD "origin/$BASE_REF" || echo "")
+          fi
+          if [ -n "$BASE_SHA" ]; then
+            CHANGED_RS=$(git diff --name-only --diff-filter=AM "$BASE_SHA"...HEAD -- '*.rs' || true)
+            if [ -n "$CHANGED_RS" ]; then
+              rustfmt --check --edition 2021 $CHANGED_RS
+            else
+              echo "No changed .rs files relative to $BASE_SHA."
+            fi
+          fi
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets
+      - name: Clippy (research-frontier-witness)
+        run: cargo clippy --all-targets --features research-frontier-witness
+
+  tests-and-soundness:
+    name: Unit, Integration, Proof Verification & Fault Injection
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Full unit & integration tests (default)
+        run: cargo test --release --all-targets
+
+      - name: Full unit & integration tests (research-frontier-witness)
+        run: cargo test --release --all-targets --features research-frontier-witness
+
+      - name: Independent proof verification & representative regressions
+        run: |
+          cargo test --release --test proof_tests --test dominance_tests --test mudaai_tests --test sakui_tests --test shortest_tests
+          cargo test --release --test dfpn_tests -- z076 z010
+
+      - name: Conditional TT soundness, adversarial & fault-injection gates
+        shell: bash
+        run: |
+          if [ -f tests/tt_soundness_fix_tests.rs ]; then
+            cargo test --release --test tt_soundness_fix_tests -- --test-threads=1
+          fi
+          if [ -f tests/tt_adversarial_review_tests.rs ]; then
+            cargo test --release --test tt_adversarial_review_tests -- --test-threads=1
+          fi
+          if [ -f tests/tt_parallel_soundness_tests.rs ]; then
+            cargo test --release --test tt_parallel_soundness_tests -- --test-threads=1
+          fi
+          if [ -f tests/shortest_tt_adversarial_tests.rs ]; then
+            cargo test --release --test shortest_tt_adversarial_tests -- --test-threads=1
+          fi
+          if grep -q '^fault-injection[[:space:]]*=' Cargo.toml; then
+            cargo test --release --features fault-injection --test tt_fault_injection_tests -- --test-threads=1
+          fi
+          if grep -q '^research-tt-raw[[:space:]]*=' Cargo.toml; then
+            cargo check --release --features research-tt-raw --example tt_cert_perf
+          fi
+          if grep -q '^research-tt-experiments[[:space:]]*=' Cargo.toml; then
+            cargo test --release --features research-tt-experiments --test tt_dfpn_tests
+            if [ -f tests/tt_cycle_resolve_tests.rs ]; then
+              cargo test --release --features research-tt-experiments --test tt_cycle_resolve_tests -- --test-threads=1
+            fi
+          fi
+
+      - name: Validate benchmark runner syntax
+        run: |
+          if [ -f bench/run_corpus_bench.py ]; then
+            python3 -m py_compile bench/run_corpus_bench.py
+          fi

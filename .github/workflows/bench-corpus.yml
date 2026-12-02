@@ -1,0 +1,40 @@
+name: Corpus Benchmark (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Benchmark suite (corpus | phase_t | heldout)"
+        required: true
+        default: "corpus"
+      deadline_ms:
+        description: "Deadline per problem in ms"
+        required: true
+        default: "10000"
+      threads:
+        description: "Worker threads for rt TT engine (when available)"
+        required: true
+        default: "1"
+
+jobs:
+  benchmark:
+    name: Run Controlled Benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release bench_one
+        run: cargo build --release --example bench_one
+      - name: Execute corpus runner
+        run: |
+          python3 bench/run_corpus_bench.py \
+            --suite "${{ inputs.suite }}" \
+            --deadline-ms "${{ inputs.deadline_ms }}" \
+            --threads "${{ inputs.threads }}" \
+            --modes legacy \
+            --out bench/results/ci_corpus_bench.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corpus-bench-csv
+          path: bench/results/ci_corpus_bench.csv
