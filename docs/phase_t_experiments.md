@@ -109,4 +109,40 @@ Tested on commit `635977f` (`git_dirty=0`, 8 problems × 3 configs = 24 runs). E
 4. **Remaining gap to solve `okamura-2004` (Stage 4 target)**:
    - On `okamura-2004`, `T3_T4_tt` achieved **`1,874,143` dominance hits**, **`1,911,340` TT entries**, **`max_depth = 59`**, and **`7.22M` visits in 30s (`240.8k visits/s`)**, vs KomoringHeights' `55.5M` nodes in 30s (`1.81M nps`) — meaning **both** per-visit throughput (`~7.5x` behind KH due to cloning `Board` and eager `init_child` over ~40 checks per expand) and longer/deeper proof-power (`okamura-2004` wasn't solved in 30s single-threaded even by KH/FootprintTsume/shtsume!) need addressing to push `okamura-2004` all the way to `Mate`.
 
+---
+
+## Stage 4: Bitboard `occ`, Zero-Clone `make_move`/`unmake_move`, Allocation-Free `movegen`, and `def_cap`/`atk_cap` Generalization (`bench/results/phase_t_stage4.csv`, `ProofDagOnly`, 30s deadline)
+
+Tested on commit `e69a828` (`git_dirty=0`, 8 problems, `T3_T4_tt`). Every solved `mate` (7/7) passed independent `ProofDag` verification (`has_exact_dag=1`).
+
+### 1. Stage 4 30s Results vs Stage 3 & Stage 1 (`Config B` Baseline)
+
+| Problem | Stage 1 `Config B` (`1/300/0`) | Stage 2 `T1_T2_static_delay` | Stage 3 `T3_T4_tt` | **Stage 4 `T3_T4_tt`** | Stage 4 `visits` / `nodes` / `dom_hits` | Stage 4 `pvlen` / `dagB` / `RSS` | Exact DAG |
+|---|---|---|---|---|---|---|---:|
+| **`okamura-2004`** (59) | _unknown_ (30s, 476k v) | _unknown_ (3.4s cap) | _unknown_ (30s, 7.22M v) | _unknown_ (29,961 ms) | **14,324,160** (`478,094 v/s`) / 3.04M / **5.38M** | `-` / 24 B / **163.0 MB** | - |
+| **`z027`** (11) | 10,694 ms | 2,612 ms | 1,689 ms | **886 ms** (`12.1x` vs `B`) | 304,288 (`343,440 v/s`) / 166.6k / 27,978 | **11** / 3.89 KB / 163.5 MB | `1` |
+| **`z147`** (7) | _unknown_ (30s timeout) | 3,444 ms | 673 ms | **214 ms** (`total 2,358 ms`) | 122,750 (`573,598 v/s`) / 31.4k / 48,725 | 29 / 8.04 MB / 369.2 MB | `1` |
+| **`z206`** (43) | 13,634 ms | 550 ms | 991 ms | **437 ms** (`31.2x` vs `B`) | 85,848 (`196,449 v/s`) / 36.7k / 26,537 | 49 / 63.9 KB / 165.2 MB | `1` |
+| **`z010`** (19) | 165 ms | 9 ms | 8 ms | **5 ms** (`33.0x` vs `B`) | 1,711 (`342,200 v/s`) / 1,012 / 83 | 19 / 3.71 KB / 163.0 MB | `1` |
+| **`muso_030_shinkyoku`** (29) | 136 ms | 6 ms | 10 ms | **2 ms** (`68.0x` vs `B`) | 934 (`467,000 v/s`) / 464 / 87 | 29 / 7.76 KB / 163.0 MB | `1` |
+| **`toybox_01`** (3) | **0 ms** | **0 ms** | **0 ms** | **0 ms** | 150 / 122 / 0 | 3 / 240 B / 162.3 MB | `1` |
+| **`toybox_03`** (11) | 154 ms | 10 ms | 11 ms | **6 ms** (`25.7x` vs `B`) | 3,233 (`538,833 v/s`) / 1,892 / 84 | 11 / 960 B / 162.9 MB | `1` |
+
+### 2. Extended 180s Probe on `okamura-2004` (`RT_TT_MB=1024`, `ProofDagOnly`, commit `e69a828`)
+
+- **Command**: `RT_EST_MODE=static RT_DELAYED_INTER=1 RT_TT_ENGINE=1 RT_TT_MB=1024 RT_BENCH_SOLVE_MODE=proof_dag_only RT_BENCH_DEADLINE_MS=180000 RT_BENCH_VISIT_BUDGET=1000000000`
+- **Observed Result**:
+  - `verdict=unknown`, `proof_ms=179,739 ms`, `total_ms=180,001 ms`
+  - `visits=77,094,912` (`428,927 visits/s`), `nodes=13,550,695` TT entries, **`dom_hits=35,240,307`**, `max_depth=76`, `peak_rss_kb=657,744` (`642.3 MB` RSS).
+
+### 3. Stage 4 Analysis & Remaining Obstacles on `okamura-2004`
+
+1. **Throughput & Dominance Impact**:
+   - Eliminating `Board::clone` + switching `movegen` to bitboard `occ` loops + static offset slices doubled `okamura-2004` visit throughput (`240.8k -> 478.1k visits/s`, **`14.32M` visits in 30s** vs `7.22M` in Stage 3), and adding KH-grade `def_cap`/`atk_cap` upward generalization boosted `dom_hits` on `okamura-2004` by **2.9x** (`1.87M -> 5.38M` in 30s) and cut `z147` proof time another **3.1x** (`673 ms -> 214 ms`, total post-verified `2.36s`), `z027` **1.9x** (`1,689 -> 886 ms`, exact `11` plies), and `z206` **2.3x** (`991 -> 437 ms`, `85.8k` visits).
+2. **Why `okamura-2004` still did not settle in 180s / 77.1M visits (single-threaded)**:
+   - **Confluence double-counting (`sum_mask`)**: Without KomoringHeights-style `DoubleCountElimination` (`sum_mask`), open-board transpositions in `okamura-2004` accumulate inflated `(pn, dn)` sums across merged paths and drive `max_depth` out to `76` (beyond the 59-move line).
+   - **Lack of partial-board proof/disproof transfer (`FootprintTsume` `LemmaTable`)**: On an empty 9×9 board, every king shift leaves distant empty squares identical locally; whole-board Zobrist keys (`board_hash`) miss shifted king neighborhoods.
+   - **Check-generation branching & upfront child init**: Even after `order_checking_moves`, `init_child` evaluates all eager checks upfront (~40 checks on open board) and `checking_moves` still tests every pseudo-legal drop/board check sequentially without bitboard attack tables or lazy MovePicker.
+
+
 
