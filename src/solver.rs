@@ -8,9 +8,17 @@ use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SolveResult {
-    Mate { plies: usize, pv: Vec<Move>, nodes: u64 },
-    NoMateWithinDepth { nodes: u64 },
-    Unknown { nodes: u64 },
+    Mate {
+        plies: usize,
+        pv: Vec<Move>,
+        nodes: u64,
+    },
+    NoMateWithinDepth {
+        nodes: u64,
+    },
+    Unknown {
+        nodes: u64,
+    },
 }
 
 /// Pack a move into a u32 for memo keys.
@@ -123,11 +131,7 @@ impl Solver {
     }
 
     fn tt_fail_hit(&self, key: u64, plies_left: usize) -> bool {
-        self.use_tt
-            && self
-                .fail_memo
-                .get(&key)
-                .map_or(false, |&d| d >= plies_left)
+        self.use_tt && self.fail_memo.get(&key).is_some_and(|&d| d >= plies_left)
     }
 
     fn note_fail(&mut self, key: u64, plies_left: usize, rep_snapshot: u64) {
@@ -251,7 +255,7 @@ impl Solver {
             self.aborted = true;
             return false;
         }
-        if self.nodes % 1024 == 0 && self.cancelled() {
+        if self.nodes.is_multiple_of(1024) && self.cancelled() {
             self.aborted = true;
             return false;
         }
@@ -322,6 +326,7 @@ impl Solver {
     ///     enters the PV together with the attacker's best response,
     ///     with all plies counted.
     ///   - escaping: no response mates -- the node is not mate.
+    ///
     /// A node whose defences are all futile interpositions ends the
     /// PV only under the capture-collapsible criterion of
     /// `mudaai::is_mate_modulo` (the same criterion the independent
@@ -555,10 +560,10 @@ impl Solver {
                     line.append(&mut subpv);
                     if best_full
                         .as_ref()
-                        .map_or(true, |b: &Vec<Move>| line.len() < b.len())
+                        .is_none_or(|b: &Vec<Move>| line.len() < b.len())
                     {
                         best_full = Some(line);
-                        if best_full.as_ref().map_or(false, |b| b.len() <= 2) {
+                        if best_full.as_ref().is_some_and(|b| b.len() <= 2) {
                             break; // cannot do better than block + mate
                         }
                     }
@@ -568,7 +573,8 @@ impl Solver {
         path.remove(&akey);
         match best_full {
             Some(pv) if pv.len() <= l0 => {
-                self.futile_cache.insert((node_key, move_pack(&d)), pv.len());
+                self.futile_cache
+                    .insert((node_key, move_pack(&d)), pv.len());
                 Inter::Futile
             }
             Some(pv) => Inter::Meaningful(pv),
@@ -592,7 +598,7 @@ impl Solver {
             self.aborted = true;
             return None;
         }
-        if self.nodes % 1024 == 0 && self.cancelled() {
+        if self.nodes.is_multiple_of(1024) && self.cancelled() {
             self.aborted = true;
             return None;
         }
@@ -674,7 +680,7 @@ impl Solver {
                     Some(mut pv) => {
                         let mut line = vec![mv];
                         line.append(&mut pv);
-                        if best.as_ref().map_or(true, |b| line.len() > b.len()) {
+                        if best.as_ref().is_none_or(|b| line.len() > b.len()) {
                             best = Some(line);
                         }
                     }
