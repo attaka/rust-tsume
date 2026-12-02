@@ -1145,7 +1145,7 @@ impl<'a> GraphDfpn<'a> {
             let is_repetition_leaf =
                 !self.graph.mate_leaf[node.gid] && !self.graph.children[node.gid].is_empty();
             if is_repetition_leaf {
-                return walk.contains(&node.gid) || sig.map_or(false, |s| s.contains(&node.gid));
+                return walk.contains(&node.gid) || sig.is_some_and(|s| s.contains(&node.gid));
             }
             return true;
         }

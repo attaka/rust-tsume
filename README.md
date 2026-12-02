@@ -64,6 +64,24 @@ go mate 60000
 
 探索は `go mate`（ミリ秒）／`go depth`／`go nodes` に対応する。応答は `checkmate <手順>`、`checkmate nomate`（不詰の証明ができた場合のみ）、`checkmate timeout` のいずれかで、未証明を nomate と返すことはない。`USI_Hash` などのオプションは `setoption` で設定する。
 
+### 環境変数（実験・研究用）
+
+既定挙動は環境変数で切り替えられる。いずれも未設定時の既定値で動くため、通常利用では不要。研究用の `RT_BENCH_*` / `RT_STAGE_*` はベンチ・examples 側の設定で、`bench/README.md` を参照。
+
+| 変数 | 既定 | 意味 |
+| --- | --- | --- |
+| `RT_TT_ENGINE` | `0` | `1` で固定メモリ8-way TT の df-pn+ エンジン（証明書検証付き）を使う |
+| `RT_TT_MB` | `256` | `RT_TT_ENGINE=1` 時の TT サイズ（MiB） |
+| `RT_EST_MODE` | `legacy` | 末端推定モード（`legacy` / `static` / `adaptive`） |
+| `RT_EST_DEPTH` | `3` | 末端推定の深さ |
+| `RT_EST_BUDGET` | `1200` | 末端推定のノード予算 |
+| `RT_EST_LAZY` | `0` | `1` で末端推定を遅延実行 |
+| `RT_DELAYED_INTER` | `0` | `1` で合駒の遅延展開を使う |
+| `RT_KEEP_PROOFS` | `1` | `0` で証明 DAG を保持しない |
+| `RT_ROOT_REBUILD_NODES` | `50000` | ルート再構築のノード上限 |
+| `RT_ROOT_REBUILD_MS` | 無制限 | ルート再構築の時間上限（`none` で無制限） |
+| `RT_DFPN_PROFILE` | 未設定 | 設定すると探索プロファイルを stderr に出力 |
+
 ## ベンチマーク
 
 `bench/` に計測基盤（`run_matrix.py`）があり、コア作品 z076・z027・z147・z206・z010 を対象に推定設定などを再現可能な条件で比較する。使い方は `bench/README.md` を参照。
@@ -85,3 +103,8 @@ go mate 60000
 ## 開発の進め方
 
 変更は機能ブランチから `main` への Pull Request で入れる（`main` はブランチ保護の対象）。各作業は独立したコミットにし、テスト結果とともに記録する。具体的な不変条件は `AGENTS.md` に従う。
+
+## ライセンス
+
+- **ソースコード**（`src/`, `tests/`, `examples/`, ビルド設定）: MIT または Apache-2.0 のデュアルライセンス（[`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)）。利用時はいずれかを選択できる。ライセンスの選択は著作権者（Kotaro Ataka）による。
+- **第三者作の詰将棋作品・局面データ**（`bench/`, `docs/research/`, `results_foundation/` の一部）: 本プロジェクトのライセンス対象外。権利は各作者・出典元に帰属する。詳細と出典は [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) を参照。
