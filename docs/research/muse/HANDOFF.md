@@ -165,3 +165,67 @@ PR作成でサイクルを止めない。節目ではローカルコミットで
   未完の将来候補は NEXT.md 末尾（SFEN化、推定・遅延展開の
   モデル拡張、TCA、C3完全性天井の解消）。
 - PR #8／#9 とも未マージで本人の判断待ち。
+
+## Night run 2026-12-02 (owner instruction via relay)
+
+Autonomous loop continues overnight: Cycle 7 review ->
+Cycle 8 (signature compression) -> Cycle 9 (shogi layer)
+-> Cycle 10 (production integration, feature-flagged PR).
+Night protocol: local commit at each cycle end; pushes
+attempted but never blocking; unpushed items listed here.
+mate_within guard: DONE this evening (see PR #8 comment
+7315587321). Morning summary due in this file and in the
+chat's final report: cycles run, results, rejected
+hypotheses, remaining items.
+
+### Unpushed (night run)
+- (none as of 2026-12-02 ~01:00 JST: night-plan and
+  Cycle 8 partial commits pushed, remote 833ed9e.)
+
+## PR #8 MERGED (2026-12-02, owner approval at HEAD c3cb110)
+
+Merge commit 5cb8e4eecca1ed02144f46a2e887673459c94876;
+main now contains the Cycles 1-7 research foundation.
+Approval scope: research foundation only, NOT production
+adoption. Cycle 7's results remain provisional until its
+adversarial review returns. Owner's Cycle 8 additions:
+remove the scc_exact_solve dependence in certification,
+localize SCC recomputation, validate only affected
+certificates, DAG-ify disproof certificates (ProofDag
+commonality), and measure wall time / validation counts /
+SCC update time / peak memory, not just visits.
+
+## 2026-12-02 Cycle 8 status
+- Local commit ade2ebb, pushed (remote 117e707). Tests: 154 passed.
+- F15 fixed (canonical member-set diff); regression suite tests/cycle8_regression.rs includes the F15 case explicitly.
+- Re-baseline done post-F15 (examples/rebaseline.rs); E7 generation verdict was partly an F15 artifact (see EXPERIMENTS E8 part 3).
+- Profiling: certification walks are 88% of Certified time on dense graphs (43M calls); SCC recompute 0.009%, exact solves ~0. Memoization tried and REVERTED (F16).
+- Adopted: two-phase validation, hd-gate. Flag-only: cone differential (tail benefit only), no-exact. 2x target NOT met (~7-8x remains); the identified route is DAG certification (design in NEXT.md).
+- Adversarial review of Cycle 8 changes: spawned 2026-12-02, verdict pending. Unpushed: none.
+
+## 2026-12-02 Cycle 8 formally complete
+- Adversarial review: all 6 claims survive (27,120 Certified solves, controls 1,928 FN). Recorded in EXPERIMENTS.md E8 review addendum. Reviewer harness: examples/rev8_hunt.rs.
+- Cycle 9 in progress: 9-1 ProofDag comparison done (PROOFDAG_COMPARISON.md), 9-2 pre-measurement done (share potential 99.6% on dense), 9-3 DAG prototype (dag_certify, Req-set fixpoint, cert_dag flag, walk fallback) implemented; three-way comparison + performance evaluation next.
+
+## 2026-12-02 Cycle 9 status
+- DAG verifier (dag_certify, cert_dag flag): implemented, worklist fixpoint, adaptive threshold. Three-way equivalence exact on all corpora; dense p95 3.7x faster than walk verifier; 157 tests pass (incl. tests/cycle9_dag_regression.rs).
+- 2x-vs-oracle target NOT met (dense ~2.2-2.5x); next step = persistent incremental Req (see EXPERIMENTS E9 part 4).
+- Adversarial review of the DAG verifier: spawned 2026-12-02 (rev9 brief: genuineness invariant, cyclic proofs, history conditions, same-round mask interaction, worklist staleness, threshold edge). Verdict pending — Cycle 9 formal completion waits on it.
+- prod_audit (production solver position audit) is the bridge to Cycle 10; run next.
+- PUSHED 2026-12-02 morning on the owner's instruction: night commits 15ae8fd (Cycle 9 DAG verifier), 92ec788 (Cycle 9 review fixes), 75e5430 (Cycle 10 design) and follow-ups, via snapshot push. — snapshot push timed out on egress approval while the owner is asleep. Push when approval is available; do not treat as pushed. Previous remote head: 117e707.
+- Cycle 9 adversarial review: ALL 7 CLAIMS SURVIVE (~1.7M engaged DAG certifications, 0 false, 0 disagreements). Findings F1 (vacuous regression suite — fixed, engagement now asserted; recorded as F17), F2 (cap branches untested — fixed via test-only overrides), F3 (base-case order — fixed). 160 tests pass. Cycle 9 formally complete except the 2x-vs-oracle target, which remains unmet and is recorded as such.
+
+## 2026-12-02 night-run summary (Cycles 8-10)
+- Cycle 8: FORMALLY COMPLETE. Adversarial review: all 6 claims survive. 2x-vs-oracle target unmet (recorded).
+- Cycle 9: COMPLETE except the 2x target. Req-set DAG verifier built (dag_certify), three-way equivalence exact, dense p95 3.7x vs walk verifier; adversarial review all 7 claims survive (~1.7M engaged certifications); review findings F1/F2/F3 fixed (F17 recorded); 160 tests pass. PROOFDAG_COMPARISON.md records the agy照合; no duplicate implementation of agy's mate-side ProofDag.
+- Cycle 10: design study committed (CYCLE10_DESIGN.md — certified disproof sharing, staged, flag-gated; coordinate with agy E-3 DisproofPieces via Issue #7 before building). prod_audit done (E10): no false verdicts on 179 oracle-decided positions, unsafe GHI failure not reproduced at the shogi layer in this corpus; corpus limitation recorded.
+- Rejected this night: verification memoization (F16, slower); entry-point signatures (C8-H1, 7 FalseNoMate); bounded-signature fallback (C8-H2, collapses to full-history); cone-granular diff as default (kept as flag); dag-best extras (no gain beyond DAG+worklist).
+- Remaining: push the 5 unpushed local commits (approval-gated); Cycle 10 Stage 1 (needs Issue #7 coordination + owner scope approval for production changes); persistent incremental Req if the graph line continues; z206 stage-1 strict shortest proof still open.
+
+## 2026-12-02 P0 reconciliation done
+- Both parallel lines preserved: autonomous 0c059da, review-c9 1b0356c, this line cb17922. Common ancestor 442c46e.
+- RECONCILIATION.md: design differences (threshold, term_open, pop caps, sweep retention, methodology) + head-to-head (worklists equivalent within noise; verdicts identical everywhere).
+- Owner approved Cycles 9/10 results; production integration NOT approved. Priorities P1-P5 set by the owner (resumable prod_audit; fwd900/back900 n=26 cliff; Cycle 11 = persistent fixpoint per Theorem C; theory; independent review).
+
+## KEY RESULT (2026-12-02, user-designated important): the seed-17 cliff
+At n=26, fwd=900/back=900 per mille, seed 17 (single SCC spanning all 26 gids), the walk certifier cliffs (>90s by ~28k visits; cert_rec 601M at 20k visits, growing ~arena^1.7) while the DAG certifier finishes budget 50k in 5.2s and the full-graph oracle mode in 1.14s — at the SAME arena scale (~1.01M entries). Causal reading (measured in E12, user-accepted 2026-12-02): the DAG gain is NOT arena reduction — arena and unique-key counts are identical across modes at every budget; 100% of the gain is eliminating duplicate certification recomputation (walk cert_rec ~x6-9 per budget doubling vs dag pops ~x2). The DAG certifier pays ~2x peak RSS for its Req antichains (C12 target). Arena grows ~21 entries/visit from signature fragmentation (path∩SCC nearly unique). Full data: EXPERIMENTS.md E11 (+correction). Follow-up research ordered 2026-12-02: per-mode causal table, growth-model comparison, seed 7/17 structural commonality, signature-dominance reuse (subset signatures) with proof-or-no-merge discipline, real-shogi harvest, and an eventual same-limits comparison against the KHO mainline.

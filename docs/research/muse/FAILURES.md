@@ -196,3 +196,39 @@ asserts its anchor, and surprising behavior is traced
 before it is theorized about. The trace hooks (RT_TRACE)
 and arena/certify debug dumps added for this diagnosis
 are kept as research diagnostics.
+
+## F14 — Cycle 7 cost claim was visits-scoped, read as general
+My Cycle 7 summary claimed Certified's cost was
+"essentially identical" to the complete-graph oracle.
+True for visits and arena; false for wall-clock at
+n=30 density (~9.3x slower, certification overhead).
+First discoverer: adversarial reviewer. Lesson: cost
+claims must name their metric; visits are not time.
+This is why the owner's Cycle 8 directive (measure
+wall time, validation counts, SCC time, memory) matters.
+
+## F15 — refresh_scc partition diff is ID-based and over-fires
+The changed-set compares member sets keyed by Tarjan
+component IDs, which renumber between refreshes; an
+unchanged component can compare as changed, producing
+spurious merge events (11 events on a 14-node graph,
+per the Cycle 7 review). Downstream, spurious events
+trigger validations whose masking accidentally aided
+completeness — so the precise cycle gate (C8-H6)
+"regressed" Unknown 0->1 on mutations by removing
+accidents, not by missing real merges. Fix direction:
+canonical (ID-independent) partition diff, then
+re-baseline every mode that consumes merge events.
+First discoverer: Cycle 7 adversarial reviewer
+(over-inclusion note); impact identified in Cycle 8.
+
+## F16 — Memoized certification: fewer calls, more time (Cycle 8)
+Claim attempted: memoize walk-independent subtree results across one validation round to cut the 43M cert_rec calls on dense graphs. Measured: calls fell to 30M, but validation time ROSE (8.1s -> 22.3s with Vec signature keys; 10.5s with interned u32 keys). Two compounding causes: (1) most subtree results in dense cyclic graphs are walk-DEPENDENT (repetition leaves are everywhere), so the reusable fraction is small; (2) per-call key handling (clone/hash/lookup) is paid on all 30M calls to save a minority. Lesson: for walk-shaped costs, count the DEPENDENT fraction before building reuse machinery; reuse pays only when the independent fraction dominates. Reverted completely (owner rule: ineffective changes are not adopted).
+
+## F17 — Regression suite asserted DAG verdicts where the DAG never engaged (Cycle 9, found by the Cycle 9 adversarial reviewer)
+- What: the original tests/cycle9_dag_regression.rs used graphs of 4-21 arena entries, all below the 64-decided-entry engagement threshold; dag_us was 0 in every case, so every asserted "DAG" verdict was a walk verdict. E9's claim "all known counterexamples pass under the DAG verifier" was therefore NOT supported by that suite (it is supported by the reviewer's own engaged corpora and, after the fix, by the rewritten suite).
+- Root cause: the engagement threshold was added after the tests were designed, and the tests never asserted engagement. Same family as F13 (silent no-op): an optimization/gate quietly disabling the very path under test.
+- Countermeasure: any test claiming a gated path's verdict must assert the path engaged (dag_us > 0 and dag_certified + dag_fallback > 0). The suite was rewritten with root-at-index-0 tilings sized to engage; cap-overflow and pop-cap paths are exercised via test-only overrides (review F2). Review F3 (base-case order asymmetry, completeness-only) was fixed to match cert_rec exactly.
+
+## F18 — the positive control that could not fail (2026-12-02)
+The C11 plan required the UNSOUND reverse-inclusion reuse to produce FalseNoMate on the GHI family as a positive control. It produced none (nor anywhere else) — only Unknown growth. Root cause, verified by reading cert_rec: certification checks each decided entry's ENTIRE derivation against that entry's OWN stored signature plus derivation-internal ancestors; a derivation assembled through a bogus reuse contains repetition leaves claiming ancestors outside the certified entry's signature, so certification fails and the entry is masked. Architectural consequence: in the Certified design, materialize-level sharing choices (exact, subset, superset, even adversarial) cannot manufacture false verdicts — they move completeness and performance only; the entire soundness burden sits in certification. The hunt's sensitivity is still validated, but by completeness damage (rev: Unknown 9->76 on random), not by false verdicts. A false-verdict positive control requires bypassing certification itself (e.g. the unsafe modes of Cycles 3/6, where FalseNoMate=400 was observed). C11_THEORY.md T1/T2 should be read with this scope: they characterize when certificates TRANSFER (productivity), which is what the implementation exploits; soundness of the whole remains the certifier's.
