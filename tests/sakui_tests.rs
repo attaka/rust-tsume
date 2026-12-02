@@ -3,7 +3,9 @@ use rust_tsume::kif::sakui_line_from_kif;
 use rust_tsume::sakui::{verify_sakui, verify_sakui_with_budget};
 
 fn usi_line(s: &str) -> Vec<Move> {
-    s.split_whitespace().map(|t| Move::from_usi(t).unwrap()).collect()
+    s.split_whitespace()
+        .map(|t| Move::from_usi(t).unwrap())
+        .collect()
 }
 
 #[test]
@@ -31,10 +33,7 @@ fn sakui_budget_exhaustion_is_unknown_not_no_mate() {
     // Regression (review P0-1, 2026-12-01): with a starved budget the
     // verifier must report unknowns and withhold `holds`, not count
     // unexamined alternatives as non-mating.
-    let b = Board::from_sfen(
-        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
-    )
-    .unwrap();
+    let b = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let line = usi_line("7e7b+ 9d9g 7f7c");
     // Budget 0: nothing that needs search nodes can be proven, so
     // every defence alternative (which needs at least one attacker
@@ -64,10 +63,7 @@ fn sakui_budget_exhaustion_is_unknown_not_no_mate() {
 
 #[test]
 fn z076_solves_as_composed() {
-    let b = Board::from_sfen(
-        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
-    )
-    .unwrap();
+    let b = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let line = usi_line("7e7b+ 9d9g 7f7c");
     let report = verify_sakui(&b, &line);
     assert!(report.line_valid);
@@ -76,4 +72,19 @@ fn z076_solves_as_composed() {
         "z076 sakui should hold: defences={:?} attackers={:?}",
         report.defences, report.attackers
     );
+}
+
+#[test]
+fn mudaai_interposition_is_not_a_false_alternative() {
+    // Review P2: the same composed mate in one, written with the futile
+    // interposition P*1e / 1f1e, must not turn the longer 1d3b+ into a
+    // tsumekawari. The alternative search uses the nominal (mudaai-filtered)
+    // remaining length.
+    let board = Board::from_sfen("6G1k/4S4/9/8B/9/8R/9/9/K8 b p 1").unwrap();
+    let short = usi_line("1d2c+");
+    let long = usi_line("1d2c+ P*1e 1f1e");
+    let short_report = verify_sakui(&board, &short);
+    let long_report = verify_sakui(&board, &long);
+    assert!(short_report.holds, "short: {short_report:?}");
+    assert!(long_report.holds, "long: {long_report:?}");
 }
