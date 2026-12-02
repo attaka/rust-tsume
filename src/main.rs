@@ -1,6 +1,33 @@
 use rust_tsume::board::Board;
 use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
 
+const USAGE: &str = "\
+usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--sakui \"<USI moves>\"] [--max-plies N] [--node-limit N]
+       rust-tsume --kif-to-usi <KIF file>
+       rust-tsume [usi|--usi]";
+
+fn die(message: &str) -> ! {
+    eprintln!("error: {message}");
+    eprintln!("{USAGE}");
+    std::process::exit(2);
+}
+
+fn take_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
+    match args.get(*i + 1) {
+        Some(value) => {
+            *i += 2;
+            value.as_str()
+        }
+        None => die(&format!("{flag} requires a value")),
+    }
+}
+
+fn parse_value<T: std::str::FromStr>(args: &[String], i: &mut usize, flag: &str) -> T {
+    let raw = take_value(args, i, flag);
+    raw.parse()
+        .unwrap_or_else(|_| die(&format!("invalid value for {flag}: {raw}")))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     // USI engine mode: no arguments (how USI GUIs launch an engine),
@@ -9,8 +36,16 @@ fn main() {
         rust_tsume::usi::run();
         return;
     }
+    if args[1] == "-h" || args[1] == "--help" {
+        println!("{USAGE}");
+        return;
+    }
     if args[1] == "--kif-to-usi" {
-        let text = std::fs::read_to_string(&args[2]).expect("read KIF file");
+        let path = args
+            .get(2)
+            .unwrap_or_else(|| die("--kif-to-usi requires a KIF file path"));
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| die(&format!("cannot read {path}: {e}")));
         match rust_tsume::kif::sakui_line_from_kif(&text) {
             Ok(moves) => {
                 let usi: Vec<String> = moves.iter().map(|m| m.to_usi()).collect();
@@ -22,6 +57,9 @@ fn main() {
             }
         }
         return;
+    }
+    if args[1].starts_with('-') {
+        die(&format!("unknown option: {}", args[1]));
     }
     let sfen = &args[1];
     let mut max_plies: usize = 9;
@@ -45,21 +83,15 @@ fn main() {
                 i += 1;
             }
             "--sakui" => {
-                sakui_line = Some(args[i + 1].clone());
-                i += 2;
+                sakui_line = Some(take_value(&args, &mut i, "--sakui").to_string());
             }
             "--max-plies" => {
-                max_plies = args[i + 1].parse().expect("max-plies number");
-                i += 2;
+                max_plies = parse_value(&args, &mut i, "--max-plies");
             }
             "--node-limit" => {
-                node_limit = args[i + 1].parse().expect("node-limit number");
-                i += 2;
+                node_limit = parse_value(&args, &mut i, "--node-limit");
             }
-            other => {
-                eprintln!("unknown arg: {other}");
-                std::process::exit(2);
-            }
+            other => die(&format!("unknown arg: {other}")),
         }
     }
     let board = Board::from_sfen(sfen).unwrap_or_else(|e| {
@@ -133,8 +165,7 @@ fn main() {
                 if !proof_only {
                     let (filtered, removed) = rust_tsume::mudaai::filter_pv(&board, &pv);
                     if removed > 0 {
-                        let usi_f: Vec<String> =
-                            filtered.iter().map(|m| m.to_usi()).collect();
+                        let usi_f: Vec<String> = filtered.iter().map(|m| m.to_usi()).collect();
                         println!(
                             "without mudaai ({} pair(s) removed): mate in {}: {}",
                             removed,
