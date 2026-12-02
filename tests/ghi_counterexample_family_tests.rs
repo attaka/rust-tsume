@@ -151,6 +151,88 @@ fn legacy_engine_ghi_family_never_contradicts_oracle() {
 }
 
 #[test]
+fn legacy_history_dependent_dn0_is_never_reused_off_path() {
+    // A2: with the stopgap enabled, a definite disproof (`dn == 0`) that
+    // carries the `history_dependent` flag is never reused to settle a
+    // different path, and a definite `NoMate` never rests on such a node
+    // (including the stale-flag residual of GHI.md §3).
+    let mut tainted_unknowns = 0usize;
+    let mut nomates = 0usize;
+    for case in GHI_FAMILY {
+        let board = Board::from_sfen(case.sfen).unwrap();
+        let mut s = legacy_solver();
+        let verdict = s.solve(&board);
+        assert_eq!(
+            s.hd_disproof_reused(),
+            0,
+            "history-dependent dn == 0 was reused off-path ({}): {}",
+            case.note,
+            case.sfen
+        );
+        assert_eq!(
+            s.hd_disproof_tt_stale(),
+            0,
+            "stale-flag TT disproof exposure on the family ({}): {}",
+            case.note,
+            case.sfen
+        );
+        if matches!(verdict, DfpnResult::NoMate { .. }) {
+            assert!(
+                !s.nomate_disproof_touches_history(),
+                "legacy NoMate rests on a history-dependent disproof ({}): {}",
+                case.note,
+                case.sfen
+            );
+            nomates += 1;
+        } else if !matches!(verdict, DfpnResult::Mate { .. }) && s.nomate_disproof_touches_history()
+        {
+            tainted_unknowns += 1;
+        }
+    }
+    // Non-vacuity: the family contains a safe NoMate and stopgap
+    // downgrades whose disproof genuinely touches history.
+    assert!(nomates >= 1, "too few clean NoMate verdicts: {nomates}");
+    assert!(
+        tainted_unknowns >= 2,
+        "the family must exercise history-tainted disproofs: {tainted_unknowns}"
+    );
+}
+
+#[test]
+fn legacy_stopgap_blocks_dn0_history_and_unsafe_reuses_it() {
+    // `9/7k1/9/9/9/8R/9/9/9 b G 1`: the stopgap actually refuses to share
+    // `dn == 0` history-dependent nodes here (`hd_disproof_blocked > 0`),
+    // and the verdict stays non-definite. The test-only unsafe toggle
+    // reproduces the shared, path-dependent disproof that the stopgap
+    // refused -- exactly the "definite verdict on another path" failure
+    // mode A2 guards against.
+    let board = Board::from_sfen("9/7k1/9/9/9/8R/9/9/9 b G 1").unwrap();
+
+    let mut safe = legacy_solver();
+    let safe_verdict = safe.solve(&board);
+    assert!(
+        !matches!(safe_verdict, DfpnResult::NoMate { .. }),
+        "the stopgap must not report a history-dependent disproof as NoMate"
+    );
+    assert!(
+        safe.hd_disproof_blocked() > 0,
+        "this position must exercise the dn == 0 history-dependent share guard"
+    );
+    assert_eq!(safe.hd_disproof_reused(), 0);
+
+    let mut unsafe_sharing = legacy_solver();
+    unsafe_sharing.set_ghi_unsafe_for_testing(true);
+    assert!(
+        matches!(unsafe_sharing.solve(&board), DfpnResult::NoMate { .. }),
+        "pre-stopgap sharing must reproduce the shared, history-dependent disproof"
+    );
+    assert!(
+        unsafe_sharing.hd_disproof_reused() > 0,
+        "unsafe sharing must reuse dn == 0 history-dependent nodes"
+    );
+}
+
+#[test]
 fn legacy_ghi_stopgap_downgrades_cyclic_disproof() {
     // The lone-rook vs lone-king position is no-mate (the oracle closes the
     // 6,966-node graph). df-pn's disproof runs through repetition leaves and

@@ -39,8 +39,13 @@ available, re-run CI on `main` after merge and revert if it goes red.
       `tests/ghi_counterexample_family_tests.rs` over the shogi hunt family
       (`GHI.md` §6): oracle parity, legacy stopgap downgrade, verified TT
       proof/disproof certificates.
-- [ ] A2 [safe] Instrument `dn == 0 && history_dependent` reuse; assert in tests
-      that it never becomes a definite verdict on another path.
+- [x] A2 [safe] Instrument `dn == 0 && history_dependent` reuse; assert in tests
+      that it never becomes a definite verdict on another path. Added
+      `hd_disproof_blocked` / `hd_disproof_reused` counters and a
+      disproof-reachability audit (`nomate_disproof_touches_history`); new
+      family tests pin that safe mode never reuses a path-dependent
+      `dn == 0`, a definite `NoMate` never rests on one, and the unsafe
+      toggle reproduces the reuse.
 - [ ] A3 [flag] Add `RT_GHI_STRICT=1` path-dependence separation (default
       unchanged; no behavior change without the flag).
 - [ ] A4 [flag] Differential tests strict vs current: z076/z010/z027 plus random
@@ -54,8 +59,8 @@ available, re-run CI on `main` after merge and revert if it goes red.
 
 ## State
 
-- iteration: 1
-- last merged: — (A1 open; supervisor merges)
+- iteration: 2
+- last merged: A1 (#61); A2 redo open (PR #69 closed for unrelated CI red)
 - strikes: 0
 - started: 2026-12-03
 - stop: create `scripts/autoloop/STOP`
@@ -65,6 +70,7 @@ available, re-run CI on `main` after merge and revert if it goes red.
 | iter | task | PR | CI | z076 | z010 | z027 | notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | A1 | #61 | local pass | mate 3/bound 9/min 1, 72 ms (legacy) / 40 ms (TT), RSS 4.9/45.9 MB | mate 19/bound 19/min 1, 190 ms / 149 ms, RSS 9.1/50.1 MB | mate 11/bound 11/min 1, 21,198 ms / 3,221 ms, RSS 37.9/63.7 MB | GHI family integration tests; default config, 120 s deadline, `RT_TT_MB=64`; legacy/TT |
+| 2 | A2 | #84 | local pass | mate 3/bound 9/min 1, 45 ms (legacy) / 22 ms (TT), RSS 16.8/57.4 MB | mate 19/bound 19/min 1, 116 ms / 67 ms, RSS 17.4/57.9 MB | mate 11/bound 11/min 1, 21,975 ms / 1,747 ms, RSS 29.6/57.6 MB | dn==0 HD reuse counters + disproof-reachability audit; redo of closed PR #69 on updated main; same config as iter 1; min of 2 reps, within noise of the main baseline re-measured here (66/21, 106/62, 20,791/1,643 ms) |
 
 ## Outage fallback
 
