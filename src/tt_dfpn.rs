@@ -194,8 +194,54 @@ enum LookupHit {
 const CLUSTER_WAYS: usize = 8;
 type Cluster = [TtEntry; CLUSTER_WAYS];
 
+#[derive(Clone, Copy)]
+struct DceAux {
+    parent_lo: u64,
+    parent_ha: u32,
+    parent_hd: u32,
+    sum_mask: u64,
+}
+
+impl Default for DceAux {
+    fn default() -> Self {
+        Self {
+            parent_lo: 0,
+            parent_ha: 0,
+            parent_hd: 0,
+            sum_mask: u64::MAX,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DceFrame {
+    key_lo: u64,
+    ha: u32,
+    hd: u32,
+    is_or: bool,
+    sum_mask: u64,
+    best_idx: Option<usize>,
+    delta_minus_best: u32,
+    child_start: usize,
+    child_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct BranchRootEdge {
+    root_lo: u64,
+    root_ha: u32,
+    root_hd: u32,
+    root_is_or: bool,
+    child_lo: u64,
+    child_ha: u32,
+    child_hd: u32,
+}
+
+const ANCESTOR_SEARCH_THRESHOLD: u32 = 3;
+
 pub struct TtTable {
     clusters: Vec<Cluster>,
+    dce_aux: Vec<[DceAux; CLUSTER_WAYS]>,
     mask: usize,
     generation: u8,
     stored_entries: usize,
@@ -221,9 +267,16 @@ impl TtTable {
     fn with_cluster_pow2(num_clusters: usize) -> Self {
         Self {
             clusters: vec![[TtEntry::default(); CLUSTER_WAYS]; num_clusters],
+            dce_aux: Vec::new(),
             mask: num_clusters - 1,
             generation: 0,
             stored_entries: 0,
+        }
+    }
+
+    pub fn enable_dce(&mut self) {
+        if self.dce_aux.len() != self.clusters.len() {
+            self.dce_aux = vec![[DceAux::default(); CLUSTER_WAYS]; self.clusters.len()];
         }
     }
 
@@ -232,6 +285,11 @@ impl TtTable {
         for c in &mut self.clusters {
             for e in c.iter_mut() {
                 *e = TtEntry::default();
+            }
+        }
+        for c in &mut self.dce_aux {
+            for a in c.iter_mut() {
+                *a = DceAux::default();
             }
         }
         self.stored_entries = 0;
@@ -443,6 +501,103 @@ impl TtTable {
             amount,
             meta: TtEntry::pack_meta(is_or, gen, best_mv),
         };
+        if !self.dce_aux.is_empty() {
+            self.dce_aux[idx][target] = DceAux::default();
+        }
+    }
+
+    #[inline]
+    fn lookup_dce_sum_mask(
+        &self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+    ) -> u64 {
+        if self.dce_aux.is_empty() {
+            return u64::MAX;
+        }
+        let idx = self.cluster_idx(key_lo);
+        let cluster = &self.clusters[idx];
+        for (i, e) in cluster.iter().enumerate() {
+            if e.valid()
+                && e.key_lo == key_lo
+                && e.key_hi == key_hi
+                && e.is_or() == is_or
+                && e.hand_atk == hand_atk
+                && e.hand_def == hand_def
+            {
+                return self.dce_aux[idx][i].sum_mask;
+            }
+        }
+        u64::MAX
+    }
+
+    #[inline]
+    fn lookup_dce_node(
+        &self,
+        key_lo: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+    ) -> Option<(u32, u32, u64, u32, u32)> {
+        if self.dce_aux.is_empty() {
+            return None;
+        }
+        let idx = self.cluster_idx(key_lo);
+        let cluster = &self.clusters[idx];
+        for (i, e) in cluster.iter().enumerate() {
+            if e.valid()
+                && e.key_lo == key_lo
+                && e.is_or() == is_or
+                && e.hand_atk == hand_atk
+                && e.hand_def == hand_def
+            {
+                let aux = self.dce_aux[idx][i];
+                if aux.parent_lo != 0 {
+                    return Some((e.pn, e.dn, aux.parent_lo, aux.parent_ha, aux.parent_hd));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_dce_meta(
+        &mut self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+        parent: Option<(u64, u32, u32)>,
+        sum_mask: u64,
+    ) {
+        if self.dce_aux.is_empty() {
+            return;
+        }
+        let idx = self.cluster_idx(key_lo);
+        let cluster = &self.clusters[idx];
+        for (i, e) in cluster.iter().enumerate() {
+            if e.valid()
+                && e.key_lo == key_lo
+                && e.key_hi == key_hi
+                && e.is_or() == is_or
+                && e.hand_atk == hand_atk
+                && e.hand_def == hand_def
+            {
+                let aux = &mut self.dce_aux[idx][i];
+                aux.sum_mask = sum_mask;
+                if let Some((plo, pha, phd)) = parent {
+                    aux.parent_lo = plo;
+                    aux.parent_ha = pha;
+                    aux.parent_hd = phd;
+                }
+                return;
+            }
+        }
     }
 }
 
@@ -713,6 +868,7 @@ pub struct TtSearchStats {
     pub max_depth: usize,
     pub dom_proof_hits: u64,
     pub dom_disproof_hits: u64,
+    pub dce_triggers: u64,
     pub proof_ms: u128,
     pub proof_us: u64,
 }
@@ -722,6 +878,7 @@ pub struct TtSolver {
     attacker_color: Color,
     use_dominance: bool,
     delayed_interpositions: bool,
+    double_count_elim: bool,
     visit_budget: u64,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
@@ -729,8 +886,11 @@ pub struct TtSolver {
     max_depth: usize,
     dom_proof_hits: u64,
     dom_disproof_hits: u64,
+    dce_triggers: u64,
     aborted: bool,
     path: Vec<u64>,
+    dce_stack: Vec<DceFrame>,
+    dce_child_pool: Vec<(u64, u32, u32)>,
 }
 
 impl TtSolver {
@@ -740,6 +900,7 @@ impl TtSolver {
             attacker_color: Color::Black,
             use_dominance: true,
             delayed_interpositions: true,
+            double_count_elim: false,
             visit_budget: 100_000_000,
             stop: None,
             deadline: None,
@@ -747,8 +908,11 @@ impl TtSolver {
             max_depth: 0,
             dom_proof_hits: 0,
             dom_disproof_hits: 0,
+            dce_triggers: 0,
             aborted: false,
             path: Vec::with_capacity(256),
+            dce_stack: Vec::with_capacity(256),
+            dce_child_pool: Vec::with_capacity(2048),
         }
     }
 
@@ -756,6 +920,13 @@ impl TtSolver {
         let mut s = Self::new(1);
         s.tt = TtTable::with_clusters_for_test(clusters_pow2);
         s
+    }
+
+    pub fn set_double_count_elim(&mut self, on: bool) {
+        self.double_count_elim = on;
+        if on {
+            self.tt.enable_dce();
+        }
     }
 
     pub fn configure(
@@ -794,8 +965,11 @@ impl TtSolver {
         self.max_depth = 0;
         self.dom_proof_hits = 0;
         self.dom_disproof_hits = 0;
+        self.dce_triggers = 0;
         self.aborted = false;
         self.path.clear();
+        self.dce_stack.clear();
+        self.dce_child_pool.clear();
 
         let mut work = board.clone();
         let t0 = Instant::now();
@@ -819,8 +993,116 @@ impl TtSolver {
             max_depth: self.max_depth,
             dom_proof_hits: self.dom_proof_hits,
             dom_disproof_hits: self.dom_disproof_hits,
+            dce_triggers: self.dce_triggers,
             proof_ms: elapsed.as_millis(),
             proof_us: elapsed.as_micros() as u64,
+        }
+    }
+
+    fn eliminate_double_count(
+        &mut self,
+        child_key: (u64, u32, u32),
+        node_key: (u64, u32, u32, bool),
+    ) {
+        let (child_lo, child_ha, child_hd) = child_key;
+        let (n_lo, n_ha, n_hd, n_is_or) = node_key;
+        let stack_len = self.dce_stack.len();
+        if stack_len < 2 {
+            return;
+        }
+        let mut cur_lo = child_lo;
+        let mut cur_ha = child_ha;
+        let mut cur_hd = child_hd;
+        let mut cur_is_or = !n_is_or;
+        let mut last_pn = INF;
+        let mut last_dn = INF;
+        let mut pn_flag = true;
+        let mut dn_flag = true;
+
+        for step in 0..stack_len {
+            if !pn_flag && !dn_flag {
+                break;
+            }
+            let Some((pn, dn, parent_lo, parent_ha, parent_hd)) =
+                self.tt.lookup_dce_node(cur_lo, cur_is_or, cur_ha, cur_hd)
+            else {
+                break;
+            };
+            if step == 0 && parent_lo == n_lo && parent_ha == n_ha && parent_hd == n_hd {
+                break;
+            }
+            if dn > last_dn.saturating_add(ANCESTOR_SEARCH_THRESHOLD) {
+                dn_flag = false;
+            }
+            if pn > last_pn.saturating_add(ANCESTOR_SEARCH_THRESHOLD) {
+                pn_flag = false;
+            }
+            let expected_parent_is_or = !cur_is_or;
+            let in_ancestors = self.dce_stack[..stack_len - 1].iter().any(|f| {
+                f.key_lo == parent_lo
+                    && f.ha == parent_ha
+                    && f.hd == parent_hd
+                    && f.is_or == expected_parent_is_or
+            });
+            if in_ancestors {
+                if (expected_parent_is_or && dn_flag) || (!expected_parent_is_or && pn_flag) {
+                    let edge = BranchRootEdge {
+                        root_lo: parent_lo,
+                        root_ha: parent_ha,
+                        root_hd: parent_hd,
+                        root_is_or: expected_parent_is_or,
+                        child_lo: cur_lo,
+                        child_ha: cur_ha,
+                        child_hd: cur_hd,
+                    };
+                    for idx in (0..stack_len - 1).rev() {
+                        let f = &mut self.dce_stack[idx];
+                        if f.key_lo == edge.root_lo
+                            && f.ha == edge.root_ha
+                            && f.hd == edge.root_hd
+                            && f.is_or == edge.root_is_or
+                        {
+                            let mut changed = false;
+                            if let Some(bi) = f.best_idx {
+                                if bi < 64 && (f.sum_mask & (1u64 << bi)) != 0 {
+                                    f.sum_mask &= !(1u64 << bi);
+                                    changed = true;
+                                }
+                            }
+                            let pool =
+                                &self.dce_child_pool[f.child_start..f.child_start + f.child_len];
+                            for (j, &(ck_lo, ck_ha, ck_hd)) in pool.iter().enumerate() {
+                                if ck_lo == edge.child_lo
+                                    && ck_ha == edge.child_ha
+                                    && ck_hd == edge.child_hd
+                                {
+                                    if j < 64 && (f.sum_mask & (1u64 << j)) != 0 {
+                                        f.sum_mask &= !(1u64 << j);
+                                        changed = true;
+                                    }
+                                    break;
+                                }
+                            }
+                            if changed {
+                                self.dce_triggers += 1;
+                            }
+                            break;
+                        }
+                        if f.is_or == edge.root_is_or
+                            && f.delta_minus_best > ANCESTOR_SEARCH_THRESHOLD
+                        {
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            cur_lo = parent_lo;
+            cur_ha = parent_ha;
+            cur_hd = parent_hd;
+            cur_is_or = expected_parent_is_or;
+            last_pn = pn;
+            last_dn = dn;
         }
     }
 
@@ -1199,9 +1481,12 @@ impl TtSolver {
             (mvs, ds)
         };
 
-        if let Some(hmv) = hint_mv {
-            if let Some(pos) = moves[..defer_start].iter().position(|&m| m == hmv) {
-                moves.swap(0, pos);
+        let use_dce = self.double_count_elim && reprove_avoid.is_none();
+        if !use_dce {
+            if let Some(hmv) = hint_mv {
+                if let Some(pos) = moves[..defer_start].iter().position(|&m| m == hmv) {
+                    moves.swap(0, pos);
+                }
             }
         }
 
@@ -1211,6 +1496,82 @@ impl TtSolver {
             children.push(self.init_child(board, mv, !is_or, reprove_avoid));
         }
 
+        let dce_parent = if use_dce {
+            self.dce_stack.last().map(|f| (f.key_lo, f.ha, f.hd))
+        } else {
+            None
+        };
+        let dce_pool_start = self.dce_child_pool.len();
+        if use_dce {
+            let init_sum_mask = self.tt.lookup_dce_sum_mask(
+                board.board_hash,
+                board.board_hash2,
+                is_or,
+                cur_atk_bits,
+                cur_def_bits,
+            );
+            for c in &children {
+                self.dce_child_pool
+                    .push((c.board_hash, c.atk_bits, c.def_bits));
+            }
+            self.dce_stack.push(DceFrame {
+                key_lo: board.board_hash,
+                ha: cur_atk_bits,
+                hd: cur_def_bits,
+                is_or,
+                sum_mask: init_sum_mask,
+                best_idx: None,
+                delta_minus_best: 0,
+                child_start: dce_pool_start,
+                child_len: children.len(),
+            });
+        }
+
+        let out = self.search_inner_loop(
+            board,
+            is_or,
+            thpn,
+            thdn,
+            reprove_avoid,
+            visits_at_entry,
+            cur_atk,
+            cur_def,
+            cur_atk_bits,
+            cur_def_bits,
+            hint_mv,
+            moves,
+            &mut children,
+            use_dce,
+            dce_parent,
+        );
+
+        if use_dce {
+            self.dce_stack.pop();
+            self.dce_child_pool.truncate(dce_pool_start);
+        }
+
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_inner_loop(
+        &mut self,
+        board: &mut Board,
+        is_or: bool,
+        thpn: u32,
+        thdn: u32,
+        reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+        visits_at_entry: u64,
+        cur_atk: [u8; 7],
+        cur_def: [u8; 7],
+        cur_atk_bits: u32,
+        cur_def_bits: u32,
+        hint_mv: Option<Move>,
+        moves: Vec<Move>,
+        children: &mut Vec<ChildState>,
+        use_dce: bool,
+        dce_parent: Option<(u64, u32, u32)>,
+    ) -> SearchNodeOut {
         let mut loop_hd = false;
         let mut last_best_mv: Option<Move> = hint_mv;
 
@@ -1219,12 +1580,18 @@ impl TtSolver {
                 return (1, 1, false, None, None);
             }
 
+            let frame_sum_mask = if use_dce {
+                self.dce_stack.last().map_or(u64::MAX, |f| f.sum_mask)
+            } else {
+                u64::MAX
+            };
             let deferred_remaining = moves.len() - children.len();
             let any_child_hd = children.iter().any(|c| c.hd);
 
             let (pn_n, dn_n, settled_idx) = if is_or {
                 let mut pn_min = INF;
                 let mut dn_sum = 0u32;
+                let mut dn_max = 0u32;
                 let mut winner = None;
                 for (i, c) in children.iter().enumerate() {
                     if c.pn < pn_min {
@@ -1233,9 +1600,25 @@ impl TtSolver {
                             winner = Some(i);
                         }
                     }
-                    dn_sum = sat_add(dn_sum, c.dn);
+                    if use_dce {
+                        if i < 64 && ((frame_sum_mask >> i) & 1) != 0 {
+                            dn_sum = sat_add(dn_sum, c.dn);
+                        } else if c.dn > dn_max {
+                            dn_max = c.dn;
+                        }
+                    } else {
+                        dn_sum = sat_add(dn_sum, c.dn);
+                    }
                 }
-                (pn_min, dn_sum, winner)
+                (
+                    pn_min,
+                    if use_dce {
+                        sat_add(dn_sum, dn_max)
+                    } else {
+                        dn_sum
+                    },
+                    winner,
+                )
             } else {
                 let defer_pen = if deferred_remaining > 0 {
                     (deferred_remaining as u32).div_ceil(8)
@@ -1244,6 +1627,7 @@ impl TtSolver {
                 };
                 let mut dn_min = INF;
                 let mut pn_sum = defer_pen;
+                let mut pn_max = 0u32;
                 let mut clear_refute = None;
                 let mut any_refute = None;
                 for (i, c) in children.iter().enumerate() {
@@ -1258,12 +1642,25 @@ impl TtSolver {
                             clear_refute = Some(i);
                         }
                     }
-                    pn_sum = sat_add(pn_sum, c.pn);
+                    if use_dce {
+                        if i < 64 && ((frame_sum_mask >> i) & 1) != 0 {
+                            pn_sum = sat_add(pn_sum, c.pn);
+                        } else if c.pn > pn_max {
+                            pn_max = c.pn;
+                        }
+                    } else {
+                        pn_sum = sat_add(pn_sum, c.pn);
+                    }
                 }
                 if deferred_remaining > 0 && dn_min == INF {
                     dn_min = 1;
                 }
-                (pn_sum, dn_min, clear_refute.or(any_refute))
+                let final_pn = if use_dce {
+                    sat_add(pn_sum, pn_max)
+                } else {
+                    pn_sum
+                };
+                (final_pn, dn_min, clear_refute.or(any_refute))
             };
 
             if pn_n == 0 {
@@ -1280,7 +1677,7 @@ impl TtSolver {
                     debug_assert_eq!(children.len(), moves.len());
                     let mut atk_need = [0u8; 7];
                     let mut def_cap = MAX_HAND;
-                    for c in &children {
+                    for c in children.iter() {
                         let (c_atk, c_def) = c.ph.unwrap_or((cur_atk, cur_def));
                         for (dst, src) in atk_need.iter_mut().zip(c_atk.iter()) {
                             if *src > *dst {
@@ -1334,7 +1731,7 @@ impl TtSolver {
                     if all_clear {
                         let mut def_need = [0u8; 7];
                         let mut atk_cap = MAX_HAND;
-                        for c in &children {
+                        for c in children.iter() {
                             let (c_cap, c_need) = c.dh.unwrap();
                             for (dst, src) in def_need.iter_mut().zip(c_need.iter()) {
                                 if *src > *dst {
@@ -1429,18 +1826,35 @@ impl TtSolver {
                     last_best_mv,
                     self.use_dominance,
                 );
+                if use_dce {
+                    self.tt.store_dce_meta(
+                        board.board_hash,
+                        board.board_hash2,
+                        is_or,
+                        cur_atk_bits,
+                        cur_def_bits,
+                        dce_parent,
+                        frame_sum_mask,
+                    );
+                }
                 return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
             }
 
             let mut best_i: Option<usize> = None;
-            let mut best_key = INF;
+            let mut best_key = (INF, true);
             for (i, c) in children.iter().enumerate() {
                 if c.pn == 0 || c.dn == 0 || c.reprove_blocked || self.path.contains(&c.hash) {
                     continue;
                 }
                 let k = if is_or { c.pn } else { c.dn };
-                if k < best_key {
-                    best_key = k;
+                let not_hint = if use_dce {
+                    Some(c.mv) != hint_mv
+                } else {
+                    false
+                };
+                let cand = (k, not_hint);
+                if cand < best_key {
+                    best_key = cand;
                     best_i = Some(i);
                 }
             }
@@ -1448,7 +1862,18 @@ impl TtSolver {
             if best_i.is_none() {
                 if !is_or && deferred_remaining > 0 {
                     let next_mv = moves[children.len()];
-                    children.push(self.init_child(board, next_mv, !is_or, reprove_avoid));
+                    let child = self.init_child(board, next_mv, !is_or, reprove_avoid);
+                    if use_dce {
+                        self.dce_child_pool.push((
+                            child.board_hash,
+                            child.atk_bits,
+                            child.def_bits,
+                        ));
+                        if let Some(f) = self.dce_stack.last_mut() {
+                            f.child_len += 1;
+                        }
+                    }
+                    children.push(child);
                     continue;
                 }
                 return (pn_n, dn_n, true, None, None);
@@ -1456,6 +1881,12 @@ impl TtSolver {
             let best_i = best_i.unwrap();
 
             let mut second_val = INF;
+            let mut sum_except_best = if !is_or && deferred_remaining > 0 {
+                (deferred_remaining as u32).div_ceil(8)
+            } else {
+                0
+            };
+            let mut max_except_best = 0u32;
             for (j, c) in children.iter().enumerate() {
                 if j == best_i {
                     continue;
@@ -1464,10 +1895,39 @@ impl TtSolver {
                 if k < second_val {
                     second_val = k;
                 }
+                if use_dce {
+                    let cd = if is_or { c.dn } else { c.pn };
+                    if j < 64 && ((frame_sum_mask >> j) & 1) != 0 {
+                        sum_except_best = sat_add(sum_except_best, cd);
+                    } else if cd > max_except_best {
+                        max_except_best = cd;
+                    }
+                }
             }
 
             let (bpn, bdn) = (children[best_i].pn, children[best_i].dn);
-            let (thpn_c, thdn_c) = if is_or {
+            let (thpn_c, thdn_c) = if use_dce {
+                let best_in_sum = best_i < 64 && ((frame_sum_mask >> best_i) & 1) != 0;
+                if is_or {
+                    let c_thdn = if thdn >= INF {
+                        INF
+                    } else if best_in_sum {
+                        thdn.saturating_sub(sat_add(sum_except_best, max_except_best))
+                    } else {
+                        thdn.saturating_sub(sum_except_best)
+                    };
+                    (thpn.min(sat_add(second_val, 1)), c_thdn)
+                } else {
+                    let c_thpn = if thpn >= INF {
+                        INF
+                    } else if best_in_sum {
+                        thpn.saturating_sub(sat_add(sum_except_best, max_except_best))
+                    } else {
+                        thpn.saturating_sub(sum_except_best)
+                    };
+                    (c_thpn, thdn.min(sat_add(second_val, 1)))
+                }
+            } else if is_or {
                 (
                     thpn.min(sat_add(second_val, 1)),
                     sat_add(thdn.saturating_sub(dn_n), bdn),
@@ -1482,10 +1942,39 @@ impl TtSolver {
             if bpn >= thpn_c || bdn >= thdn_c {
                 if !is_or && deferred_remaining > 0 {
                     let next_mv = moves[children.len()];
-                    children.push(self.init_child(board, next_mv, !is_or, reprove_avoid));
+                    let child = self.init_child(board, next_mv, !is_or, reprove_avoid);
+                    if use_dce {
+                        self.dce_child_pool.push((
+                            child.board_hash,
+                            child.atk_bits,
+                            child.def_bits,
+                        ));
+                        if let Some(f) = self.dce_stack.last_mut() {
+                            f.child_len += 1;
+                        }
+                    }
+                    children.push(child);
                     continue;
                 }
                 return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
+            }
+
+            if use_dce {
+                let delta_n = if is_or { dn_n } else { pn_n };
+                let bdelta = if is_or { bdn } else { bpn };
+                if let Some(f) = self.dce_stack.last_mut() {
+                    f.best_idx = Some(best_i);
+                    f.delta_minus_best = delta_n.saturating_sub(bdelta);
+                }
+                let (c_lo, c_ha, c_hd) = (
+                    children[best_i].board_hash,
+                    children[best_i].atk_bits,
+                    children[best_i].def_bits,
+                );
+                self.eliminate_double_count(
+                    (c_lo, c_ha, c_hd),
+                    (board.board_hash, cur_atk_bits, cur_def_bits, is_or),
+                );
             }
 
             let mv = children[best_i].mv;

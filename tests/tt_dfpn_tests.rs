@@ -317,3 +317,91 @@ fn dfpn_default_configuration_is_unchanged() {
         other => panic!("expected default Mate on z076, got {other:?}"),
     }
 }
+
+#[test]
+fn tt_engine_double_count_elim_engages_and_is_sound() {
+    // 1. Oracle parity across mate, no-mate, cycles, double-king with DCE enabled.
+    let positions = [
+        "4k4/9/4P4/9/9/9/9/9/9 b G 1",
+        "4k4/9/9/9/9/9/9/9/9 b P 1",
+        "9/9/9/9/4k4/9/9/9/9 b - 1",
+        "4k4/9/4P4/9/9/9/9/9/9 b 2G 1",
+        "3pkp3/9/3p1p3/9/4R4/9/9/9/9 b B2p 1",
+        "9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1",
+        "9/9/9/9/9/9/4p4/9/4K4 w g 1",
+        "4k4/9/4G4/9/9/9/9/4r4/4K4 b G 1",
+    ];
+    for sfen in positions {
+        let board = Board::from_sfen(sfen).unwrap();
+        let (expected, _) = oracle_solve(&board, 20_000);
+        let mut s = DfpnSolver::new(50_000);
+        s.set_use_tt_engine(true);
+        s.set_tt_mb(1);
+        s.set_tt_dce(true);
+        s.set_delayed_interpositions(true);
+        s.set_solve_mode(SolveMode::ProofDagOnly);
+
+        match (expected, s.solve(&board)) {
+            (OracleVerdict::Mate(_), DfpnResult::Mate { .. }) => {
+                let dag = s
+                    .last_proof_dag()
+                    .expect("Mate must attach strict ProofDag");
+                assert_eq!(
+                    check_proof_dag_for_controlled(
+                        &board,
+                        dag,
+                        board.turn,
+                        &mut Control::unlimited()
+                    ),
+                    Ok(true)
+                );
+            }
+            (OracleVerdict::NoMate, DfpnResult::NoMate { .. }) => {}
+            (OracleVerdict::Unknown, DfpnResult::Unknown { .. }) => {}
+            (exp, got) => panic!("DCE parity mismatch on {sfen}: expected {exp:?}, got {got:?}"),
+        }
+    }
+
+    // 2. Engagement check (F17): confluent mates trigger DCE (> 0) and produce verified ProofDag.
+    let mut total_dce = 0u64;
+    for sfen in [
+        "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+        "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+        "4k4/9/PPPPPPPPP/9/9/9/9/9/9 b B4L2rb4g4s4n9p 1",
+    ] {
+        let board = Board::from_sfen(sfen).unwrap();
+        let mut s = DfpnSolver::new(2_000_000);
+        s.set_use_tt_engine(true);
+        s.set_tt_mb(4);
+        s.set_tt_dce(true);
+        s.set_delayed_interpositions(true);
+        s.set_solve_mode(SolveMode::ProofDagOnly);
+        match s.solve(&board) {
+            DfpnResult::Mate { .. } => {
+                total_dce += s.last_tt_dce_triggers();
+                let dag = s.last_proof_dag().unwrap();
+                assert_eq!(
+                    check_proof_dag_for_controlled(
+                        &board,
+                        dag,
+                        board.turn,
+                        &mut Control::unlimited()
+                    ),
+                    Ok(true)
+                );
+                assert!(verify_proof_dag_covering(
+                    &board,
+                    dag,
+                    board.turn,
+                    &mut Control::unlimited()
+                )
+                .is_ok());
+            }
+            other => panic!("expected Mate with DCE on {sfen}, got {other:?}"),
+        }
+    }
+    assert!(
+        total_dce > 0,
+        "expected DoubleCountElimination to trigger at least once on confluent mates"
+    );
+}

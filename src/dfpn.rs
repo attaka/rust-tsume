@@ -325,6 +325,10 @@ pub struct DfpnSolver {
     use_tt_engine: bool,
     /// Transposition table size in MiB when `use_tt_engine` is enabled.
     tt_mb: usize,
+    /// Enable KomoringHeights-style DoubleCountElimination in `TtSolver` (`RT_TT_DCE=1`).
+    tt_dce: bool,
+    /// Last `dce_triggers` counter from `TtSolver`.
+    last_tt_dce_triggers: u64,
 }
 
 /// Independent resource cap for root fallback `build_proof_for_with_control`
@@ -922,6 +926,10 @@ impl DfpnSolver {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(256),
+            tt_dce: std::env::var("RT_TT_DCE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            last_tt_dce_triggers: 0,
         }
     }
 
@@ -993,6 +1001,18 @@ impl DfpnSolver {
 
     pub fn tt_mb(&self) -> usize {
         self.tt_mb
+    }
+
+    pub fn set_tt_dce(&mut self, on: bool) {
+        self.tt_dce = on;
+    }
+
+    pub fn tt_dce(&self) -> bool {
+        self.tt_dce
+    }
+
+    pub fn last_tt_dce_triggers(&self) -> u64 {
+        self.last_tt_dce_triggers
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
@@ -1455,11 +1475,13 @@ impl DfpnSolver {
             self.stop.clone(),
             self.deadline,
         );
+        engine.set_double_count_elim(self.tt_dce);
         let stats = engine.solve(board);
         self.last_proof_ms = stats.proof_ms;
         self.last_timings.proof_search_us = stats.proof_us;
         self.max_depth = stats.max_depth;
         self.dominance_hits = stats.dom_proof_hits + stats.dom_disproof_hits;
+        self.last_tt_dce_triggers = stats.dce_triggers;
         let visits = stats.visits;
         let nodes = stats.tt_entries;
 
