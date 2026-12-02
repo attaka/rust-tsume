@@ -674,8 +674,8 @@ impl ProofDag {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct ExactBoardKey {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExactBoardKey {
     hash: u64,
     squares: [Option<Piece>; 81],
     hand_black: [u8; 7],
@@ -684,7 +684,7 @@ struct ExactBoardKey {
 }
 
 impl ExactBoardKey {
-    fn from_board(b: &Board) -> Self {
+    pub(crate) fn from_board(b: &Board) -> Self {
         Self {
             hash: b.hash,
             squares: b.squares,
@@ -1092,6 +1092,225 @@ pub fn verify_proof_dag_covering(
         pv,
         visited_nodes: ctl.nodes_used().saturating_sub(start_nodes),
     }))
+}
+
+/// Interior node hint indexed from a strictly verified [`ProofDag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DagNodeHint {
+    pub exact_plies: usize,
+    pub proof_id: ProofId,
+    pub attack_move: Option<Move>,
+}
+
+/// Traverse a verified [`ProofDag`] once from `board` under [`Control`] and
+/// map every reachable [`ExactBoardKey`] to its forced-mate `exact_plies`,
+/// `ProofId`, and (at attacker nodes) `attack_move` hint.
+pub(crate) fn index_proof_dag_controlled(
+    board: &Board,
+    dag: &ProofDag,
+    attacker: Color,
+    ctl: &mut Control,
+) -> Result<Option<HashMap<ExactBoardKey, DagNodeHint>>, StopReason> {
+    #[allow(clippy::too_many_arguments)]
+    fn rec(
+        board: &Board,
+        id: ProofId,
+        dag: &ProofDag,
+        attacker: Color,
+        visiting: &mut [bool],
+        memo: &mut HashMap<(ProofId, ExactBoardKey), Option<usize>>,
+        hints: &mut HashMap<ExactBoardKey, DagNodeHint>,
+        ctl: &mut Control,
+    ) -> Result<Option<usize>, StopReason> {
+        ctl.step()?;
+        let idx = id.0 as usize;
+        if idx >= dag.nodes.len() || visiting[idx] {
+            return Ok(None);
+        }
+        let bkey = ExactBoardKey::from_board(board);
+        let mkey = (id, bkey);
+        if let Some(&cached) = memo.get(&mkey) {
+            return Ok(cached);
+        }
+        visiting[idx] = true;
+        let computed: Result<Option<(usize, Option<Move>)>, StopReason> = match &dag.nodes[idx] {
+            ProofDagNode::Mated => {
+                if board.turn == attacker.opp()
+                    && in_check(board, board.turn)
+                    && legal_moves(board).is_empty()
+                {
+                    Ok(Some((0, None)))
+                } else {
+                    Ok(None)
+                }
+            }
+            ProofDagNode::Attack { mv, child } => {
+                if board.turn != attacker || !checking_moves(board).contains(mv) {
+                    Ok(None)
+                } else if let Some(sub) = rec(
+                    &board.apply(*mv),
+                    *child,
+                    dag,
+                    attacker,
+                    visiting,
+                    memo,
+                    hints,
+                    ctl,
+                )? {
+                    Ok(Some((1 + sub, Some(*mv))))
+                } else {
+                    Ok(None)
+                }
+            }
+            ProofDagNode::Defend { replies } => {
+                if board.turn != attacker.opp() {
+                    Ok(None)
+                } else {
+                    let legal = legal_moves(board);
+                    if legal.is_empty() {
+                        if in_check(board, board.turn) {
+                            Ok(Some((0, None)))
+                        } else {
+                            Ok(None)
+                        }
+                    } else if replies.len() != legal.len() {
+                        Ok(None)
+                    } else {
+                        let mut max_sub = 0usize;
+                        let mut seen = Vec::with_capacity(replies.len());
+                        let mut ok = true;
+                        for (mv, sub_id) in replies {
+                            if !legal.contains(mv) || seen.contains(mv) {
+                                ok = false;
+                                break;
+                            }
+                            seen.push(*mv);
+                            let Some(sub) = rec(
+                                &board.apply(*mv),
+                                *sub_id,
+                                dag,
+                                attacker,
+                                visiting,
+                                memo,
+                                hints,
+                                ctl,
+                            )?
+                            else {
+                                ok = false;
+                                break;
+                            };
+                            if sub > max_sub {
+                                max_sub = sub;
+                            }
+                        }
+                        if ok {
+                            Ok(Some((1 + max_sub, None)))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
+            }
+        };
+        visiting[idx] = false;
+        let res = computed?;
+        let exact = res.map(|(p, mv)| {
+            hints
+                .entry(bkey)
+                .and_modify(|cur| {
+                    if p < cur.exact_plies {
+                        *cur = DagNodeHint {
+                            exact_plies: p,
+                            proof_id: id,
+                            attack_move: mv,
+                        };
+                    }
+                })
+                .or_insert(DagNodeHint {
+                    exact_plies: p,
+                    proof_id: id,
+                    attack_move: mv,
+                });
+            p
+        });
+        memo.insert(mkey, exact);
+        Ok(exact)
+    }
+
+    let mut visiting = vec![false; dag.nodes.len()];
+    let mut memo = HashMap::new();
+    let mut hints = HashMap::new();
+    match rec(
+        board,
+        dag.root,
+        dag,
+        attacker,
+        &mut visiting,
+        &mut memo,
+        &mut hints,
+        ctl,
+    )? {
+        Some(_) => Ok(Some(hints)),
+        None => Ok(None),
+    }
+}
+
+/// Copy a rooted sub-DAG from `src` (`src_id`) into `out`, preserving node
+/// sharing via `map` and rejecting out-of-bounds or cyclic `ProofId`s.
+pub(crate) fn copy_subdag_into(
+    src: &ProofDag,
+    src_id: ProofId,
+    out: &mut ProofDag,
+    map: &mut HashMap<ProofId, ProofId>,
+    local_visiting: &mut std::collections::HashSet<ProofId>,
+    ctl: &mut Control,
+) -> Result<Option<ProofId>, StopReason> {
+    ctl.step()?;
+    if src_id == ProofDag::MATED_ID {
+        return Ok(Some(ProofDag::MATED_ID));
+    }
+    if let Some(&mapped) = map.get(&src_id) {
+        return Ok(Some(mapped));
+    }
+    if !local_visiting.insert(src_id) {
+        return Ok(None);
+    }
+    let Some(node) = src.nodes.get(src_id.0 as usize) else {
+        local_visiting.remove(&src_id);
+        return Ok(None);
+    };
+    let res = match node {
+        ProofDagNode::Mated => Ok(Some(ProofDag::MATED_ID)),
+        ProofDagNode::Attack { mv, child } => {
+            match copy_subdag_into(src, *child, out, map, local_visiting, ctl)? {
+                Some(mapped_child) => Ok(Some(out.add_attack(*mv, mapped_child))),
+                None => Ok(None),
+            }
+        }
+        ProofDagNode::Defend { replies } => {
+            let mut out_replies = Vec::with_capacity(replies.len());
+            let mut ok = true;
+            for &(mv, cid) in replies {
+                match copy_subdag_into(src, cid, out, map, local_visiting, ctl)? {
+                    Some(mapped_cid) => out_replies.push((mv, mapped_cid)),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                Ok(Some(out.add_defend(out_replies)))
+            } else {
+                Ok(None)
+            }
+        }
+    };
+    local_visiting.remove(&src_id);
+    if let Ok(Some(mapped)) = res {
+        map.insert(src_id, mapped);
+    }
+    res
 }
 
 fn hand_index(kind: PieceKind) -> Option<usize> {
