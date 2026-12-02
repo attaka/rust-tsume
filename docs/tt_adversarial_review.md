@@ -18,7 +18,7 @@
   - レビュアーの F1 修正（抽出の深さ上限）：**採用**（独立再レビューで「留保付き承認」、§5）。
   - RawVerdict の公開範囲（`TtSolver::solve` がライブラリ公開API）：**保留**（設計判断 INV-6 として著者が許容済み。リポジトリ内消費者に誤用はないが、外部公開の是非は本人の判断事項、§5 F5）。
   - main へのマージ：**保留**（本人の承認があるまで禁止のまま）。
-- **最新HEAD・PR・再現手順**：レビュー後 HEAD は `0916842`（fix/tt-soundness）。コミットは `7e3fe63`（攻撃テスト群）→ `0916842`（F1修正）。PR は未作成（作成にはコネクター承認が必要なため、§8 に PR 本文案を保存）。再現手順は §9。
+- **最新HEAD・PR・再現手順**：レビュー後 HEAD は `def76b3`（fix/tt-soundness。本文書の docs コミットを含む）。中核コミットは `7e3fe63`（攻撃テスト群）→ `0916842`（F1修正）。GitHub へはスナップショット push 済みで全121ファイルの blob 照合が完全一致（リモートSHAの正本は SHARE_MANIFEST.md §3 の最新追記）。PR は未作成（作成にはコネクター承認が必要なため、§8 に PR 本文案を保存）。再現手順は §9。
 
 ## 1. レビュー範囲と方法
 
@@ -158,7 +158,7 @@ z076 の DAG で最初に見つけた Defend 節点は、玉方が同じマス�
 > Certification costs 1.1×–6.5× over the raw TT search on small problems (absolute: ≤ ~60 ms), while the certified TT remains ~11×–42× faster than `DfpnSolver` (ProofDagOnly) on z076/z010. Peak RSS of the measurement process: 3.4 MB. Re-measurement on an idle machine is recommended before quoting these numbers.
 >
 > **Reproduction**
-> `cargo test --release --test tt_adversarial_review_tests -- --test-threads=1` and `cargo run --release --example tt_cert_perf` at HEAD `0916842`.
+> `cargo test --release --test tt_adversarial_review_tests -- --test-threads=1` and `cargo run --release --example tt_cert_perf` at HEAD `def76b3`.
 >
 > **Not in scope**: no merge to `main` (awaiting owner approval); no performance changes; the corpus comment discrepancy (F3) is reported, not edited.
 
@@ -185,6 +185,6 @@ cargo run --release --example tt_cert_perf
 
 ## 10. 成果の保存
 
-- ローカルコミット：`7e3fe63`（テスト）、`0916842`（F1修正）。いずれも fix/tt-soundness 上、main は不変（`2db02d7`）。
-- 本書は統合研究フォルダに保存し、同内容をブランチ側 `docs/tt_adversarial_review.md` にも置いてスナップショットに含める。
-- GitHub へのスナップショット push と blob 照合の結果は SHARE_MANIFEST.md に追記する。
+- ローカルコミット：`7e3fe63`（テスト）、`0916842`（F1修正）、`def76b3`（本書の docs 追加）。いずれも fix/tt-soundness 上、main は不変（`2db02d7`）。
+- 本書は統合研究フォルダに保存し、同内容をブランチ側 `docs/tt_adversarial_review.md` にも置いてスナップショットに含めた。
+- GitHub へのスナップショット push 完了：全121ファイルの blob SHA が完全一致（不足・余分・不一致いずれも0）。リモートSHAと同期記録の所在は SHARE_MANIFEST.md §3 の追記が正本。
