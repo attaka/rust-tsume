@@ -27,9 +27,8 @@ search requires the preregistered coverage and decision criteria.
 
 Analyze only traces with metadata and nodes present. The event file is bounded:
 `recorded` and `dropped` give coverage by event count, not resource coverage.
-When dropped > 0, no trace-based rate is a full-run estimate; inclusive topmost
-near-tie totals are observed lower bounds, and exclusive attribution can absorb
-unrecorded descendants. Process termination can prevent trace export entirely.
+When dropped > 0, no trace-based rate is a full-run estimate; resource totals
+are suppressed because recorded ancestors can absorb unrecorded descendants. Process termination can prevent trace export entirely.
 See `PREREG.ja.md` for hypothesis and success criteria.
 
 Each recorded selection is keyed by the exact node SFEN (squares, hands and
