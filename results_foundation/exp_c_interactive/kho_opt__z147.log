@@ -1,0 +1,20 @@
+id name KomoringHeights  1.1.0 64AVX2
+id author by yaneurao , komori-n
+option name Threads type spin default 4 min 1 max 127
+option name MultiPV type spin default 1 min 1 max 800
+option name USI_Hash type spin default 4096 min 1 max 33554432
+option name WriteDebugLog type string default
+option name GenerateAllLegalMoves type check default true
+option name NodesLimit type spin default 0 min 0 max 9223372036854775807
+option name PvInterval type spin default 1000 min 0 max 1000000
+option name RootIsAndNodeIfChecked type check default false
+option name MudaaiPrune type check default false
+option name TsumePv type check default true
+option name ScoreCalculation type combo default Ponanza var None var Dn var MinusPn var Ponanza
+option name PostSearchLevel type combo default MinLength var None var UpperBound var MinLength
+usiok
+readyok
+info time 162 nodes 106089 nps 654870 hashfull 4 depth 0 seldepth 28 score mate 29 string # 1st result: mate in 29(upper_bound:29)
+info time 162 nodes 106089 nps 654870 hashfull 4 currmove 3d6g score mate 29 depth 1 seldepth 28 pv 3d6g 8d8e 7f1f 5e6g+ 2d2e P*3e 2e3e P*4e 3e4e P*5e 4e5e P*6e 5e6e P*7e 6e7e 8e8d 1f1d P*2d 1d2d P*3d 2d3d P*4d 3d4d P*5d 4d5d P*6d 5d6d P*7d 6d7d
+checkmate 3d6g 8d8e 7f1f 5e6g+ 2d2e 8e8d 1f1d P*2d 1d2d P*3d 2d3d P*4d 3d4d P*5d 4d5d P*6d 5d6d P*7d 6d7d
+# go->checkmate wall_ms=11340

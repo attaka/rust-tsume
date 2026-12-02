@@ -1,0 +1,47 @@
+id name KomoringHeights  1.1.0 64AVX2
+id author by yaneurao , komori-n
+option name Threads type spin default 4 min 1 max 127
+option name MultiPV type spin default 1 min 1 max 800
+option name USI_Hash type spin default 4096 min 1 max 33554432
+option name WriteDebugLog type string default
+option name GenerateAllLegalMoves type check default true
+option name NodesLimit type spin default 0 min 0 max 9223372036854775807
+option name PvInterval type spin default 1000 min 0 max 1000000
+option name RootIsAndNodeIfChecked type check default false
+option name MudaaiPrune type check default false
+option name TsumePv type check default true
+option name ScoreCalculation type combo default Ponanza var None var Dn var MinusPn var Ponanza
+option name PostSearchLevel type combo default MinLength var None var UpperBound var MinLength
+usiok
+readyok
+info time 1001 nodes 627317 nps 626690 hashfull 32 currmove S*6b score cp 2106 depth 8 seldepth 25 pv S*6b 5a4b B*2d B*3c G*5c 4b3a G*4b 3c4b
+info time 2008 nodes 1163091 nps 579228 hashfull 60 currmove B*7c score cp 2018 depth 8 seldepth 29 pv B*7c P*6b S*5b 5a5b S*5c 5b5c 7c6d+ 5c4c
+info time 3019 nodes 1750778 nps 579919 hashfull 93 currmove S*5b score cp 2992 depth 4 seldepth 31 pv S*5b 5a5b B*3d 5b5c
+info time 4020 nodes 2322734 nps 577794 hashfull 123 currmove B*7c score cp 3154 depth 11 seldepth 31 pv B*7c P*6b P*5b 5a4a G*5a 4a3a G*4a 3a2a G*3a 2a2b G*2c
+info time 5024 nodes 2805221 nps 558364 hashfull 147 currmove B*7c score cp 3244 depth 9 seldepth 31 pv B*7c 5a4a S*5b 4a5b S*6c 5b4c 6c5d+ 4c3c G*4d
+info time 6033 nodes 3376314 nps 559640 hashfull 176 currmove B*7c score cp 3306 depth 9 seldepth 39 pv B*7c 5a4a S*5b 4a5b G*6b 5b4b 7c6d+ 4b3b S*4c
+info time 7033 nodes 3936904 nps 559775 hashfull 205 currmove B*7c score cp 3325 depth 13 seldepth 39 pv B*7c 5a4a S*5b 4a5b G*6b 5b4c G*4d 4c4d G*3e 4d3e G*3f 3e3d S*3e
+info time 8037 nodes 4470953 nps 556296 hashfull 234 currmove B*3c score cp 2341 depth 5 seldepth 39 pv B*3c 5a6a S*5b 6a5b G*4c
+info time 9049 nodes 5017794 nps 554513 hashfull 262 currmove B*7c score cp 3333 depth 12 seldepth 39 pv B*7c P*6b P*5b 5a4b S*4c 4b4c G*5d 4c3b S*4c 3b2b G*3c 2b1c
+info time 10058 nodes 5565202 nps 553310 hashfull 291 currmove B*7c score cp 3333 depth 8 seldepth 39 pv B*7c 5a4a S*5b 4a5b P*5c 5b4c G*5d 4c3d
+info time 11057 nodes 6103568 nps 552009 hashfull 320 currmove B*7c score cp 3333 depth 13 seldepth 41 pv B*7c 5a4a S*5b 4a5b S*6c 5b4c 6c5d+ 4c3b G*3c 3b3c 7c5e+ 3c2c 5e4e
+info time 12074 nodes 6602855 nps 546865 hashfull 346 currmove B*7c score cp 3521 depth 23 seldepth 41 pv B*7c 5a4a S*5b 4a5b S*6c 5b4c 6c5d+ 4c3b G*3c 3b3c 7c5e+ 3c2d 5e4f P*3e P*2e 2d2e P*2f 2e2f G*3f 3e3f G*2e 2f2e 4f2d
+info time 13077 nodes 7111892 nps 543847 hashfull 372 currmove B*7c score cp 3532 depth 10 seldepth 41 pv B*7c 5a4a S*5b 4a5b S*6c 5b4c 6c5d+ 4c3b P*3c 3b2b
+info time 14091 nodes 7657082 nps 543402 hashfull 400 currmove B*7c score cp 3589 depth 32 seldepth 41 pv B*7c 5a4a S*5b 4a5b S*6c 5b4c 6c5d+ 4c3b P*3c 3b2b G*1c 2b1c 7c4f+ P*2d P*1d 1c1d P*1e 1d1e P*1f 1e1f P*1g 1f1g G*1h 1g1f G*2f 1f2f P*2g 2f2e 4f2d 2e2d G*3d 2d3d
+info time 15098 nodes 8148390 nps 539699 hashfull 425 currmove S*4b score cp 3225 depth 8 seldepth 41 pv S*4b 5a4b B*6d 4b3c S*2d 3c2d 6d4f 2d3d
+info time 16107 nodes 8642313 nps 530583 hashfull 448 currmove B*3c score cp 3372 depth 23 seldepth 41 pv B*3c 5a6a S*5b 6a5b S*4c 5b6c 4c5d+ 6c7b G*6b 7b8a G*7b 8a9b G*8b 9b9c 3c6f+ 9c9d 6f7f P*8e P*9e 9d8d G*7e 8d9c 9e9d
+info time 17110 nodes 9194569 nps 531815 hashfull 475 currmove B*3c score cp 3372 depth 28 seldepth 41 pv B*3c 5a6a S*5b 6a5b S*4c 5b6c 4c5d+ 6c7b G*6b 7b8a G*7b 8a9b G*8b 9b9c 3c6f+ 9c9d 6f7f P*8e P*9e 9d9e P*9f 9e9f P*9g 9f9g P*9h 9g8h G*7h 8h8i
+info time 18119 nodes 9660834 nps 523844 hashfull 498 currmove G*6a score cp 1676 depth 6 seldepth 41 pv G*6a 5a4a G*5a 4a3b B*9h 3b2b
+info time 19126 nodes 10180684 nps 520221 hashfull 525 currmove B*7c score cp 3617 depth 4 seldepth 41 pv B*7c 5a4a G*5b 4a3b
+info time 20135 nodes 10692294 nps 521942 hashfull 550 currmove B*3c score cp 3487 depth 18 seldepth 41 pv B*3c 5a6a S*5b 6a5b S*4c 5b6c 4c5d 6c7b G*6b 7b8a G*7b 8a9b G*8b 9b9c 3c6f+ R*8d 8b8c 9c8c
+info time 21144 nodes 11192081 nps 517257 hashfull 578 currmove B*9e score cp 2480 depth 9 seldepth 41 pv B*9e 5a4b S*3c 4b5c S*4d 5c6c G*7c 6c6d 4d5e
+info time 22154 nodes 11692557 nps 512906 hashfull 311 currmove G*5b score cp 3055 depth 7 seldepth 41 pv G*5b 5a5b S*6a 5b6a B*8c 6a5b G*5c
+info time 23156 nodes 12206071 nps 511649 hashfull 339 currmove B*7c score cp 3650 depth 18 seldepth 41 pv B*7c 5a4a S*5b 4a5b P*5c 5b4c G*5d 4c3d S*4c 3d2e P*2f 2e2f P*2g 2f2g G*2h 2g1f G*2g 1f1e
+info time 24177 nodes 12781456 nps 513198 hashfull 371 currmove B*8d score cp 2274 depth 4 seldepth 41 pv B*8d P*7c 8d7c+ 5a4b
+info time 25182 nodes 13323556 nps 513016 hashfull 399 currmove B*7c score cp 3669 depth 11 seldepth 41 pv B*7c P*6b S*5b 5a5b S*5c 5b5c P*5d 5c4c G*3c 4c3c 7c5e+
+info time 26218 nodes 13861114 nps 511711 hashfull 424 currmove S*4b score cp 3337 depth 10 seldepth 41 pv S*4b 5a4b G*4c 4b4c B*2a 4c4d G*5e 4d3e G*2e 3e2e
+info time 27220 nodes 14406093 nps 515235 hashfull 452 currmove B*7c score cp 3688 depth 13 seldepth 41 pv B*7c P*6b P*5b 5a4a G*5a 4a3b S*4a 3b3c G*3d 3c3d G*3e 3d2c S*2d
+info time 28219 nodes 14892017 nps 513810 hashfull 478 currmove B*7c score cp 3688 depth 19 seldepth 43 pv B*7c 5a4a S*5b 4a5b S*6c 5b4c 6c5d+ 4c3b G*3c 3b3c 7c5e+ 3c2c 5e4e G*3d G*3c 2c3c 4e5e 3c3b G*3c
+info time 29230 nodes 15368169 nps 509352 hashfull 502 currmove G*5b score cp 3124 depth 7 seldepth 43 pv G*5b 5a5b G*5c 5b5c B*1g P*4d S*5d
+checkmate timeout
+# go->checkmate wall_ms=30053

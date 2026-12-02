@@ -1,0 +1,28 @@
+id name YaneuraOuMateEngine 9.80git 64AVX2
+id author yaneurao
+option name Threads type spin default 4 min 1 max 1024
+option name NumaPolicy type string default auto
+option name USI_Ponder type check default false
+option name Stochastic_Ponder type check default false
+option name DepthLimit type spin default 0 min 0 max 2147483647
+option name NodesLimit type spin default 0 min 0 max 9223372036854775807
+option name DebugLogFile type string default <empty>
+option name USI_Hash type spin default 1024 min 1 max 33554432
+option name PvInterval type spin default 1000 min 0 max 100000
+option name SolverType type combo default 32bitNodeSolver var 32bitNodeSolver var 64bitNodeSolver
+usiok
+info string Using 1 thread
+info string DfPn memory allocation , USI_Hash = 1024 [MB]
+readyok
+info time 1002 nodes 1159954 nps 1157638 hashfull 144 pv G*5b 5a5b P*5c 5b5a G*5b
+info time 2003 nodes 2288425 nps 1142498 hashfull 275 pv S*6b 5a4a B*5b 4a3a S*3b 3a3b G*3c 3b3c G*3d 3c2b G*2c 2b1a G*1b
+info time 3004 nodes 3367239 nps 1120918 hashfull 402 pv S*4b 5a6b B*5c 6b7b S*7c 7b7c G*7d 7c7d G*7e 7d7c 5c6d+ 7c7b G*8b 7b6a G*5a 6a6b 5a5b 6b5b 6d5c 5b6a 8b7a
+info time 4005 nodes 4472600 nps 1116754 hashfull 527 pv B*6b 5a4a S*4b 4a4b S*4c 4b3c G*3d 3c2b G*1b 2b1b G*2c 1b1a G*1b
+info time 5009 nodes 5496561 nps 1097336 hashfull 641 pv G*5b 5a5b G*5c 5b4a G*4b
+info time 6033 nodes 6555457 nps 1086599 hashfull 761 pv G*4a 5a6a G*7b 6a5b S*5c 5b4a G*4b
+info time 7034 nodes 7679267 nps 1091735 hashfull 885 pv G*5b 5a5b S*5c 5b4c G*4d 4c3b G*3c 3b2a G*2b
+info time 8035 nodes 8702123 nps 1083027 hashfull 999 pv G*6b 5a4a B*5b 4a3a S*3b 3a3b S*3c 3b3c G*3d 3c2b G*2c 2b1a G*1b
+info time 8035 nodes 8702123 nps 1083027 hashfull 999 pv G*6b 5a4a B*5b 4a3a S*3b 3a3b S*3c 3b3c G*3d 3c2b G*2c 2b1a G*1b
+info string Out Of Memory.
+checkmate none
+# go->checkmate wall_ms=8042
