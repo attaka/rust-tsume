@@ -121,3 +121,27 @@ bounded_eval（PR #50 純正）との照合（verdict／pvlen／proven_bound／p
 - Kaggle（kotaroa、CPU：Xeon 2.20GHz・4コア・RAM 32GB、カーネル `rt-mincap-z038-z144` v1）に、PR #50＋TTノブ＋サルベージのソースを送り、release ビルド後に z038 と z144 を TT 1<<21（約768MiB）・制限1800秒・guided で直列実行中。環境が異なるため時間はローカルと直接比較しない（visits で比較する）。
 - ローカル残量メモリ（約0.8GB）では TT 1<<21（約805MB）＋証明TT 256MB が OOM 圏内だったため Kaggle を選択した。
 
+### 2026-12-03 Kaggle 第1弾 結果（カーネル rt-mincap-z038-z144 v1、TT 1<<21・制限1800秒）
+
+- **z038：解題・ExactMinimal**。iter1（target 21）が **38,249,192 visits で反証完了（dn=0、stop=None）**。mate、proven_bound=23、pv_minimal=1、総211.4秒（post 209.1秒）、proof visits 310,356（ローカルと一致）、peak_rss 1.24GB。厳密最短23手＝公称23手。反証の必要量は約38M visits と確定（帯別制限120秒では約17M が上限のため制限内では届かない）。
+- **z144：mate（サルベージ相当）**。pvlen=21、proven_bound=21、pv_minimal=0、総680.8秒。iter5（target 19）は締切ではなく **訪問予算100M（min_ctl 上限）** で停止し 95,944,801 visits を消費（累計 min_visits 99,989,971）。ExactMinimal への次の律速は訪問予算と判明。
+- 生ログ：`kaggle/z038_z144_result.txt`（GitHub 研究ブランチにも保存）。
+
+### 2026-12-03 提出物
+
+- **Draft PR #53**：https://github.com/attaka/rust-tsume/pull/53 （ブランチ `feat/min-tt-capacity-salvage` @ df86e32、ベースは PR #50 の `feat/bounded-tt-dfpn`）。内容は TT 容量ノブ（shortest.rs）と締切サルベージ（dfpn.rs）。push 後に読み戻してローカルと一致を確認。PR 本文は10項目レポート形式。
+- 研究ブランチ `research/muse/issue-25-corpus-evaluation`（commit 1950560）へ報告書・ログ・回帰CSV・Kaggleログ・コーパスv3を保存し、読み戻し照合済み。
+- Issue #25（コメント 7351944781）と #48（7351945420）に結果を記録。
+
+### 2026-12-03 Kaggle 第2弾 結果（z144 ExactMinimal 追試、カーネル rt-mincap-z144-vb v2）
+
+- v1 はソースzip取得時の一時的 HTTP 503 で即死したため、ダウンロードリトライ付きで v2 を再投入し完走。
+- 結果：iter1〜4 は第1弾と同一（target 21 の証明 4,017,934 visits）。iter5（target 19）は **268,585,568 visits** で締切停止（stop=Deadline、pn=1 dn=1 のまま未決定）。累計 min_visits 272,630,738、総1800.2秒、peak_rss 1.10GB。verdict はサルベージで mate・bound 21・pv_minimal=0 を維持。
+- **確定事項**：z144 の ExactMinimal には 2.7億 visits 超の最終反証が必要（z038 の反証全体 38M の7倍超）。現行の有界探索の誘導では桁が足りない。残件として記録し、本課題ではここまでとする。
+- 生ログ：`kaggle/z144_vb_result.txt`。
+
+### 2026-12-03 最終記録
+
+- 報告書 `REGRESSION_ATTACK_REPORT.md` を最終版に更新し、研究ブランチへ再保存する（Kaggle 第2弾ログ `kaggle_z144_vb_result.txt` を追加）。
+- Issue #25・#48 へ追記コメントを投稿する。
+
