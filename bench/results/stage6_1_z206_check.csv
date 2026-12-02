@@ -1,0 +1,9 @@
+engine,threads,root_is_and_if_checked,post_search_level,verdict,pvlen,time_ms,nodes,nps,pv
+KomoringHeights_1.1.0,1,true,None,nomate,-1,4,77,77000,
+KomoringHeights_1.1.0,1,true,MinLength,nomate,-1,1,77,0,
+KomoringHeights_1.1.0,1,false,None,mate,53,30,49203,1757250,7g8g 7f8h+ 9i8h 6e7g+ 8h7g 5d6f 5b4c+ 3a4c 5a4b 3c4b 9h9b+ 9a9b N*5d 4b5b N*4d 5b5c G*5b 5c5d 5f6e 5d6e 6g6f 6e5d 6f6e 5d6e 6i6h 5h6h 5g6f 6e5d P*5e 4c5e 6f5e 5d4c 5e5d 4c5d N*6f 5d4c N*5e 4c3c 4d3b+ 2a3b 5e4c+ 3b4c 6f5d P*6f 7g6f P*5e 4e4c+ 3c4c 5d4b+ 4c4d 4f5e 4d3c B*2b
+KomoringHeights_1.1.0,1,false,MinLength,mate,49,560,1108160,1985949,7g8g 7f8h+ 9i8h 6e7g+ 8h7g 5d6f 5b4c+ 3a4c 5a4b 3c4b 9h9b+ 9a9b N*5d 4b5b N*4d 5b5c G*5b 5c5d 5f6e 5d6e 6g6f 6e5d 6f6e 5d6e 6i6h 5h6h 5g6f 6e5d P*5e 4c5e 6f5e 5d4c 5e5d 4c5d N*6f 5d4c N*5e 4c3c 4d3b+ 2a3b 5e4c+ 3b4c 6f5d P*6f 7g6f P*5e 6f5e P*4d 5e4d
+KomoringHeights_1.1.0,8,true,None,nomate,-1,6,230,57500,
+KomoringHeights_1.1.0,8,true,MinLength,nomate,-1,5,156,52000,
+KomoringHeights_1.1.0,8,false,None,mate,49,16,80020,5334666,7g8g 7f8h+ 9i8h 6e7g+ 8h7g 5d6f 5b4c+ 3a4c 5a4b 3c4b 9h9b+ 9a9b N*5d 4b5b N*4d 5b5c G*5b 5c5d 5f6e 5d6e 6g6f 6e5d 6f6e 5d6e 6i6h 5h6h 5g6f 6e5d P*5e 4c5e 6f5e 5d4c 5e5d 4c5d N*6f 5d4c N*5e 4c3c 4d3b+ 2a3b 5e4c+ 3b4c 6f5d P*6f 7g6f P*5e 6f5e P*4d 5e4d
+KomoringHeights_1.1.0,8,false,MinLength,mate,49,140,1267063,9115561,7g8g 7f8h+ 9i8h 6e7g+ 8h7g 5d6f 5b4c+ 3a4c 5a4b 3c4b 9h9b+ 9a9b N*5d 4b5b N*4d 5b5c G*5b 5c5d 5f6e 5d6e 6g6f 6e5d 6f6e 5d6e 6i6h 5h6h 5g6f 6e5d P*5e 4c5e 6f5e 5d4c 5e5d 4c5d N*6f 5d4c N*5e 4c3c 4d3b+ 2a3b 5e4c+ 3b4c 6f5d P*6f 7g6f P*5e 6f5e P*4d 5e4d
