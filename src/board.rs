@@ -226,7 +226,8 @@ impl Board {
                 let base = PieceKind::from_sfen_char(c)
                     .ok_or_else(|| format!("unknown piece char {c}"))?;
                 let kind = if promote_next {
-                    base.promoted().ok_or_else(|| format!("cannot promote {c}"))?
+                    base.promoted()
+                        .ok_or_else(|| format!("cannot promote {c}"))?
                 } else {
                     base
                 };
@@ -239,7 +240,9 @@ impl Board {
                 let sq = make_sq(file, rank as i32).ok_or("square out of range")?;
                 board.squares[sq as usize] = Some(Piece { kind, color });
                 board.occ[(color == Color::White) as usize] |= 1u128 << sq;
-                if kind == PieceKind::King && board.king_sq_cache[(color == Color::White) as usize].is_none() {
+                if kind == PieceKind::King
+                    && board.king_sq_cache[(color == Color::White) as usize].is_none()
+                {
                     board.king_sq_cache[(color == Color::White) as usize] = Some(sq);
                 }
                 file += 1;
@@ -279,8 +282,8 @@ impl Board {
                     }
                     continue;
                 }
-                let hk = HandKind::from_piece_char(c)
-                    .ok_or_else(|| format!("unknown hand char {c}"))?;
+                let hk =
+                    HandKind::from_piece_char(c).ok_or_else(|| format!("unknown hand char {c}"))?;
                 let n = if count == 0 { 1 } else { count };
                 count = 0;
                 let color = if c.is_ascii_uppercase() {

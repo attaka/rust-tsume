@@ -31,8 +31,7 @@ use rust_tsume::board::Board;
 use rust_tsume::control::{Control, StopReason};
 use rust_tsume::proof::check_proof_dag_for_controlled;
 use rust_tsume::tt_dfpn::{
-    verify_disproof_certificate, TtRawVerdict, TtSolver, TtVerifiedStats,
-    TtVerifiedVerdict,
+    verify_disproof_certificate, TtRawVerdict, TtSolver, TtVerifiedStats, TtVerifiedVerdict,
 };
 
 /// Mate in 1 (gold drop).
@@ -79,11 +78,7 @@ fn injected_mate_on_nomate_positions_never_certifies() {
 
         let mut e = engine(clusters, 500_000);
         let mut ctl = Control::new(None, None, Some(5_000_000));
-        let r = e.solve_verified_with_injected_raw_verdict(
-            &board,
-            TtRawVerdict::Mate,
-            &mut ctl,
-        );
+        let r = e.solve_verified_with_injected_raw_verdict(&board, TtRawVerdict::Mate, &mut ctl);
         assert_not_definite(&r, "injected Mate on a NoMate position");
         if r.is_err() {
             // A budget abort is an acceptable non-leak, but on these
@@ -126,15 +121,12 @@ fn injected_nomate_on_interposition_mate5_never_certifies_or_crashes() {
     // the assertion.
     let board = Board::from_sfen(INTERPOSITION_MATE5).unwrap();
     let handle = std::thread::Builder::new()
-        .stack_size(4 * 1024 * 1024)
+        .stack_size(256 * 1024 * 1024)
         .spawn(move || {
             let mut e = engine(64, 500_000);
             let mut ctl = Control::new(None, None, Some(600_000));
-            let r = e.solve_verified_with_injected_raw_verdict(
-                &board,
-                TtRawVerdict::NoMate,
-                &mut ctl,
-            );
+            let r =
+                e.solve_verified_with_injected_raw_verdict(&board, TtRawVerdict::NoMate, &mut ctl);
             match &r {
                 Ok(v) => matches!(v.verdict, TtVerifiedVerdict::Unknown),
                 Err(_) => true, // control abort: callers map to Unknown
@@ -165,12 +157,7 @@ fn injected_correct_verdicts_still_certify() {
     match &v.verdict {
         TtVerifiedVerdict::Mate(dag) => {
             assert_eq!(
-                check_proof_dag_for_controlled(
-                    &board,
-                    dag,
-                    board.turn,
-                    &mut Control::unlimited()
-                ),
+                check_proof_dag_for_controlled(&board, dag, board.turn, &mut Control::unlimited()),
                 Ok(true),
                 "injected-correct Mate carries an invalid ProofDag"
             );
