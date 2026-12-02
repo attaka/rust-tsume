@@ -82,7 +82,8 @@ run_iteration() {
 }
 
 while true; do
-  now=$(date +%s)
+  TICK_START=$(date +%s)
+  now=$TICK_START
   if (( now - START >= DURATION )); then
     log "duration reached; stopping"
     break
@@ -99,10 +100,16 @@ while true; do
   open=$(gh pr list --label autoloop --state open --json number --jq 'length')
   if [[ "${open:-0}" -eq 0 ]]; then
     run_iteration
+    # Merge the PR while the context is fresh; the local gate runs here
+    # during a GitHub Actions outage.
+    merge_safe_prs
   else
     log "$open autoloop PR(s) open; waiting instead of starting a new task"
   fi
 
-  log "sleeping ${INTERVAL}s"
-  sleep "$INTERVAL"
+  elapsed=$(( $(date +%s) - TICK_START ))
+  remaining=$(( INTERVAL - elapsed ))
+  (( remaining < 0 )) && remaining=0
+  log "tick took ${elapsed}s; sleeping ${remaining}s"
+  sleep "$remaining"
 done
