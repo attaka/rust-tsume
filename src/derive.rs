@@ -11,13 +11,19 @@ use crate::control::Control;
 use crate::dfpn::{DfpnResult, DfpnSolver};
 use crate::mudaai;
 use crate::proof::verify_proof_dag_covering;
-use crate::sakui::{analyze_line, verify_sakui, LineAnalysis, SakuiReport, Verdict};
+use crate::sakui::{
+    analyze_line, equal_length_variations, verify_sakui, LineAnalysis, SakuiReport, Verdict,
+};
 
 /// Goal 4 classification flags for a derived line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SakuiFlags {
     /// No attack alternative mates within the nominal length and the line holds.
     pub unique: bool,
+    /// No defender variation has the same continuation mate length.
+    pub defender_unique: bool,
+    /// Both attacker and defender uniqueness hold.
+    pub strict_unique: bool,
     /// Some attacker alternative also mates (余詰 / non-uniqueness).
     pub tsumekawari: bool,
     /// Some defender alternative also mates (変化).
@@ -79,8 +85,12 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
             let final_board = line.iter().fold(board.clone(), |b, mv| b.apply(*mv));
             let surplus = final_board.hand(attacker).iter().any(|&n| n > 0);
             let unique = report.holds && !tsumekawari;
+            let equal_vars = equal_length_variations(&analysis);
+            let defender_unique = equal_vars.is_empty();
             let flags = SakuiFlags {
                 unique,
+                defender_unique,
+                strict_unique: unique && defender_unique,
                 tsumekawari,
                 variations,
                 surplus,
