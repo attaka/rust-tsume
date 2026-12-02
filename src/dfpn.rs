@@ -85,6 +85,9 @@ const EST_BUDGET: u64 = 1200;
 /// Default per-search sub-budget cap for `DisproofSeedPolicy::CertifiedAcyclic`
 /// so certification never consumes enough budget to starve Phase S minimization.
 const DEFAULT_CERTIFIED_SEED_MAX_BUDGET: u64 = 50_000;
+/// Default size (MiB) of the fixed-memory TT used by the verified
+/// engine. Overridable with `RT_TT_MB` and, for USI, `USI_Hash`.
+pub const DEFAULT_TT_MB: usize = 64;
 /// Estimates are guidance, not facts: clamp them far below INF so an
 /// inconsistent estimate (large dn with pn > 0) can never stall or
 /// fabricate a parent's threshold decision.
@@ -930,13 +933,18 @@ impl DfpnSolver {
             disproof_seed_budget: None,
             last_shortest_stats: None,
             ppt: ProofPieces::new(),
+            // The certificate-verified TT engine is the default: every
+            // definite verdict it reports has passed the independent
+            // replay verifiers in `solve_verified`. `RT_TT_ENGINE=0`
+            // (or `false`) restores the legacy engine.
             use_tt_engine: std::env::var("RT_TT_ENGINE")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true),
             tt_mb: std::env::var("RT_TT_MB")
                 .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(256),
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(DEFAULT_TT_MB)
+                .max(1),
         }
     }
 
@@ -1095,6 +1103,11 @@ impl DfpnSolver {
         self.minimization_policy
     }
 
+    /// Select how unbounded disproofs are seeded into Phase S
+    /// minimization. `CertifiedAcyclic` certifies subgraphs of the
+    /// *legacy* engine's arena; the verified TT engine has no such
+    /// arena, so seeding is a no-op there and `seeded_disproofs`
+    /// stays 0. Benchmark seeding with `RT_TT_ENGINE=0`.
     pub fn set_disproof_seed_policy(&mut self, policy: DisproofSeedPolicy) {
         self.disproof_seed_policy = policy;
     }

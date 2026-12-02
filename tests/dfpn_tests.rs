@@ -66,6 +66,7 @@ fn dfpn_proof_only_skips_refinement() {
     // that the full pipeline applies (which reports 3).
     let b = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let mut s = DfpnSolver::new(10_000_000);
+    s.set_use_tt_engine(false);
     s.set_proof_only(true);
     match s.solve(&b) {
         DfpnResult::Mate { pv, pv_minimal, .. } => {
@@ -249,6 +250,7 @@ fn dfpn_root_rebuild_budget_records_clone_and_node_stats() {
     // Small budget stops promptly with NodeBudget without losing the mate result
     // when fallback rebuild runs (`keep_proofs = false`).
     let mut s_small = DfpnSolver::new(2_000_000);
+    s_small.set_use_tt_engine(false);
     s_small.set_keep_proofs(false);
     s_small.set_root_rebuild_budget(RootRebuildBudget {
         max_nodes: 50,
@@ -269,6 +271,7 @@ fn dfpn_root_rebuild_budget_records_clone_and_node_stats() {
 
     // Ample budget rebuilds root cleanly and populates clone counters
     let mut s_ok = DfpnSolver::new(2_000_000);
+    s_ok.set_use_tt_engine(false);
     s_ok.set_keep_proofs(false);
     s_ok.set_root_rebuild_budget(RootRebuildBudget {
         max_nodes: 500_000,
@@ -299,6 +302,7 @@ fn dfpn_extracts_verified_root_proof_dag_directly_without_fallback_on_z076() {
 
     let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let mut s = DfpnSolver::new(2_000_000);
+    s.set_use_tt_engine(false);
     s.set_root_rebuild_budget(RootRebuildBudget {
         max_nodes: 0,
         max_ms: None,
@@ -347,6 +351,7 @@ fn dfpn_extracts_verified_root_proof_dag_directly_on_z010() {
     let z010 =
         Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1").unwrap();
     let mut s = DfpnSolver::new(2_000_000);
+    s.set_use_tt_engine(false);
     s.set_root_rebuild_budget(RootRebuildBudget {
         max_nodes: 0,
         max_ms: None,
@@ -497,6 +502,7 @@ fn dfpn_proof_dag_only_mode_extracts_verified_dag_without_refinement() {
 
     // ProofOnly keeps fast raw-search behaviour (no ProofDag post-processing).
     let mut s_fast = DfpnSolver::new(2_000_000);
+    s_fast.set_use_tt_engine(false);
     s_fast.set_proof_only(true);
     assert_eq!(s_fast.solve_mode(), SolveMode::ProofOnly);
     match s_fast.solve(&z076) {
@@ -508,6 +514,7 @@ fn dfpn_proof_dag_only_mode_extracts_verified_dag_without_refinement() {
 
     // ProofDagOnly extracts and caches a verified complete ProofDag without running refine_mate.
     let mut s_dag = DfpnSolver::new(2_000_000);
+    s_dag.set_use_tt_engine(false);
     s_dag.set_solve_mode(SolveMode::ProofDagOnly);
     s_dag.set_root_rebuild_budget(RootRebuildBudget {
         max_nodes: 0,
@@ -556,6 +563,7 @@ fn dfpn_proof_dag_only_cold_extraction_failure_returns_unknown() {
 
     let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let mut s = DfpnSolver::new(2_000_000);
+    s.set_use_tt_engine(false);
     s.set_solve_mode(SolveMode::ProofDagOnly);
     s.set_keep_proofs(false);
     s.set_root_rebuild_budget(RootRebuildBudget {
@@ -833,5 +841,19 @@ fn est_mode_static_and_delayed_interpositions_respect_cancellation() {
         s_dl.set_delayed_interpositions(delay);
         s_dl.set_cancellation(None, Some(Instant::now() - Duration::from_millis(5)));
         assert!(matches!(s_dl.solve(&board), DfpnResult::Unknown { .. }));
+    }
+}
+
+#[test]
+fn verified_tt_engine_is_the_default() {
+    // Default flipped in PR-C: definite verdicts must come from the
+    // certificate-checked engine unless RT_TT_ENGINE disables it.
+    if std::env::var_os("RT_TT_ENGINE").is_none() {
+        let s = DfpnSolver::new(1_000);
+        assert!(s.use_tt_engine(), "TT engine must be the default");
+        if std::env::var_os("RT_TT_MB").is_none() {
+            assert_eq!(s.tt_mb(), rust_tsume::dfpn::DEFAULT_TT_MB);
+            assert_eq!(rust_tsume::dfpn::DEFAULT_TT_MB, 64);
+        }
     }
 }
