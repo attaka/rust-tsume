@@ -1,6 +1,7 @@
 pub mod board;
 pub mod control;
 pub mod dfpn;
+pub mod explain;
 pub mod kif;
 pub mod movegen;
 pub mod mudaai;
