@@ -107,3 +107,15 @@ fn valid_solve_still_succeeds() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("dfpn mate in 1"), "stdout: {stdout}");
 }
+
+#[test]
+fn explain_prints_a_validated_proof_tree() {
+    let out = run(&[SFEN, "--dfpn", "--node-limit", "100000", "--explain"]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("explanation nodes"), "stdout: {stdout}");
+    assert!(stdout.contains("1. "), "stdout: {stdout}");
+    assert!(stdout.contains("mate"), "stdout: {stdout}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("explain error"), "stderr: {stderr}");
+}
