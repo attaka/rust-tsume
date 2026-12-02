@@ -51,8 +51,8 @@ fn shorter_mate_outside_initial_proof_dag_is_never_pruned() {
     // `extra_atk_g` adds an attacker Gold, which enables a 1-ply G*5b mate not
     // present in `with_def_p`'s 3-ply ProofDag, while `with_def_p`'s DAG still
     // remains a strictly valid 3-ply proof on `extra_atk_g`.
-    let with_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
-    let extra_atk_g = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b Gp 1").unwrap();
+    let with_def_p = Board::from_sfen_unchecked("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let extra_atk_g = Board::from_sfen_unchecked("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b Gp 1").unwrap();
 
     let (long_dag, long_ub) = prove_exact_dag(&with_def_p, 200_000);
     assert_eq!(long_ub, 3);
@@ -93,7 +93,7 @@ fn shorter_mate_outside_initial_proof_dag_is_never_pruned() {
 
 #[test]
 fn tight_upper_bound_exact_minimality_and_disproof_caching_on_z076_and_3ply() {
-    let small_3 = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let small_3 = Board::from_sfen_unchecked("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
     let z076 = Board::from_sfen(Z076_SFEN).unwrap();
 
     for (label, board, expected_min) in [("small_3", small_3, 3usize), ("z076", z076, 9usize)] {
@@ -147,7 +147,8 @@ fn differential_parity_against_oracle_solve() {
     ];
 
     for (name, sfen) in cases {
-        let board = Board::from_sfen(sfen).unwrap();
+        // The case list includes synthetic, materially impossible positions.
+        let board = Board::from_sfen_unchecked(sfen).unwrap();
         let (ov, n) = oracle_solve(&board, 200_000);
         assert_ne!(ov, OracleVerdict::Unknown, "oracle capped on {name} ({n})");
 
@@ -204,7 +205,7 @@ fn differential_parity_against_oracle_solve() {
 
 #[test]
 fn ghi_finite_vs_unbounded_disproof_and_cycle_soundness() {
-    let probe_board = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let probe_board = Board::from_sfen_unchecked("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
     let checkless_board = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b - 1").unwrap();
     let mut bounds = SharedBounds::new(Color::Black, true);
     let mut ctl = ctl_budget(200_000);
@@ -256,8 +257,8 @@ fn ghi_finite_vs_unbounded_disproof_and_cycle_soundness() {
 
 #[test]
 fn rejects_invalid_or_covering_only_initial_proof_and_respects_boundaries() {
-    let with_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
-    let no_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
+    let with_def_p = Board::from_sfen_unchecked("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let no_def_p = Board::from_sfen_unchecked("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b - 1").unwrap();
     let wrong_board = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
 
     let (cov_dag, _) = prove_exact_dag(&with_def_p, 200_000);
@@ -543,7 +544,7 @@ fn adversarial_c5_stale_stopgap_and_disproof_seed_policy_soundness() {
 
 #[test]
 fn shared_bounds_is_bound_to_single_attacker_color() {
-    let black_3 = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let black_3 = Board::from_sfen_unchecked("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
     let white_1 = Board::from_sfen("1r7/9/9/9/9/9/p8/9/K8 w g 1").unwrap();
 
     let mut bounds = SharedBounds::new(Color::Black, true);
@@ -591,8 +592,8 @@ fn shared_bounds_is_bound_to_single_attacker_color() {
 fn rejects_fake_finite_and_unbounded_disproof_injection() {
     // Injecting false disproofs via the only public API (`record_verified_disproof`)
     // must be rejected cleanly and must never corrupt subsequent minimization.
-    let with_def_p = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
-    let extra_atk_g = Board::from_sfen("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b Gp 1").unwrap();
+    let with_def_p = Board::from_sfen_unchecked("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let extra_atk_g = Board::from_sfen_unchecked("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b Gp 1").unwrap();
     let checkless = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b - 1").unwrap();
 
     let mut bounds = SharedBounds::new(Color::Black, true);
