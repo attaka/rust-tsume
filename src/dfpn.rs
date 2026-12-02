@@ -223,9 +223,14 @@ pub struct DfpnSolver {
     /// Graph index: full position hash -> arena index. Every created
     /// node is registered here except path-repetition leaves.
     index: HashMap<u64, usize>,
-    /// Arena indices on the current recursion stack; never selected
-    /// for descent (cycle guard for the graph structure).
-    on_path: std::collections::HashSet<usize>,
+    /// On-path marks for arena indices on the current recursion
+    /// stack; never selected for descent (cycle guard for the graph
+    /// structure). A stamp vector replaces the former
+    /// `HashSet<usize>` (L2 P3): entry sets the mark, exit clears it,
+    /// which is exactly the set's insert/remove pairing here (a node
+    /// on the path is never re-entered, and every entry is paired
+    /// with an exit in `dfpn`).
+    path_stamp: Vec<u32>,
     tt: HashMap<u64, (u32, u32)>,
     dom: HashMap<u64, Vec<DomEntry>>,
     /// Proven-leaf witnesses and their separate forced-mate upper bounds
@@ -854,7 +859,7 @@ impl DfpnSolver {
         DfpnSolver {
             nodes: Vec::new(),
             index: HashMap::new(),
-            on_path: std::collections::HashSet::new(),
+            path_stamp: Vec::new(),
             tt: HashMap::new(),
             dom: HashMap::new(),
             proven_leaves: HashMap::new(),
@@ -1165,7 +1170,7 @@ impl DfpnSolver {
         // deliberately preserved.
         self.nodes.clear();
         self.index.clear();
-        self.on_path.clear();
+        self.path_stamp.fill(0);
         self.tt.clear();
         self.dom.clear();
         self.proven_leaves.clear();
@@ -1970,9 +1975,12 @@ impl DfpnSolver {
         if self.path.len() > self.max_depth {
             self.max_depth = self.path.len();
         }
-        self.on_path.insert(idx);
+        if self.path_stamp.len() <= idx {
+            self.path_stamp.resize(idx + 1, 0);
+        }
+        self.path_stamp[idx] = 1;
         self.dfpn_inner(idx, thpn, thdn);
-        self.on_path.remove(&idx);
+        self.path_stamp[idx] = 0;
         self.path.pop();
     }
 
@@ -2563,7 +2571,7 @@ impl DfpnSolver {
                 if self.nodes[c].state == NodeState::Terminal {
                     continue;
                 }
-                if self.on_path.contains(&c) {
+                if self.path_stamp.get(c).copied().unwrap_or(0) != 0 {
                     continue; // graph cycle guard: never re-enter an ancestor
                 }
                 let k = key(self, c);
