@@ -1,0 +1,87 @@
+# rust-tsume
+
+Rustで書かれた詰将棋ソルバー。df-pn（proof-number / disproof-number）探索を中核に、長手数の詰将棋を「誤判定を出さない」ことを最優先で解く。
+
+設計の中心は健全性にある。判定は詰み（Mate）／不詰（NoMate）／未証明（Unknown）の三値で、予算切れや証明できていない状態を不詰と偽ることは決してしない。性能の指標は探索ノード数ではなく、健全性を保ったままの壁時計時間と解題率である。
+
+## 特徴
+
+- **df-pn探索**：局面グラフの共有、末端推定（限定探索による証明数・反証数の初期値）、遅延展開、優越関係による反証の移転
+- **無駄合の意味論**（`SEMANTICS.md`）：無駄合排除／無駄合許容の2モード。合駒は手数基準で1手ずつ判定し、延命に効く合駒（中合）は手数に数えて手順に残す
+- **証明書**：詰みの証明を全応手を列挙したAND/OR木として構築し、探索を使わない独立チェッカーで検証できる（`src/proof.rs`）。証明駒による証明の再利用にも対応（`src/proofpieces.rs`）
+- **作意照合**（`--sakui`）：作意手順が無駄合込みで詰むこと、他の受けがすべて詰むこと、攻め方の別手に余詰がないことを照合する
+- **独立オラクル**（`src/oracle.rs`）：最小不動点による小規模局面の判定。探索との差分テストで誤判定を探すために使う
+- **USIエンジン**：将棋GUIから詰将棋エンジンとして利用できる
+- **KIF対応**：KIFファイルから作意手順を読み、USI形式の手順へ変換できる
+
+## ビルドとテスト
+
+```sh
+cargo build --release
+cargo test
+```
+
+変更時の品質ゲート：
+
+```sh
+cargo fmt --check
+cargo clippy -- -D warnings
+cargo test            # debug
+cargo test --release
+```
+
+## 使い方
+
+### CLI
+
+```sh
+# AND/ORソルバーで解く（既定は無駄合排除モード、--max-plies の既定は9）
+cargo run --release -- "<SFEN>" --max-plies 19
+
+# df-pnで解く（--node-limit の既定は2,000,000）
+cargo run --release -- "<SFEN>" --dfpn
+
+# 証明のみ（最短化と無駄合除去を行わない。--dfpn を含む）
+cargo run --release -- "<SFEN>" --proof-only
+
+# 作意照合
+cargo run --release -- "<SFEN>" --sakui "<USI形式の作意手順>"
+
+# KIFの作意をUSI手順に変換
+cargo run --release -- --kif-to-usi <KIFファイル>
+```
+
+### USIエンジン
+
+引数なし（または `usi`）で起動するとUSIモードになる。
+
+```
+usi
+isready
+position sfen <SFEN>
+go mate 60000
+```
+
+探索は `go mate`（ミリ秒）／`go depth`／`go nodes` に対応する。応答は `checkmate <手順>`、`checkmate nomate`（不詰の証明ができた場合のみ）、`checkmate timeout` のいずれかで、未証明を nomate と返すことはない。`USI_Hash` などのオプションは `setoption` で設定する。
+
+## ベンチマーク
+
+`bench/` に計測基盤（`run_matrix.py`）があり、コア作品 z076・z027・z147・z206・z010 を対象に推定設定などを再現可能な条件で比較する。使い方は `bench/README.md` を参照。
+
+## ドキュメント
+
+- `DESIGN.md` — 設計判断と計測記録
+- `SEMANTICS.md` — 手数・無駄合・中合・余詰などの定義
+- `ROADMAP.md` — 実装計画
+- `LONG_MATE_ROADMAP.md` — 長手数解題の計画
+- `GHI.md` — Graph History Interaction（履歴依存局面と千日手）の整理
+- `AGENTS.md` — 開発の不変条件と進め方
+- `docs/research/` — 各研究サイクルの記録
+
+## 目標
+
+共通の研究ゴールは GitHub Issue #7 が正本。健全性を保ったまま、公平な実測で KHO・shtsume を超える汎用エンジンを目指す。段階は、第1段階 z206（公称43手）の完全解題、『驚愕の曠野』59手詰、100手超、200手超と進む。
+
+## 開発の進め方
+
+変更は機能ブランチから `main` への Pull Request で入れる（`main` はブランチ保護の対象）。各作業は独立したコミットにし、テスト結果とともに記録する。具体的な不変条件は `AGENTS.md` に従う。
