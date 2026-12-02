@@ -1,17 +1,20 @@
 //! Stack-based df-pn+ engine backed by a fixed-memory 8-way associative
 //! transposition table (`TtTable`) with 128-bit board keys, bit-packed
-//! bi-directional hand dominance (proof & disproof hands), horizontal mirror
-//! symmetry pruning, O(1) static df-pn+ + 1-ply mate detection, and delayed
-//! interposition chains (Phase T-3 + T-4).
+//! bi-directional hand dominance (proof & disproof hands with `def_cap` /
+//! `atk_cap` upward generalization), horizontal mirror symmetry pruning,
+//! zero-clone `make_move`/`unmake_move` search, O(1) static df-pn+ + 1-ply
+//! mate detection, and delayed interposition chains (Phase T-3 + T-4).
 
-use crate::board::{Board, Move, Square};
+use crate::board::{file_of, make_sq, rank_of, Board, Move, Square};
 use crate::control::{Control, StopReason};
 use crate::dfpn::{
-    build_delayed_evasions, gen_moves, order_checking_moves, sat_add, static_eval_and,
-    static_eval_or, INF,
+    build_delayed_evasions, count_attackers_on, gen_moves, order_checking_moves, sat_add, INF,
 };
-use crate::movegen::{checking_moves, evasion_moves, is_mated};
-use crate::piece::{Color, HandKind};
+use crate::movegen::{
+    can_drop_check_of_kind, can_drop_interposition_of_kind, checking_moves, evasion_moves,
+    is_mated, piece_attacks_square,
+};
+use crate::piece::{Color, HandKind, Piece, PieceKind};
 use crate::proof::{ExactBoardKey, ProofDag, ProofId};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -171,7 +174,7 @@ impl TtEntry {
 
 enum LookupHit {
     Proven {
-        proof_hand: [u8; 7],
+        proof_hand: ([u8; 7], [u8; 7]),
         best_mv: Option<Move>,
         via_dom: bool,
     },
@@ -247,6 +250,7 @@ impl TtTable {
         (key_lo as usize) & self.mask
     }
 
+    #[inline]
     fn lookup(
         &self,
         board: &Board,
@@ -254,12 +258,26 @@ impl TtTable {
         is_or: bool,
         use_dominance: bool,
     ) -> LookupHit {
-        let key_lo = board.board_hash;
-        let key_hi = board.board_hash2;
-        let cur_atk = pack_hand(board.hand(attacker_color));
-        let cur_def = pack_hand(board.hand(attacker_color.opp()));
-        let cluster = &self.clusters[self.cluster_idx(key_lo)];
+        self.lookup_keys(
+            board.board_hash,
+            board.board_hash2,
+            pack_hand(board.hand(attacker_color)),
+            pack_hand(board.hand(attacker_color.opp())),
+            is_or,
+            use_dominance,
+        )
+    }
 
+    fn lookup_keys(
+        &self,
+        key_lo: u64,
+        key_hi: u64,
+        cur_atk: u32,
+        cur_def: u32,
+        is_or: bool,
+        use_dominance: bool,
+    ) -> LookupHit {
+        let cluster = &self.clusters[self.cluster_idx(key_lo)];
         let mut exact_slot: Option<TtEntry> = None;
         for &e in cluster {
             if !e.valid() || e.key_lo != key_lo || e.key_hi != key_hi || e.is_or() != is_or {
@@ -268,7 +286,7 @@ impl TtTable {
             if use_dominance {
                 if e.pn == 0 && hand_geq(cur_atk, e.hand_atk) && hand_geq(e.hand_def, cur_def) {
                     return LookupHit::Proven {
-                        proof_hand: unpack_hand(e.hand_atk),
+                        proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
                         best_mv: e.best_mv(),
                         via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
                     };
@@ -289,7 +307,7 @@ impl TtTable {
         if let Some(e) = exact_slot {
             if e.pn == 0 {
                 return LookupHit::Proven {
-                    proof_hand: unpack_hand(e.hand_atk),
+                    proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
                     best_mv: e.best_mv(),
                     via_dom: false,
                 };
@@ -342,11 +360,9 @@ impl TtTable {
             }
             if e.key_lo == key_lo && e.key_hi == key_hi && e.is_or() == is_or {
                 if e.hand_atk == hand_atk && e.hand_def == hand_def {
-                    // Preserve settled terminal bounds against non-terminal overwrites.
                     if (e.pn == 0 && pn > 0) || (e.dn == 0 && dn > 0) {
                         return;
                     }
-                    // Keep an already-stored proven `best_mv` stable to avoid cyclic hints.
                     if e.pn == 0 && pn == 0 && e.best_mv().is_some() {
                         e.amount = e.amount.max(amount);
                         return;
@@ -364,11 +380,9 @@ impl TtTable {
                 }
                 if use_dominance {
                     if pn == 0 && e.pn == 0 {
-                        // Existing entry already covers/equals this proof: keep existing.
                         if hand_geq(hand_atk, e.hand_atk) && hand_geq(e.hand_def, hand_def) {
                             return;
                         }
-                        // New proof strictly subsumes existing proof: replace in-place.
                         if hand_geq(e.hand_atk, hand_atk) && hand_geq(hand_def, e.hand_def) {
                             let kept_mv = best_mv.or_else(|| e.best_mv());
                             *e = TtEntry {
@@ -461,9 +475,7 @@ fn is_horizontally_symmetric(board: &Board) -> bool {
     for rank in 0..9 {
         let base = rank * 9;
         for file in 0..4 {
-            let l = board.squares[base + file];
-            let r = board.squares[base + (8 - file)];
-            if l != r {
+            if board.squares[base + file] != board.squares[base + (8 - file)] {
                 return false;
             }
         }
@@ -482,70 +494,209 @@ fn filter_mirror_duplicate_checks(moves: Vec<Move>) -> Vec<Move> {
     kept
 }
 
+/// Adjust a mover-hand bound (`atk_need` or `atk_cap`) backward across an OR
+/// move `mv` played from `parent` (where `captured` is the piece originally at `mv.to`).
 #[inline]
-fn adjust_proof_hand_or(parent: &Board, mv: Move, child_ph: [u8; 7]) -> [u8; 7] {
-    let mut ph = child_ph;
+fn adjust_atk_hand_back_or(mv: Move, captured: Option<Piece>, child_atk: [u8; 7]) -> [u8; 7] {
+    let mut hand = child_atk;
     if mv.from.is_none() {
         if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
             let idx = hand_kind_index(hk);
-            ph[idx] = ph[idx].saturating_add(1).min(MAX_HAND[idx]);
+            hand[idx] = hand[idx].saturating_add(1).min(MAX_HAND[idx]);
         }
-    } else if let Some(cap) = parent.squares[mv.to as usize] {
+    } else if let Some(cap) = captured {
         if let Some(hk) = cap.kind.as_hand_kind() {
             let idx = hand_kind_index(hk);
-            ph[idx] = ph[idx].saturating_sub(1);
+            hand[idx] = hand[idx].saturating_sub(1);
         }
     }
-    ph
+    hand
 }
 
+/// Adjust a defender-hand bound (`def_cap` or `def_need`) backward across an
+/// AND evasion `mv` played from `parent` (where `captured` was at `mv.to`).
 #[inline]
-fn adjust_disproof_hand_and(parent: &Board, mv: Move, child_def_need: [u8; 7]) -> [u8; 7] {
-    let mut need = child_def_need;
+fn adjust_def_hand_back_and(mv: Move, captured: Option<Piece>, child_def: [u8; 7]) -> [u8; 7] {
+    let mut hand = child_def;
     if mv.from.is_none() {
         if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
             let idx = hand_kind_index(hk);
-            need[idx] = need[idx].saturating_add(1).min(MAX_HAND[idx]);
+            hand[idx] = hand[idx].saturating_add(1).min(MAX_HAND[idx]);
         }
-    } else if let Some(cap) = parent.squares[mv.to as usize] {
+    } else if let Some(cap) = captured {
         if let Some(hk) = cap.kind.as_hand_kind() {
             let idx = hand_kind_index(hk);
-            need[idx] = need[idx].saturating_sub(1);
+            hand[idx] = hand[idx].saturating_sub(1);
         }
     }
-    need
+    hand
 }
 
-#[inline]
-fn adjust_atk_cap_back_or(parent: &Board, mv: Move, child_atk_cap: [u8; 7]) -> [u8; 7] {
-    let mut cap = child_atk_cap;
-    if mv.from.is_none() {
-        if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
-            let idx = hand_kind_index(hk);
-            cap[idx] = cap[idx].saturating_add(1).min(MAX_HAND[idx]);
-        }
-    } else if let Some(captured) = parent.squares[mv.to as usize] {
-        if let Some(hk) = captured.kind.as_hand_kind() {
-            let idx = hand_kind_index(hk);
-            cap[idx] = cap[idx].saturating_sub(1);
-        }
+/// Upward-generalized defender proof cap at a checkmated AND leaf.
+fn proof_def_cap_at_mated(board: &Board, cur_def: &[u8; 7]) -> [u8; 7] {
+    let mut cap = [0u8; 7];
+    for (k, &hk) in HandKind::ALL.iter().enumerate() {
+        cap[k] = if cur_def[k] > 0 || !can_drop_interposition_of_kind(board, hk) {
+            MAX_HAND[k]
+        } else {
+            0
+        };
     }
     cap
+}
+
+/// O(1) static df-pn+ initial `(pn, dn)` for a newly created AND child
+/// (`child` is post-move; `captured` is `undo.captured`) without cloning `parent`.
+fn static_eval_and_post(
+    child: &Board,
+    mv: Move,
+    captured: Option<Piece>,
+    def_color: Color,
+) -> (u32, u32) {
+    const UNIT: u32 = 2;
+    let atk_color = def_color.opp();
+    let mut pn = UNIT;
+    let mut dn = UNIT;
+    let to = mv.to;
+    let atk_sup = count_attackers_on(child, to, atk_color) + 1;
+    let def_sup = count_attackers_on(child, to, def_color);
+    if def_sup >= 2 {
+        pn += UNIT;
+    }
+    if atk_sup > def_sup {
+        dn += UNIT;
+    } else if let Some(cap) = captured {
+        if matches!(
+            cap.kind,
+            PieceKind::Gold
+                | PieceKind::Silver
+                | PieceKind::Tokin
+                | PieceKind::PromotedLance
+                | PieceKind::PromotedKnight
+                | PieceKind::PromotedSilver
+                | PieceKind::Bishop
+                | PieceKind::Rook
+                | PieceKind::Horse
+                | PieceKind::Dragon
+        ) {
+            dn += UNIT;
+        } else {
+            pn += UNIT;
+        }
+    } else {
+        pn += UNIT;
+    }
+    if let Some(ksq) = child.king_sq(def_color) {
+        let kf = file_of(ksq);
+        let kr = rank_of(ksq);
+        let moved_pc = child.squares[to as usize];
+        let mut escapes = 0u32;
+        for df in -1..=1 {
+            for dr in -1..=1 {
+                if df == 0 && dr == 0 {
+                    continue;
+                }
+                let Some(nsq) = make_sq(kf + df, kr + dr) else {
+                    continue;
+                };
+                if child.squares[nsq as usize].is_some_and(|p| p.color == def_color) {
+                    continue;
+                }
+                if moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, nsq)) {
+                    continue;
+                }
+                escapes += 1;
+            }
+        }
+        if escapes <= 1 {
+            dn += UNIT;
+        } else if escapes >= 4 {
+            pn += UNIT;
+        }
+        let tf = file_of(to);
+        let tr = rank_of(to);
+        if ((tf - kf).abs() > 1 || (tr - kr).abs() > 1)
+            && (mv.from.is_none()
+                || moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, ksq)))
+        {
+            pn += UNIT;
+        }
+    }
+    (pn, dn)
+}
+
+/// O(1) static df-pn+ initial `(pn, dn)` for a newly created OR child
+/// (`child` is post-evasion; `captured` is `undo.captured`, `was_king_move` was
+/// checked before `make_move`).
+fn static_eval_or_post(
+    child: &Board,
+    mv: Move,
+    captured: Option<Piece>,
+    was_king_move: bool,
+    def_color: Color,
+) -> (u32, u32) {
+    let atk_color = def_color.opp();
+    if captured.is_some() {
+        return (4, 2);
+    }
+    if was_king_move {
+        let tf = file_of(mv.to);
+        let tr = rank_of(mv.to);
+        let mut escapes = 0u32;
+        for df in -1..=1 {
+            for dr in -1..=1 {
+                if df == 0 && dr == 0 {
+                    continue;
+                }
+                let Some(nsq) = make_sq(tf + df, tr + dr) else {
+                    continue;
+                };
+                if !child.squares[nsq as usize].is_some_and(|p| p.color == def_color) {
+                    escapes += 1;
+                }
+            }
+        }
+        return if escapes >= 4 {
+            (4, 2)
+        } else if escapes <= 1 {
+            (2, 4)
+        } else {
+            (2, 2)
+        };
+    }
+    let atk_sup = count_attackers_on(child, mv.to, atk_color);
+    let def_sup = count_attackers_on(child, mv.to, def_color) + 1;
+    if atk_sup < def_sup {
+        (4, 2)
+    } else {
+        (2, 4)
+    }
 }
 
 #[derive(Clone)]
 struct ChildState {
     mv: Move,
-    board: Board,
+    captured: Option<Piece>,
+    hash: u64,
+    board_hash: u64,
+    board_hash2: u64,
+    atk_bits: u32,
+    def_bits: u32,
     pn: u32,
     dn: u32,
     hd: bool,
-    ph: Option<[u8; 7]>,
+    ph: Option<([u8; 7], [u8; 7])>,
     dh: Option<([u8; 7], [u8; 7])>,
     reprove_blocked: bool,
 }
 
-type SearchNodeOut = (u32, u32, bool, Option<[u8; 7]>, Option<([u8; 7], [u8; 7])>);
+type SearchNodeOut = (
+    u32,
+    u32,
+    bool,
+    Option<([u8; 7], [u8; 7])>,
+    Option<([u8; 7], [u8; 7])>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TtVerdict {
@@ -646,8 +797,9 @@ impl TtSolver {
         self.aborted = false;
         self.path.clear();
 
+        let mut work = board.clone();
         let t0 = Instant::now();
-        let (pn, dn, hd, _, _) = self.search_node(board, true, INF, INF, None);
+        let (pn, dn, hd, _, _) = self.search_node(&mut work, true, INF, INF, None);
         let elapsed = t0.elapsed();
 
         let verdict = if self.aborted {
@@ -674,18 +826,36 @@ impl TtSolver {
 
     fn init_child(
         &mut self,
-        parent: &Board,
+        board: &mut Board,
         mv: Move,
         child_is_or: bool,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
     ) -> ChildState {
-        let child_board = parent.apply(mv);
-        let reprove_blocked = reprove_avoid
-            .is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(&child_board)));
-        if self.path.contains(&child_board.hash) {
+        let was_king_move = mv.from == board.king_sq(board.turn);
+        let parent_captured = if mv.from.is_some() {
+            board.squares[mv.to as usize]
+        } else {
+            None
+        };
+        let undo = board.make_move(mv);
+        let child_hash = board.hash;
+        let bh1 = board.board_hash;
+        let bh2 = board.board_hash2;
+        let atk_bits = pack_hand(board.hand(self.attacker_color));
+        let def_bits = pack_hand(board.hand(self.attacker_color.opp()));
+        let reprove_blocked =
+            reprove_avoid.is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(board)));
+
+        if self.path.contains(&child_hash) {
+            board.unmake_move(mv, undo);
             return ChildState {
                 mv,
-                board: child_board,
+                captured: parent_captured,
+                hash: child_hash,
+                board_hash: bh1,
+                board_hash2: bh2,
+                atk_bits,
+                def_bits,
                 pn: INF,
                 dn: 0,
                 hd: true,
@@ -694,40 +864,12 @@ impl TtSolver {
                 reprove_blocked: false,
             };
         }
-        if !child_is_or && is_mated(&child_board) {
-            let ph = [0u8; 7];
-            let hand_atk = if self.use_dominance {
-                pack_hand(&ph)
-            } else {
-                pack_hand(child_board.hand(self.attacker_color))
-            };
-            let hand_def = pack_hand(child_board.hand(self.attacker_color.opp()));
-            self.tt.store(
-                child_board.board_hash,
-                child_board.board_hash2,
-                false,
-                hand_atk,
-                hand_def,
-                0,
-                INF,
-                1,
-                None,
-                self.use_dominance,
-            );
-            return ChildState {
-                mv,
-                board: child_board,
-                pn: 0,
-                dn: INF,
-                hd: false,
-                ph: Some(ph),
-                dh: None,
-                reprove_blocked,
-            };
-        }
-        match self.tt.lookup(
-            &child_board,
-            self.attacker_color,
+
+        match self.tt.lookup_keys(
+            bh1,
+            bh2,
+            atk_bits,
+            def_bits,
             child_is_or,
             self.use_dominance,
         ) {
@@ -739,9 +881,15 @@ impl TtSolver {
                 if via_dom {
                     self.dom_proof_hits += 1;
                 }
+                board.unmake_move(mv, undo);
                 return ChildState {
                     mv,
-                    board: child_board,
+                    captured: parent_captured,
+                    hash: child_hash,
+                    board_hash: bh1,
+                    board_hash2: bh2,
+                    atk_bits,
+                    def_bits,
                     pn: 0,
                     dn: INF,
                     hd: false,
@@ -758,9 +906,15 @@ impl TtSolver {
                 if via_dom {
                     self.dom_disproof_hits += 1;
                 }
+                board.unmake_move(mv, undo);
                 return ChildState {
                     mv,
-                    board: child_board,
+                    captured: parent_captured,
+                    hash: child_hash,
+                    board_hash: bh1,
+                    board_hash2: bh2,
+                    atk_bits,
+                    def_bits,
                     pn: INF,
                     dn: 0,
                     hd: false,
@@ -770,9 +924,15 @@ impl TtSolver {
                 };
             }
             LookupHit::Exact { pn, dn, .. } => {
+                board.unmake_move(mv, undo);
                 return ChildState {
                     mv,
-                    board: child_board,
+                    captured: parent_captured,
+                    hash: child_hash,
+                    board_hash: bh1,
+                    board_hash2: bh2,
+                    atk_bits,
+                    def_bits,
                     pn: pn.min(EST_CLAMP),
                     dn: dn.min(EST_CLAMP),
                     hd: false,
@@ -784,15 +944,54 @@ impl TtSolver {
             LookupHit::Miss => {}
         }
 
+        if !child_is_or && is_mated(board) {
+            let cur_def = *board.hand(self.attacker_color.opp());
+            let atk_need = [0u8; 7];
+            let def_cap = if self.use_dominance {
+                proof_def_cap_at_mated(board, &cur_def)
+            } else {
+                cur_def
+            };
+            let (ha, hd) = if self.use_dominance {
+                (pack_hand(&atk_need), pack_hand(&def_cap))
+            } else {
+                (atk_bits, def_bits)
+            };
+            self.tt
+                .store(bh1, bh2, false, ha, hd, 0, INF, 1, None, self.use_dominance);
+            board.unmake_move(mv, undo);
+            return ChildState {
+                mv,
+                captured: parent_captured,
+                hash: child_hash,
+                board_hash: bh1,
+                board_hash2: bh2,
+                atk_bits,
+                def_bits,
+                pn: 0,
+                dn: INF,
+                hd: false,
+                ph: Some((atk_need, def_cap)),
+                dh: None,
+                reprove_blocked,
+            };
+        }
+
         let def_color = self.attacker_color.opp();
         let (pn, dn) = if child_is_or {
-            static_eval_or(parent, mv, &child_board, def_color)
+            static_eval_or_post(board, mv, parent_captured, was_king_move, def_color)
         } else {
-            static_eval_and(parent, mv, &child_board, def_color)
+            static_eval_and_post(board, mv, parent_captured, def_color)
         };
+        board.unmake_move(mv, undo);
         ChildState {
             mv,
-            board: child_board,
+            captured: parent_captured,
+            hash: child_hash,
+            board_hash: bh1,
+            board_hash2: bh2,
+            atk_bits,
+            def_bits,
             pn: pn.min(EST_CLAMP),
             dn: dn.min(EST_CLAMP),
             hd: false,
@@ -804,7 +1003,7 @@ impl TtSolver {
 
     fn search_node(
         &mut self,
-        board: &Board,
+        board: &mut Board,
         is_or: bool,
         thpn: u32,
         thdn: u32,
@@ -829,7 +1028,7 @@ impl TtSolver {
 
     fn search_inner(
         &mut self,
-        board: &Board,
+        board: &mut Board,
         is_or: bool,
         thpn: u32,
         thdn: u32,
@@ -840,28 +1039,6 @@ impl TtSolver {
         let cur_def = *board.hand(self.attacker_color.opp());
         let cur_atk_bits = pack_hand(&cur_atk);
         let cur_def_bits = pack_hand(&cur_def);
-
-        if !is_or && is_mated(board) {
-            let ph = [0u8; 7];
-            let hand_atk = if self.use_dominance {
-                pack_hand(&ph)
-            } else {
-                cur_atk_bits
-            };
-            self.tt.store(
-                board.board_hash,
-                board.board_hash2,
-                false,
-                hand_atk,
-                cur_def_bits,
-                0,
-                INF,
-                1,
-                None,
-                self.use_dominance,
-            );
-            return (0, INF, false, Some(ph), None);
-        }
 
         let hint_mv = if reprove_avoid.is_none() {
             match self
@@ -895,12 +1072,45 @@ impl TtSolver {
             None
         };
 
+        if !is_or && is_mated(board) {
+            let atk_need = [0u8; 7];
+            let def_cap = if self.use_dominance {
+                proof_def_cap_at_mated(board, &cur_def)
+            } else {
+                cur_def
+            };
+            let (ha, hd) = if self.use_dominance {
+                (pack_hand(&atk_need), pack_hand(&def_cap))
+            } else {
+                (cur_atk_bits, cur_def_bits)
+            };
+            self.tt.store(
+                board.board_hash,
+                board.board_hash2,
+                false,
+                ha,
+                hd,
+                0,
+                INF,
+                1,
+                None,
+                self.use_dominance,
+            );
+            return (0, INF, false, Some((atk_need, def_cap)), None);
+        }
+
         let (mut moves, defer_start) = if is_or {
             let mut mvs = checking_moves(board);
             if mvs.is_empty() {
                 let mut atk_cap = [0u8; 7];
-                for k in 0..7 {
-                    atk_cap[k] = if cur_atk[k] > 0 { MAX_HAND[k] } else { 0 };
+                for (k, &hk) in HandKind::ALL.iter().enumerate() {
+                    atk_cap[k] = if !self.use_dominance {
+                        cur_atk[k]
+                    } else if cur_atk[k] > 0 || !can_drop_check_of_kind(board, hk) {
+                        MAX_HAND[k]
+                    } else {
+                        0
+                    };
                 }
                 let def_need = [0u8; 7];
                 let (ha, hd) = if self.use_dominance {
@@ -931,39 +1141,59 @@ impl TtSolver {
         } else if self.delayed_interpositions {
             let (real, inter) = evasion_moves(board);
             if real.is_empty() && inter.is_empty() {
-                let ph = [0u8; 7];
+                let atk_need = [0u8; 7];
+                let def_cap = if self.use_dominance {
+                    proof_def_cap_at_mated(board, &cur_def)
+                } else {
+                    cur_def
+                };
+                let (ha, hd) = if self.use_dominance {
+                    (pack_hand(&atk_need), pack_hand(&def_cap))
+                } else {
+                    (cur_atk_bits, cur_def_bits)
+                };
                 self.tt.store(
                     board.board_hash,
                     board.board_hash2,
                     false,
-                    pack_hand(&ph),
-                    cur_def_bits,
+                    ha,
+                    hd,
                     0,
                     INF,
                     1,
                     None,
                     self.use_dominance,
                 );
-                return (0, INF, false, Some(ph), None);
+                return (0, INF, false, Some((atk_need, def_cap)), None);
             }
             build_delayed_evasions(board, real, inter)
         } else {
             let mvs = gen_moves(board, false);
             if mvs.is_empty() {
-                let ph = [0u8; 7];
+                let atk_need = [0u8; 7];
+                let def_cap = if self.use_dominance {
+                    proof_def_cap_at_mated(board, &cur_def)
+                } else {
+                    cur_def
+                };
+                let (ha, hd) = if self.use_dominance {
+                    (pack_hand(&atk_need), pack_hand(&def_cap))
+                } else {
+                    (cur_atk_bits, cur_def_bits)
+                };
                 self.tt.store(
                     board.board_hash,
                     board.board_hash2,
                     false,
-                    pack_hand(&ph),
-                    cur_def_bits,
+                    ha,
+                    hd,
                     0,
                     INF,
                     1,
                     None,
                     self.use_dominance,
                 );
-                return (0, INF, false, Some(ph), None);
+                return (0, INF, false, Some((atk_need, def_cap)), None);
             }
             let ds = mvs.len();
             (mvs, ds)
@@ -1037,46 +1267,66 @@ impl TtSolver {
             };
 
             if pn_n == 0 {
-                let (ph, win_mv) = if is_or {
+                let (atk_need, def_cap, win_mv) = if is_or {
                     let wi = settled_idx.expect("OR pn==0 must have winning child");
                     let c = &children[wi];
+                    let (c_atk, c_def) = c.ph.unwrap_or(([0; 7], cur_def));
                     (
-                        adjust_proof_hand_or(board, c.mv, c.ph.unwrap_or([0; 7])),
+                        adjust_atk_hand_back_or(c.mv, c.captured, c_atk),
+                        c_def,
                         Some(c.mv),
                     )
                 } else {
                     debug_assert_eq!(children.len(), moves.len());
-                    let mut max_ph = [0u8; 7];
+                    let mut atk_need = [0u8; 7];
+                    let mut def_cap = MAX_HAND;
                     for c in &children {
-                        if let Some(cph) = c.ph {
-                            for (dst, src) in max_ph.iter_mut().zip(cph.iter()) {
+                        if let Some((c_atk, c_def)) = c.ph {
+                            for (dst, src) in atk_need.iter_mut().zip(c_atk.iter()) {
                                 if *src > *dst {
+                                    *dst = *src;
+                                }
+                            }
+                            let adj_def = adjust_def_hand_back_and(c.mv, c.captured, c_def);
+                            for (dst, src) in def_cap.iter_mut().zip(adj_def.iter()) {
+                                if *src < *dst {
                                     *dst = *src;
                                 }
                             }
                         }
                     }
-                    (max_ph, None)
+                    if self.use_dominance {
+                        for (k, &hk) in HandKind::ALL.iter().enumerate() {
+                            if cur_def[k] == 0 && can_drop_interposition_of_kind(board, hk) {
+                                def_cap[k] = 0;
+                            } else {
+                                def_cap[k] = def_cap[k].max(cur_def[k]);
+                            }
+                        }
+                    } else {
+                        def_cap = cur_def;
+                    }
+                    (atk_need, def_cap, None)
                 };
                 let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
-                let ha = if self.use_dominance {
-                    pack_hand(&ph)
+                let (ha, hd) = if self.use_dominance {
+                    (pack_hand(&atk_need), pack_hand(&def_cap))
                 } else {
-                    cur_atk_bits
+                    (cur_atk_bits, cur_def_bits)
                 };
                 self.tt.store(
                     board.board_hash,
                     board.board_hash2,
                     is_or,
                     ha,
-                    cur_def_bits,
+                    hd,
                     0,
                     INF,
                     amount,
                     win_mv,
                     self.use_dominance,
                 );
-                return (0, INF, false, Some(ph), None);
+                return (0, INF, false, Some((atk_need, def_cap)), None);
             }
 
             if dn_n == 0 {
@@ -1092,19 +1342,23 @@ impl TtSolver {
                                     *dst = *src;
                                 }
                             }
-                            let adj = adjust_atk_cap_back_or(board, c.mv, c_cap);
+                            let adj = adjust_atk_hand_back_or(c.mv, c.captured, c_cap);
                             for (dst, src) in atk_cap.iter_mut().zip(adj.iter()) {
                                 if *src < *dst {
                                     *dst = *src;
                                 }
                             }
                         }
-                        for k in 0..7 {
-                            if cur_atk[k] == 0 {
-                                atk_cap[k] = 0;
-                            } else {
-                                atk_cap[k] = atk_cap[k].max(cur_atk[k]);
+                        if self.use_dominance {
+                            for (k, &hk) in HandKind::ALL.iter().enumerate() {
+                                if cur_atk[k] == 0 && can_drop_check_of_kind(board, hk) {
+                                    atk_cap[k] = 0;
+                                } else {
+                                    atk_cap[k] = atk_cap[k].max(cur_atk[k]);
+                                }
                             }
+                        } else {
+                            atk_cap = cur_atk;
                         }
                         let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
                         if reprove_avoid.is_none() {
@@ -1134,7 +1388,7 @@ impl TtSolver {
                     let c = &children[ri];
                     if !c.hd {
                         if let Some((c_cap, c_need)) = c.dh {
-                            let def_need = adjust_disproof_hand_and(board, c.mv, c_need);
+                            let def_need = adjust_def_hand_back_and(c.mv, c.captured, c_need);
                             let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
                             if reprove_avoid.is_none() {
                                 let (ha, hd) = if self.use_dominance {
@@ -1182,8 +1436,7 @@ impl TtSolver {
             let mut best_i: Option<usize> = None;
             let mut best_key = INF;
             for (i, c) in children.iter().enumerate() {
-                if c.pn == 0 || c.dn == 0 || c.reprove_blocked || self.path.contains(&c.board.hash)
-                {
+                if c.pn == 0 || c.dn == 0 || c.reprove_blocked || self.path.contains(&c.hash) {
                     continue;
                 }
                 let k = if is_or { c.pn } else { c.dn };
@@ -1236,11 +1489,13 @@ impl TtSolver {
                 return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
             }
 
-            let child_board = children[best_i].board.clone();
-            last_best_mv = Some(children[best_i].mv);
+            let mv = children[best_i].mv;
+            last_best_mv = Some(mv);
             let prev = (bpn, bdn);
+            let undo = board.make_move(mv);
             let (cpn, cdn, chd, cph, cdh) =
-                self.search_node(&child_board, !is_or, thpn_c, thdn_c, reprove_avoid);
+                self.search_node(board, !is_or, thpn_c, thdn_c, reprove_avoid);
+            board.unmake_move(mv, undo);
 
             if self.aborted {
                 return (1, 1, false, None, None);
@@ -1265,8 +1520,14 @@ impl TtSolver {
                         proof_hand,
                         via_dom,
                         ..
-                    } = self.tt.lookup(&sib.board, self.attacker_color, true, true)
-                    {
+                    } = self.tt.lookup_keys(
+                        sib.board_hash,
+                        sib.board_hash2,
+                        sib.atk_bits,
+                        sib.def_bits,
+                        true,
+                        true,
+                    ) {
                         if via_dom {
                             self.dom_proof_hits += 1;
                         }
@@ -1286,8 +1547,14 @@ impl TtSolver {
                         atk_cap,
                         def_need,
                         via_dom,
-                    } = self.tt.lookup(&sib.board, self.attacker_color, false, true)
-                    {
+                    } = self.tt.lookup_keys(
+                        sib.board_hash,
+                        sib.board_hash2,
+                        sib.atk_bits,
+                        sib.def_bits,
+                        false,
+                        true,
+                    ) {
                         if via_dom {
                             self.dom_disproof_hits += 1;
                         }
@@ -1302,7 +1569,7 @@ impl TtSolver {
         }
     }
 
-    fn ordered_or_proof_candidates(&self, board: &Board) -> Vec<Move> {
+    fn ordered_or_proof_candidates(&self, board: &mut Board) -> Vec<Move> {
         let checks = checking_moves(board);
         let hint_mv = match self
             .tt
@@ -1315,27 +1582,31 @@ impl TtSolver {
         let mut mated_cands = Vec::new();
         let mut tt_proven_cands = Vec::new();
         for mv in checks {
-            let child = board.apply(mv);
-            if is_mated(&child) {
+            let undo = board.make_move(mv);
+            let mated = is_mated(board);
+            let proven = !mated
+                && matches!(
+                    self.tt
+                        .lookup(board, self.attacker_color, false, self.use_dominance),
+                    LookupHit::Proven { .. }
+                );
+            board.unmake_move(mv, undo);
+            if mated {
                 mated_cands.push(mv);
-                continue;
-            }
-            if matches!(
-                self.tt
-                    .lookup(&child, self.attacker_color, false, self.use_dominance),
-                LookupHit::Proven { .. }
-            ) {
+            } else if proven {
                 tt_proven_cands.push(mv);
             }
         }
 
+        // Immediate 1-ply mate checks first, then TT hint, then remaining proven checks.
         let mut out = Vec::with_capacity(1 + mated_cands.len() + tt_proven_cands.len());
+        out.extend_from_slice(&mated_cands);
         if let Some(hmv) = hint_mv {
-            if mated_cands.contains(&hmv) || tt_proven_cands.contains(&hmv) {
+            if tt_proven_cands.contains(&hmv) && !out.contains(&hmv) {
                 out.push(hmv);
             }
         }
-        for mv in mated_cands.into_iter().chain(tt_proven_cands) {
+        for mv in tt_proven_cands {
             if !out.contains(&mv) {
                 out.push(mv);
             }
@@ -1353,8 +1624,9 @@ impl TtSolver {
         let mut dag = ProofDag::new();
         let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+        let mut work = root.clone();
         let Some(root_id) =
-            self.extract_rec(root, true, &mut dag, &mut memo, &mut on_stack, ctl)?
+            self.extract_rec(&mut work, true, &mut dag, &mut memo, &mut on_stack, ctl)?
         else {
             return Ok(None);
         };
@@ -1364,7 +1636,7 @@ impl TtSolver {
 
     fn extract_rec(
         &mut self,
-        board: &Board,
+        board: &mut Board,
         is_or: bool,
         dag: &mut ProofDag,
         memo: &mut HashMap<ExactBoardKey, ProofId>,
@@ -1392,8 +1664,10 @@ impl TtSolver {
                     let mut replies = Vec::with_capacity(evs.len());
                     let mut all_ok = true;
                     for mv in evs {
-                        let child = board.apply(mv);
-                        match self.extract_rec(&child, true, dag, memo, on_stack, ctl)? {
+                        let undo = board.make_move(mv);
+                        let sub = self.extract_rec(board, true, dag, memo, on_stack, ctl);
+                        board.unmake_move(mv, undo);
+                        match sub? {
                             Some(cid) => replies.push((mv, cid)),
                             None => {
                                 all_ok = false;
@@ -1411,15 +1685,16 @@ impl TtSolver {
         } else {
             let mut found = None;
             let candidates = self.ordered_or_proof_candidates(board);
-            for mv in &candidates {
-                let child = board.apply(*mv);
-                if let Some(cid) = self.extract_rec(&child, false, dag, memo, on_stack, ctl)? {
-                    found = Some(dag.add_attack(*mv, cid));
+            for mv in candidates {
+                let undo = board.make_move(mv);
+                let sub = self.extract_rec(board, false, dag, memo, on_stack, ctl);
+                board.unmake_move(mv, undo);
+                if let Some(cid) = sub? {
+                    found = Some(dag.add_attack(mv, cid));
                     break;
                 }
             }
             if found.is_none() {
-                // Evicted or cyclic TT proof subtree: re-prove avoiding `on_stack`.
                 let saved_budget = self.visit_budget;
                 let saved_stop = self.stop.clone();
                 let saved_deadline = self.deadline;
@@ -1449,10 +1724,10 @@ impl TtSolver {
                 }
                 if pn == 0 {
                     for mv in self.ordered_or_proof_candidates(board) {
-                        let child = board.apply(mv);
-                        if let Some(cid) =
-                            self.extract_rec(&child, false, dag, memo, on_stack, ctl)?
-                        {
+                        let undo = board.make_move(mv);
+                        let sub = self.extract_rec(board, false, dag, memo, on_stack, ctl);
+                        board.unmake_move(mv, undo);
+                        if let Some(cid) = sub? {
                             found = Some(dag.add_attack(mv, cid));
                             break;
                         }

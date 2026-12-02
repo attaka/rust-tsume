@@ -48,7 +48,19 @@ fn incremental_hash_matches_recompute() {
         assert_eq!((b.board_hash, b.board_hash2), (h1, h2));
         for usi in line.split_whitespace() {
             let mv = Move::from_usi(usi).unwrap();
-            b = b.apply(mv);
+            let before = b.clone();
+            let applied = before.apply(mv);
+            let undo = b.make_move(mv);
+            assert_eq!(b, applied, "make_move vs apply mismatch after {usi}");
+            for color in [Color::Black, Color::White] {
+                let mut exp_occ = 0u128;
+                for sq in 0..81u8 {
+                    if b.squares[sq as usize].is_some_and(|p| p.color == color) {
+                        exp_occ |= 1u128 << sq;
+                    }
+                }
+                assert_eq!(b.occ(color), exp_occ, "occ drift after {usi}");
+            }
             let (eh1, eh2) = b.compute_board_hashes();
             assert_eq!(b.hash, b.compute_hash(), "hash drift after {usi}");
             assert_eq!(
@@ -66,6 +78,12 @@ fn incremental_hash_matches_recompute() {
                 });
                 assert_eq!(b.king_sq(color), expected, "king_sq drift after {usi}");
             }
+            let mut rollback = b.clone();
+            rollback.unmake_move(mv, undo);
+            assert_eq!(
+                rollback, before,
+                "unmake_move failed to restore after {usi}"
+            );
         }
     }
 }

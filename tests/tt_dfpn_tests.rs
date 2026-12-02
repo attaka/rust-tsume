@@ -195,3 +195,55 @@ fn tt_engine_full_mode_phase_s_and_sakui() {
         other => panic!("expected Full Mate on z010, got {other:?}"),
     }
 }
+
+#[test]
+fn tt_engine_def_cap_and_atk_cap_generalization_soundness() {
+    let lattice_positions = [
+        // Sliding rook check vs defender hands where captures/drops vary along the line
+        "4k4/9/4R4/4P4/9/9/9/9/9 b Gp 1",
+        "4k4/9/4R4/4P4/9/9/9/9/9 b G2p 1",
+        // Dead rank pawn/lance/knight checks with attacker hand transfers
+        "4k4/9/3g1g3/9/4R4/9/9/9/9 b 2P2L2N2S2G 1",
+        // Adjacent mate with non-interposable check + full defender hand (def_cap upward)
+        "4k4/9/4P4/9/9/9/9/9/9 b Grb4g4s4n4l17p 1",
+        // Double pawn file constraint (nifu) + empty attacker hand checkless boundary
+        "3pkp3/9/3pPp3/9/9/9/9/9/9 b Gp 1",
+        // Double-king captures + reverse check under hand transfers
+        "4k4/3g5/4P4/9/9/9/9/4r4/4K4 b SG2p 1",
+    ];
+    for delay in [true, false] {
+        for sfen in lattice_positions {
+            let board = Board::from_sfen(sfen).unwrap();
+            let (expected, _) = oracle_solve(&board, 25_000);
+            let mut s = DfpnSolver::new(100_000);
+            s.set_use_tt_engine(true);
+            s.set_tt_mb(1);
+            s.set_use_dominance(true);
+            s.set_delayed_interpositions(delay);
+            s.set_solve_mode(SolveMode::ProofDagOnly);
+
+            match (expected, s.solve(&board)) {
+                (OracleVerdict::Mate(_), DfpnResult::Mate { .. }) => {
+                    let dag = s
+                        .last_proof_dag()
+                        .expect("ProofDagOnly Mate must attach strict ProofDag");
+                    assert_eq!(
+                        check_proof_dag_for_controlled(
+                            &board,
+                            dag,
+                            board.turn,
+                            &mut Control::unlimited()
+                        ),
+                        Ok(true),
+                        "strict ProofDag check failed on {sfen}"
+                    );
+                }
+                (OracleVerdict::NoMate, DfpnResult::NoMate { .. }) => {}
+                (OracleVerdict::Unknown, DfpnResult::Unknown { .. }) => {}
+                (exp, got) => panic!(
+                    "generalization parity mismatch (delay={delay}) on {sfen}: expected {exp:?}, got {got:?}"
+                ),
+            }
+        }
+    }
+}
