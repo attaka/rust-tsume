@@ -32,7 +32,14 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     // USI engine mode: no arguments (how USI GUIs launch an engine),
     // or an explicit `usi` / `--usi`.
-    if args.len() < 2 || args[1] == "usi" || args[1] == "--usi" {
+    if args.len() < 2 {
+        rust_tsume::usi::run();
+        return;
+    }
+    if args[1] == "usi" || args[1] == "--usi" {
+        if args.len() > 2 {
+            die("USI mode does not take arguments");
+        }
         rust_tsume::usi::run();
         return;
     }
@@ -41,9 +48,10 @@ fn main() {
         return;
     }
     if args[1] == "--kif-to-usi" {
-        let path = args
-            .get(2)
-            .unwrap_or_else(|| die("--kif-to-usi requires a KIF file path"));
+        if args.len() != 3 {
+            die("--kif-to-usi takes exactly one KIF file path");
+        }
+        let path = &args[2];
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|e| die(&format!("cannot read {path}: {e}")));
         match rust_tsume::kif::sakui_line_from_kif(&text) {
