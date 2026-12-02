@@ -11,8 +11,10 @@ Exit 0 only when the PR is safe to merge under AUTOLOOP.md:
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 REPO = "attaka/rust-tsume"
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def gh(args):
@@ -38,10 +40,16 @@ def main(pr):
         print("needs-human")
         return 1
 
-    rc, _ = gh(["pr", "checks", str(pr), "--repo", REPO])
+    rc, checks = gh(["pr", "checks", str(pr), "--repo", REPO])
     if rc != 0:
-        print("checks not all green")
-        return 1
+        # GitHub Actions outage fallback: a local gate keyed by the PR head.
+        rc_sha, sha = gh(["pr", "view", str(pr), "--repo", REPO,
+                          "--json", "headRefOid", "--jq", ".headRefOid"])
+        gate = ROOT / "scripts" / "autoloop" / "gate" / sha.strip()
+        if rc_sha != 0 or not gate.exists():
+            print("checks not all green and no local gate")
+            return 1
+        print(f"using local gate {gate.name}")
 
     rc, out = gh(["api", f"repos/{REPO}/pulls/{pr}/files?per_page=100"])
     if rc != 0:

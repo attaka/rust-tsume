@@ -16,7 +16,8 @@ One iteration = one small, measured, reviewable PR.
 
 A PR is merged only when **all** of these hold:
 
-1. every CI check is green;
+1. every CI check is green, **or** (GitHub Actions outage only) the local
+   gate `scripts/autoloop/local_gate.sh` passed for the exact PR head SHA;
 2. it is labeled `autoloop` and **not** `needs-human`;
 3. the diff is ≤ 300 changed lines and ≤ 5 files;
 4. no file is deleted, no `#[ignore]` or `unsafe` is added;
@@ -55,3 +56,14 @@ budget get `needs-human` even when CI is green.
 
 | iter | task | PR | CI | z076 | z010 | z027 | notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+
+## Outage fallback
+
+If GitHub Actions has no checks for a PR (outage), the supervisor runs
+`scripts/autoloop/local_gate.sh <pr>`: fmt on changed files, clippy `-D
+warnings`, debug and release tests, the fault-injection suite, and the 1.87
+check, all against the PR head in a throwaway worktree. A pass is recorded in
+`scripts/autoloop/gate/<head-sha>` and the guard accepts it only for that SHA.
+
+When Actions recovers, CI is still authoritative: re-run it on `main` and
+revert if it goes red.

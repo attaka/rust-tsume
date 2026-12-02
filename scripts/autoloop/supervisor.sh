@@ -49,6 +49,12 @@ PY
 merge_safe_prs() {
   local pr
   for pr in $(gh pr list --label autoloop --state open --json number --jq '.[].number'); do
+    local checks_out
+    checks_out=$(gh pr checks "$pr" 2>&1)
+    if echo "$checks_out" | grep -q "no checks reported"; then
+      log "CI unavailable for #$pr; running local gate"
+      zsh scripts/autoloop/local_gate.sh "$pr" || { log "local gate failed for #$pr"; continue; }
+    fi
     if python3 scripts/autoloop/guard.py "$pr"; then
       log "merging #$pr"
       gh pr merge "$pr" --squash --delete-branch && log "merged #$pr"

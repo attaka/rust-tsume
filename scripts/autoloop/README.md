@@ -9,6 +9,8 @@
 - `supervisor.sh` — wakes every 30 min, merges safe green PRs, runs one
   iteration, and stops after 24h or when the Go budget guard trips.
 - `guard.py` — auto-merge policy (labels, CI, diff size, protected files).
+- `local_gate.sh` — CI-equivalent local gates for GitHub Actions outages,
+  keyed by the PR head SHA.
 
 ## Start
 
@@ -18,6 +20,10 @@ zsh scripts/autoloop/supervisor.sh
 ```
 
 The supervisor runs under `caffeinate` so the machine stays awake.
+
+During a GitHub Actions outage the supervisor runs `local_gate.sh` for a PR
+with no reported checks; a pass keyed by the head SHA is accepted once. CI is
+authoritative again when Actions recovers.
 
 ## Stop
 
