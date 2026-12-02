@@ -150,3 +150,12 @@ fn invalid_position_does_not_crash_usi() {
     assert!(stdout.contains("position error"), "stdout: {stdout}");
     assert!(!stdout.contains("panicked"), "stdout: {stdout}");
 }
+
+#[test]
+fn analyze_prints_sakui_alternatives() {
+    let out = run(&[SFEN, "--sakui", "G*5b", "--analyze"]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ply 1 (attacker)"), "stdout: {stdout}");
+    assert!(stdout.contains("alt "), "stdout: {stdout}");
+}
