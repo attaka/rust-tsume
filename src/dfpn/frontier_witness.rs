@@ -126,6 +126,10 @@ mod tests {
             .unwrap();
         let board = Board::from_sfen(sfen).unwrap();
         let mut engine = DfpnSolver::new(100);
+        // Frontier hints are consulted only by the legacy engine's
+        // `estimate()`; the TT engine (the default since PR #57) never
+        // touches them, so pin the engine this feature integrates with.
+        engine.set_use_tt_engine(false);
         engine.set_proof_only(true);
         assert!(matches!(engine.solve(&board), DfpnResult::Mate { .. }));
         assert!(engine.estimate_movegen_counts().1 > 0);
