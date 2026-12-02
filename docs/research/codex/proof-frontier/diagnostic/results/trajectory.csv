@@ -1,0 +1,10 @@
+source,remaining,outcome,recorded,dropped,root_visits,source_prefix_plies,deepest_source_selection_ply,first_departure_ply,first_departure_side,distinct_selected_child_positions,positions_in_multiple_ancestor_contexts,maximum_contexts_per_position
+cho022a,25,unknown,2000,0,2001,25,7,1,attack,744,10,2
+cho022a,45,unknown,2000,0,2001,45,7,1,attack,826,6,2
+cho022a,65,unknown,2000,0,2001,65,9,1,attack,746,5,2
+cho023,25,unknown,2000,0,2001,25,10,1,attack,992,4,2
+cho023,45,unknown,2000,0,2001,45,8,7,attack,853,4,2
+cho023,65,unknown,2000,0,2001,65,28,1,attack,1129,16,2
+cho024,25,unknown,2000,0,2001,25,6,1,attack,855,1,2
+cho024,45,unknown,2000,0,2001,45,8,2,defence,772,5,2
+cho024,65,unknown,2000,0,2001,65,4,1,attack,960,29,4
