@@ -1,3 +1,7 @@
 /target
 __pycache__/
 *.pyc
+
+# autoloop
+scripts/autoloop/log/
+scripts/autoloop/.lock/
