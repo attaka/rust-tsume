@@ -1,0 +1,19 @@
+GHI 800 V0: FN=0 FM=0 unk=0 visits=9600 incl_hits=0 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=39
+GHI 800 V1: FN=0 FM=0 unk=0 visits=9200 incl_hits=400 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=26
+GHI 800 V2: FN=0 FM=0 unk=0 visits=9200 incl_hits=400 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=800 wall_ms=39
+GHI 800 V3: FN=0 FM=0 unk=0 visits=9200 incl_hits=400 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=800 wall_ms=0
+GHI 800 V4: FN=0 FM=0 unk=0 visits=9200 incl_hits=400 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=800 wall_ms=37
+GHI 800 V5: FN=0 FM=0 unk=0 visits=9200 incl_hits=400 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=800 wall_ms=39
+mutations 196 V0: FN=0 FM=0 unk=1 visits=2892 incl_hits=0 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=26
+mutations 196 V1: FN=0 FM=0 unk=1 visits=2761 incl_hits=147 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=0
+mutations 196 V2: FN=0 FM=0 unk=1 visits=2761 incl_hits=147 bans=1 rejects=0 expired=0 unlinks=1 fallback=0 blamed_graphs=1 unblamed_graphs=168 wall_ms=0
+mutations 196 V3: FN=0 FM=0 unk=1 visits=2761 incl_hits=147 bans=1 rejects=0 expired=0 unlinks=1 fallback=0 blamed_graphs=1 unblamed_graphs=168 wall_ms=0
+mutations 196 V4: FN=0 FM=0 unk=1 visits=2761 incl_hits=147 bans=1 rejects=0 expired=0 unlinks=1 fallback=0 blamed_graphs=1 unblamed_graphs=168 wall_ms=38
+mutations 196 V5: FN=0 FM=0 unk=1 visits=2758 incl_hits=145 bans=0 rejects=0 expired=0 unlinks=1 fallback=1 blamed_graphs=1 unblamed_graphs=168 wall_ms=0
+random n=14 500 V0: FN=0 FM=0 unk=9 visits=5843 incl_hits=0 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=25
+random n=14 500 V1: FN=0 FM=0 unk=9 visits=4732 incl_hits=1043 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=45
+random n=14 500 V2: FN=0 FM=0 unk=9 visits=4739 incl_hits=1042 bans=30 rejects=4 expired=0 unlinks=37 fallback=0 blamed_graphs=24 unblamed_graphs=203 wall_ms=41
+random n=14 500 V3: FN=0 FM=0 unk=9 visits=4732 incl_hits=1043 bans=28 rejects=0 expired=2 unlinks=37 fallback=0 blamed_graphs=24 unblamed_graphs=203 wall_ms=2
+random n=14 500 V4: FN=0 FM=0 unk=9 visits=4739 incl_hits=1042 bans=30 rejects=4 expired=0 unlinks=37 fallback=0 blamed_graphs=24 unblamed_graphs=203 wall_ms=2
+random n=14 500 V5: FN=0 FM=0 unk=8 visits=5105 incl_hits=825 bans=0 rejects=0 expired=0 unlinks=33 fallback=24 blamed_graphs=24 unblamed_graphs=203 wall_ms=2
+dense n=30 30 b20k V0: FN=0 FM=0 unk=1 visits=20074 incl_hits=0 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=5672

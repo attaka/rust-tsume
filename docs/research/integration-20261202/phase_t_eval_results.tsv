@@ -1,0 +1,39 @@
+branch	config	problem	verdict	pvlen	proven_bound	proof_ms	total_ms	visits	est_nodes	peak_rss_kb	est_pct
+phaset	legacy	z076	mate	9	9	593	594	54	62770	2856	97.6
+phaset	none	z076	mate	9	9	399	402	13137	29905	14408	0.0
+phaset	static	z076	mate	9	9	123	124	7378	0	7704	0.0
+phaset	static_delay	z076	mate	9	9	5	8	457	0	3320	0.0
+phaset	adaptive_delay	z076	mate	9	9	6	8	457	0	3304	0.0
+phaset	tt_static_delay	z076	mate	9	9	1	494	181	0	166604	
+codex	legacy	z076	mate	9	9	1209	1209	54	62768	2704	94.3
+codex	none	z076	mate	9	9	386	387	13149	29930	12896	0.0
+codex	adaptive_probes	z076	mate	9	9	397	397	50	40603	6124	100.8
+phaset	legacy	z010	mate	19	19	1098	1098	345	95784	3060	93.8
+phaset	none	z010	mate	23	23	110	111	8451	15103	8592	0.0
+phaset	static	z010	mate	19	19	86	87	3997	0	5244	0.0
+phaset	static_delay	z010	mate	19	19	11	12	1763	0	4048	0.0
+phaset	adaptive_delay	z010	mate	19	19	71	72	1763	0	3984	0.0
+phaset	tt_static_delay	z010	mate	19	19	17	588	1711	0	166364	
+codex	legacy	z010	mate	19	19	3600	3601	345	96128	2784	99.7
+codex	none	z010	mate	23	23	208	209	8319	15143	7780	0.0
+codex	adaptive_probes	z010	mate	19	19	2277	2281	324	61041	6276	96.4
+phaset	legacy	z147	unknown	-1	-1	60000	60001	53045	9718347	25428	98.1
+phaset	none	z147	unknown	-1	-1	30632	30632	2062685	2992792	1122552	1.3
+phaset	static	z147	unknown	-1	-1	34792	34793	2696420	0	1123980	0.0
+phaset	static_delay	z147	mate	29	-1	16210	18607	749359	0	640456	0.0
+phaset	adaptive_delay	z147	mate	29	-1	15198	17484	749359	0	640428	0.0
+phaset	tt_static_delay	z147	mate	29	29	1799	21629	122750	0	288128	
+codex	legacy	z147	unknown	-1	-1	60000	60000	14560	3032790	8560	99.0
+codex	none	z147	unknown	-1	-1	42806	42806	2034529	2992459	982040	1.4
+codex	adaptive_probes	z147	unknown	-1	-1	60000	60000	33926	4331194	19080	98.1
+phaset	legacy	z206	unknown	-1	-1	60004	60004	14880	1670909	7204	99.2
+phaset	none	z206	mate	63	63	16522	16695	845884	1290215	497712	0.8
+phaset	static	z206	mate	55	55	10113	10124	549729	0	246416	0.0
+phaset	static_delay	z206	mate	51	51	6190	6282	146201	0	97124	0.0
+phaset	adaptive_delay	z206	mate	51	51	7298	7412	146201	0	97068	0.0
+phaset	tt_static_delay	z206	mate	49	49	12805	16501	85848	0	168356	
+codex	legacy	z206	unknown	-1	-1	60002	60003	6320	871115	4584	99.7
+codex	none	z206	mate	61	61	24601	24682	900066	1348161	454048	1.1
+codex	adaptive_probes	z206	unknown	-1	-1	60000	60000	15049	1206258	9640	99.2
+codex	probe_cache_only	z147	unknown	-1	-1	60006	60006	22749	4213212	14712	98.6
+codex	probe_cache_only	z206	unknown	-1	-1	60023	60026	11184	1250400	9184	98.6

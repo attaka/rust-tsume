@@ -1,0 +1,21 @@
+reproducer 1: truth=None
+repro1 V0: FN=0 FM=0 unk=0 visits=33 incl_hits=0 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=0
+repro1 V1: FN=0 FM=0 unk=1 visits=29 incl_hits=3 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=0
+repro1 V2: FN=0 FM=0 unk=1 visits=29 incl_hits=3 bans=1 rejects=0 expired=0 unlinks=1 fallback=0 blamed_graphs=1 unblamed_graphs=1 wall_ms=61
+repro1 V3: FN=0 FM=0 unk=1 visits=29 incl_hits=3 bans=1 rejects=0 expired=0 unlinks=1 fallback=0 blamed_graphs=1 unblamed_graphs=1 wall_ms=0
+repro1 V4: FN=0 FM=0 unk=1 visits=29 incl_hits=3 bans=1 rejects=0 expired=0 unlinks=1 fallback=0 blamed_graphs=1 unblamed_graphs=1 wall_ms=0
+repro1 V5: FN=0 FM=0 unk=0 visits=42 incl_hits=1 bans=0 rejects=0 expired=0 unlinks=1 fallback=1 blamed_graphs=1 unblamed_graphs=1 wall_ms=0
+reproducer 2: truth=None
+repro2 V0: FN=0 FM=0 unk=0 visits=19 incl_hits=0 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=0
+repro2 V1: FN=0 FM=0 unk=1 visits=20 incl_hits=2 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=0
+repro2 V2: FN=0 FM=0 unk=1 visits=20 incl_hits=2 bans=1 rejects=0 expired=0 unlinks=1 fallback=0 blamed_graphs=1 unblamed_graphs=1 wall_ms=0
+repro2 V3: FN=0 FM=0 unk=1 visits=20 incl_hits=2 bans=1 rejects=0 expired=0 unlinks=1 fallback=0 blamed_graphs=1 unblamed_graphs=1 wall_ms=0
+repro2 V4: FN=0 FM=0 unk=1 visits=20 incl_hits=2 bans=1 rejects=0 expired=0 unlinks=1 fallback=0 blamed_graphs=1 unblamed_graphs=1 wall_ms=0
+repro2 V5: FN=0 FM=0 unk=1 visits=21 incl_hits=1 bans=0 rejects=0 expired=0 unlinks=1 fallback=1 blamed_graphs=1 unblamed_graphs=1 wall_ms=0
+reproducer 3: truth=None
+repro3 V0: FN=0 FM=0 unk=0 visits=18 incl_hits=0 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=0
+repro3 V1: FN=0 FM=0 unk=1 visits=12 incl_hits=2 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=0 wall_ms=0
+repro3 V2: FN=0 FM=0 unk=1 visits=12 incl_hits=2 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=1 wall_ms=0
+repro3 V3: FN=0 FM=0 unk=1 visits=12 incl_hits=2 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=1 wall_ms=0
+repro3 V4: FN=0 FM=0 unk=1 visits=12 incl_hits=2 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=1 wall_ms=0
+repro3 V5: FN=0 FM=0 unk=1 visits=12 incl_hits=2 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 blamed_graphs=0 unblamed_graphs=1 wall_ms=0

@@ -1,0 +1,34 @@
+[05:29:43] START z206_l1on_r1 ps: 2295 65.0 13144       06:14 antichain_eval | 2574 55.3 61892       04:45 int2_z206 | 3464 42.9 389372      00:49 antichain_eval_ | 706 11.8 416536      07:13 hatch | 3535 10.7 11860       00:00 python3 | 761  0.8  8108       06:47 hatch-execd
+[05:29:48] END   z206_l1on_r1 rc=0 driver_wall=4.3s
+[05:29:48] START z206_l1off_r1 ps: 2295 64.6 13112       06:18 antichain_eval | 2574 55.0 62312       04:49 int2_z206 | 3464 42.3 446776      00:54 antichain_eval_ | 706 11.8 384648      07:17 hatch | 3535  0.8 11948       00:04 python3 | 761  0.8  7864       06:52 hatch-execd
+[05:29:52] END   z206_l1off_r1 rc=0 driver_wall=4.1s
+[05:29:52] START z206_l1on_r2 ps: 2295 64.3 13112       06:22 antichain_eval | 2574 54.7 62792       04:53 int2_z206 | 3464 41.7 448396      00:58 antichain_eval_ | 3555 16.6 20468       00:00 privsep-test-fu | 706 11.8 362624      07:21 hatch | 761  0.8  7864       06:56 hatch-execd
+[05:29:56] END   z206_l1on_r2 rc=0 driver_wall=4.4s
+[05:29:56] START z206_l1off_r2 ps: 2295 63.9 13112       06:27 antichain_eval | 2574 54.4 63276       04:57 int2_z206 | 3464 41.1 449892      01:02 antichain_eval_ | 706 11.8 358500      07:26 hatch | 761  0.8  6340       07:00 hatch-execd | 3535  0.3 11968       00:13 python3
+[05:30:00] END   z206_l1off_r2 rc=0 driver_wall=3.2s
+[05:30:00] START z206_dagonly ps: 2295 63.7 13112       06:30 antichain_eval | 2574 54.2 63632       05:01 int2_z206 | 3464 40.6 451160      01:06 antichain_eval_ | 706 11.7 354700      07:29 hatch | 761  0.8  6336       07:03 hatch-execd | 3535  0.3 11980       00:16 python3
+[05:30:04] END   z206_dagonly rc=0 driver_wall=4.2s
+[05:30:04] START z206_cap250k ps: 2295 63.4 13112       06:34 antichain_eval | 2574 54.0 63668       05:05 int2_z206 | 3464 40.3 452980      01:10 antichain_eval_ | 706 11.7 336188      07:33 hatch | 761  0.8  6128       07:08 hatch-execd | 3535  0.2 11984       00:20 python3
+[05:30:08] END   z206_cap250k rc=0 driver_wall=4.2s
+[05:30:08] START z206_cap500k ps: 2295 63.1 13112       06:39 antichain_eval | 2574 53.7 64132       05:09 int2_z206 | 3464 39.9 454516      01:14 antichain_eval_ | 706 11.7 323868      07:37 hatch | 761  0.8  6124       07:12 hatch-execd | 3535  0.2 11996       00:24 python3
+[05:30:12] END   z206_cap500k rc=0 driver_wall=4.2s
+[05:30:12] START z206_cap1m ps: 2295 62.8 13112       06:43 antichain_eval | 2574 53.4 64676       05:13 int2_z206 | 3464 39.6 456356      01:18 antichain_eval_ | 706 11.6 323968      07:42 hatch | 761  0.8  6148       07:16 hatch-execd | 3535  0.1 12000       00:29 python3
+[05:30:16] END   z206_cap1m rc=0 driver_wall=3.6s
+[05:30:16] START oka_cap3m_l1on ps: 2295 62.6 13112       06:46 antichain_eval | 2574 53.3 65140       05:17 int2_z206 | 3464 39.4 457752      01:22 antichain_eval_ | 706 11.6 323788      07:45 hatch | 761  0.8  6136       07:20 hatch-execd | 3535  0.1 12008       00:32 python3
+[05:30:50] END   oka_cap3m_l1on rc=0 driver_wall=34.1s
+[05:30:50] START oka_cap3m_l1off ps: 2295 60.5 11060       07:20 antichain_eval | 2574 51.3 67348       05:51 int2_z206 | 3464 37.7 466860      01:56 antichain_eval_ | 706 11.7 345784      08:19 hatch | 761  0.9  6572       07:54 hatch-execd | 3636  0.1  3528       00:09 bash
+[05:31:13] END   oka_cap3m_l1off rc=0 driver_wall=23.0s
+[05:31:13] START oka_cap500k ps: 2295 59.4 11060       07:43 antichain_eval | 2574 50.2 69384       06:14 int2_z206 | 706 11.8 403320      08:42 hatch | 3461  2.4 105344      02:19 antichain_eval_ | 761  0.9  6536       08:17 hatch-execd | 3535  0.0  9256       01:29 python3
+[05:31:19] END   oka_cap500k rc=0 driver_wall=5.6s
+[05:31:19] START oka_cap1m ps: 2295 59.1 11060       07:49 antichain_eval | 2574 50.0 69756       06:20 int2_z206 | 706 11.8 407104      08:48 hatch | 3461  3.6 137468      02:25 antichain_eval_ | 761  0.9  6580       08:22 hatch-execd | 3535  0.0  9260       01:35 python3
+[05:31:31] END   oka_cap1m rc=0 driver_wall=12.0s
+[05:31:31] START oka_cap2m ps: 2295 58.5 11060       08:01 antichain_eval | 2574 49.5 70844       06:32 int2_z206 | 706 12.0 449828      09:00 hatch | 3461  6.0 172204      02:37 antichain_eval_ | 761  0.9  6932       08:35 hatch-execd | 3535  0.0  9264       01:47 python3
+[05:31:55] END   oka_cap2m rc=0 driver_wall=23.9s
+[05:31:55] START oka_legacy ps: 2295 57.2 11060       08:25 antichain_eval | 2574 48.0 72376       06:56 int2_z206 | 3861 16.6 209580      00:11 rustc | 3860 13.9 184936      00:11 rustc | 706 12.2 469184      09:24 hatch | 3461  9.1 210908      03:01 antichain_eval_
+[05:33:55] END   oka_legacy rc=0 driver_wall=120.0s
+[05:33:55] START z206_tt64 ps: 2295 50.3 11060       10:25 antichain_eval | 2574 41.3 81260       08:56 int2_z206 | 4867 14.5 146112      00:03 rustc | 706 12.5 375404      11:24 hatch | 3461 12.3 444908      05:01 antichain_eval_ | 761  1.2  7236       10:59 hatch-execd
+[05:34:02] END   z206_tt64 rc=0 driver_wall=6.7s
+[05:34:02] START oka_tt64 ps: 2295 50.0 11060       10:32 antichain_eval | 2574 41.2 82608       09:03 int2_z206 | 4867 16.5 202508      00:10 rustc | 706 12.6 402852      11:31 hatch | 3461 12.5 444928      05:07 antichain_eval_ | 761  1.2  7260       11:05 hatch-execd
+[05:38:02] END   oka_tt64 rc=0 driver_wall=240.1s
+[05:38:02] START oka_tt256 ps: 6004 53.8 149044      00:30 rustc | 2295 42.2 11048       14:32 antichain_eval | 2574 34.9 126648      13:03 int2_z206 | 3461 17.3 445288      09:08 antichain_eval_ | 706 12.4 407804      15:31 hatch | 761  1.5  7724       15:06 hatch-execd
+[05:42:02] END   oka_tt256 rc=0 driver_wall=240.1s

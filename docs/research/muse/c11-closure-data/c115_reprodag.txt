@@ -1,0 +1,20 @@
+reprodag1 DV1: verdict=Unknown visits=29 incl_hits=3 bans=0 rejects=0 unlinks=0 fallback=0 wall_ms=0
+reprodag1 DV2: verdict=Unknown visits=29 incl_hits=3 bans=1 rejects=0 unlinks=1 fallback=0 wall_ms=0
+reprodag1 DV3: verdict=Unknown visits=29 incl_hits=3 bans=1 rejects=0 unlinks=1 fallback=0 wall_ms=0
+reprodag1 DV4: verdict=Unknown visits=29 incl_hits=3 bans=1 rejects=0 unlinks=1 fallback=0 wall_ms=0
+reprodag1 DV5: verdict=NoMate visits=42 incl_hits=1 bans=0 rejects=0 unlinks=1 fallback=1 wall_ms=0
+reprodag2 DV1: verdict=Unknown visits=20 incl_hits=2 bans=0 rejects=0 unlinks=0 fallback=0 wall_ms=0
+reprodag2 DV2: verdict=Unknown visits=20 incl_hits=2 bans=1 rejects=0 unlinks=1 fallback=0 wall_ms=0
+reprodag2 DV3: verdict=Unknown visits=20 incl_hits=2 bans=1 rejects=0 unlinks=1 fallback=0 wall_ms=0
+reprodag2 DV4: verdict=Unknown visits=20 incl_hits=2 bans=1 rejects=0 unlinks=1 fallback=0 wall_ms=0
+reprodag2 DV5: verdict=Unknown visits=21 incl_hits=1 bans=0 rejects=0 unlinks=1 fallback=1 wall_ms=0
+reprodag3 DV1: verdict=Unknown visits=12 incl_hits=2 bans=0 rejects=0 unlinks=0 fallback=0 wall_ms=0
+reprodag3 DV2: verdict=Unknown visits=12 incl_hits=2 bans=0 rejects=0 unlinks=0 fallback=0 wall_ms=0
+reprodag3 DV3: verdict=Unknown visits=12 incl_hits=2 bans=0 rejects=0 unlinks=0 fallback=0 wall_ms=0
+reprodag3 DV4: verdict=Unknown visits=12 incl_hits=2 bans=0 rejects=0 unlinks=0 fallback=0 wall_ms=0
+reprodag3 DV5: verdict=Unknown visits=12 incl_hits=2 bans=0 rejects=0 unlinks=0 fallback=0 wall_ms=0
+seed17dag DV1: verdict=NoMate visits=6758 incl_hits=109964 bans=0 rejects=0 expired=0 unlinks=0 fallback=0 wall_ms=1366
+seed17dag DV2: verdict=NoMate visits=6758 incl_hits=109964 bans=8 rejects=0 expired=0 unlinks=8 fallback=0 wall_ms=1616
+seed17dag DV3: verdict=NoMate visits=6758 incl_hits=109964 bans=8 rejects=0 expired=0 unlinks=8 fallback=0 wall_ms=1256
+seed17dag DV4: verdict=NoMate visits=6758 incl_hits=109964 bans=8 rejects=0 expired=0 unlinks=8 fallback=0 wall_ms=1325
+seed17dag DV5: verdict=Unknown visits=50000 incl_hits=323 bans=0 rejects=0 expired=0 unlinks=8 fallback=1 wall_ms=59618
