@@ -1445,7 +1445,7 @@ impl DfpnSolver {
 
     fn solve_inner_tt(&mut self, board: &Board) -> DfpnResult {
         use crate::proof::verify_proof_dag_covering;
-        use crate::tt_dfpn::{TtSolver, TtVerdict};
+        use crate::tt_dfpn::{verify_disproof_certificate, TtSolver, TtVerifiedVerdict};
 
         let mut engine = TtSolver::new(self.tt_mb);
         engine.configure(
@@ -1455,7 +1455,22 @@ impl DfpnSolver {
             self.stop.clone(),
             self.deadline,
         );
-        let stats = engine.solve(board);
+        // Verified boundary: definite verdicts are only accepted together
+        // with a certificate that passed an independent replay-based
+        // verifier inside `solve_verified`. The disproof certificate is
+        // additionally re-verified here before it may become a
+        // user-facing `NoMate`. Anything uncertified downgrades to
+        // `Unknown`.
+        let stop_arc0 = self.stop.clone();
+        let mut solve_ctl = Control::new(stop_arc0.as_deref(), self.deadline, None);
+        let Ok(vstats) = engine.solve_verified(board, &mut solve_ctl) else {
+            self.aborted = solve_ctl.is_aborted_externally();
+            return DfpnResult::Unknown {
+                visits: 0,
+                nodes: 0,
+            };
+        };
+        let stats = vstats.raw;
         self.last_proof_ms = stats.proof_ms;
         self.last_timings.proof_search_us = stats.proof_us;
         self.max_depth = stats.max_depth;
@@ -1463,25 +1478,30 @@ impl DfpnSolver {
         let visits = stats.visits;
         let nodes = stats.tt_entries;
 
-        match stats.verdict {
-            TtVerdict::NoMate => DfpnResult::NoMate { visits, nodes },
-            TtVerdict::Unknown => {
+        match vstats.verdict {
+            TtVerifiedVerdict::NoMate(cert) => {
+                let stop_arc = self.stop.clone();
+                let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+                match verify_disproof_certificate(board, &cert, &mut post_ctl) {
+                    Ok(true) => DfpnResult::NoMate { visits, nodes },
+                    _ => {
+                        self.aborted = post_ctl.is_aborted_externally();
+                        DfpnResult::Unknown { visits, nodes }
+                    }
+                }
+            }
+            TtVerifiedVerdict::Unknown => {
                 self.aborted = true;
                 DfpnResult::Unknown { visits, nodes }
             }
-            TtVerdict::Mate => {
+            TtVerifiedVerdict::Mate(dag_arc) => {
                 let t_pv = Instant::now();
                 let stop_arc = self.stop.clone();
                 let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
-                let Ok(Some((dag, _root_id))) = engine.extract_proof_dag(board, &mut post_ctl)
-                else {
-                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
-                    self.aborted = post_ctl.is_aborted_externally();
-                    return DfpnResult::Unknown { visits, nodes };
-                };
+                let dag = &*dag_arc;
                 let Ok(true) = check_proof_dag_for_controlled(
                     board,
-                    &dag,
+                    dag,
                     self.attacker_color,
                     &mut post_ctl,
                 ) else {
@@ -1490,7 +1510,7 @@ impl DfpnSolver {
                     return DfpnResult::Unknown { visits, nodes };
                 };
                 let Ok(Some(vp)) =
-                    verify_proof_dag_covering(board, &dag, self.attacker_color, &mut post_ctl)
+                    verify_proof_dag_covering(board, dag, self.attacker_color, &mut post_ctl)
                 else {
                     self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
                     self.aborted = post_ctl.is_aborted_externally();
@@ -1503,7 +1523,6 @@ impl DfpnSolver {
                 self.last_proven_bound = Some(vp.upper_bound);
                 self.last_timings.proof_dag_nodes = dag.len();
                 self.last_timings.proof_dag_bytes = dag.estimated_bytes();
-                let dag_arc = Arc::new(dag);
                 if self.solve_mode == SolveMode::ProofOnly {
                     return DfpnResult::Mate {
                         pv: vp.pv,

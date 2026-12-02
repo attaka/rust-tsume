@@ -4,7 +4,7 @@ use rust_tsume::dfpn::{DfpnResult, DfpnSolver, SolveMode};
 use rust_tsume::oracle::{oracle_solve, OracleVerdict};
 use rust_tsume::proof::{check_proof_dag_for_controlled, verify_proof_dag_covering};
 use rust_tsume::sakui::verify_sakui;
-use rust_tsume::tt_dfpn::{TtSolver, TtVerdict};
+use rust_tsume::tt_dfpn::{TtSolver, TtRawVerdict};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +20,8 @@ fn tt_engine_oracle_parity_mate_nomate_cycles_captures_and_double_king() {
         "9/9/9/9/4k4/9/9/9/9 b - 1",
         // Symmetric board root (tests mirror check pruning)
         "4k4/9/4P4/9/9/9/9/9/9 b 2G 1",
-        // Interposition-heavy bounded NoMate
+        // Interposition-heavy: strict Mate in 5, nominal Mate in 3
+        // (corrected per finding F3; was mislabelled "bounded NoMate")
         "3pkp3/9/3p1p3/9/4R4/9/9/9/9 b B2p 1",
         // 3-ply mate with checkless decoy
         "9/7pp/6G2/7Pk/7p1/7S1/6B2/9/9 b - 1",
@@ -81,12 +82,18 @@ fn tt_engine_tiny_tt_eviction_still_extracts_verified_proof_dag() {
         Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1").unwrap();
 
     // Stress heavy TT cluster collisions & eviction with only 16 8-way clusters (128 slots total).
+    // (F5: the raw search is crate-internal; its outcome is read from
+    // the verified run's diagnostic raw stats, which wrap the identical
+    // deterministic search.)
     let mut engine = TtSolver::with_clusters_for_test(16);
     engine.configure(true, true, 1_000_000, None, None);
-    let stats = engine.solve(&z010);
+    let stats = engine
+        .solve_verified(&z010, &mut Control::unlimited())
+        .expect("verified solve must not abort under an unlimited control")
+        .raw;
     assert_eq!(
         stats.verdict,
-        TtVerdict::Mate,
+        TtRawVerdict::Mate,
         "z010 must still solve under 128-slot TT"
     );
     assert!(
@@ -150,13 +157,15 @@ fn tt_engine_respects_cancellation_and_deadline() {
     s.set_cancellation(None, Some(Instant::now() - Duration::from_millis(1)));
     assert!(matches!(s.solve(&okamura), DfpnResult::Unknown { .. }));
 
-    // 3. Tiny visit budget on bounded NoMate never yields NoMate prematurely
-    let nomate_box = Board::from_sfen("3pkp3/9/3p1p3/9/4R4/9/9/9/9 b B2p 1").unwrap();
+    // 3. Tiny visit budget never yields a definite verdict
+    // prematurely. (This position is the F3 interposition Mate(5);
+    // it was previously mislabelled as a "bounded NoMate" box.)
+    let mate_box = Board::from_sfen("3pkp3/9/3p1p3/9/4R4/9/9/9/9 b B2p 1").unwrap();
     let mut s_small = DfpnSolver::new(1);
     s_small.set_use_tt_engine(true);
     s_small.set_tt_mb(1);
     assert!(matches!(
-        s_small.solve(&nomate_box),
+        s_small.solve(&mate_box),
         DfpnResult::Unknown { .. }
     ));
 }
