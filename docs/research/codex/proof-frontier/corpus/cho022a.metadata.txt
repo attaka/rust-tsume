@@ -1,0 +1,8 @@
+metadata remaining=501 generated_order_rank=2 checking_moves=2 defenses=7 source_move=2h8h
+metadata remaining=257 generated_order_rank=2 checking_moves=3 defenses=3 source_move=6f6e
+metadata remaining=129 generated_order_rank=6 checking_moves=6 defenses=1 source_move=2h2e
+metadata remaining=65 generated_order_rank=4 checking_moves=6 defenses=4 source_move=6h4h
+metadata remaining=25 generated_order_rank=5 checking_moves=5 defenses=6 source_move=6h8h
+metadata remaining=9 generated_order_rank=2 checking_moves=3 defenses=4 source_move=8h8f
+metadata remaining=1 generated_order_rank=4 checking_moves=4 defenses=3 source_move=L*9i
+validated 501 plies; strict_mate=false modulo=true terminal_defenses=3
