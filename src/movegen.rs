@@ -32,16 +32,32 @@ fn step_offsets(kind: PieceKind, color: Color) -> &'static [(i32, i32)] {
     let black = color == Color::Black;
     match kind {
         PieceKind::Pawn => {
-            if black { STEP_PAWN_B } else { STEP_PAWN_W }
+            if black {
+                STEP_PAWN_B
+            } else {
+                STEP_PAWN_W
+            }
         }
         PieceKind::Knight => {
-            if black { STEP_KNIGHT_B } else { STEP_KNIGHT_W }
+            if black {
+                STEP_KNIGHT_B
+            } else {
+                STEP_KNIGHT_W
+            }
         }
         PieceKind::Silver => {
-            if black { STEP_SILVER_B } else { STEP_SILVER_W }
+            if black {
+                STEP_SILVER_B
+            } else {
+                STEP_SILVER_W
+            }
         }
         k if k.is_gold_like() => {
-            if black { STEP_GOLD_B } else { STEP_GOLD_W }
+            if black {
+                STEP_GOLD_B
+            } else {
+                STEP_GOLD_W
+            }
         }
         PieceKind::King => STEP_KING,
         PieceKind::Horse => STEP_HORSE,
@@ -54,7 +70,11 @@ fn step_offsets(kind: PieceKind, color: Color) -> &'static [(i32, i32)] {
 fn slide_dirs(kind: PieceKind, color: Color) -> &'static [(i32, i32)] {
     match kind {
         PieceKind::Lance => {
-            if color == Color::Black { SLIDE_LANCE_B } else { SLIDE_LANCE_W }
+            if color == Color::Black {
+                SLIDE_LANCE_B
+            } else {
+                SLIDE_LANCE_W
+            }
         }
         PieceKind::Bishop | PieceKind::Horse => SLIDE_BISHOP,
         PieceKind::Rook | PieceKind::Dragon => SLIDE_ROOK,
@@ -131,7 +151,9 @@ fn is_step_attack(kind: PieceKind, color: Color, df: i32, dr: i32) -> bool {
 fn path_clear(board: &Board, from: Square, target: Square, sdf: i32, sdr: i32) -> bool {
     let (mut f, mut r) = (file_of(from) + sdf, rank_of(from) + sdr);
     loop {
-        let Some(sq) = make_sq(f, r) else { return false };
+        let Some(sq) = make_sq(f, r) else {
+            return false;
+        };
         if sq == target {
             return true;
         }
@@ -155,16 +177,12 @@ pub fn piece_attacks_square(board: &Board, from: Square, piece: Piece, target: S
     }
     let f = piece.color.forward();
     match piece.kind {
-        PieceKind::Lance => {
-            df == 0 && dr.signum() == f && path_clear(board, from, target, 0, f)
-        }
+        PieceKind::Lance => df == 0 && dr.signum() == f && path_clear(board, from, target, 0, f),
         PieceKind::Bishop | PieceKind::Horse => {
-            df.abs() == dr.abs()
-                && path_clear(board, from, target, df.signum(), dr.signum())
+            df.abs() == dr.abs() && path_clear(board, from, target, df.signum(), dr.signum())
         }
         PieceKind::Rook | PieceKind::Dragon => {
-            (df == 0 || dr == 0)
-                && path_clear(board, from, target, df.signum(), dr.signum())
+            (df == 0 || dr == 0) && path_clear(board, from, target, df.signum(), dr.signum())
         }
         _ => false,
     }
@@ -230,13 +248,33 @@ fn push_move_variants(out: &mut Vec<Move>, from: Square, to: Square, piece: Piec
     let zone = in_promotion_zone(mover, rank_of(from)) || in_promotion_zone(mover, rank_of(to));
     if can_promote && zone {
         if is_dead_rank(mover, piece.kind, rank_of(to)) {
-            out.push(Move { from: Some(from), to, promote: true, drop_kind: None });
+            out.push(Move {
+                from: Some(from),
+                to,
+                promote: true,
+                drop_kind: None,
+            });
         } else {
-            out.push(Move { from: Some(from), to, promote: false, drop_kind: None });
-            out.push(Move { from: Some(from), to, promote: true, drop_kind: None });
+            out.push(Move {
+                from: Some(from),
+                to,
+                promote: false,
+                drop_kind: None,
+            });
+            out.push(Move {
+                from: Some(from),
+                to,
+                promote: true,
+                drop_kind: None,
+            });
         }
     } else {
-        out.push(Move { from: Some(from), to, promote: false, drop_kind: None });
+        out.push(Move {
+            from: Some(from),
+            to,
+            promote: false,
+            drop_kind: None,
+        });
     }
 }
 
@@ -251,7 +289,12 @@ fn drop_square_ok(board: &Board, mover: Color, hk: HandKind, to: Square) -> bool
         let file = file_of(to);
         for rank in 0..9 {
             let s = (rank * 9 + file) as usize;
-            if board.squares[s] == Some(Piece { kind: PieceKind::Pawn, color: mover }) {
+            if board.squares[s]
+                == Some(Piece {
+                    kind: PieceKind::Pawn,
+                    color: mover,
+                })
+            {
                 return false;
             }
         }
@@ -299,7 +342,12 @@ fn pseudo_legal_drops(board: &Board) -> Vec<Move> {
             if !drop_square_ok(board, mover, hk, to) {
                 continue;
             }
-            out.push(Move { from: None, to, promote: false, drop_kind: Some(kind) });
+            out.push(Move {
+                from: None,
+                to,
+                promote: false,
+                drop_kind: Some(kind),
+            });
         }
     }
     out
@@ -368,7 +416,12 @@ pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
                 continue;
             }
         }
-        let mv = Move { from: Some(ksq), to, promote: false, drop_kind: None };
+        let mv = Move {
+            from: Some(ksq),
+            to,
+            promote: false,
+            drop_kind: None,
+        };
         if is_legal(mv) {
             real.push(mv);
         }
@@ -383,7 +436,9 @@ pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
         while bb != 0 {
             let sq = bb.trailing_zeros() as Square;
             bb &= bb - 1;
-            let Some(p) = board.squares[sq as usize] else { continue };
+            let Some(p) = board.squares[sq as usize] else {
+                continue;
+            };
             if piece_attacks_square(board, sq, p, csq) {
                 cands.clear();
                 push_move_variants(&mut cands, sq, csq, p);
@@ -414,7 +469,9 @@ pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
                 while bb != 0 {
                     let sq = bb.trailing_zeros() as Square;
                     bb &= bb - 1;
-                    let Some(p) = board.squares[sq as usize] else { continue };
+                    let Some(p) = board.squares[sq as usize] else {
+                        continue;
+                    };
                     if piece_attacks_square(board, sq, p, bsq) {
                         cands.clear();
                         push_move_variants(&mut cands, sq, bsq, p);
@@ -503,7 +560,12 @@ pub fn any_evasion(board: &Board) -> bool {
                 continue;
             }
         }
-        let mv = Move { from: Some(ksq), to, promote: false, drop_kind: None };
+        let mv = Move {
+            from: Some(ksq),
+            to,
+            promote: false,
+            drop_kind: None,
+        };
         if is_legal(mv) {
             return true;
         }
@@ -517,7 +579,9 @@ pub fn any_evasion(board: &Board) -> bool {
         while bb != 0 {
             let sq = bb.trailing_zeros() as Square;
             bb &= bb - 1;
-            let Some(p) = board.squares[sq as usize] else { continue };
+            let Some(p) = board.squares[sq as usize] else {
+                continue;
+            };
             if piece_attacks_square(board, sq, p, csq) {
                 cands.clear();
                 push_move_variants(&mut cands, sq, csq, p);
@@ -568,7 +632,9 @@ pub fn any_evasion(board: &Board) -> bool {
                 while bb != 0 {
                     let sq = bb.trailing_zeros() as Square;
                     bb &= bb - 1;
-                    let Some(p) = board.squares[sq as usize] else { continue };
+                    let Some(p) = board.squares[sq as usize] else {
+                        continue;
+                    };
                     if piece_attacks_square(board, sq, p, bsq) {
                         cands.clear();
                         push_move_variants(&mut cands, sq, bsq, p);
