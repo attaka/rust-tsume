@@ -2466,31 +2466,49 @@ impl DfpnSolver {
                 return;
             }
             let attacker = self.nodes[idx].attacker;
-            let (moves_len, children) = match &self.nodes[idx].state {
-                NodeState::Expanded { moves, children } => (moves.len(), children.clone()),
+            let (moves_len, n_children) = match &self.nodes[idx].state {
+                NodeState::Expanded { moves, children } => (moves.len(), children.len()),
                 _ => return,
             };
-            let pending = moves_len - children.len();
+            // Index-based child access (L2 P3): re-borrow the child
+            // list per element instead of cloning it once per
+            // iteration. Within a pass the list cannot change (growth
+            // goes through `create_batch` / `dfpn`, after which the
+            // loop recomputes the lengths), so traversal order and
+            // tie-breaking are unchanged.
+            let child_at = |s: &Self, i: usize| -> usize {
+                match &s.nodes[idx].state {
+                    NodeState::Expanded { children, .. } => children[i].1,
+                    _ => unreachable!(),
+                }
+            };
+            let pending = moves_len - n_children;
             let eager_pending = if !attacker {
                 self.and_inter_start
                     .get(&idx)
                     .copied()
                     .unwrap_or(moves_len)
-                    .saturating_sub(children.len())
+                    .saturating_sub(n_children)
             } else {
                 pending
             };
             let deferred_pending = pending.saturating_sub(eager_pending);
 
-            // Aggregate over created children plus virtuals.
+            // Aggregate over created children plus virtuals. The
+            // history-dependence scan is fused into the same pass
+            // (L2 P3): it reads the same child fields and its result
+            // is only consumed after the aggregation completes.
+            let mut any_hd = false;
             let (pn_n, dn_n) = if attacker {
                 let mut pn_min = if pending > 0 { 1 } else { INF };
                 let mut dn_sum = pending as u32;
-                for &(_, c) in &children {
+                for i in 0..n_children {
+                    let c = child_at(self, i);
                     if self.nodes[c].pn < pn_min {
                         pn_min = self.nodes[c].pn;
                     }
                     dn_sum = sat_add(dn_sum, self.nodes[c].dn);
+                    any_hd |= self.nodes[c].history_dependent;
                 }
                 (pn_min, dn_sum)
             } else {
@@ -2501,11 +2519,13 @@ impl DfpnSolver {
                     0
                 };
                 let mut pn_sum = (eager_pending as u32).saturating_add(defer_pen);
-                for &(_, c) in &children {
+                for i in 0..n_children {
+                    let c = child_at(self, i);
                     if self.nodes[c].dn < dn_min {
                         dn_min = self.nodes[c].dn;
                     }
                     pn_sum = sat_add(pn_sum, self.nodes[c].pn);
+                    any_hd |= self.nodes[c].history_dependent;
                 }
                 if deferred_pending > 0 && dn_min == INF {
                     dn_min = 1;
@@ -2519,10 +2539,7 @@ impl DfpnSolver {
             // history-dependent after this node linked it (through
             // another parent's exploration) marks this node too
             // (Phase 0-B propagation check).
-            if children
-                .iter()
-                .any(|&(_, c)| self.nodes[c].history_dependent)
-            {
+            if any_hd {
                 self.nodes[idx].history_dependent = true;
             }
             if pn_n >= thpn || dn_n >= thdn {
@@ -2541,7 +2558,8 @@ impl DfpnSolver {
             };
             let mut best = usize::MAX;
             let mut best_key = INF;
-            for &(_, c) in &children {
+            for i in 0..n_children {
+                let c = child_at(self, i);
                 if self.nodes[c].state == NodeState::Terminal {
                     continue;
                 }
@@ -2567,7 +2585,8 @@ impl DfpnSolver {
                 break; // nothing expandable and nothing pending
             }
             let mut second_val = if eager_pending > 0 { 1 } else { INF };
-            for &(_, c) in &children {
+            for i in 0..n_children {
+                let c = child_at(self, i);
                 if c == best {
                     continue;
                 }
