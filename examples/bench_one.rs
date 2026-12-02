@@ -8,22 +8,17 @@
 //!   RT_BENCH_SFEN              position (required unless printing defaults)
 //!   RT_BENCH_DEADLINE_MS       per-solve solver deadline (default 60000)
 //!   RT_BENCH_PROOF_ONLY        1 = ProofOnly mode (no refinement/filter)
-//!   RT_BENCH_SOLVE_MODE        full | proof_only | proof_dag_only
-//!   RT_BENCH_PRINT_PV          1 = print raw PV and mudaai-filtered PV lines
 //!   RT_BENCH_REPEAT            1 = solve twice, second line phase=warm
 //!   RT_BENCH_DOMINANCE         0 = disable dominance pruning (default 1)
 //!   RT_BENCH_KEEP_PROOFS       0 = disable retained estimate proofs (default 1)
-//!   RT_BENCH_MIN_POLICY        guided | kh | legacy (default guided)
-//!   RT_BENCH_DISPROOF_SEED     off | certified (default off)
 //!   RT_BENCH_VISIT_BUDGET      visit budget per solve (default 100000000)
 //!   RT_BENCH_ROOT_REBUILD_NODES  override root rebuild node budget (`0` disables)
 //!   RT_BENCH_ROOT_REBUILD_MS     override root rebuild time cap in ms (`none` = None)
 //!   RT_EST_DEPTH / RT_EST_BUDGET / RT_EST_LAZY   estimation knobs
 //!   RT_DFPN_PROFILE            1 = profile split on stderr
 use rust_tsume::board::Board;
-use rust_tsume::control::{Control, StopReason};
-use rust_tsume::dfpn::{DfpnResult, DfpnSolver, SolveMode};
-use rust_tsume::shortest::{DisproofSeedPolicy, MinimizationPolicy};
+use rust_tsume::control::StopReason;
+use rust_tsume::dfpn::{DfpnResult, DfpnSolver};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
@@ -128,21 +123,6 @@ fn main() {
     let proof_only = std::env::var("RT_BENCH_PROOF_ONLY")
         .map(|v| v == "1")
         .unwrap_or(false);
-    let solve_mode = match std::env::var("RT_BENCH_SOLVE_MODE")
-        .ok()
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("proof_only") => SolveMode::ProofOnly,
-        Some("proof_dag_only") => SolveMode::ProofDagOnly,
-        Some("full") => SolveMode::Full,
-        _ if proof_only => SolveMode::ProofOnly,
-        _ => SolveMode::Full,
-    };
-    let print_pv = std::env::var("RT_BENCH_PRINT_PV")
-        .map(|v| v == "1")
-        .unwrap_or(false);
     let repeat = std::env::var("RT_BENCH_REPEAT")
         .map(|v| v == "1")
         .unwrap_or(false);
@@ -152,34 +132,11 @@ fn main() {
     let keep_proofs = std::env::var("RT_BENCH_KEEP_PROOFS")
         .map(|v| v != "0")
         .unwrap_or(true);
-    let (min_policy, min_policy_label) = match std::env::var("RT_BENCH_MIN_POLICY")
-        .ok()
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("kh") => (MinimizationPolicy::KhBoundedDfpn, "kh"),
-        Some("legacy") => (MinimizationPolicy::LegacyAndOr, "legacy"),
-        Some("guided") | None | Some("") => (MinimizationPolicy::ProofDagGuided, "guided"),
-        Some(other) => panic!("unknown RT_BENCH_MIN_POLICY={other:?}"),
-    };
-    let (disproof_seed, disproof_seed_label) = match std::env::var("RT_BENCH_DISPROOF_SEED")
-        .ok()
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("certified") => (DisproofSeedPolicy::CertifiedAcyclic, "certified"),
-        Some("off") | None | Some("") => (DisproofSeedPolicy::Off, "off"),
-        Some(other) => panic!("unknown RT_BENCH_DISPROOF_SEED={other:?}"),
-    };
 
     let board = Board::from_sfen(&sfen).expect("invalid SFEN");
-    solver.set_solve_mode(solve_mode);
+    solver.set_proof_only(proof_only);
     solver.set_use_dominance(dominance);
     solver.set_keep_proofs(keep_proofs);
-    solver.set_minimization_policy(min_policy);
-    solver.set_disproof_seed_policy(disproof_seed);
 
     let phases: &[&str] = if repeat { &["cold", "warm"] } else { &["cold"] };
     for phase in phases {
@@ -211,18 +168,9 @@ fn main() {
         };
         let pp_hits_delta = solver.proof_pieces_hits() - hits_before;
         let warm_pp_hit = usize::from(pp_hits_delta > 0 && visits == 0);
-        let has_exact_dag = usize::from(solver.last_proof_dag().is_some());
         let (generated, hits) = solver.estimate_movegen_counts();
-        let sstats = solver.last_shortest_stats().cloned().unwrap_or_default();
         println!(
-            "BENCH1\tphase={phase}\tmin_policy={min_policy_label}\tdisproof_seed={disproof_seed_label}\tmin_iters={}\tmin_visits={}\tmin_proof_hits={}\tmin_disproof_hits={}\tmin_ghi_aborts={}\tmin_ghi_repairs={}\tmin_seeded_disproofs={}\test_generated={generated}\tfrontier_hits={hits}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\thas_exact_dag={has_exact_dag}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}",
-            sstats.iterations,
-            sstats.bounded_visits,
-            sstats.proof_reuse_hits,
-            sstats.disproof_reuse_hits,
-            sstats.ghi_aborts,
-            sstats.ghi_repairs,
-            sstats.seeded_disproofs,
+            "BENCH1\tphase={phase}\test_generated={generated}\tfrontier_hits={hits}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}",
             eff_rrb.max_nodes,
             usize::from(keep_proofs),
             total_ms.saturating_sub(proof_ms),
@@ -254,31 +202,6 @@ fn main() {
             solver.dominance_hits(),
             peak_rss_kb(),
         );
-        if print_pv {
-            if let DfpnResult::Mate { pv, .. } = &result {
-                let raw_usi: Vec<String> = pv.iter().map(|m| m.to_usi()).collect();
-                println!("PV\tlen={}\t{}", pv.len(), raw_usi.join(" "));
-                let tf = Instant::now();
-                let mut f_ctl = Control::unlimited();
-                let (filtered, removed) =
-                    rust_tsume::mudaai::filter_pv_controlled(&board, pv, &mut f_ctl)
-                        .unwrap_or_else(|_| (pv.clone(), 0));
-                let mut v_ctl = Control::unlimited();
-                let verified = rust_tsume::mudaai::verify_line_modulo_controlled(
-                    &board, &filtered, board.turn, &mut v_ctl,
-                )
-                .unwrap_or(false);
-                let filter_us = tf.elapsed().as_micros() as u64;
-                let filt_usi: Vec<String> = filtered.iter().map(|m| m.to_usi()).collect();
-                println!(
-                    "FILTERED_PV\tlen={}\tremoved={removed}\tverified={}\tfilter_ms={}\t{}",
-                    filtered.len(),
-                    usize::from(verified),
-                    fmt_ms(filter_us),
-                    filt_usi.join(" "),
-                );
-            }
-        }
         use std::io::Write;
         std::io::stdout().flush().unwrap();
     }

@@ -8,3 +8,24 @@ opt-level = 3
 
 [features]
 research-frontier-witness = []
+# Intentionally-unsound research arms (trust mode,
+# reverse inclusion, gid-only blind sharing): positive
+# controls for the adversarial methodology. Reachable
+# only with this feature (review P3).
+research-unsound = []
+
+[[example]]
+name = "trust_eval"
+required-features = ["research-unsound"]
+
+[[example]]
+name = "blind_eval"
+required-features = ["research-unsound"]
+
+[[example]]
+name = "incl_eval"
+required-features = ["research-unsound"]
+
+[[example]]
+name = "rev11_hunt"
+required-features = ["research-unsound"]

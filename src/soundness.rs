@@ -594,6 +594,11 @@ struct GNode {
     ver: u64,
     /// Masked by certificate validation (SccIncrCertified).
     invalid: bool,
+    /// Arena entries that list this entry as a child
+    /// (Cycle 8 differential validation). Append-only:
+    /// stale links are safe (over-inclusive ancestors),
+    /// missing links would not be.
+    parents: Vec<usize>,
 }
 
 /// Search strategy variants for the graph df-pn model
@@ -631,6 +636,11 @@ pub enum GMode {
     /// merges SCCs. Whether that naive policy is sound is
     /// exactly the question under test (C6-H1 predicts not).
     SccIncremental,
+    /// SCC conditioning with an entry-point-only signature
+    /// (Cycle 8): the key keeps only the first path node
+    /// belonging to the node's SCC. Predicted unsound by
+    /// C8-H1 (the blocked set inside the SCC is discarded).
+    SccEntryPoint,
     /// Safety baseline for the incremental setting: the
     /// cache key is the node's *entire* path history. Sound
     /// by construction (an entry is only ever read under the
@@ -829,6 +839,62 @@ pub fn scc_exact_solve(graph: &Graph) -> Vec<Option<u32>> {
 /// Deliberately not modelled (production-only machinery, covered
 /// at the shogi layer instead): initial estimation, delayed
 /// expansion, dominance, proof pieces.
+/// Cycle 11-5: certification-failure-driven adaptive
+/// sharing (C11_5_DESIGN.md). When certification of an
+/// ancestor X fails on a repetition leaf inside a subtree
+/// that was linked by an inclusion hit, blame is recorded
+/// against the direct child E of X on the failing path:
+/// "E requires ancestor t". Bans only ever REMOVE sharing
+/// (fall back to fresh entries); they cannot create a
+/// verdict. Variants V2–V5 of the design:
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BanMode {
+    /// No failure memory (baseline behaviour).
+    Off,
+    /// V2: bans accumulate every blamed target, never expire.
+    Permanent,
+    /// V3: bans expire when the banned entry's derivation
+    /// (its child links) is rewritten.
+    Expiring,
+    /// V4: minimal ban — only the FIRST blamed target (and
+    /// the failing ancestor's context signature) is kept
+    /// per entry key; later blames for the same key are
+    /// ignored.
+    Minimal,
+    /// V5: no ban table — the first inclusion-attributable
+    /// certification failure disables inclusion reuse for
+    /// the rest of the solve.
+    Fallback,
+}
+
+/// Cycle 11-5: one attributed certification failure.
+/// Recorded whenever blame assignment succeeds (the
+/// failing leaf is reachable through an inclusion-linked
+/// direct child of the failing ancestor), whether or not
+/// ban mode then acts on it.
+#[derive(Clone, Debug)]
+pub struct BlameEvent {
+    /// validate_decided invocation count at the failure.
+    pub round: u64,
+    /// Arena index of the failing ancestor X.
+    pub ancestor: usize,
+    /// Arena index of the inclusion-linked direct child E.
+    pub child: usize,
+    /// Graph node id of the unfaithful repetition leaf t.
+    pub leaf_gid: usize,
+}
+
+struct BanRecord {
+    /// Required ancestors (graph node ids), sorted, deduped.
+    targets: Vec<usize>,
+    /// The banned entry's child links at ban time
+    /// (V3 expiry fingerprint).
+    fingerprint: Vec<usize>,
+    /// Failing ancestor's stored signature at ban time
+    /// (context; recorded for V4/reporting).
+    context_sig: Vec<usize>,
+}
+
 pub struct GraphDfpn<'a> {
     graph: &'a Graph,
     cfg: DfpnConfig,
@@ -843,6 +909,241 @@ pub struct GraphDfpn<'a> {
     /// Per-graph-node component version
     /// (SccIncrGeneration mode only).
     versions: Vec<u64>,
+    /// Cycle 8 cost variants for SccIncrCertified.
+    cert_no_exact: bool,
+    /// Cycle 8: skip revalidation of repetition-free entries.
+    cert_hd_gate: bool,
+    /// Cycle 8: differential validation — at a merge, only
+    /// entries whose graph node can reach the changed
+    /// components are revalidated (C8-H7).
+    cert_diff: bool,
+    /// Cycle 9: certify via the Req-set DAG fixpoint
+    /// instead of per-entry walks (walk remains as the
+    /// fallback for anything the DAG does not certify).
+    cert_dag: bool,
+    /// Cycle 9 review F2: test-only cap overrides.
+    dag_cap_override: usize,
+    dag_pop_cap_override: usize,
+    /// Cycle 9 profiling: entries certified by the DAG.
+    pub dag_certified: u64,
+    /// Cycle 9 profiling: entries that fell back to walks.
+    pub dag_fallback: u64,
+    /// Cycle 9 profiling: microseconds in the DAG pass.
+    pub dag_us: u128,
+    /// Causal table (E12): accumulated worklist pops.
+    pub dag_pops_total: std::cell::Cell<u64>,
+    /// Cycle 9 profiling: max antichain size seen.
+    pub dag_max_antichain: usize,
+    /// Cycle 11: signature-inclusion reuse (T1/T2 of
+    /// C11_THEORY.md). On an exact-key miss, a stored
+    /// entry whose signature is a SUBSET of the new
+    /// path's signature may be returned instead of
+    /// creating a new entry. Certification keeps using
+    /// the entry's stored key, so the existing certifier
+    /// remains the only soundness gate.
+    cert_incl_reuse: bool,
+    /// Cycle 11 positive control: the UNSOUND reverse
+    /// direction (stored signature a SUPERSET of the new
+    /// path's). For validating the counterexample hunt
+    /// only; must produce FalseNoMate on the GHI family.
+    cert_incl_reuse_rev: bool,
+    /// Cycle 11 refinement (H4): restrict subset reuse to
+    /// entries decided in at least one direction — reuse
+    /// certificates, not undecided search nodes (T4).
+    cert_incl_decided_only: bool,
+    /// Cycle 11 adversarial theory test: TRUST mode. A
+    /// reused entry is treated as certified without
+    /// re-walking its derivation (certificate transfer,
+    /// C11_THEORY T1/T2 taken literally). This is the
+    /// discriminating experiment for the theory: subset
+    /// transfer must stay sound, reverse transfer must
+    /// produce false verdicts (positive control).
+    cert_incl_trust: bool,
+    /// Trust without epoch discipline: trust marks are
+    /// honored even after graph updates (merges,
+    /// discoveries, link rewrites, maskings). The naive
+    /// arm isolates the graph-update gap.
+    cert_incl_trust_naive: bool,
+    /// Cycle 11 positive control, limiting case: reuse
+    /// ANY decided entry of the same gid regardless of
+    /// signature (signature-blind). Combined with trust
+    /// this MUST break on GHI-shaped graphs if the
+    /// failure mechanism is understood.
+    cert_incl_blind: bool,
+    /// Cycle 11 positive control, strongest form: return
+    /// the first keyed entry for a gid on EVERY
+    /// materialize (gid-only sharing dynamics inside the
+    /// Certified shell, undecided entries included).
+    /// This is where bogus values can FORM, not just
+    /// transfer.
+    cert_incl_blind_always: bool,
+    /// Cycle 11 (C/E schemes): Req-inclusion reuse. A
+    /// decided entry is reused on a new path when one of
+    /// its PERSISTED Req sets (for its decided direction)
+    /// is a subset of the new path's gid set — T2's exact
+    /// condition, instead of B's signature inclusion.
+    cert_req_reuse: bool,
+    /// Persisted Req antichains per arena entry
+    /// [pn, dn], refreshed at each validation round when
+    /// cert_req_reuse is on. Stale entries are possible
+    /// within a round; final certification remains the
+    /// soundness gate, staleness costs hits only.
+    req_store: Vec<Option<[Vec<Vec<usize>>; 2]>>,
+    /// (struct_version, invalidations) at the last
+    /// refresh_req_store; Req lookups skip the store
+    /// when the arena has structurally changed since
+    /// (review P2 staleness guard).
+    req_store_snap: (u64, u64),
+    pub req_store_refreshes: u64,
+    pub req_store_nonconverged: u64,
+    pub req_stale_skips: u64,
+    pub req_us: u128,
+    /// Set by incl_lookup: the hit came through the
+    /// Req arm. Req hits are never trust-marked
+    /// (review P2: the two shortcuts must not compose).
+    incl_via_req: bool,
+    /// Cycle 11-5: adaptive-sharing variant (Off = the
+    /// mechanism does not exist behaviourally).
+    ban_mode: BanMode,
+    /// Cycle 11-5: record blame events without applying
+    /// bans (pure observation; used by the causal trace).
+    blame_trace: bool,
+    /// Cycle 11-5: bans keyed by (gid, normalized stored
+    /// signature of the banned entry).
+    bans: std::collections::HashMap<(usize, Vec<usize>), BanRecord>,
+    /// Cycle 11-5: (parent, child) arena links that were
+    /// created by an inclusion hit (blame attribution).
+    incl_links: std::collections::HashSet<(usize, usize)>,
+    /// Cycle 11-5: set by materialize when the returned
+    /// entry came from incl_lookup.
+    last_mat_via_incl: bool,
+    /// Cycle 11-5: arena index of the entry currently
+    /// being expanded / re-linked, i.e. the parent whose
+    /// certification context a materialize-time ban check
+    /// must use. Set by expand and by the search
+    /// re-materialize path around materialize calls.
+    mat_parent: Option<usize>,
+    /// Cycle 11-5 profiling: blamed links actively
+    /// unlinked at validation time.
+    pub ban_unlinks: u64,
+    /// Cycle 11-5 (V5): inclusion reuse disabled after
+    /// the first attributed failure.
+    incl_disabled_fallback: bool,
+    /// Cycle 11-5 profiling: attributed failures.
+    pub blame_events: Vec<BlameEvent>,
+    /// Cycle 11-5 profiling: walk-certification failures
+    /// that blame could NOT attribute to an inclusion
+    /// link: (round, ancestor, leaf gid if the failure
+    /// was leaf-shaped but through a non-inclusion child,
+    /// None if the failure was not leaf-shaped at all,
+    /// arena path from ancestor to the failing leaf).
+    pub unblamed_failures: Vec<(u64, usize, Option<usize>, Vec<usize>)>,
+    /// Cycle 11-5 profiling: materialize hits rejected
+    /// by a ban (adaptive rejects).
+    pub ban_rejects: u64,
+    /// Cycle 11-5 profiling: bans expired (V3).
+    pub ban_expired: u64,
+    /// Cycle 11-5 profiling: times the V5 fallback fired.
+    pub fallback_fired: u64,
+    /// Test-only override of the refresh sweep cap
+    /// (None = default 100; Some(0) forces the
+    /// non-convergence path deterministically).
+    req_sweep_cap: Option<usize>,
+    /// Cycle 11 profiling: Req-inclusion candidate tests.
+    pub req_checks: u64,
+    /// Cycle 11 profiling: entries with a stored Req at
+    /// the last refresh, and total stored sets.
+    pub req_certs_stored: u64,
+    pub req_sets_stored: u64,
+    /// Cycle 11 profiling: times a trust shortcut
+    /// actually fired during certification.
+    pub trust_fires: std::cell::Cell<u64>,
+    /// Entries trusted at reuse time, with the
+    /// (struct_version, invalidations) snapshot then.
+    trusted: std::collections::HashMap<usize, (u64, u64)>,
+    /// Bumped on graph updates that can invalidate a
+    /// stored derivation: merge events, new-gid
+    /// discoveries, parent-link rewrites.
+    struct_version: u64,
+    /// Cycle 11: per-gid keyed entries (signature, arena
+    /// idx), kept sorted by signature length ascending
+    /// (small signatures are the most reusable, T1).
+    keyed_by_gid: Vec<Vec<(Vec<usize>, usize)>>,
+    /// Cycle 11 profiling: inclusion-reuse hits.
+    pub incl_hits: u64,
+    /// Cycle 11 profiling: candidate subset checks.
+    pub incl_checks: u64,
+    /// Cycle 11 profiling: microseconds in inclusion
+    /// scans.
+    pub incl_us: u128,
+    /// Cycle 9 profiling: antichain overflow count.
+    pub dag_overflows: u64,
+    /// Arena indices by graph node (Cycle 8).
+    gid_index: Vec<Vec<usize>>,
+    /// Entries whose values/structure changed since the
+    /// last validation (Cycle 8 differential validation).
+    dirty: Vec<usize>,
+    /// Membership flags for `dirty`.
+    in_dirty: Vec<bool>,
+    /// Shared-cache hits in materialize (Cycle 8 stats).
+    pub mat_hits: u64,
+    /// Fresh nodes created through the shared cache.
+    pub mat_news: u64,
+    /// Decided entries skipped by differential validation.
+    pub entries_skipped_diff: u64,
+    /// solve_root validate/search rounds (Certified).
+    pub solve_rounds: u64,
+    /// Accumulated microseconds inside validate_decided.
+    pub validate_us: u128,
+    /// cert_rec call count (Cycle 8 profiling).
+    pub cert_rec_calls: std::cell::Cell<u64>,
+    /// Accumulated microseconds inside refresh_scc.
+    pub refresh_us: u128,
+    /// Accumulated microseconds inside validation exact solves.
+    pub exact_us: u128,
+    /// Cycle 9 profiling: walk leaf classification.
+    pub leaf_genuine: std::cell::Cell<u64>,
+    /// Cycle 9 profiling: repetition leaf faithful via walk.
+    pub leaf_rep_walk: std::cell::Cell<u64>,
+    /// Cycle 9 profiling: repetition leaf faithful via signature.
+    pub leaf_rep_sig: std::cell::Cell<u64>,
+    /// Cycle 9 profiling: repetition leaf unfaithful.
+    pub leaf_rep_fail: std::cell::Cell<u64>,
+    /// Cycle 9 profiling: certifications completed with no
+    /// walk consultation (context-free subtrees).
+    pub certs_independent: std::cell::Cell<u64>,
+    /// Cycle 9 profiling: distinct arena entries touched by
+    /// walks, summed over validation rounds.
+    pub walk_distinct_total: std::cell::Cell<u64>,
+    /// Cycle 9 profiling: touch epochs for distinct counting.
+    touch_epoch: std::cell::RefCell<Vec<u32>>,
+    touch_cur: std::cell::Cell<u32>,
+    touched_list: std::cell::RefCell<Vec<usize>>,
+    /// Signature vectors cloned building sig_of maps.
+    pub sig_cloned: u64,
+    /// Cycle 8: skip SCC refresh when no new edge closes a cycle.
+    local_scc: bool,
+    /// validate_decided call count (Cycle 8 stats).
+    pub validations: u64,
+    /// Decided entries that went through certification.
+    pub entries_checked: u64,
+    /// scc_exact_solve calls inside validation.
+    pub exact_solves: u64,
+    /// Full SCC refreshes performed.
+    pub refresh_full: u64,
+    /// SCC refreshes skipped by the cycle gate.
+    pub refresh_skipped: u64,
+    /// Signature length bound for SCC-signature modes
+    /// (0 = unbounded). When a signature exceeds the bound,
+    /// the key falls back to the full path history
+    /// (Cycle 8, C8-H2).
+    sig_bound: usize,
+    /// Largest signature length computed (Cycle 8 stats).
+    pub sig_max: usize,
+    /// Sum of signature lengths computed (Cycle 8 stats).
+    pub sig_total: u64,
+    /// Number of signatures computed (Cycle 8 stats).
+    pub sig_count: u64,
     /// Number of refreshes that changed some component.
     pub merge_events: u64,
     /// Entries masked by invalidation (Generation: bumped
@@ -863,6 +1164,38 @@ pub struct GraphDfpn<'a> {
     pub unshared_copies: u64,
 }
 
+/// Cycle 11: sorted-set subset test (both inputs are
+/// sorted, deduplicated signature vectors).
+/// Normalized form of a signature for the INCLUSION
+/// machinery (review P4): sorted, deduplicated. The
+/// exact sharing key keeps its raw form (path order is
+/// part of its identity); only inclusion comparisons
+/// and the keyed index use this normalized set, so
+/// is_subset's sorted-input precondition always holds.
+fn norm_sig(v: &[usize]) -> Vec<usize> {
+    let mut out = v.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn is_subset(a: &[usize], b: &[usize]) -> bool {
+    if a.len() > b.len() {
+        return false;
+    }
+    let mut j = 0;
+    for &x in a {
+        while j < b.len() && b[j] < x {
+            j += 1;
+        }
+        if j >= b.len() || b[j] != x {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
 impl<'a> GraphDfpn<'a> {
     pub fn new(graph: &'a Graph, cfg: DfpnConfig) -> Self {
         let mode = if cfg.stopgap {
@@ -875,7 +1208,7 @@ impl<'a> GraphDfpn<'a> {
 
     pub fn with_mode(graph: &'a Graph, cfg: DfpnConfig, mode: GMode) -> Self {
         let scc = match mode {
-            GMode::SccConditioned => tarjan_scc(graph),
+            GMode::SccConditioned | GMode::SccEntryPoint => tarjan_scc(graph),
             GMode::SccIncremental
             | GMode::SccIncrDropAll
             | GMode::SccIncrGeneration
@@ -894,6 +1227,88 @@ impl<'a> GraphDfpn<'a> {
             scc,
             discovered: vec![false; graph.kinds.len()],
             versions: vec![0; graph.kinds.len()],
+            cert_no_exact: false,
+            cert_hd_gate: false,
+            cert_diff: false,
+            cert_dag: false,
+            dag_cap_override: usize::MAX,
+            dag_pop_cap_override: 0,
+            dag_certified: 0,
+            dag_fallback: 0,
+            dag_us: 0,
+            dag_pops_total: std::cell::Cell::new(0),
+            dag_max_antichain: 0,
+            dag_overflows: 0,
+            cert_incl_reuse: false,
+            cert_incl_reuse_rev: false,
+            cert_incl_decided_only: false,
+            cert_incl_trust: false,
+            cert_incl_trust_naive: false,
+            cert_incl_blind: false,
+            cert_incl_blind_always: false,
+            cert_req_reuse: false,
+            req_store: Vec::new(),
+            req_store_snap: (0, 0),
+            req_store_refreshes: 0,
+            req_store_nonconverged: 0,
+            req_stale_skips: 0,
+            req_us: 0,
+            incl_via_req: false,
+            ban_mode: BanMode::Off,
+            blame_trace: false,
+            bans: std::collections::HashMap::new(),
+            incl_links: std::collections::HashSet::new(),
+            last_mat_via_incl: false,
+            mat_parent: None,
+            ban_unlinks: 0,
+            incl_disabled_fallback: false,
+            blame_events: Vec::new(),
+            unblamed_failures: Vec::new(),
+            ban_rejects: 0,
+            ban_expired: 0,
+            fallback_fired: 0,
+            req_sweep_cap: None,
+            req_checks: 0,
+            req_certs_stored: 0,
+            req_sets_stored: 0,
+            trust_fires: std::cell::Cell::new(0),
+            trusted: std::collections::HashMap::new(),
+            struct_version: 0,
+            keyed_by_gid: vec![Vec::new(); graph.kinds.len()],
+            incl_hits: 0,
+            incl_checks: 0,
+            incl_us: 0,
+            gid_index: vec![Vec::new(); graph.kinds.len()],
+            dirty: Vec::new(),
+            in_dirty: Vec::new(),
+            mat_hits: 0,
+            mat_news: 0,
+            entries_skipped_diff: 0,
+            solve_rounds: 0,
+            validate_us: 0,
+            cert_rec_calls: std::cell::Cell::new(0),
+            refresh_us: 0,
+            exact_us: 0,
+            leaf_genuine: std::cell::Cell::new(0),
+            leaf_rep_walk: std::cell::Cell::new(0),
+            leaf_rep_sig: std::cell::Cell::new(0),
+            leaf_rep_fail: std::cell::Cell::new(0),
+            certs_independent: std::cell::Cell::new(0),
+            walk_distinct_total: std::cell::Cell::new(0),
+            touch_epoch: std::cell::RefCell::new(Vec::new()),
+            touch_cur: std::cell::Cell::new(0),
+            touched_list: std::cell::RefCell::new(Vec::new()),
+            sig_cloned: 0,
+            local_scc: false,
+            validations: 0,
+            entries_checked: 0,
+            exact_solves: 0,
+            refresh_full: 0,
+            refresh_skipped: 0,
+            sig_bound: 0,
+            sig_max: 0,
+            sig_total: 0,
+            sig_count: 0,
             merge_events: 0,
             invalidations: 0,
             resets: 0,
@@ -948,6 +1363,16 @@ impl<'a> GraphDfpn<'a> {
         if self.mode == GMode::FullHistory {
             return (gid, path.to_vec());
         }
+        if self.mode == GMode::SccEntryPoint {
+            let c = self.scc[gid];
+            let sig: Vec<usize> = path
+                .iter()
+                .copied()
+                .filter(|&p| p < self.scc.len() && self.scc[p] == c)
+                .take(1)
+                .collect();
+            return (gid, sig);
+        }
         if matches!(self.mode, GMode::SccConditioned) || self.is_incremental() {
             let c = self.scc[gid];
             let mut sig: Vec<usize> = path
@@ -957,9 +1382,26 @@ impl<'a> GraphDfpn<'a> {
                 .collect();
             sig.sort_unstable();
             sig.dedup();
+            if self.sig_bound > 0 && sig.len() > self.sig_bound {
+                // Bounded-signature fallback (C8-H2): the
+                // full path is an exact key.
+                return (gid, path.to_vec());
+            }
             (gid, sig)
         } else {
             (gid, Vec::new())
+        }
+    }
+
+    /// Record that an arena entry's values or structure
+    /// changed since the last validation (Cycle 8).
+    fn mark_dirty(&mut self, idx: usize) {
+        if idx >= self.in_dirty.len() {
+            self.in_dirty.resize(idx + 1, false);
+        }
+        if !self.in_dirty[idx] {
+            self.in_dirty[idx] = true;
+            self.dirty.push(idx);
         }
     }
 
@@ -980,16 +1422,176 @@ impl<'a> GraphDfpn<'a> {
             history_dependent: false,
             ver,
             invalid: false,
+            parents: Vec::new(),
         });
-        self.arena.len() - 1
+        let idx = self.arena.len() - 1;
+        if gid < self.gid_index.len() {
+            self.gid_index[gid].push(idx);
+        }
+        self.mark_dirty(idx);
+        idx
+    }
+
+    /// Cycle 11: is `idx` currently trusted (trust mode
+    /// on, marked at reuse, and — unless naive — no
+    /// graph update since)?
+    fn trust_valid(&self, idx: usize) -> bool {
+        if !self.cert_incl_trust {
+            return false;
+        }
+        match self.trusted.get(&idx) {
+            None => false,
+            Some(_) if self.cert_incl_trust_naive => true,
+            Some(&(v, inv)) => {
+                v == self.struct_version && inv == self.invalidations
+            }
+        }
+    }
+
+    /// Cycle 11: record a keyed entry in the per-gid
+    /// index, sorted by signature length ascending.
+    fn keyed_insert(&mut self, gid: usize, sig: &[usize], idx: usize) {
+        if gid >= self.keyed_by_gid.len() {
+            return;
+        }
+        let list = &mut self.keyed_by_gid[gid];
+        for e in list.iter_mut() {
+            if e.0 == sig {
+                e.1 = idx;
+                return;
+            }
+        }
+        let pos = list
+            .iter()
+            .position(|e| e.0.len() > sig.len())
+            .unwrap_or(list.len());
+        list.insert(pos, (sig.to_vec(), idx));
+    }
+
+    /// Cycle 11: find a reusable keyed entry for `gid`
+    /// under the new signature `sig_new`. Sound direction
+    /// (cert_incl_reuse): stored signature subset of
+    /// sig_new. Reverse (cert_incl_reuse_rev, UNSOUND,
+    /// positive control only): stored superset.
+    fn incl_lookup(
+        &mut self,
+        gid: usize,
+        sig_new: &[usize],
+        path: &[usize],
+    ) -> Option<usize> {
+        self.incl_via_req = false;
+        if gid >= self.keyed_by_gid.len() {
+            return None;
+        }
+        // Cycle 11 C/E schemes: Req-inclusion. Scan the
+        // keyed entries for a decided candidate whose
+        // persisted Req set fits inside the new path.
+        if self.cert_req_reuse {
+            // Review P2: the store is a snapshot of the
+            // arena at refresh time. Any structural
+            // change since (merge, child-link rewrite,
+            // masking change) invalidates it wholesale
+            // until the next refresh.
+            if (self.struct_version, self.invalidations) != self.req_store_snap {
+                self.req_stale_skips += 1;
+                return None;
+            }
+            let rt = std::time::Instant::now();
+            let pathset: std::collections::HashSet<usize> =
+                path.iter().copied().collect();
+            let list = self.keyed_by_gid[gid].clone();
+            for (sig_s, idx) in list {
+                let n = &self.arena[idx];
+                if (n.pn != 0 && n.dn != 0) || self.masked(idx) {
+                    continue;
+                }
+                self.req_checks += 1;
+                let stored = if idx < self.req_store.len() {
+                    self.req_store[idx].clone()
+                } else {
+                    None
+                };
+                if let Some([pn_sets, dn_sets]) = stored {
+                    let sets = if n.pn == 0 { &pn_sets } else { &dn_sets };
+                    if sets
+                        .iter()
+                        .any(|a| a.iter().all(|x| pathset.contains(x)))
+                    {
+                        // Cycle 11-5: a ban removes this
+                        // sharing opportunity in contexts
+                        // missing a required ancestor.
+                        if self.ban_blocks(gid, &sig_s) {
+                            self.ban_rejects += 1;
+                            continue;
+                        }
+                        self.req_us += rt.elapsed().as_micros();
+                        self.incl_via_req = true;
+                        return Some(idx);
+                    }
+                }
+            }
+            self.req_us += rt.elapsed().as_micros();
+            return None;
+        }
+        let rev = self.cert_incl_reuse_rev;
+        let blind = self.cert_incl_blind;
+        let list = self.keyed_by_gid[gid].clone();
+        for (sig_s, idx) in list {
+            self.incl_checks += 1;
+            let ok = if blind {
+                let n = &self.arena[idx];
+                n.pn == 0 || n.dn == 0
+            } else if rev {
+                is_subset(sig_new, &sig_s)
+            } else {
+                is_subset(&sig_s, sig_new)
+            };
+            if ok && !self.masked(idx) {
+                if self.cert_incl_decided_only && !rev {
+                    let n = &self.arena[idx];
+                    if n.pn != 0 && n.dn != 0 {
+                        continue;
+                    }
+                }
+                // Cycle 11-5: ban-checked materialize.
+                if self.ban_blocks(gid, &sig_s) {
+                    self.ban_rejects += 1;
+                    continue;
+                }
+                return Some(idx);
+            }
+        }
+        None
     }
 
     /// Materialize the arena node for graph node `gid` as a child
     /// reached under `path` (graph ids from the root to the parent,
     /// inclusive of the parent).
     fn materialize(&mut self, gid: usize, path: &[usize]) -> usize {
+        self.last_mat_via_incl = false;
         if self.cfg.share {
+            // Cycle 11 positive control (strongest):
+            // gid-only sharing — return the existing
+            // keyed entry for this gid whatever its
+            // signature or decidedness.
+            if self.cert_incl_blind_always {
+                if let Some(&(_, idx)) = self.keyed_by_gid[gid].first() {
+                    if !self.masked(idx) {
+                        self.incl_hits += 1;
+                        if self.cert_incl_trust {
+                            self.trusted.insert(
+                                idx,
+                                (self.struct_version, self.invalidations),
+                            );
+                        }
+                        return idx;
+                    }
+                }
+            }
             let key = self.share_key(gid, path);
+            self.sig_count += 1;
+            self.sig_total += key.1.len() as u64;
+            self.sig_max = self.sig_max.max(key.1.len());
             if let Some(&idx) = self.shared.get(&key) {
                 let polluted = self.arena[idx].history_dependent;
                 if polluted && matches!(self.mode, GMode::Stopgap | GMode::StaleStopgap) {
@@ -998,13 +1600,52 @@ impl<'a> GraphDfpn<'a> {
                     return self.fresh_node(gid);
                 }
                 if !self.masked(idx) {
-                    return idx;
+                    // Cycle 11-5: an exact hit can also be
+                    // ban-blocked; fall through and replace
+                    // it in the map, exactly as for a masked
+                    // entry.
+                    if self.bans.is_empty()
+                        || !self.ban_blocks(gid, &norm_sig(&key.1))
+                    {
+                        self.mat_hits += 1;
+                        return idx;
+                    }
                 }
                 // Masked entry (stale generation or
                 // decertified): fall through and replace it
                 // in the map with a fresh node (Cycle 7).
             }
+            // Cycle 11: on an exact miss, try
+            // signature-inclusion reuse before creating a
+            // new entry (subset = sound direction T1;
+            // superset = positive-control reverse).
+            if (self.cert_incl_reuse
+                || self.cert_incl_reuse_rev
+                || self.cert_incl_blind
+                || self.cert_req_reuse)
+                && !self.incl_disabled_fallback
+            {
+                let sig_incl = norm_sig(&key.1);
+                let t = std::time::Instant::now();
+                let cand = self.incl_lookup(gid, &sig_incl, path);
+                self.incl_us += t.elapsed().as_micros();
+                if let Some(idx) = cand {
+                    self.incl_hits += 1;
+                    self.last_mat_via_incl = true;
+                    // Review P2: a Req-arm hit is justified
+                    // by the persisted store, not by this
+                    // entry's own links; never let the
+                    // trust shortcut certify it later.
+                    if self.cert_incl_trust && !self.incl_via_req {
+                        self.trusted
+                            .insert(idx, (self.struct_version, self.invalidations));
+                    }
+                    return idx;
+                }
+            }
             let idx = self.fresh_node(gid);
+            self.mat_news += 1;
+            self.keyed_insert(gid, &norm_sig(&key.1), idx);
             self.shared.insert(key, idx);
             return idx;
         }
@@ -1037,6 +1678,13 @@ impl<'a> GraphDfpn<'a> {
     /// Recompute SCCs over the discovered subgraph; returns
     /// the graph nodes whose component membership changed.
     fn refresh_scc(&mut self) -> Vec<usize> {
+        let rt = std::time::Instant::now();
+        let out = self.refresh_scc_inner();
+        self.refresh_us += rt.elapsed().as_micros();
+        out
+    }
+
+    fn refresh_scc_inner(&mut self) -> Vec<usize> {
         fn member_sets(scc: &[usize]) -> std::collections::HashMap<usize, Vec<usize>> {
             let mut map: std::collections::HashMap<usize, Vec<usize>> =
                 std::collections::HashMap::new();
@@ -1045,16 +1693,22 @@ impl<'a> GraphDfpn<'a> {
             }
             map
         }
-        let old = member_sets(&self.scc);
-        self.scc = tarjan_scc(&self.discovered_graph());
+        // Canonical diff (F15): compare each node's OWN
+        // member set before and after. Keying the lookup by
+        // the new component ID in the old map (the previous
+        // code) misfires whenever Tarjan renumbers IDs.
+        let new_scc = tarjan_scc(&self.discovered_graph());
+        let old_scc = std::mem::replace(&mut self.scc, new_scc);
+        let old = member_sets(&old_scc);
         let new = member_sets(&self.scc);
         (0..self.scc.len())
-            .filter(|&v| old.get(&self.scc[v]) != new.get(&self.scc[v]))
+            .filter(|&v| old.get(&old_scc[v]) != new.get(&self.scc[v]))
             .collect()
     }
 
     /// React to an SCC merge under the mode's strategy.
     fn on_merge(&mut self, changed: &[usize]) {
+        self.struct_version += 1;
         self.merge_events += 1;
         match self.mode {
             GMode::SccIncrDropAll => {
@@ -1084,6 +1738,15 @@ impl<'a> GraphDfpn<'a> {
                 }
             }
             GMode::SccIncrCertified => {
+                if self.cert_diff {
+                    let idxs: Vec<usize> = changed
+                        .iter()
+                        .flat_map(|&g| self.gid_index[g].iter().copied())
+                        .collect();
+                    for idx in idxs {
+                        self.mark_dirty(idx);
+                    }
+                }
                 self.validate_decided();
             }
             _ => {}
@@ -1110,9 +1773,17 @@ impl<'a> GraphDfpn<'a> {
     /// leaf's claim is false there. (This is the incremental
     /// GHI hole one level down, inside certification.)
     fn derivation_certifiable(&self, idx: usize, sig: Option<&[usize]>) -> bool {
+        if self.trust_valid(idx) {
+            self.trust_fires.set(self.trust_fires.get() + 1);
+            return true;
+        }
         let want_pn = self.arena[idx].pn == 0;
         let mut visiting = std::collections::HashSet::new();
-        self.cert_rec(idx, want_pn, sig, &[], &mut visiting, true)
+        let (ok, dep) = self.cert_rec(idx, want_pn, sig, &[], &mut visiting, true);
+        if !dep {
+            self.certs_independent.set(self.certs_independent.get() + 1);
+        }
+        ok
     }
 
     fn cert_rec(
@@ -1123,7 +1794,19 @@ impl<'a> GraphDfpn<'a> {
         walk: &[usize],
         visiting: &mut std::collections::HashSet<usize>,
         raw: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
+        self.cert_rec_calls.set(self.cert_rec_calls.get() + 1);
+        {
+            let cur = self.touch_cur.get();
+            let mut ep = self.touch_epoch.borrow_mut();
+            if ep.len() <= idx {
+                ep.resize(idx + 1, 0);
+            }
+            if ep[idx] != cur {
+                ep[idx] = cur;
+                self.touched_list.borrow_mut().push(idx);
+            }
+        }
         // The entry under certification is read raw (its
         // stored values are the claim being certified);
         // every other entry is read through eff(), so
@@ -1134,7 +1817,7 @@ impl<'a> GraphDfpn<'a> {
             self.eff(idx)
         };
         if (want_pn && pn != 0) || (!want_pn && dn != 0) {
-            return false;
+            return (false, false);
         }
         let node = &self.arena[idx];
         if node.terminal {
@@ -1145,102 +1828,1041 @@ impl<'a> GraphDfpn<'a> {
             let is_repetition_leaf =
                 !self.graph.mate_leaf[node.gid] && !self.graph.children[node.gid].is_empty();
             if is_repetition_leaf {
-                return walk.contains(&node.gid) || sig.map_or(false, |s| s.contains(&node.gid));
+                if walk.contains(&node.gid) {
+                    self.leaf_rep_walk.set(self.leaf_rep_walk.get() + 1);
+                    return (true, true);
+                }
+                if sig.map_or(false, |s| s.contains(&node.gid)) {
+                    self.leaf_rep_sig.set(self.leaf_rep_sig.get() + 1);
+                    return (true, false);
+                }
+                self.leaf_rep_fail.set(self.leaf_rep_fail.get() + 1);
+                return (false, true);
             }
-            return true;
+            self.leaf_genuine.set(self.leaf_genuine.get() + 1);
+            return (true, false);
         }
         if !node.expanded || !self.discovered[node.gid] {
-            return false;
+            return (false, false);
+        }
+        // Cycle 11 trust mode: a trusted (certificate-
+        // transferred) entry stops the walk, exactly as a
+        // genuine leaf would. Placed after decidedness,
+        // terminal and discovery checks: trust never
+        // manufactures a claim (T4).
+        if !raw && self.trust_valid(idx) {
+            self.trust_fires.set(self.trust_fires.get() + 1);
+            return (true, true);
         }
         if !visiting.insert(idx) {
-            return false;
+            return (false, true);
         }
         let mut child_walk: Vec<usize> = walk.to_vec();
         child_walk.push(node.gid);
-        let ok = match (self.graph.kinds[node.gid], want_pn) {
-            (NodeKind::Or, true) => node
-                .children
-                .iter()
-                .any(|&c| self.cert_rec(c, true, sig, &child_walk, visiting, false)),
-            (NodeKind::And, true) => {
-                !node.children.is_empty()
-                    && node
-                        .children
-                        .iter()
-                        .all(|&c| self.cert_rec(c, true, sig, &child_walk, visiting, false))
+        let mut dep = false;
+        let ch = &self.arena[idx].children;
+        let mut combine = |any: bool, nonempty: bool, s: &Self| -> (bool, bool) {
+            let mut d = false;
+            if nonempty && ch.is_empty() {
+                return (false, d);
             }
-            (NodeKind::Or, false) => {
-                !node.children.is_empty()
-                    && node
-                        .children
-                        .iter()
-                        .all(|&c| self.cert_rec(c, false, sig, &child_walk, visiting, false))
+            let mut acc = !any;
+            for &c in ch {
+                let r = s.cert_rec(c, want_pn, sig, &child_walk, visiting, false);
+                d |= r.1;
+                if any {
+                    acc |= r.0;
+                    if acc {
+                        break;
+                    }
+                } else {
+                    acc &= r.0;
+                    if !acc {
+                        break;
+                    }
+                }
             }
-            (NodeKind::And, false) => node
-                .children
-                .iter()
-                .any(|&c| self.cert_rec(c, false, sig, &child_walk, visiting, false)),
+            (acc, d)
         };
+        let (ok, d2) = match (self.graph.kinds[node.gid], want_pn) {
+            (NodeKind::Or, true) => combine(true, false, self),
+            (NodeKind::And, true) => combine(false, true, self),
+            (NodeKind::Or, false) => combine(false, true, self),
+            (NodeKind::And, false) => combine(true, false, self),
+        };
+        dep |= d2;
         visiting.remove(&idx);
-        ok
+        (ok, dep)
+    }
+
+    /// Cycle 11-5: does a recorded ban block linking the
+    /// entry keyed (gid, sig_norm) under the entry
+    /// currently being linked (`mat_parent`)? A ban
+    /// records ancestors the entry's stored derivation
+    /// provably uses. The check mirrors the certification
+    /// rule: when parent X certifies, a repetition leaf
+    /// inside the child's subtree is credited only if its
+    /// target lies in sig(X) or on the walk from X, whose
+    /// first step is X itself — so the context is
+    /// sig(X) ∪ {gid(X)}. The design text prescribes the
+    /// new path's gid set, but the causal trace showed
+    /// the blamed target always lies on the full search
+    /// path (it is in sig(child)), so the path test can
+    /// never fire for the observed failure class; the
+    /// parent-context test is the one matching
+    /// certification semantics. The deviation and its
+    /// trace evidence are recorded in the closure report.
+    /// V3 records expire when the banned entry's child
+    /// links no longer match the ban-time fingerprint.
+    fn ban_blocks(&mut self, gid: usize, sig_norm: &[usize]) -> bool {
+        if !matches!(
+            self.ban_mode,
+            BanMode::Permanent | BanMode::Expiring | BanMode::Minimal
+        ) {
+            return false;
+        }
+        let key = (gid, sig_norm.to_vec());
+        if !self.bans.contains_key(&key) {
+            return false;
+        }
+        if self.ban_mode == BanMode::Expiring {
+            let fingerprint = self.bans[&key].fingerprint.clone();
+            let cur = self.keyed_by_gid[gid]
+                .iter()
+                .find(|(s, _)| s.as_slice() == sig_norm)
+                .map(|(_, idx)| self.arena[*idx].children.clone());
+            if cur.as_deref() != Some(&fingerprint[..]) {
+                self.bans.remove(&key);
+                self.ban_expired += 1;
+                return false;
+            }
+        }
+        let (psig, pgid) = match self.mat_parent {
+            Some(p) => (self.entry_sig(p).unwrap_or_default(), self.arena[p].gid),
+            None => (Vec::new(), usize::MAX),
+        };
+        match self.bans.get(&key) {
+            Some(rec) => rec
+                .targets
+                .iter()
+                .any(|&t| t != pgid && !psig.contains(&t)),
+            None => false,
+        }
+    }
+
+    /// Cycle 11-5 blame assignment: a diagnostic mirror of
+    /// cert_rec. Returns (certified, blame) where blame is
+    /// (failing repetition-leaf gid, arena path from the
+    /// entry under certification down to the leaf, both
+    /// ends inclusive) for the first failure attributable
+    /// to an unfaithful repetition leaf; failures of any
+    /// other shape (decidedness, undiscovered, cycles)
+    /// carry blame = None. Mirrors cert_rec's traversal
+    /// and short-circuit rules exactly, so a Some blame
+    /// implies the walk certification failed through that
+    /// leaf.
+    #[allow(clippy::too_many_arguments)]
+    fn blame_rec(
+        &self,
+        idx: usize,
+        want_pn: bool,
+        sig: Option<&[usize]>,
+        walk: &[usize],
+        visiting: &mut std::collections::HashSet<usize>,
+        raw: bool,
+    ) -> (bool, Option<(usize, Vec<usize>)>) {
+        let (pn, dn) = if raw {
+            (self.arena[idx].pn, self.arena[idx].dn)
+        } else {
+            self.eff(idx)
+        };
+        if (want_pn && pn != 0) || (!want_pn && dn != 0) {
+            return (false, None);
+        }
+        let node = &self.arena[idx];
+        if node.terminal {
+            let is_repetition_leaf =
+                !self.graph.mate_leaf[node.gid] && !self.graph.children[node.gid].is_empty();
+            if is_repetition_leaf {
+                if walk.contains(&node.gid) {
+                    return (true, None);
+                }
+                if sig.map_or(false, |s| s.contains(&node.gid)) {
+                    return (true, None);
+                }
+                return (false, Some((node.gid, vec![idx])));
+            }
+            return (true, None);
+        }
+        if !node.expanded || !self.discovered[node.gid] {
+            return (false, None);
+        }
+        if !raw && self.trust_valid(idx) {
+            return (true, None);
+        }
+        if !visiting.insert(idx) {
+            return (false, None);
+        }
+        let mut child_walk: Vec<usize> = walk.to_vec();
+        child_walk.push(node.gid);
+        let ch = &self.arena[idx].children;
+        let (any, nonempty) = match (self.graph.kinds[node.gid], want_pn) {
+            (NodeKind::Or, true) => (true, false),
+            (NodeKind::And, true) => (false, true),
+            (NodeKind::Or, false) => (false, true),
+            (NodeKind::And, false) => (true, false),
+        };
+        let mut result = (true, None);
+        if nonempty && ch.is_empty() {
+            result = (false, None);
+        } else if any {
+            // Exists-child: success if any child certifies;
+            // on total failure keep the first leaf blame.
+            let mut acc = false;
+            let mut first_blame: Option<(usize, Vec<usize>)> = None;
+            for &c in ch {
+                let r = self.blame_rec(c, want_pn, sig, &child_walk, visiting, false);
+                if r.0 {
+                    acc = true;
+                    break;
+                }
+                if first_blame.is_none() {
+                    first_blame = r.1.map(|(t, mut p)| {
+                        let mut full = vec![idx];
+                        full.append(&mut p);
+                        (t, full)
+                    });
+                }
+            }
+            result = if acc { (true, None) } else { (false, first_blame) };
+        } else {
+            // All-children: the first failing child decides.
+            let mut acc = true;
+            let mut blame: Option<(usize, Vec<usize>)> = None;
+            for &c in ch {
+                let r = self.blame_rec(c, want_pn, sig, &child_walk, visiting, false);
+                if !r.0 {
+                    acc = false;
+                    blame = r.1.map(|(t, mut p)| {
+                        let mut full = vec![idx];
+                        full.append(&mut p);
+                        (t, full)
+                    });
+                    break;
+                }
+            }
+            result = if acc { (true, None) } else { (false, blame) };
+        }
+        visiting.remove(&idx);
+        result
     }
 
     /// Certificate re-validation of decided arena entries
-    /// against the exact solution of the discovered graph
-    /// (SccIncrCertified). Terminals are edge-independent
-    /// and always kept; other decided entries must agree
-    /// with the exact discovered value and have a fully
-    /// discovered reachable region.
-    fn validate_decided(&mut self) {
-        let dist = scc_exact_solve(&self.discovered_graph());
-        // Invert the shared map: arena index -> its key
-        // signature (entries not in the map get None and are
-        // held to the strictest standard).
-        let mut sig_of: std::collections::HashMap<usize, Vec<usize>> =
-            std::collections::HashMap::new();
-        for ((_, sig), &idx) in &self.shared {
-            sig_of.insert(idx, sig.clone());
-        }
-        let mut failures = 0u64;
-        let trace = std::env::var("RT_TRACE").is_ok();
-        for i in 0..self.arena.len() {
-            let node = &self.arena[i];
-            if node.terminal || (node.pn != 0 && node.dn != 0) {
+    /// (SccIncrCertified). Two-phase: decisions are computed
+    /// against the pre-round mask state with borrowed
+    /// signatures, then applied; mask changes mark entries
+    /// dirty so dependent ancestors are rechecked next
+    /// round, and solve_root validates to a fixpoint before
+    /// reading any verdict.
+    /// Cycle 9: Req-set DAG certification.
+    ///
+    /// Soundness claim (for future formalization): entry i
+    /// is certified for its claim iff the walk-based
+    /// `derivation_certifiable` accepts it. The DAG pass
+    /// computes, for every arena entry j in the targets'
+    /// derivation cone and each claim direction w, an
+    /// antichain Req_w(j) of minimal "required ancestor"
+    /// graph-node sets: a repetition leaf for graph node g
+    /// contributes {g}; combining at j discharges gid(j)
+    /// (j is an ancestor of everything below it); a set S
+    /// in Req_w(j) certifies j under a search signature
+    /// sigma iff S is a subset of sigma (plus ancestors
+    /// discharged on the way up). The least fixpoint over
+    /// the arena DAG accepts exactly the entries with a
+    /// finite derivation — cyclic requirement loops ground
+    /// out as uncertifiable, so a cyclic "proof" is never
+    /// accepted. Antichain overflow degrades to
+    /// "not certified by DAG" (the walk fallback decides),
+    /// never to acceptance.
+    ///
+    /// Returns (per-target certified flags, max antichain
+    /// size seen, overflow count). Targets not certified
+    /// here MUST be decided by the walk, unchanged.
+    fn dag_certify(
+        &self,
+        targets: &[usize],
+        sig_of: &std::collections::HashMap<usize, &Vec<usize>>,
+    ) -> (std::collections::HashMap<usize, bool>, usize, u64) {
+        use std::collections::HashMap;
+        const CROSS_CAP: usize = 64;
+        let cap = if self.dag_cap_override == usize::MAX {
+            16
+        } else {
+            self.dag_cap_override
+        };
+        // 1. Cone: all arena entries reachable from targets
+        // via derivation (children) links.
+        let mut cone: Vec<usize> = Vec::new();
+        let mut compact: HashMap<usize, usize> = HashMap::new();
+        let mut stack: Vec<usize> = targets.to_vec();
+        while let Some(v) = stack.pop() {
+            if compact.contains_key(&v) {
                 continue;
             }
-            if trace {
-                eprintln!(
-                    "  validate arena[{i}] gid={} stored=({},{}) invalid={}",
-                    node.gid, node.pn, node.dn, node.invalid
-                );
+            compact.insert(v, cone.len());
+            cone.push(v);
+            for &c in &self.arena[v].children {
+                stack.push(c);
             }
+        }
+        let m = cone.len();
+        // 2. Per-entry static data.
+        let mut gid_of: Vec<u32> = Vec::with_capacity(m);
+        let mut kids: Vec<Vec<usize>> = Vec::with_capacity(m);
+        let mut base: Vec<[Option<Vec<Vec<u32>>>; 2]> = Vec::with_capacity(m);
+        let mut combine_kind: Vec<[u8; 2]> = Vec::with_capacity(m); // 0 any, 1 all, 2 none(base)
+        for &v in &cone {
+            let node = &self.arena[v];
             let g = node.gid;
-            let agrees = if node.pn == 0 {
-                dist[g].is_some()
+            gid_of.push(g as u32);
+            kids.push(
+                node.children
+                    .iter()
+                    .map(|c| compact[c])
+                    .collect(),
+            );
+            let (epn, edn) = self.eff(v);
+            let mut b: [Option<Vec<Vec<u32>>>; 2] = [None, None];
+            let mut ck = [2u8, 2u8];
+            for (wi, val_ok) in [(0usize, epn == 0), (1usize, edn == 0)] {
+                if !val_ok {
+                    b[wi] = Some(Vec::new());
+                    continue;
+                }
+                if node.terminal {
+                    // Terminal case precedes the discovered
+                    // check, exactly as in cert_rec (Cycle 9
+                    // review F3).
+                    let is_rep = !self.graph.mate_leaf[g]
+                        && !self.graph.children[g].is_empty();
+                    b[wi] = Some(if is_rep {
+                        vec![vec![g as u32]]
+                    } else {
+                        vec![Vec::new()]
+                    });
+                    continue;
+                }
+                if !self.discovered[g] || !node.expanded {
+                    b[wi] = Some(Vec::new());
+                    continue;
+                }
+                ck[wi] = match (self.graph.kinds[g], wi == 0) {
+                    (NodeKind::Or, true) | (NodeKind::And, false) => 0,
+                    _ => 1,
+                };
+            }
+            base.push(b);
+            combine_kind.push(ck);
+        }
+        // 3. Least fixpoint. Children are materialized after
+        // their parents, so descending arena order is
+        // nearly bottom-up; iterate to stability regardless.
+        let mut req: Vec<[Vec<Vec<u32>>; 2]> =
+            vec![[Vec::new(), Vec::new()]; m];
+        for ci in 0..m {
+            for wi in 0..2 {
+                if let Some(b) = &base[ci][wi] {
+                    req[ci][wi] = b.clone();
+                }
+            }
+        }
+        let minimize = |sets: Vec<Vec<u32>>| -> Vec<Vec<u32>> {
+            let mut out: Vec<Vec<u32>> = Vec::new();
+            for st in sets {
+                if out.iter().any(|o: &Vec<u32>| o.len() <= st.len() && o.iter().all(|x| st.contains(x))) {
+                    continue;
+                }
+                out.retain(|o| !(st.len() < o.len() && st.iter().all(|x| o.contains(x))));
+                out.push(st);
+            }
+            out
+        };
+        let mut max_antichain = 0usize;
+        let mut overflows = 0u64;
+        // Worklist fixpoint (Cycle 9): seed with all
+        // combining entries in descending arena order
+        // (nearly bottom-up), then propagate changes to
+        // cone parents only. Soundness invariant: every
+        // set in every Req at every moment corresponds to
+        // an actual finite derivation of that entry
+        // requiring exactly those ancestors (base cases are
+        // genuine; combination preserves genuineness;
+        // minimization only drops sets). So even a capped,
+        // partially converged state is a sound
+        // under-approximation — the cap below only costs
+        // completeness, which the walk fallback restores.
+        let mut cone_parents: Vec<Vec<usize>> = vec![Vec::new(); m];
+        for ci in 0..m {
+            for &cc in &kids[ci] {
+                cone_parents[cc].push(ci);
+            }
+        }
+        let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        let mut inqueue = vec![false; m];
+        let mut seed_order: Vec<usize> = (0..m).collect();
+        seed_order.sort_by_key(|&ci| std::cmp::Reverse(cone[ci]));
+        for &ci in &seed_order {
+            if base[ci][0].is_none() || base[ci][1].is_none() {
+                queue.push_back(ci);
+                inqueue[ci] = true;
+            }
+        }
+        let mut pops = 0usize;
+        let pop_cap = if self.dag_pop_cap_override > 0 {
+            self.dag_pop_cap_override
+        } else {
+            30 * m + 100
+        };
+        while let Some(ci) = queue.pop_front() {
+            inqueue[ci] = false;
+            pops += 1;
+            if pops > pop_cap {
+                break;
+            }
+            let mut entry_changed = false;
+            for wi in 0..2 {
+                if base[ci][wi].is_some() {
+                    continue;
+                }
+                let kind = combine_kind[ci][wi];
+                let ch = &kids[ci];
+                let mut out: Vec<Vec<u32>> = Vec::new();
+                let mut overflow = false;
+                if kind == 0 {
+                    for &cc in ch {
+                        for st in &req[cc][wi] {
+                            out.push(st.clone());
+                        }
+                    }
+                    if out.len() > CROSS_CAP {
+                        overflow = true;
+                    }
+                } else if ch.is_empty() || ch.iter().any(|&cc| req[cc][wi].is_empty()) {
+                    out = Vec::new();
+                } else {
+                    let mut acc: Vec<Vec<u32>> = vec![Vec::new()];
+                    for &cc in ch {
+                        let mut next: Vec<Vec<u32>> = Vec::new();
+                        for a in &acc {
+                            for bset in &req[cc][wi] {
+                                let mut u: Vec<u32> = a.clone();
+                                for &x in bset {
+                                    if !u.contains(&x) {
+                                        u.push(x);
+                                    }
+                                }
+                                u.sort_unstable();
+                                next.push(u);
+                            }
+                        }
+                        acc = minimize(next);
+                        if acc.len() > CROSS_CAP {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                    out = acc;
+                }
+                if !overflow && !out.is_empty() {
+                    let g = gid_of[ci];
+                    for st in out.iter_mut() {
+                        st.retain(|&x| x != g);
+                    }
+                    out = minimize(out);
+                    if out.len() > cap {
+                        overflow = true;
+                    }
+                }
+                if overflow {
+                    overflows += 1;
+                    out = Vec::new();
+                }
+                max_antichain = max_antichain.max(out.len());
+                if out != req[ci][wi] {
+                    req[ci][wi] = out;
+                    entry_changed = true;
+                }
+            }
+            if entry_changed {
+                for &par in &cone_parents[ci] {
+                    if !inqueue[par] {
+                        queue.push_back(par);
+                        inqueue[par] = true;
+                    }
+                }
+            }
+        }
+        self.dag_pops_total
+            .set(self.dag_pops_total.get() + pops as u64);
+        let converged = queue.is_empty() && pops <= pop_cap;
+        let mut result: HashMap<usize, bool> = HashMap::new();
+        if !converged {
+            for &t in targets {
+                result.insert(t, false);
+            }
+            return (result, max_antichain, overflows);
+        }
+        // 4. Target evaluation: one combining step at the
+        // root (read raw), children via their Req sets.
+        for &t in targets {
+            let node = &self.arena[t];
+            let want_pn = node.pn == 0;
+            let wi = if want_pn { 0 } else { 1 };
+            let mut ok = false;
+            if node.expanded && self.discovered[node.gid] && !node.children.is_empty()
+                || (node.expanded
+                    && self.discovered[node.gid]
+                    && matches!(
+                        (self.graph.kinds[node.gid], want_pn),
+                        (NodeKind::Or, true) | (NodeKind::And, false)
+                    ))
+            {
+                let sig: &[usize] = sig_of.get(&t).map(|v| &v[..]).unwrap_or(&[]);
+                let g = node.gid;
+                let child_ok = |c: usize| -> bool {
+                    let cc = compact[&c];
+                    req[cc][wi].iter().any(|st| {
+                        st.iter()
+                            .all(|&x| (x as usize) == g || sig.contains(&(x as usize)))
+                    })
+                };
+                ok = match (self.graph.kinds[g], want_pn) {
+                    (NodeKind::Or, true) | (NodeKind::And, false) => {
+                        node.children.iter().any(|&c| child_ok(c))
+                    }
+                    _ => {
+                        !node.children.is_empty()
+                            && node.children.iter().all(|&c| child_ok(c))
+                    }
+                };
+            }
+            result.insert(t, ok);
+        }
+        (result, max_antichain, overflows)
+    }
+
+    /// Cycle 11: recompute the persisted Req antichains
+    /// for all decided entries. Same operator as
+    /// dag_certify (base cases, combination, discharge,
+    /// minimization, caps), iterated over the arena in
+    /// descending order to a fixpoint; any overflow
+    /// degrades that entry to "no stored Req". If the
+    /// sweep cap is exhausted WITHOUT convergence, the
+    /// whole store is cleared (review P1: the previous
+    /// code stored the intermediate state despite this
+    /// comment; intermediate antichains are genuine
+    /// derivations, so storing them would still be
+    /// acceptance-safe, but the conservative contract
+    /// is kept and the event is counted in
+    /// req_store_nonconverged).
+    fn refresh_req_store(&mut self) {
+        const CAP: usize = 16;
+        const CROSS_CAP: usize = 64;
+        let n = self.arena.len();
+        if self.req_store.len() < n {
+            self.req_store.resize_with(n, || None);
+        }
+        // Base + combine per entry and direction.
+        let base_of = |s: &Self, v: usize| -> [Vec<Vec<usize>>; 2] {
+            let node = &s.arena[v];
+            let g = node.gid;
+            let (epn, edn) = s.eff(v);
+            let mut out: [Vec<Vec<usize>>; 2] = [Vec::new(), Vec::new()];
+            for (wi, val) in [(0usize, epn), (1usize, edn)] {
+                if val != 0 {
+                    continue;
+                }
+                if node.terminal {
+                    let is_rep = !s.graph.mate_leaf[g]
+                        && !s.graph.children[g].is_empty();
+                    out[wi] = if is_rep { vec![vec![g]] } else { vec![Vec::new()] };
+                }
+            }
+            out
+        };
+        let mut req: Vec<[Vec<Vec<usize>>; 2]> = vec![[Vec::new(), Vec::new()]; n];
+        let mut is_base: Vec<[bool; 2]> = vec![[false; 2]; n];
+        for v in 0..n {
+            let node = &self.arena[v];
+            let (epn, edn) = self.eff(v);
+            for (wi, val) in [(0usize, epn), (1usize, edn)] {
+                if val == 0 && (node.terminal || !node.expanded || !self.discovered[node.gid]) {
+                    is_base[v][wi] = true;
+                }
+            }
+            req[v] = base_of(self, v);
+        }
+        let minimize = |sets: Vec<Vec<usize>>| -> Vec<Vec<usize>> {
+            let mut out: Vec<Vec<usize>> = Vec::new();
+            for st in sets {
+                if out.iter().any(|o: &Vec<usize>| {
+                    o.len() <= st.len() && o.iter().all(|x| st.contains(x))
+                }) {
+                    continue;
+                }
+                out.retain(|o| {
+                    !(st.len() < o.len() && st.iter().all(|x| o.contains(x)))
+                });
+                out.push(st);
+            }
+            out
+        };
+        self.req_store_refreshes += 1;
+        let sweep_cap = self.req_sweep_cap.unwrap_or(100);
+        let mut converged = false;
+        for _sweep in 0..sweep_cap {
+            let mut changed = false;
+            for v in (0..n).rev() {
+                let node = self.arena[v].clone();
+                let g = node.gid;
+                for wi in 0..2 {
+                    if is_base[v][wi] {
+                        continue;
+                    }
+                    let val = if wi == 0 { self.eff(v).0 } else { self.eff(v).1 };
+                    if val != 0 || !node.expanded || !self.discovered[g] {
+                        continue;
+                    }
+                    let any = matches!(
+                        (self.graph.kinds[g], wi == 0),
+                        (NodeKind::Or, true) | (NodeKind::And, false)
+                    );
+                    let mut out: Vec<Vec<usize>> = Vec::new();
+                    let mut overflow = false;
+                    if any {
+                        for &c in &node.children {
+                            for st in &req[c][wi] {
+                                out.push(st.clone());
+                            }
+                        }
+                        if out.len() > CROSS_CAP {
+                            overflow = true;
+                        }
+                    } else if node.children.is_empty()
+                        || node.children.iter().any(|&c| req[c][wi].is_empty())
+                    {
+                        out = Vec::new();
+                    } else {
+                        let mut acc: Vec<Vec<usize>> = vec![Vec::new()];
+                        for &c in &node.children {
+                            let mut next: Vec<Vec<usize>> = Vec::new();
+                            for a in &acc {
+                                for b in &req[c][wi] {
+                                    let mut u: Vec<usize> = a.clone();
+                                    for &x in b {
+                                        if !u.contains(&x) {
+                                            u.push(x);
+                                        }
+                                    }
+                                    u.sort_unstable();
+                                    next.push(u);
+                                }
+                            }
+                            acc = next;
+                            if acc.len() > CROSS_CAP {
+                                overflow = true;
+                                break;
+                            }
+                        }
+                        out = acc;
+                    }
+                    if overflow {
+                        out = Vec::new();
+                    }
+                    // Discharge own gid, minimize, cap.
+                    for st in out.iter_mut() {
+                        st.retain(|&x| x != g);
+                    }
+                    let mut out = minimize(out);
+                    if out.len() > CAP {
+                        out = Vec::new();
+                    }
+                    if out != req[v][wi] {
+                        req[v][wi] = out;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            self.req_store_nonconverged += 1;
+            for slot in self.req_store.iter_mut() {
+                *slot = None;
+            }
+            self.req_certs_stored = 0;
+            self.req_sets_stored = 0;
+            self.req_store_snap = (self.struct_version, self.invalidations);
+            return;
+        }
+        let mut certs = 0u64;
+        let mut sets = 0u64;
+        for v in 0..n {
+            let (epn, edn) = self.eff(v);
+            if epn == 0 || edn == 0 {
+                certs += 1;
+                sets += (req[v][0].len() + req[v][1].len()) as u64;
+                self.req_store[v] = Some(req[v].clone());
             } else {
-                dist[g].is_none()
+                self.req_store[v] = None;
+            }
+        }
+        self.req_certs_stored = certs;
+        self.req_sets_stored = sets;
+        self.req_store_snap = (self.struct_version, self.invalidations);
+    }
+
+    fn validate_decided(&mut self) {
+        let vt = std::time::Instant::now();
+        self.validations += 1;
+        // Cone-level differential restriction (C8-H7
+        // refined): a certification outcome depends only on
+        // stored values and mask states inside the entry's
+        // derivation cone. Entries outside the ancestor
+        // closure of everything that changed since the last
+        // validation (the dirty set) keep their previous
+        // outcome — that retention is the validation-result
+        // reuse (C8-H8). Preconditions: parent links are
+        // append-only and complete (stale links only
+        // over-include), every value/structure mutation
+        // marks its entry dirty, and verdicts are read only
+        // after validation reaches a fixpoint.
+        let affected: Option<Vec<bool>> = if self.cert_diff {
+            let seeds = std::mem::take(&mut self.dirty);
+            for &idx in &seeds {
+                if idx < self.in_dirty.len() {
+                    self.in_dirty[idx] = false;
+                }
+            }
+            let mut aff = vec![false; self.arena.len()];
+            let mut stack: Vec<usize> = Vec::new();
+            for &idx in &seeds {
+                if idx < aff.len() && !aff[idx] {
+                    aff[idx] = true;
+                    stack.push(idx);
+                }
+            }
+            while let Some(v) = stack.pop() {
+                for &par in &self.arena[v].parents {
+                    if !aff[par] {
+                        aff[par] = true;
+                        stack.push(par);
+                    }
+                }
+            }
+            Some(aff)
+        } else {
+            None
+        };
+        let dist = if self.cert_no_exact {
+            None
+        } else {
+            self.exact_solves += 1;
+            let et = std::time::Instant::now();
+            let d = Some(scc_exact_solve(&self.discovered_graph()));
+            self.exact_us += et.elapsed().as_micros();
+            d
+        };
+        let trace = std::env::var("RT_TRACE").is_ok();
+        self.touch_cur.set(self.touch_cur.get() + 1);
+        self.touched_list.borrow_mut().clear();
+        let mut decisions: Vec<(usize, bool)> = Vec::new();
+        // Cycle 11-5: attributed failures collected inside
+        // the borrowed-signature scope, applied after it.
+        let mut pending_blame: Vec<(usize, usize, usize, Vec<usize>)> = Vec::new();
+        let mut pending_unblamed: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+        {
+            let mut sig_of: std::collections::HashMap<usize, &Vec<usize>> =
+                std::collections::HashMap::new();
+            for ((_, sig), &idx) in &self.shared {
+                sig_of.insert(idx, sig);
+            }
+            let dag_map: std::collections::HashMap<usize, bool> = if self.cert_dag
+                && self
+                    .arena
+                    .iter()
+                    .filter(|n| !n.terminal && (n.pn == 0 || n.dn == 0))
+                    .count()
+                    >= 64
+            {
+                let mut tg: Vec<usize> = Vec::new();
+                for i in 0..self.arena.len() {
+                    let node = &self.arena[i];
+                    if node.terminal || (node.pn != 0 && node.dn != 0) {
+                        continue;
+                    }
+                    if let Some(aff) = &affected {
+                        if !aff[i] {
+                            continue;
+                        }
+                    }
+                    if self.cert_hd_gate && !node.history_dependent {
+                        continue;
+                    }
+                    tg.push(i);
+                }
+                let dt = std::time::Instant::now();
+                let (map, mx, ov) = self.dag_certify(&tg, &sig_of);
+                self.dag_us += dt.elapsed().as_micros();
+                self.dag_max_antichain = self.dag_max_antichain.max(mx);
+                self.dag_overflows += ov;
+                map
+            } else {
+                std::collections::HashMap::new()
             };
-            let ok = agrees && self.derivation_certifiable(i, sig_of.get(&i).map(|v| &v[..]));
+            for i in 0..self.arena.len() {
+                let node = &self.arena[i];
+                if node.terminal || (node.pn != 0 && node.dn != 0) {
+                    continue;
+                }
+                if let Some(aff) = &affected {
+                    if !aff[i] {
+                        self.entries_skipped_diff += 1;
+                        continue;
+                    }
+                }
+                if trace {
+                    eprintln!(
+                        "  validate arena[{i}] gid={} stored=({},{}) invalid={}",
+                        node.gid, node.pn, node.dn, node.invalid
+                    );
+                }
+                let g = node.gid;
+                if self.cert_hd_gate && !node.history_dependent {
+                    // Repetition-free derivation (C8-H5).
+                    decisions.push((i, true));
+                    continue;
+                }
+                self.entries_checked += 1;
+                let agrees = match &dist {
+                    None => true,
+                    Some(dist) => {
+                        if node.pn == 0 {
+                            dist[g].is_some()
+                        } else {
+                            dist[g].is_none()
+                        }
+                    }
+                };
+                let ok = if self.cert_dag && dag_map.get(&i) == Some(&true) {
+                    self.dag_certified += 1;
+                    agrees
+                } else {
+                    if self.cert_dag {
+                        self.dag_fallback += 1;
+                    }
+                    agrees
+                        && self.derivation_certifiable(i, sig_of.get(&i).map(|v| &v[..]))
+                };
+                // Cycle 11-5 blame assignment: only when
+                // the walk certifier itself fails (an
+                // exact-solve disagreement is not a sharing
+                // failure and earns no ban).
+                if !ok && (self.ban_mode != BanMode::Off || self.blame_trace) {
+                    let sig_i = sig_of.get(&i).map(|v| &v[..]);
+                    if !self.derivation_certifiable(i, sig_i) {
+                        let want_pn = self.arena[i].pn == 0;
+                        let mut visiting = std::collections::HashSet::new();
+                        let (_b, blame) =
+                            self.blame_rec(i, want_pn, sig_i, &[], &mut visiting, true);
+                        if let Some((t, apath)) = blame {
+                            if apath.len() >= 2
+                                && self.incl_links.contains(&(i, apath[1]))
+                            {
+                                pending_blame.push((
+                                    i,
+                                    apath[1],
+                                    t,
+                                    sig_i.map(|s| s.to_vec()).unwrap_or_default(),
+                                ));
+                            } else {
+                                pending_unblamed.push((i, Some(t), apath));
+                            }
+                        } else {
+                            pending_unblamed.push((i, None, Vec::new()));
+                        }
+                    }
+                }
+                decisions.push((i, ok));
+            }
+        }
+        for (x, leaf, apath) in pending_unblamed {
+            if self.unblamed_failures.len() < 100_000 {
+                self.unblamed_failures.push((self.validations, x, leaf, apath));
+            }
+        }
+        // Cycle 11-5: turn attributed failures into bans
+        // (or fire the V5 fallback). Bans are consulted
+        // only by materialize, so applying them here is
+        // safe. Bans only remove sharing opportunities;
+        // certification still gates every verdict.
+        for (x, e, t, ctx_sig) in pending_blame {
+            if self.blame_events.len() < 100_000 {
+                self.blame_events.push(BlameEvent {
+                    round: self.validations,
+                    ancestor: x,
+                    child: e,
+                    leaf_gid: t,
+                });
+            }
+            // Cycle 11-5: break the blamed link itself.
+            // The design assumed the ancestor would be
+            // re-materialized and the link dropped by the
+            // search; the causal trace showed internal
+            // entries are never re-materialized, so without
+            // this replacement the identical failure repeats
+            // every round and no ban is ever consulted.
+            // The fresh replacement is undecided, so the
+            // ancestor must be re-derived by search before
+            // it can certify again. Bans still only remove
+            // sharing opportunities; certification gates
+            // every verdict.
+            if self.ban_mode != BanMode::Off {
+                let positions: Vec<usize> = self.arena[x]
+                    .children
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &c)| c == e)
+                    .map(|(i, _)| i)
+                    .collect();
+                if !positions.is_empty() {
+                    let gid_e = self.arena[e].gid;
+                    let mut fresh = Vec::new();
+                    for _ in &positions {
+                        fresh.push(self.fresh_node(gid_e));
+                    }
+                    for (pos, f) in positions.into_iter().zip(fresh) {
+                        self.arena[x].children[pos] = f;
+                        self.arena[f].parents.push(x);
+                    }
+                    self.struct_version += 1;
+                    self.mark_dirty(x);
+                    self.ban_unlinks += 1;
+                }
+            }
+            match self.ban_mode {
+                BanMode::Off => {}
+                BanMode::Fallback => {
+                    if !self.incl_disabled_fallback {
+                        self.incl_disabled_fallback = true;
+                        self.fallback_fired += 1;
+                    }
+                }
+                BanMode::Permanent | BanMode::Expiring | BanMode::Minimal => {
+                    let gid_e = self.arena[e].gid;
+                    let key_sig = self.keyed_by_gid[gid_e]
+                        .iter()
+                        .find(|(_, idx)| *idx == e)
+                        .map(|(s, _)| s.clone());
+                    if let Some(key_sig) = key_sig {
+                        let fp = self.arena[e].children.clone();
+                        let key = (gid_e, key_sig);
+                        if self.ban_mode == BanMode::Minimal {
+                            // V4: keep only the first blamed
+                            // target per entry key.
+                            self.bans.entry(key).or_insert_with(|| BanRecord {
+                                targets: vec![t],
+                                fingerprint: fp,
+                                context_sig: ctx_sig,
+                            });
+                        } else {
+                            let rec = self.bans.entry(key).or_insert_with(|| BanRecord {
+                                targets: Vec::new(),
+                                fingerprint: fp,
+                                context_sig: ctx_sig,
+                            });
+                            if !rec.targets.contains(&t) {
+                                rec.targets.push(t);
+                                rec.targets.sort_unstable();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut failures = 0u64;
+        self.walk_distinct_total
+            .set(self.walk_distinct_total.get() + self.touched_list.borrow().len() as u64);
+        for (i, ok) in decisions {
             if ok {
-                // Re-certification: a previously masked entry
-                // whose value has since been re-derived
-                // cleanly becomes usable again.
-                self.arena[i].invalid = false;
+                if self.arena[i].invalid {
+                    self.arena[i].invalid = false;
+                    self.mark_dirty(i);
+                }
             } else if !self.arena[i].invalid {
                 self.arena[i].invalid = true;
                 failures += 1;
+                self.mark_dirty(i);
             }
         }
         self.invalidations += failures;
+        // Cycle 11: keep the persisted Req store current
+        // for Req-inclusion reuse (C/E schemes).
+        if self.cert_req_reuse {
+            self.refresh_req_store();
+        }
+        self.validate_us += vt.elapsed().as_micros();
+    }
+
+    /// Whether revealing `gid`'s edges can merge SCCs:
+    /// some child of `gid` is `gid` itself or reaches `gid`
+    /// through already-discovered nodes (Cycle 8, C8-H6).
+    fn closes_cycle(&self, gid: usize) -> bool {
+        for &c in &self.graph.children[gid] {
+            if c == gid {
+                return true;
+            }
+            if !self.discovered[c] {
+                continue;
+            }
+            // DFS from c over discovered nodes.
+            let mut seen = vec![false; self.graph.kinds.len()];
+            let mut stack = vec![c];
+            seen[c] = true;
+            while let Some(v) = stack.pop() {
+                if v == gid {
+                    return true;
+                }
+                if self.discovered[v] {
+                    for &w in &self.graph.children[v] {
+                        if !seen[w] {
+                            seen[w] = true;
+                            stack.push(w);
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn expand(&mut self, idx: usize, path: &[usize]) {
         let gid = self.arena[idx].gid;
         if self.is_incremental() && !self.discovered[gid] {
             self.discovered[gid] = true;
-            let changed = self.refresh_scc();
-            if !changed.is_empty() {
-                self.on_merge(&changed);
+            if self.local_scc && !self.closes_cycle(gid) {
+                // No new edge closes a cycle: the SCC
+                // partition is unchanged (C8-H6).
+                self.refresh_skipped += 1;
+            } else {
+                self.refresh_full += 1;
+                let changed = self.refresh_scc();
+                if !changed.is_empty() {
+                    self.on_merge(&changed);
+                }
             }
         }
         let mut full_path: Vec<usize> = path.to_vec();
@@ -1268,22 +2890,47 @@ impl<'a> GraphDfpn<'a> {
                     history_dependent: hd,
                     ver: self.versions.get(cg).copied().unwrap_or(0),
                     invalid: false,
+                    parents: Vec::new(),
                 });
-                kids.push(self.arena.len() - 1);
+                let leaf = self.arena.len() - 1;
+                if cg < self.gid_index.len() {
+                    self.gid_index[cg].push(leaf);
+                }
+                self.mark_dirty(leaf);
+                kids.push(leaf);
             } else {
-                kids.push(self.materialize(cg, &full_path));
+                // Cycle 11-5: ban checks inside materialize
+                // are relative to this parent's certification
+                // context.
+                let saved_parent = self.mat_parent.replace(idx);
+                let kid = self.materialize(cg, &full_path);
+                self.mat_parent = saved_parent;
+                // Cycle 11-5: remember which links were
+                // created by an inclusion hit (blame
+                // attribution at certification time).
+                if self.last_mat_via_incl {
+                    self.incl_links.insert((idx, kid));
+                }
+                kids.push(kid);
             }
         }
-        let node = &mut self.arena[idx];
-        node.children = kids;
-        node.expanded = true;
-        if node.children.is_empty() && !node.terminal {
-            // Or with no checking move, or And with no evasion and
-            // not mated: the attacker fails here, path-independently.
-            node.pn = G_INF;
-            node.dn = 0;
-            node.terminal = true;
+        for &k in &kids {
+            self.arena[k].parents.push(idx);
         }
+        {
+            let node = &mut self.arena[idx];
+            node.children = kids;
+            node.expanded = true;
+            if node.children.is_empty() && !node.terminal {
+                // Or with no checking move, or And with no
+                // evasion and not mated: the attacker fails
+                // here, path-independently.
+                node.pn = G_INF;
+                node.dn = 0;
+                node.terminal = true;
+            }
+        }
+        self.mark_dirty(idx);
     }
 
     fn aggregate(&mut self, idx: usize) {
@@ -1320,11 +2967,15 @@ impl<'a> GraphDfpn<'a> {
             pn = G_INF;
             dn = 0;
         }
+        let changed = node.pn != pn || node.dn != dn || node.history_dependent != hd;
         let cur = &mut self.arena[idx];
         cur.pn = pn;
         cur.dn = dn;
         if self.mode != GMode::StaleStopgap {
             cur.history_dependent = hd;
+        }
+        if changed {
+            self.mark_dirty(idx);
         }
     }
 
@@ -1341,6 +2992,16 @@ impl<'a> GraphDfpn<'a> {
         }
         loop {
             self.steps += 1;
+            if self.steps % 50_000 == 0 && std::env::var("RT_HEARTBEAT").is_ok() {
+                eprintln!(
+                    "HB steps={} visits={} arena={} idx={} gid={}",
+                    self.steps,
+                    self.visits,
+                    self.arena.len(),
+                    idx,
+                    self.arena[idx].gid
+                );
+            }
             if self.steps > self.step_cap {
                 return;
             }
@@ -1442,6 +3103,7 @@ impl<'a> GraphDfpn<'a> {
                     let cur = &mut self.arena[idx];
                     cur.pn = pn;
                     cur.dn = dn;
+                    self.mark_dirty(idx);
                     return;
                 }
                 // Record the repetition directly on this node:
@@ -1453,6 +3115,7 @@ impl<'a> GraphDfpn<'a> {
                         cur.dn = 0;
                         cur.pn = G_INF;
                         cur.history_dependent = true;
+                        self.mark_dirty(idx);
                     }
                     NodeKind::Or => {
                         // This child is unusable on this path. If it
@@ -1463,6 +3126,7 @@ impl<'a> GraphDfpn<'a> {
                             cur.dn = 0;
                             cur.pn = G_INF;
                             cur.history_dependent = true;
+                            self.mark_dirty(idx);
                         } else {
                             // Recompute this node's values with the
                             // repeated child priced as a disproof
@@ -1485,6 +3149,7 @@ impl<'a> GraphDfpn<'a> {
                             cur.history_dependent = true;
                             cur.pn = pn;
                             cur.dn = dn;
+                            self.mark_dirty(idx);
                         }
                     }
                 }
@@ -1508,13 +3173,20 @@ impl<'a> GraphDfpn<'a> {
                 if trace {
                     eprintln!("  rematerialize masked arena[{best}] gid={bg} under path={path:?}");
                 }
+                let saved_parent = self.mat_parent.replace(idx);
                 let fresh = self.materialize(bg, path);
+                self.mat_parent = saved_parent;
+                if self.last_mat_via_incl {
+                    self.incl_links.insert((idx, fresh));
+                }
                 if fresh != best {
+                    self.struct_version += 1;
                     for c in &mut self.arena[idx].children {
                         if *c == best {
                             *c = fresh;
                         }
                     }
+                    self.arena[fresh].parents.push(idx);
                     best = fresh;
                 }
             }
@@ -1537,6 +3209,163 @@ impl<'a> GraphDfpn<'a> {
 
     /// Solve the root (graph node 0). Returns the verdict and the
     /// number of expansions used.
+    /// Cycle 8 cost-variant switches (SccIncrCertified).
+    pub fn set_cert_no_exact(&mut self, on: bool) {
+        self.cert_no_exact = on;
+    }
+    /// Cycle 9: enable Req-set DAG certification.
+    pub fn set_cert_dag(&mut self, on: bool) {
+        self.cert_dag = on;
+    }
+    /// Cycle 11: enable signature-inclusion reuse
+    /// (sound subset direction, C11_THEORY T1/T2).
+    pub fn set_cert_incl_reuse(&mut self, on: bool) {
+        self.cert_incl_reuse = on;
+    }
+    /// Cycle 11: enable the UNSOUND reverse inclusion
+    /// (positive control for the counterexample hunt).
+    /// Test-only: override the refresh_req_store sweep
+    /// cap (the default is 100). Passing 0 forces the
+    /// non-convergence path deterministically; used by
+    /// the review-P1 regression test.
+    pub fn set_req_sweep_cap_override(&mut self, cap: usize) {
+        self.req_sweep_cap = Some(cap);
+    }
+
+    #[cfg(feature = "research-unsound")]
+    pub fn set_cert_incl_reuse_rev(&mut self, on: bool) {
+        self.cert_incl_reuse_rev = on;
+    }
+    /// Cycle 11: restrict inclusion reuse to decided
+    /// entries (certificates only, T4).
+    pub fn set_cert_incl_decided_only(&mut self, on: bool) {
+        self.cert_incl_decided_only = on;
+    }
+    /// Cycle 11 adversarial test: trust reused entries
+    /// as certified (certificate transfer).
+    #[cfg(feature = "research-unsound")]
+    pub fn set_cert_incl_trust(&mut self, on: bool) {
+        self.cert_incl_trust = on;
+    }
+    /// Cycle 11 adversarial test: honor trust marks
+    /// across graph updates (naive arm).
+    #[cfg(feature = "research-unsound")]
+    pub fn set_cert_incl_trust_naive(&mut self, on: bool) {
+        self.cert_incl_trust_naive = on;
+    }
+    /// Cycle 11 positive control: signature-blind reuse
+    /// of decided entries (limiting case).
+    #[cfg(feature = "research-unsound")]
+    pub fn set_cert_incl_blind(&mut self, on: bool) {
+        self.cert_incl_blind = on;
+    }
+    /// Cycle 11 positive control: gid-only sharing on
+    /// every materialize (bogus-value formation arm).
+    #[cfg(feature = "research-unsound")]
+    pub fn set_cert_incl_blind_always(&mut self, on: bool) {
+        self.cert_incl_blind_always = on;
+    }
+    /// Cycle 11 C/E schemes: Req-inclusion reuse driven
+    /// by the persisted Req antichain store.
+    /// Cycle 11-5: select the adaptive-sharing variant
+    /// (V2 Permanent / V3 Expiring / V4 Minimal /
+    /// V5 Fallback). Requires an inclusion arm
+    /// (cert_incl_reuse or cert_req_reuse) to have
+    /// anything to act on.
+    pub fn set_cert_ban_mode(&mut self, mode: BanMode) {
+        self.ban_mode = mode;
+    }
+    /// Cycle 11-5: record blame events without applying
+    /// bans (causal-trace observation only).
+    pub fn set_cert_blame_trace(&mut self, on: bool) {
+        self.blame_trace = on;
+    }
+    /// Cycle 11-5: number of live ban records.
+    pub fn ban_count(&self) -> usize {
+        self.bans.len()
+    }
+    /// Graph node id of an arena entry (trace tooling).
+    pub fn entry_gid(&self, idx: usize) -> usize {
+        self.arena[idx].gid
+    }
+    /// Whether an arena entry is terminal (trace tooling).
+    pub fn entry_terminal(&self, idx: usize) -> bool {
+        self.arena[idx].terminal
+    }
+    /// Whether an arena entry is currently masked
+    /// (trace tooling).
+    pub fn entry_masked(&self, idx: usize) -> bool {
+        self.masked(idx)
+    }
+    /// Snapshot of inclusion-created links as
+    /// (parent arena idx, child arena idx) (trace tooling).
+    pub fn incl_links_snapshot(&self) -> Vec<(usize, usize)> {
+        self.incl_links.iter().copied().collect()
+    }
+    /// Stored sharing-key signature of an arena entry, if
+    /// it is present in the shared map (trace tooling).
+    pub fn entry_sig(&self, idx: usize) -> Option<Vec<usize>> {
+        self.shared
+            .iter()
+            .find(|(_, &v)| v == idx)
+            .map(|((_, sig), _)| sig.clone())
+    }
+    pub fn set_cert_req_reuse(&mut self, on: bool) {
+        self.cert_req_reuse = on;
+    }
+    /// Cycle 9 review F2: test-only antichain cap override
+    /// (usize::MAX = default 16; 0 forces all overflows),
+    /// to exercise the overflow path.
+    pub fn set_dag_cap_override(&mut self, cap: usize) {
+        self.dag_cap_override = cap;
+    }
+    /// Cycle 9 review F2: test-only worklist pop-cap
+    /// override (0 = default), to exercise the
+    /// non-convergence fallback path.
+    pub fn set_dag_pop_cap_override(&mut self, cap: usize) {
+        self.dag_pop_cap_override = cap;
+    }
+    /// Cycle 8: gate validation on history dependence.
+    pub fn set_cert_hd_gate(&mut self, on: bool) {
+        self.cert_hd_gate = on;
+    }
+    /// Cycle 8: differential validation at merges.
+    pub fn set_cert_diff(&mut self, on: bool) {
+        self.cert_diff = on;
+    }
+    /// Cycle 8: cycle-gated local SCC refresh.
+    pub fn set_local_scc(&mut self, on: bool) {
+        self.local_scc = on;
+    }
+
+    /// Set the signature length bound (Cycle 8); 0 disables.
+    pub fn set_sig_bound(&mut self, bound: usize) {
+        self.sig_bound = bound;
+    }
+
+    /// Causal table (E12): number of distinct sharing
+    /// keys materialized (unique signatures per gid,
+    /// summed) = shared map size.
+    pub fn shared_len(&self) -> usize {
+        self.shared.len()
+    }
+    /// Causal table (E12): total DAG worklist pops
+    /// across all certification rounds (recompute count
+    /// for the DAG certifier).
+    pub fn dag_pops(&self) -> u64 {
+        self.dag_pops_total.get()
+    }
+
+    /// Cliff diagnostics (E11): total df-pn loop steps.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+    /// Cliff diagnostics (E11): largest parents list in
+    /// the arena (per-iteration clone cost driver).
+    pub fn max_parents(&self) -> usize {
+        self.arena.iter().map(|n| n.parents.len()).max().unwrap_or(0)
+    }
+
     /// Number of arena entries created (memory proxy).
     pub fn arena_len(&self) -> usize {
         self.arena.len()
@@ -1599,6 +3428,7 @@ impl<'a> GraphDfpn<'a> {
                 break;
             }
             let before = self.invalidations;
+            self.solve_rounds = (rounds + 1) as u64;
             self.validate_decided();
             let (rpn, rdn) = self.eff(root);
             rounds += 1;

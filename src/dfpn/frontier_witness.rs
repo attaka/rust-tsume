@@ -12,7 +12,7 @@ struct Witness {
 }
 
 #[derive(Default)]
-pub(crate) struct FrontierHints {
+pub(super) struct FrontierHints {
     last: [Option<Witness>; 2],
     pub hits: u64,
     pub generated: u64,

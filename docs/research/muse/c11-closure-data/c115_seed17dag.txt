@@ -1,0 +1,3 @@
+seed17dag: truth=None
+seed17 dag+exact: verdict=Unknown visits=50000 incl_hits=0 wall_ms=60382
+seed17 dag+incl_dec: verdict=NoMate visits=6758 incl_hits=109964 wall_ms=1172
