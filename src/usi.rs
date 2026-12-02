@@ -373,60 +373,69 @@ pub fn solve_mate(
     // depth cap applies to the *allowing* length: a work whose
     // futile-interposition chains inflate that length beyond
     // MaxPlies is left to df-pn (phase 2), which has no depth cap.
+    let mut remaining = budget;
     {
-        let quick_budget = budget.min(300_000);
+        let quick_budget = remaining.min(300_000);
         let mut solver = Solver::new(quick_budget);
         solver.set_exclude_mudaai(false);
         solver.set_cancellation(stop.clone(), deadline);
-        if let SolveResult::Mate { pv, .. } = solver.solve(board, options.max_plies) {
-            let pv = finalize_pv(board, &pv);
+        let quick = solver.solve(board, options.max_plies);
+        if let SolveResult::Mate { pv, .. } = &quick {
+            let pv = finalize_pv(board, pv);
             if verify_pv_excl(board, &pv) {
                 return UsiMateResult::Mate(pv);
             }
         }
+        let used = match &quick {
+            SolveResult::Mate { nodes, .. }
+            | SolveResult::NoMateWithinDepth { nodes }
+            | SolveResult::Unknown { nodes } => *nodes,
+        };
+        remaining = remaining.saturating_sub(used);
         let cancelled = stop
             .as_ref()
             .map(|s| s.load(Ordering::Relaxed))
             .unwrap_or(false)
             || deadline.map(|d| Instant::now() >= d).unwrap_or(false);
-        if cancelled {
+        if cancelled || remaining == 0 {
             return UsiMateResult::Timeout;
         }
     }
 
     // Phase 2: df-pn (unbounded proof; Nomate here is a real proof).
-    let mut dfpn = make_dfpn(budget, options);
+    let mut dfpn = make_dfpn(remaining, options);
     dfpn.set_cancellation(stop.clone(), deadline);
-    match dfpn.solve(board) {
-        DfpnResult::Mate { pv, .. } if verify_pv_excl(board, &pv) => UsiMateResult::Mate(pv),
-        DfpnResult::NoMate { .. } => UsiMateResult::Nomate,
-        _ => {
-            // Phase 3: df-pn ran out of arena/visits. Fall back to
-            // the mudaai-exclusion AND/OR search with the full
-            // budget. This is the one place the exclusion search
-            // remains in the pipeline (2026-12-01): works whose
-            // futile-interposition chains inflate the allowing
-            // length and branching (z147: allowing depth 29 is out
-            // of reach and df-pn hits its arena cap) are only
-            // reachable by excluding the chains inside the search.
-            // Unless we were cancelled.
-            let cancelled = stop
-                .as_ref()
-                .map(|s| s.load(Ordering::Relaxed))
-                .unwrap_or(false)
-                || deadline.map(|d| Instant::now() >= d).unwrap_or(false);
-            if cancelled {
-                return UsiMateResult::Timeout;
-            }
-            let mut solver = Solver::new(budget);
-            solver.set_cancellation(stop, deadline);
-            match solver.solve(board, options.max_plies) {
-                SolveResult::Mate { pv, .. } if verify_pv_excl(board, &pv) => {
-                    UsiMateResult::Mate(pv)
-                }
-                _ => UsiMateResult::Timeout,
-            }
+    let dfpn_result = dfpn.solve(board);
+    let used = match &dfpn_result {
+        DfpnResult::Mate { visits, .. }
+        | DfpnResult::NoMate { visits, .. }
+        | DfpnResult::Unknown { visits, .. } => *visits,
+    };
+    remaining = remaining.saturating_sub(used);
+    match dfpn_result {
+        DfpnResult::Mate { pv, .. } if verify_pv_excl(board, &pv) => {
+            return UsiMateResult::Mate(pv);
         }
+        DfpnResult::NoMate { .. } => return UsiMateResult::Nomate,
+        _ => {}
+    }
+
+    // Phase 3: df-pn ran out of arena/visits. Fall back to the
+    // mudaai-exclusion AND/OR search with the remaining global budget.
+    // Unless we were cancelled.
+    let cancelled = stop
+        .as_ref()
+        .map(|s| s.load(Ordering::Relaxed))
+        .unwrap_or(false)
+        || deadline.map(|d| Instant::now() >= d).unwrap_or(false);
+    if cancelled || remaining == 0 {
+        return UsiMateResult::Timeout;
+    }
+    let mut solver = Solver::new(remaining);
+    solver.set_cancellation(stop, deadline);
+    match solver.solve(board, options.max_plies) {
+        SolveResult::Mate { pv, .. } if verify_pv_excl(board, &pv) => UsiMateResult::Mate(pv),
+        _ => UsiMateResult::Timeout,
     }
 }
 
