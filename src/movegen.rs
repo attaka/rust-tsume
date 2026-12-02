@@ -188,6 +188,96 @@ pub fn piece_attacks_square(board: &Board, from: Square, piece: Piece, target: S
     }
 }
 
+/// Core of the fast attack queries (ported from PR #35): walk
+/// outward from `target` instead of testing every `by` piece.
+/// Step attackers can only sit on the 8 neighbouring squares or the
+/// 4 knight squares; sliding attackers are the first occupied square
+/// on one of the 8 rays. Semantically identical to testing
+/// `piece_attacks_square` for every `by` piece (the differential
+/// tests against `is_attacked_bruteforce` pin this down). When `out`
+/// is given, collects every attacker; otherwise stops at the first.
+fn attackers_impl(
+    board: &Board,
+    target: Square,
+    by: Color,
+    mut out: Option<&mut Vec<Square>>,
+) -> bool {
+    let (tf, tr) = (file_of(target), rank_of(target));
+    let mut found = false;
+    // Step attackers: (df, dr) is the attacker -> target direction.
+    const STEP_DIRS: [(i32, i32); 12] = [
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-1, 0),
+        (1, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+        (-1, -2),
+        (1, -2),
+        (-1, 2),
+        (1, 2),
+    ];
+    for (df, dr) in STEP_DIRS {
+        let Some(sq) = make_sq(tf - df, tr - dr) else {
+            continue;
+        };
+        if let Some(p) = board.squares[sq as usize] {
+            if p.color == by && is_step_attack(p.kind, by, df, dr) {
+                found = true;
+                match out.as_deref_mut() {
+                    Some(v) => v.push(sq),
+                    None => return true,
+                }
+            }
+        }
+    }
+    // Sliding attackers on diagonal rays: Bishop / Horse.
+    for (df, dr) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        let (mut f, mut r) = (tf + df, tr + dr);
+        while let Some(sq) = make_sq(f, r) {
+            if let Some(p) = board.squares[sq as usize] {
+                if p.color == by && matches!(p.kind, PieceKind::Bishop | PieceKind::Horse) {
+                    found = true;
+                    match out.as_deref_mut() {
+                        Some(v) => v.push(sq),
+                        None => return true,
+                    }
+                }
+                break;
+            }
+            f += df;
+            r += dr;
+        }
+    }
+    // Sliding attackers on orthogonal rays: Rook / Dragon, plus the
+    // Lance on the file ray it faces along. Walking from the target
+    // in direction (df, dr), a Lance found there attacks the target
+    // exactly when its forward is (-df, -dr).
+    for (df, dr) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        let (mut f, mut r) = (tf + df, tr + dr);
+        while let Some(sq) = make_sq(f, r) {
+            if let Some(p) = board.squares[sq as usize] {
+                if p.color == by
+                    && (matches!(p.kind, PieceKind::Rook | PieceKind::Dragon)
+                        || (p.kind == PieceKind::Lance && df == 0 && -dr == by.forward()))
+                {
+                    found = true;
+                    match out.as_deref_mut() {
+                        Some(v) => v.push(sq),
+                        None => return true,
+                    }
+                }
+                break;
+            }
+            f += df;
+            r += dr;
+        }
+    }
+    found
+}
+
 pub fn is_attacked(board: &Board, target: Square, by: Color) -> bool {
     // Match the reference semantics: a square occupied by the attacker's
     // own piece is never a "destination", hence never attacked. (For the
@@ -198,17 +288,7 @@ pub fn is_attacked(board: &Board, target: Square, by: Color) -> bool {
             return false;
         }
     }
-    let mut bb = board.occ(by);
-    while bb != 0 {
-        let sq = bb.trailing_zeros() as Square;
-        bb &= bb - 1;
-        if let Some(p) = board.squares[sq as usize] {
-            if piece_attacks_square(board, sq, p, target) {
-                return true;
-            }
-        }
-    }
-    false
+    attackers_impl(board, target, by, None)
 }
 
 pub fn in_check(board: &Board, color: Color) -> bool {
@@ -361,19 +441,13 @@ fn pseudo_legal_moves(board: &Board) -> Vec<Move> {
     out
 }
 
-/// Squares of `by`-coloured pieces that attack `target`.
+/// Squares of `by`-coloured pieces that attack `target`, in
+/// ascending square order (the order a full-board scan produced, so
+/// downstream move ordering is unchanged).
 pub fn attackers_of(board: &Board, target: Square, by: Color) -> Vec<Square> {
     let mut out = Vec::new();
-    let mut bb = board.occ(by);
-    while bb != 0 {
-        let sq = bb.trailing_zeros() as Square;
-        bb &= bb - 1;
-        if let Some(p) = board.squares[sq as usize] {
-            if piece_attacks_square(board, sq, p, target) {
-                out.push(sq);
-            }
-        }
-    }
+    attackers_impl(board, target, by, Some(&mut out));
+    out.sort_unstable();
     out
 }
 
@@ -825,6 +899,127 @@ pub(crate) fn can_drop_check_of_kind(board: &Board, hk: HandKind) -> bool {
     false
 }
 
+/// `path_clear`, treating `vacated` as empty (ported from PR #35).
+fn path_clear_vacating(
+    board: &Board,
+    from: Square,
+    target: Square,
+    sdf: i32,
+    sdr: i32,
+    vacated: Square,
+) -> bool {
+    let (mut f, mut r) = (file_of(from) + sdf, rank_of(from) + sdr);
+    loop {
+        let Some(sq) = make_sq(f, r) else {
+            return false;
+        };
+        if sq == target {
+            return true;
+        }
+        if sq != vacated && board.squares[sq as usize].is_some() {
+            return false;
+        }
+        f += sdf;
+        r += sdr;
+    }
+}
+
+/// `piece_attacks_square` as if the piece on `vacated` had already
+/// left that square (the moving piece's own origin must not block
+/// its line to the target after the move). Ported from PR #35.
+fn piece_attacks_square_vacating(
+    board: &Board,
+    from: Square,
+    piece: Piece,
+    target: Square,
+    vacated: Square,
+) -> bool {
+    let df = file_of(target) - file_of(from);
+    let dr = rank_of(target) - rank_of(from);
+    if df == 0 && dr == 0 {
+        return false;
+    }
+    if is_step_attack(piece.kind, piece.color, df, dr) {
+        return true;
+    }
+    let f = piece.color.forward();
+    match piece.kind {
+        PieceKind::Lance => {
+            df == 0 && dr.signum() == f && path_clear_vacating(board, from, target, 0, f, vacated)
+        }
+        PieceKind::Bishop | PieceKind::Horse => {
+            df.abs() == dr.abs()
+                && path_clear_vacating(board, from, target, df.signum(), dr.signum(), vacated)
+        }
+        PieceKind::Rook | PieceKind::Dragon => {
+            (df == 0 || dr == 0)
+                && path_clear_vacating(board, from, target, df.signum(), dr.signum(), vacated)
+        }
+        _ => false,
+    }
+}
+
+/// Squares holding a `mover` piece that stands as the *only* piece
+/// between a friendly slider and the opponent king on `ksq`: if such
+/// a piece moves, the slider behind it gives discovered check, so
+/// every destination of a blocker piece is a checking-move
+/// candidate. With two or more pieces in between, the next occupied
+/// square beyond the nearest one is another blocker rather than the
+/// slider, so nothing is marked -- correct, because no single move
+/// can open such a ray. Ported from PR #35.
+fn discovered_check_blockers(board: &Board, ksq: Square, mover: Color) -> [bool; 81] {
+    let mut blockers = [false; 81];
+    let (kf, kr) = (file_of(ksq), rank_of(ksq));
+    for (df, dr) in [
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (1, 1),
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+    ] {
+        // First occupied square on the ray.
+        let (mut f, mut r) = (kf + df, kr + dr);
+        let mut first: Option<(Square, Piece)> = None;
+        while let Some(sq) = make_sq(f, r) {
+            if let Some(p) = board.squares[sq as usize] {
+                first = Some((sq, p));
+                break;
+            }
+            f += df;
+            r += dr;
+        }
+        let Some((bsq, bpiece)) = first else { continue };
+        if bpiece.color != mover {
+            continue;
+        }
+        // Next occupied square beyond the candidate blocker.
+        let (mut f, mut r) = (file_of(bsq) + df, rank_of(bsq) + dr);
+        while let Some(sq) = make_sq(f, r) {
+            if let Some(p) = board.squares[sq as usize] {
+                if p.color == mover {
+                    let diagonal = df != 0 && dr != 0;
+                    let matches_ray = if diagonal {
+                        matches!(p.kind, PieceKind::Bishop | PieceKind::Horse)
+                    } else {
+                        matches!(p.kind, PieceKind::Rook | PieceKind::Dragon)
+                            || (p.kind == PieceKind::Lance && df == 0 && -dr == mover.forward())
+                    };
+                    if matches_ray {
+                        blockers[bsq as usize] = true;
+                    }
+                }
+                break;
+            }
+            f += df;
+            r += dr;
+        }
+    }
+    blockers
+}
+
 /// Checking moves for the attacker (side to move), with uchifuzume
 /// removed: a pawn drop that delivers immediate mate is illegal and
 /// excluded. Same result set as filtering all legal moves, but drops
@@ -836,6 +1031,20 @@ pub fn checking_moves(board: &Board) -> Vec<Move> {
     let mut work = board.clone();
     let mut out = Vec::new();
     let mut cands = Vec::with_capacity(2);
+
+    // Candidate pre-filter (ported from PR #35): a board move can
+    // only give check if the moved piece attacks the opponent king
+    // after the move (counting its origin square as vacated) or the
+    // move uncovers a friendly slider (the moving piece is the sole
+    // blocker on a slider's ray to the king). Candidates still pass
+    // the exact make-move verification below, so the result set and
+    // its order are unchanged. When the opponent is already in check
+    // at the root (a game-illegal position the reference filter
+    // still handles), a move may merely preserve the existing check,
+    // so the filter is disabled in that case.
+    let opp_ksq = board.king_sq(opp);
+    let blockers = opp_ksq.map(|ksq| discovered_check_blockers(board, ksq, mover));
+    let root_in_check = opp_ksq.is_some() && in_check(board, opp);
 
     let mut bb = board.occ(mover);
     while bb != 0 {
@@ -853,6 +1062,25 @@ pub fn checking_moves(board: &Board) -> Vec<Move> {
             cands.clear();
             push_move_variants(&mut cands, sq, to, piece);
             for &mv in &cands {
+                if let (Some(ksq), Some(blockers)) = (opp_ksq, blockers) {
+                    if !root_in_check && !blockers[sq as usize] {
+                        // The attack test must use the piece as it
+                        // will be *after* the move: promotion changes
+                        // the attack set (a pawn checking as a tokin,
+                        // a silver losing its backward diagonals, ...).
+                        let landed = Piece {
+                            kind: if mv.promote {
+                                piece.kind.promoted().unwrap()
+                            } else {
+                                piece.kind
+                            },
+                            color: mover,
+                        };
+                        if !piece_attacks_square_vacating(board, to, landed, ksq, sq) {
+                            continue;
+                        }
+                    }
+                }
                 let u = work.make_move(mv);
                 let legal = !own_has_king || !in_check(&work, mover);
                 let gives_check = legal && in_check(&work, opp);
