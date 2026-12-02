@@ -1,0 +1,70 @@
+//! Full sakui derivation from a verified covering proof (MISSION goal 3).
+//!
+//! The engine solves the position, takes the longest defence line from the
+//! covering `ProofDag`, removes futile interposition pairs (nominal line),
+//! then checks the composed line and the verdict of every alternative. A line
+//! is reported as unique only when every composed move holds, every defence
+//! is covered, and no attacker alternative mates within the nominal length.
+
+use crate::board::{Board, Move};
+use crate::control::Control;
+use crate::dfpn::{DfpnResult, DfpnSolver};
+use crate::mudaai;
+use crate::proof::verify_proof_dag_covering;
+use crate::sakui::{analyze_line, verify_sakui, LineAnalysis, SakuiReport, Verdict};
+
+/// A derived composed line and its independent checks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SakuiDerivation {
+    /// Nominal (mudaai-filtered) longest-defence line.
+    pub line: Vec<Move>,
+    /// Proven forced-mate upper bound of the covering proof.
+    pub bound: usize,
+    /// True only when the line holds and no attacker alternative mates within
+    /// the nominal remaining length.
+    pub unique: bool,
+    pub report: SakuiReport,
+    pub analysis: LineAnalysis,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SakuiOutcome {
+    Derived(SakuiDerivation),
+    NoMate,
+    Unknown,
+}
+
+/// Derive the composed line without consulting the composer's solution.
+pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOutcome {
+    let attacker = board.turn;
+    let mut solver = DfpnSolver::new(node_limit);
+    match solver.solve(board) {
+        DfpnResult::NoMate { .. } => SakuiOutcome::NoMate,
+        DfpnResult::Unknown { .. } => SakuiOutcome::Unknown,
+        DfpnResult::Mate { .. } => {
+            let Some(dag) = solver.last_covering_proof_dag() else {
+                return SakuiOutcome::Unknown;
+            };
+            let mut ctl = Control::unlimited();
+            let Ok(Some(vp)) = verify_proof_dag_covering(board, dag, attacker, &mut ctl) else {
+                return SakuiOutcome::Unknown;
+            };
+            let (line, _) = mudaai::filter_pv(board, &vp.pv);
+            let report = verify_sakui(board, &line);
+            let analysis = analyze_line(board, &line, alt_budget);
+            let unique = report.holds
+                && analysis
+                    .plies
+                    .iter()
+                    .filter(|p| p.attacker)
+                    .all(|p| p.alternatives.iter().all(|a| a.verdict != Verdict::Yes));
+            SakuiOutcome::Derived(SakuiDerivation {
+                line,
+                bound: vp.upper_bound,
+                unique,
+                report,
+                analysis,
+            })
+        }
+    }
+}
