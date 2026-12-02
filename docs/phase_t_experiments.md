@@ -82,3 +82,31 @@ Tested on commit `e0ac0f3` (`git_dirty=0`, 8 problems × 5 configs = 40 runs). E
   1. **T-3 In-search Proof/Disproof Hand Dominance + Double-Count Elimination** (prune dominated defender hand states *during* df-pn rather than only re-checking `dom_hits` on exact hits, and fix `min_dag` / confluence `pn` inflation).
   2. **T-4 Memory & Arena Efficiency**: remove the `3.4s / 3M node` heap explosion via compact node representation / stale subtree eviction or garbage collection under a memory/time cap, so the solver can utilize longer runs (`30s–300s+`) cleanly without exhausting RAM.
 
+---
+
+## Stage 3: T-3 (Bi-Directional In-Search Hand Dominance + Mirror Pruning) & T-4 (Fixed-Memory 8-Way Compact TT Engine) (`bench/results/phase_t_stage3.csv`, `ProofDagOnly`, 30s deadline)
+
+Tested on commit `635977f` (`git_dirty=0`, 8 problems × 3 configs = 24 runs). Every solved `mate` (21/21) passed independent `ProofDag` verification (`has_exact_dag=1`). Note that commit `635977f` also added O(1) `Board::king_sq_cache` and dual 128-bit `board_hash` in `src/board.rs`, which also accelerated the baseline `T1_T2_static_delay`.
+
+### 1. Summary Table (`stage3` policy)
+
+| Config | `tt_engine` | `delay` | Solved | Verified Exact DAG | `z027` ms | `z147` ms | `z206` ms | `z010` ms | `muso_030` ms | `toybox_01` ms | `toybox_03` ms | `okamura` `visits/s` | `okamura` `visits` | `okamura` `dom_hits` | `okamura` `max_depth` | `okamura` `nodes` / RSS / time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `T1_T2_static_delay` | 0 | 1 | 7/8 | 7/7 | 2070 | 2603 | **440** | **6** | **6** | **0** | **9** | **388,550** | 1,188,962 | 3 | 55 | 3,000,004 / 920.7 MB / 3060 ms (cap) |
+| `T3_T4_tt` | 1 (`256MB`) | 1 | 7/8 | 7/7 | **1689** | **673** | 991 | 8 | 10 | **0** | 11 | 240,751 | **7,219,648** | **1,874,143** | **59** | **1,911,340 / 163.5 MB / 29,988 ms** |
+| `T3_T4_tt_nodelay` | 1 (`256MB`) | 0 | 7/8 | 7/7 | 2168 | 8075 | 3745 | 23 | 24 | **0** | 17 | 230,435 | 6,909,824 | 3,266,404 | **59** | 1,320,709 / 163.3 MB / 29,986 ms |
+
+### 2. Key Findings from Stage 3
+
+1. **T-4 eliminates the `3.4s / 920 MB` `arena_cap` crash cleanly**:
+   - `T1_T2_static_delay` still aborts on `okamura-2004` at `3,060 ms` (`920.7 MB` RSS, `3M` nodes), whereas `T3_T4_tt` sustains search for the full **`29,988 ms`** budget at a flat **`163.5 MB` peak RSS** (`40B` per TT slot, `4,194,304` slots = `167.8 MB` table), delivering **`7,219,648` visits** (**6.1x** more visits than `T1_T2_static_delay` and **15.2x** more than `Config B`), reaching `max_depth = 59`.
+2. **T-3 bi-directional hand dominance cuts `z147` & `z027` search trees sharply**:
+   - **`z147`**: `T3_T4_tt` cuts proof search time from `2,603 ms -> 673 ms` (**3.9x faster**), visits `738,792 -> 169,446` (**4.4x fewer**), stored entries `1,602,782 -> 56,203` (**28.5x fewer**), with **`54,947` dom_hits**. (Post-proof DAG verification on `z147` took ~10.0s because the extracted `ProofDag` had `411,105` nodes / `17.1 MB`.)
+   - **`z027`**: `T3_T4_tt` cuts proof search from `2,070 ms -> 1,689 ms`, visits `740,796 -> 318,538` (**2.3x fewer**), stored entries `1,656,669 -> 174,038` (**9.5x fewer**), peak RSS `559.8 MB -> 163.8 MB` (**3.4x less RAM**), with `22,225` dom_hits.
+   - **`z206`**: `T3_T4_tt` solves in `991 ms` (`120,574` visits, `57,230` entries vs `191,342` in `T1_T2_static_delay`, `20,245` dom_hits, `pvlen = 49`), slower per-visit than `T1_T2_static_delay` (`440 ms`, `115,324` visits) because `init_child` currently evaluates all eager moves upfront on every expand (`240k` vs `388k` visits/s).
+3. **`T3_T4_tt` vs `T3_T4_tt_nodelay` confirms T-2 + T-3 synergy**:
+   - Removing `delayed_interpositions` degrades `z147` from `673 ms -> 8,075 ms` (`12.0x` slower, `1.71M` visits) and `z206` from `991 ms -> 3,745 ms` (`3.8x` slower). Both hand dominance (T-3) and interposition collapsing (T-2) are essential.
+4. **Remaining gap to solve `okamura-2004` (Stage 4 target)**:
+   - On `okamura-2004`, `T3_T4_tt` achieved **`1,874,143` dominance hits**, **`1,911,340` TT entries**, **`max_depth = 59`**, and **`7.22M` visits in 30s (`240.8k visits/s`)**, vs KomoringHeights' `55.5M` nodes in 30s (`1.81M nps`) — meaning **both** per-visit throughput (`~7.5x` behind KH due to cloning `Board` and eager `init_child` over ~40 checks per expand) and longer/deeper proof-power (`okamura-2004` wasn't solved in 30s single-threaded even by KH/FootprintTsume/shtsume!) need addressing to push `okamura-2004` all the way to `Mate`.
+
+
