@@ -1,0 +1,30 @@
+E18 completion — seed17 per-scheme results (process-isolated, VmHWM)
+Date: 2026-12-02. Binary: antichain_eval built from 305bffe (pre-C11-5
+code; pristine copy kept as antichain_eval_pristine). Conditions:
+budget 50,000, GenConfig nodes=26 fwd=900 back=900 leaf=150 (the
+antichain_eval "seed17" mode). Wall times measured under parallel-run
+contention are reference values only; VmHWM is per-process.
+
+D (DAG cert, exact): COMPLETED
+  seed17 D: FN=0 FM=0 unk=1 visits=50000 arena=1012355 certs=0 sets=0
+  sig_checks=0 req_checks=0 hit_rate=0.233 req_us=0 stale=0 nonconv=0
+  wall_ms=125918 (contended, reference only)
+  seed17 D: vmhwm_kb=683304
+
+B (walk cert, incl_dec): TIMEOUT — killed after 23m04s real
+  (8m36s user; heavy CPU contention from parallel runs). No result
+  line produced. VmHWM at termination: 12,864 kB. Behaviour matches
+  the known walk-certifier cliff on this instance (E11/E19):
+  certification spins at small memory rather than exhausting the
+  visit budget.
+
+E (DAG cert, Req reuse): TIMEOUT — killed after ~17.5 min elapsed.
+  No result line produced. VmHWM at termination: 516,108 kB and
+  still growing.
+
+A (walk cert, exact): NOT MEASURED. Per the 2026-12-02 15:39
+  resource directive (memory pressure, swap in use; no new heavy
+  measurements), A and C were not started. B - same walk family,
+  same instance - produced no result in 23 minutes, but A/C are
+  recorded as unmeasured, not inferred.
+C (walk cert, Req reuse): NOT MEASURED (same as A).

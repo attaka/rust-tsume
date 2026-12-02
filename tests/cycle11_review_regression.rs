@@ -114,6 +114,7 @@ fn p2_req_hits_are_never_trust_marked() {
 fn p4_full_history_inclusion_stays_sound() {
     let mut corpus = vec![decode(GHI_COUNTEREXAMPLE)];
     corpus.extend(random_graphs(10, 100));
+    let mut total_incl_hits = 0u64;
     for g in &corpus {
         let truth = reference_solve(g)[0];
         let mut s = GraphDfpn::with_mode(g, cfg(20_000), GMode::FullHistory);
@@ -121,7 +122,17 @@ fn p4_full_history_inclusion_stays_sound() {
         s.set_cert_incl_decided_only(true);
         let (v, _) = s.solve_root();
         assert!(!is_false(v, truth), "false verdict in FullHistory + inclusion");
+        total_incl_hits += s.incl_hits;
     }
+    // Closure addendum (independent re-review): pin the
+    // norm_sig fix itself. The failure mode without it is
+    // false negatives only, so a soundness-only assert
+    // passes even with the separation removed; inclusion
+    // must actually fire on this corpus.
+    assert!(
+        total_incl_hits > 0,
+        "inclusion never fired in FullHistory mode; norm_sig separation unpinned"
+    );
 }
 
 #[test]
@@ -129,6 +140,7 @@ fn p4_bounded_signature_fallback_stays_sound() {
     // sig_bound = 1 forces share_key's full-path fallback
     // for almost every entry; inclusion must compare the
     // normalized set, not the raw path.
+    let mut total_incl_hits = 0u64;
     for g in random_graphs(12, 100) {
         let truth = reference_solve(&g)[0];
         let mut s = GraphDfpn::with_mode(&g, cfg(20_000), GMode::SccIncrCertified);
@@ -140,7 +152,15 @@ fn p4_bounded_signature_fallback_stays_sound() {
             !is_false(v, truth),
             "false verdict under bounded-signature fallback + inclusion"
         );
+        total_incl_hits += s.incl_hits;
     }
+    // Closure addendum: same pinning as the FullHistory
+    // test — inclusion must actually fire under the
+    // bounded-signature fallback.
+    assert!(
+        total_incl_hits > 0,
+        "inclusion never fired under bounded-signature fallback; norm_sig separation unpinned"
+    );
 }
 
 // --- Independent adversarial review (Cycle 11), claim 2 ---

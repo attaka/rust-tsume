@@ -154,3 +154,60 @@ rebase/merge onto the then-current main, full
 regression, hold-out validation, and adversarial
 review before any PR — main is never merged
 directly.
+
+---
+
+## Closure addendum (2026-12-02, branch research/c11-closure-e18-c115)
+
+Independent re-review of P1–P5 by a fresh-context
+reviewer (full record:
+`~/workspace/shogi/c11-closure-data/P1P5_REVIEW.md`).
+Verdicts: P1 CONFORMING, P2 PARTIAL, P3 PARTIAL,
+P4 CONFORMING, P5 PARTIAL. Corrections to the text
+above:
+
+- P1: the regression test is named
+  `p1_normal_refresh_converges_and_stores` (not
+  `..._and_stays_sound`), and the sweep-cap override
+  API is `set_req_sweep_cap_override(0)` (the `Some(0)`
+  phrasing describes the internal field). Behaviour
+  itself conforms.
+- P2: "Both channels are now closed or counted" is
+  retracted as overstated. The snapshot guard covers
+  SCC merges, search-phase re-materialization, and
+  decertification. Four arena-writing paths inside the
+  search phase between refresh and the next validation
+  bump neither counter and are NOT captured:
+  (a) expand's child-link creation and terminal
+  conversion when no SCC merge follows, (b) aggregate
+  decidedness flips, (c) search's direct repetition
+  writes (undecided → dn-decided), (d) materialize's
+  masked-entry replacement via expand (the search path
+  bumps struct_version; this one does not). Conditions
+  5 and 6 above do not cover (a)–(c). No false verdict
+  through these windows was found — final certification
+  against current links remains the backstop — so the
+  exposure is completeness/performance and trust
+  composition, not observed unsoundness. Additionally:
+  the stale guard has no regression test
+  (`req_stale_skips` is asserted nowhere), and the
+  trust guard prevents NEW marks on Req hits only —
+  a pre-existing mark on the same entry is not cleared,
+  and the `blind_always` positive-control path ignores
+  `incl_via_req` (both inside `research-unsound` scope).
+- P3: `examples/rev11_hunt.rs` was missing from the
+  branch (f67d190 added only its Cargo.toml entry), so
+  a clean checkout of HEAD did not build. The file is
+  committed on this closure branch; P3 is complete
+  only with that commit.
+- P4: conforming in code. Caveat: the two regression
+  tests assert soundness only and would pass even with
+  the `norm_sig` separation removed (the failure mode
+  is false negatives only); firing-count assertions
+  are added on this closure branch to pin the fix.
+- P5: seed17 per-scheme RSS — see the E18 completion
+  note in `C11_CLOSURE.md` (integration-research
+  folder). D completed (VmHWM 683,304 kB, budget
+  exhausted, Unknown); B and E did not finish within
+  their caps (walk-certifier cliff / Req growth) and
+  are recorded as timeouts, not numbers.

@@ -839,6 +839,62 @@ pub fn scc_exact_solve(graph: &Graph) -> Vec<Option<u32>> {
 /// Deliberately not modelled (production-only machinery, covered
 /// at the shogi layer instead): initial estimation, delayed
 /// expansion, dominance, proof pieces.
+/// Cycle 11-5: certification-failure-driven adaptive
+/// sharing (C11_5_DESIGN.md). When certification of an
+/// ancestor X fails on a repetition leaf inside a subtree
+/// that was linked by an inclusion hit, blame is recorded
+/// against the direct child E of X on the failing path:
+/// "E requires ancestor t". Bans only ever REMOVE sharing
+/// (fall back to fresh entries); they cannot create a
+/// verdict. Variants V2–V5 of the design:
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BanMode {
+    /// No failure memory (baseline behaviour).
+    Off,
+    /// V2: bans accumulate every blamed target, never expire.
+    Permanent,
+    /// V3: bans expire when the banned entry's derivation
+    /// (its child links) is rewritten.
+    Expiring,
+    /// V4: minimal ban — only the FIRST blamed target (and
+    /// the failing ancestor's context signature) is kept
+    /// per entry key; later blames for the same key are
+    /// ignored.
+    Minimal,
+    /// V5: no ban table — the first inclusion-attributable
+    /// certification failure disables inclusion reuse for
+    /// the rest of the solve.
+    Fallback,
+}
+
+/// Cycle 11-5: one attributed certification failure.
+/// Recorded whenever blame assignment succeeds (the
+/// failing leaf is reachable through an inclusion-linked
+/// direct child of the failing ancestor), whether or not
+/// ban mode then acts on it.
+#[derive(Clone, Debug)]
+pub struct BlameEvent {
+    /// validate_decided invocation count at the failure.
+    pub round: u64,
+    /// Arena index of the failing ancestor X.
+    pub ancestor: usize,
+    /// Arena index of the inclusion-linked direct child E.
+    pub child: usize,
+    /// Graph node id of the unfaithful repetition leaf t.
+    pub leaf_gid: usize,
+}
+
+struct BanRecord {
+    /// Required ancestors (graph node ids), sorted, deduped.
+    targets: Vec<usize>,
+    /// The banned entry's child links at ban time
+    /// (V3 expiry fingerprint).
+    fingerprint: Vec<usize>,
+    /// Failing ancestor's stored signature at ban time
+    /// (context; recorded for V4/reporting).
+    context_sig: Vec<usize>,
+}
+
 pub struct GraphDfpn<'a> {
     graph: &'a Graph,
     cfg: DfpnConfig,
@@ -946,6 +1002,49 @@ pub struct GraphDfpn<'a> {
     /// Req arm. Req hits are never trust-marked
     /// (review P2: the two shortcuts must not compose).
     incl_via_req: bool,
+    /// Cycle 11-5: adaptive-sharing variant (Off = the
+    /// mechanism does not exist behaviourally).
+    ban_mode: BanMode,
+    /// Cycle 11-5: record blame events without applying
+    /// bans (pure observation; used by the causal trace).
+    blame_trace: bool,
+    /// Cycle 11-5: bans keyed by (gid, normalized stored
+    /// signature of the banned entry).
+    bans: std::collections::HashMap<(usize, Vec<usize>), BanRecord>,
+    /// Cycle 11-5: (parent, child) arena links that were
+    /// created by an inclusion hit (blame attribution).
+    incl_links: std::collections::HashSet<(usize, usize)>,
+    /// Cycle 11-5: set by materialize when the returned
+    /// entry came from incl_lookup.
+    last_mat_via_incl: bool,
+    /// Cycle 11-5: arena index of the entry currently
+    /// being expanded / re-linked, i.e. the parent whose
+    /// certification context a materialize-time ban check
+    /// must use. Set by expand and by the search
+    /// re-materialize path around materialize calls.
+    mat_parent: Option<usize>,
+    /// Cycle 11-5 profiling: blamed links actively
+    /// unlinked at validation time.
+    pub ban_unlinks: u64,
+    /// Cycle 11-5 (V5): inclusion reuse disabled after
+    /// the first attributed failure.
+    incl_disabled_fallback: bool,
+    /// Cycle 11-5 profiling: attributed failures.
+    pub blame_events: Vec<BlameEvent>,
+    /// Cycle 11-5 profiling: walk-certification failures
+    /// that blame could NOT attribute to an inclusion
+    /// link: (round, ancestor, leaf gid if the failure
+    /// was leaf-shaped but through a non-inclusion child,
+    /// None if the failure was not leaf-shaped at all,
+    /// arena path from ancestor to the failing leaf).
+    pub unblamed_failures: Vec<(u64, usize, Option<usize>, Vec<usize>)>,
+    /// Cycle 11-5 profiling: materialize hits rejected
+    /// by a ban (adaptive rejects).
+    pub ban_rejects: u64,
+    /// Cycle 11-5 profiling: bans expired (V3).
+    pub ban_expired: u64,
+    /// Cycle 11-5 profiling: times the V5 fallback fired.
+    pub fallback_fired: u64,
     /// Test-only override of the refresh sweep cap
     /// (None = default 100; Some(0) forces the
     /// non-convergence path deterministically).
@@ -1155,6 +1254,19 @@ impl<'a> GraphDfpn<'a> {
             req_stale_skips: 0,
             req_us: 0,
             incl_via_req: false,
+            ban_mode: BanMode::Off,
+            blame_trace: false,
+            bans: std::collections::HashMap::new(),
+            incl_links: std::collections::HashSet::new(),
+            last_mat_via_incl: false,
+            mat_parent: None,
+            ban_unlinks: 0,
+            incl_disabled_fallback: false,
+            blame_events: Vec::new(),
+            unblamed_failures: Vec::new(),
+            ban_rejects: 0,
+            ban_expired: 0,
+            fallback_fired: 0,
             req_sweep_cap: None,
             req_checks: 0,
             req_certs_stored: 0,
@@ -1388,7 +1500,7 @@ impl<'a> GraphDfpn<'a> {
             let pathset: std::collections::HashSet<usize> =
                 path.iter().copied().collect();
             let list = self.keyed_by_gid[gid].clone();
-            for (_, idx) in list {
+            for (sig_s, idx) in list {
                 let n = &self.arena[idx];
                 if (n.pn != 0 && n.dn != 0) || self.masked(idx) {
                     continue;
@@ -1405,6 +1517,13 @@ impl<'a> GraphDfpn<'a> {
                         .iter()
                         .any(|a| a.iter().all(|x| pathset.contains(x)))
                     {
+                        // Cycle 11-5: a ban removes this
+                        // sharing opportunity in contexts
+                        // missing a required ancestor.
+                        if self.ban_blocks(gid, &sig_s) {
+                            self.ban_rejects += 1;
+                            continue;
+                        }
                         self.req_us += rt.elapsed().as_micros();
                         self.incl_via_req = true;
                         return Some(idx);
@@ -1434,6 +1553,11 @@ impl<'a> GraphDfpn<'a> {
                         continue;
                     }
                 }
+                // Cycle 11-5: ban-checked materialize.
+                if self.ban_blocks(gid, &sig_s) {
+                    self.ban_rejects += 1;
+                    continue;
+                }
                 return Some(idx);
             }
         }
@@ -1444,6 +1568,7 @@ impl<'a> GraphDfpn<'a> {
     /// reached under `path` (graph ids from the root to the parent,
     /// inclusive of the parent).
     fn materialize(&mut self, gid: usize, path: &[usize]) -> usize {
+        self.last_mat_via_incl = false;
         if self.cfg.share {
             // Cycle 11 positive control (strongest):
             // gid-only sharing — return the existing
@@ -1475,8 +1600,16 @@ impl<'a> GraphDfpn<'a> {
                     return self.fresh_node(gid);
                 }
                 if !self.masked(idx) {
-                    self.mat_hits += 1;
-                    return idx;
+                    // Cycle 11-5: an exact hit can also be
+                    // ban-blocked; fall through and replace
+                    // it in the map, exactly as for a masked
+                    // entry.
+                    if self.bans.is_empty()
+                        || !self.ban_blocks(gid, &norm_sig(&key.1))
+                    {
+                        self.mat_hits += 1;
+                        return idx;
+                    }
                 }
                 // Masked entry (stale generation or
                 // decertified): fall through and replace it
@@ -1486,10 +1619,11 @@ impl<'a> GraphDfpn<'a> {
             // signature-inclusion reuse before creating a
             // new entry (subset = sound direction T1;
             // superset = positive-control reverse).
-            if self.cert_incl_reuse
+            if (self.cert_incl_reuse
                 || self.cert_incl_reuse_rev
                 || self.cert_incl_blind
-                || self.cert_req_reuse
+                || self.cert_req_reuse)
+                && !self.incl_disabled_fallback
             {
                 let sig_incl = norm_sig(&key.1);
                 let t = std::time::Instant::now();
@@ -1497,6 +1631,7 @@ impl<'a> GraphDfpn<'a> {
                 self.incl_us += t.elapsed().as_micros();
                 if let Some(idx) = cand {
                     self.incl_hits += 1;
+                    self.last_mat_via_incl = true;
                     // Review P2: a Req-arm hit is justified
                     // by the persisted store, not by this
                     // entry's own links; never let the
@@ -1758,6 +1893,168 @@ impl<'a> GraphDfpn<'a> {
         dep |= d2;
         visiting.remove(&idx);
         (ok, dep)
+    }
+
+    /// Cycle 11-5: does a recorded ban block linking the
+    /// entry keyed (gid, sig_norm) under the entry
+    /// currently being linked (`mat_parent`)? A ban
+    /// records ancestors the entry's stored derivation
+    /// provably uses. The check mirrors the certification
+    /// rule: when parent X certifies, a repetition leaf
+    /// inside the child's subtree is credited only if its
+    /// target lies in sig(X) or on the walk from X, whose
+    /// first step is X itself — so the context is
+    /// sig(X) ∪ {gid(X)}. The design text prescribes the
+    /// new path's gid set, but the causal trace showed
+    /// the blamed target always lies on the full search
+    /// path (it is in sig(child)), so the path test can
+    /// never fire for the observed failure class; the
+    /// parent-context test is the one matching
+    /// certification semantics. The deviation and its
+    /// trace evidence are recorded in the closure report.
+    /// V3 records expire when the banned entry's child
+    /// links no longer match the ban-time fingerprint.
+    fn ban_blocks(&mut self, gid: usize, sig_norm: &[usize]) -> bool {
+        if !matches!(
+            self.ban_mode,
+            BanMode::Permanent | BanMode::Expiring | BanMode::Minimal
+        ) {
+            return false;
+        }
+        let key = (gid, sig_norm.to_vec());
+        if !self.bans.contains_key(&key) {
+            return false;
+        }
+        if self.ban_mode == BanMode::Expiring {
+            let fingerprint = self.bans[&key].fingerprint.clone();
+            let cur = self.keyed_by_gid[gid]
+                .iter()
+                .find(|(s, _)| s.as_slice() == sig_norm)
+                .map(|(_, idx)| self.arena[*idx].children.clone());
+            if cur.as_deref() != Some(&fingerprint[..]) {
+                self.bans.remove(&key);
+                self.ban_expired += 1;
+                return false;
+            }
+        }
+        let (psig, pgid) = match self.mat_parent {
+            Some(p) => (self.entry_sig(p).unwrap_or_default(), self.arena[p].gid),
+            None => (Vec::new(), usize::MAX),
+        };
+        match self.bans.get(&key) {
+            Some(rec) => rec
+                .targets
+                .iter()
+                .any(|&t| t != pgid && !psig.contains(&t)),
+            None => false,
+        }
+    }
+
+    /// Cycle 11-5 blame assignment: a diagnostic mirror of
+    /// cert_rec. Returns (certified, blame) where blame is
+    /// (failing repetition-leaf gid, arena path from the
+    /// entry under certification down to the leaf, both
+    /// ends inclusive) for the first failure attributable
+    /// to an unfaithful repetition leaf; failures of any
+    /// other shape (decidedness, undiscovered, cycles)
+    /// carry blame = None. Mirrors cert_rec's traversal
+    /// and short-circuit rules exactly, so a Some blame
+    /// implies the walk certification failed through that
+    /// leaf.
+    #[allow(clippy::too_many_arguments)]
+    fn blame_rec(
+        &self,
+        idx: usize,
+        want_pn: bool,
+        sig: Option<&[usize]>,
+        walk: &[usize],
+        visiting: &mut std::collections::HashSet<usize>,
+        raw: bool,
+    ) -> (bool, Option<(usize, Vec<usize>)>) {
+        let (pn, dn) = if raw {
+            (self.arena[idx].pn, self.arena[idx].dn)
+        } else {
+            self.eff(idx)
+        };
+        if (want_pn && pn != 0) || (!want_pn && dn != 0) {
+            return (false, None);
+        }
+        let node = &self.arena[idx];
+        if node.terminal {
+            let is_repetition_leaf =
+                !self.graph.mate_leaf[node.gid] && !self.graph.children[node.gid].is_empty();
+            if is_repetition_leaf {
+                if walk.contains(&node.gid) {
+                    return (true, None);
+                }
+                if sig.map_or(false, |s| s.contains(&node.gid)) {
+                    return (true, None);
+                }
+                return (false, Some((node.gid, vec![idx])));
+            }
+            return (true, None);
+        }
+        if !node.expanded || !self.discovered[node.gid] {
+            return (false, None);
+        }
+        if !raw && self.trust_valid(idx) {
+            return (true, None);
+        }
+        if !visiting.insert(idx) {
+            return (false, None);
+        }
+        let mut child_walk: Vec<usize> = walk.to_vec();
+        child_walk.push(node.gid);
+        let ch = &self.arena[idx].children;
+        let (any, nonempty) = match (self.graph.kinds[node.gid], want_pn) {
+            (NodeKind::Or, true) => (true, false),
+            (NodeKind::And, true) => (false, true),
+            (NodeKind::Or, false) => (false, true),
+            (NodeKind::And, false) => (true, false),
+        };
+        let mut result = (true, None);
+        if nonempty && ch.is_empty() {
+            result = (false, None);
+        } else if any {
+            // Exists-child: success if any child certifies;
+            // on total failure keep the first leaf blame.
+            let mut acc = false;
+            let mut first_blame: Option<(usize, Vec<usize>)> = None;
+            for &c in ch {
+                let r = self.blame_rec(c, want_pn, sig, &child_walk, visiting, false);
+                if r.0 {
+                    acc = true;
+                    break;
+                }
+                if first_blame.is_none() {
+                    first_blame = r.1.map(|(t, mut p)| {
+                        let mut full = vec![idx];
+                        full.append(&mut p);
+                        (t, full)
+                    });
+                }
+            }
+            result = if acc { (true, None) } else { (false, first_blame) };
+        } else {
+            // All-children: the first failing child decides.
+            let mut acc = true;
+            let mut blame: Option<(usize, Vec<usize>)> = None;
+            for &c in ch {
+                let r = self.blame_rec(c, want_pn, sig, &child_walk, visiting, false);
+                if !r.0 {
+                    acc = false;
+                    blame = r.1.map(|(t, mut p)| {
+                        let mut full = vec![idx];
+                        full.append(&mut p);
+                        (t, full)
+                    });
+                    break;
+                }
+            }
+            result = if acc { (true, None) } else { (false, blame) };
+        }
+        visiting.remove(&idx);
+        result
     }
 
     /// Certificate re-validation of decided arena entries
@@ -2283,6 +2580,10 @@ impl<'a> GraphDfpn<'a> {
         self.touch_cur.set(self.touch_cur.get() + 1);
         self.touched_list.borrow_mut().clear();
         let mut decisions: Vec<(usize, bool)> = Vec::new();
+        // Cycle 11-5: attributed failures collected inside
+        // the borrowed-signature scope, applied after it.
+        let mut pending_blame: Vec<(usize, usize, usize, Vec<usize>)> = Vec::new();
+        let mut pending_unblamed: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
         {
             let mut sig_of: std::collections::HashMap<usize, &Vec<usize>> =
                 std::collections::HashMap::new();
@@ -2366,7 +2667,130 @@ impl<'a> GraphDfpn<'a> {
                     agrees
                         && self.derivation_certifiable(i, sig_of.get(&i).map(|v| &v[..]))
                 };
+                // Cycle 11-5 blame assignment: only when
+                // the walk certifier itself fails (an
+                // exact-solve disagreement is not a sharing
+                // failure and earns no ban).
+                if !ok && (self.ban_mode != BanMode::Off || self.blame_trace) {
+                    let sig_i = sig_of.get(&i).map(|v| &v[..]);
+                    if !self.derivation_certifiable(i, sig_i) {
+                        let want_pn = self.arena[i].pn == 0;
+                        let mut visiting = std::collections::HashSet::new();
+                        let (_b, blame) =
+                            self.blame_rec(i, want_pn, sig_i, &[], &mut visiting, true);
+                        if let Some((t, apath)) = blame {
+                            if apath.len() >= 2
+                                && self.incl_links.contains(&(i, apath[1]))
+                            {
+                                pending_blame.push((
+                                    i,
+                                    apath[1],
+                                    t,
+                                    sig_i.map(|s| s.to_vec()).unwrap_or_default(),
+                                ));
+                            } else {
+                                pending_unblamed.push((i, Some(t), apath));
+                            }
+                        } else {
+                            pending_unblamed.push((i, None, Vec::new()));
+                        }
+                    }
+                }
                 decisions.push((i, ok));
+            }
+        }
+        for (x, leaf, apath) in pending_unblamed {
+            if self.unblamed_failures.len() < 100_000 {
+                self.unblamed_failures.push((self.validations, x, leaf, apath));
+            }
+        }
+        // Cycle 11-5: turn attributed failures into bans
+        // (or fire the V5 fallback). Bans are consulted
+        // only by materialize, so applying them here is
+        // safe. Bans only remove sharing opportunities;
+        // certification still gates every verdict.
+        for (x, e, t, ctx_sig) in pending_blame {
+            if self.blame_events.len() < 100_000 {
+                self.blame_events.push(BlameEvent {
+                    round: self.validations,
+                    ancestor: x,
+                    child: e,
+                    leaf_gid: t,
+                });
+            }
+            // Cycle 11-5: break the blamed link itself.
+            // The design assumed the ancestor would be
+            // re-materialized and the link dropped by the
+            // search; the causal trace showed internal
+            // entries are never re-materialized, so without
+            // this replacement the identical failure repeats
+            // every round and no ban is ever consulted.
+            // The fresh replacement is undecided, so the
+            // ancestor must be re-derived by search before
+            // it can certify again. Bans still only remove
+            // sharing opportunities; certification gates
+            // every verdict.
+            if self.ban_mode != BanMode::Off {
+                let positions: Vec<usize> = self.arena[x]
+                    .children
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &c)| c == e)
+                    .map(|(i, _)| i)
+                    .collect();
+                if !positions.is_empty() {
+                    let gid_e = self.arena[e].gid;
+                    let mut fresh = Vec::new();
+                    for _ in &positions {
+                        fresh.push(self.fresh_node(gid_e));
+                    }
+                    for (pos, f) in positions.into_iter().zip(fresh) {
+                        self.arena[x].children[pos] = f;
+                        self.arena[f].parents.push(x);
+                    }
+                    self.struct_version += 1;
+                    self.mark_dirty(x);
+                    self.ban_unlinks += 1;
+                }
+            }
+            match self.ban_mode {
+                BanMode::Off => {}
+                BanMode::Fallback => {
+                    if !self.incl_disabled_fallback {
+                        self.incl_disabled_fallback = true;
+                        self.fallback_fired += 1;
+                    }
+                }
+                BanMode::Permanent | BanMode::Expiring | BanMode::Minimal => {
+                    let gid_e = self.arena[e].gid;
+                    let key_sig = self.keyed_by_gid[gid_e]
+                        .iter()
+                        .find(|(_, idx)| *idx == e)
+                        .map(|(s, _)| s.clone());
+                    if let Some(key_sig) = key_sig {
+                        let fp = self.arena[e].children.clone();
+                        let key = (gid_e, key_sig);
+                        if self.ban_mode == BanMode::Minimal {
+                            // V4: keep only the first blamed
+                            // target per entry key.
+                            self.bans.entry(key).or_insert_with(|| BanRecord {
+                                targets: vec![t],
+                                fingerprint: fp,
+                                context_sig: ctx_sig,
+                            });
+                        } else {
+                            let rec = self.bans.entry(key).or_insert_with(|| BanRecord {
+                                targets: Vec::new(),
+                                fingerprint: fp,
+                                context_sig: ctx_sig,
+                            });
+                            if !rec.targets.contains(&t) {
+                                rec.targets.push(t);
+                                rec.targets.sort_unstable();
+                            }
+                        }
+                    }
+                }
             }
         }
         let mut failures = 0u64;
@@ -2475,7 +2899,19 @@ impl<'a> GraphDfpn<'a> {
                 self.mark_dirty(leaf);
                 kids.push(leaf);
             } else {
-                kids.push(self.materialize(cg, &full_path));
+                // Cycle 11-5: ban checks inside materialize
+                // are relative to this parent's certification
+                // context.
+                let saved_parent = self.mat_parent.replace(idx);
+                let kid = self.materialize(cg, &full_path);
+                self.mat_parent = saved_parent;
+                // Cycle 11-5: remember which links were
+                // created by an inclusion hit (blame
+                // attribution at certification time).
+                if self.last_mat_via_incl {
+                    self.incl_links.insert((idx, kid));
+                }
+                kids.push(kid);
             }
         }
         for &k in &kids {
@@ -2737,7 +3173,12 @@ impl<'a> GraphDfpn<'a> {
                 if trace {
                     eprintln!("  rematerialize masked arena[{best}] gid={bg} under path={path:?}");
                 }
+                let saved_parent = self.mat_parent.replace(idx);
                 let fresh = self.materialize(bg, path);
+                self.mat_parent = saved_parent;
+                if self.last_mat_via_incl {
+                    self.incl_links.insert((idx, fresh));
+                }
                 if fresh != best {
                     self.struct_version += 1;
                     for c in &mut self.arena[idx].children {
@@ -2826,6 +3267,49 @@ impl<'a> GraphDfpn<'a> {
     }
     /// Cycle 11 C/E schemes: Req-inclusion reuse driven
     /// by the persisted Req antichain store.
+    /// Cycle 11-5: select the adaptive-sharing variant
+    /// (V2 Permanent / V3 Expiring / V4 Minimal /
+    /// V5 Fallback). Requires an inclusion arm
+    /// (cert_incl_reuse or cert_req_reuse) to have
+    /// anything to act on.
+    pub fn set_cert_ban_mode(&mut self, mode: BanMode) {
+        self.ban_mode = mode;
+    }
+    /// Cycle 11-5: record blame events without applying
+    /// bans (causal-trace observation only).
+    pub fn set_cert_blame_trace(&mut self, on: bool) {
+        self.blame_trace = on;
+    }
+    /// Cycle 11-5: number of live ban records.
+    pub fn ban_count(&self) -> usize {
+        self.bans.len()
+    }
+    /// Graph node id of an arena entry (trace tooling).
+    pub fn entry_gid(&self, idx: usize) -> usize {
+        self.arena[idx].gid
+    }
+    /// Whether an arena entry is terminal (trace tooling).
+    pub fn entry_terminal(&self, idx: usize) -> bool {
+        self.arena[idx].terminal
+    }
+    /// Whether an arena entry is currently masked
+    /// (trace tooling).
+    pub fn entry_masked(&self, idx: usize) -> bool {
+        self.masked(idx)
+    }
+    /// Snapshot of inclusion-created links as
+    /// (parent arena idx, child arena idx) (trace tooling).
+    pub fn incl_links_snapshot(&self) -> Vec<(usize, usize)> {
+        self.incl_links.iter().copied().collect()
+    }
+    /// Stored sharing-key signature of an arena entry, if
+    /// it is present in the shared map (trace tooling).
+    pub fn entry_sig(&self, idx: usize) -> Option<Vec<usize>> {
+        self.shared
+            .iter()
+            .find(|(_, &v)| v == idx)
+            .map(|((_, sig), _)| sig.clone())
+    }
     pub fn set_cert_req_reuse(&mut self, on: bool) {
         self.cert_req_reuse = on;
     }
