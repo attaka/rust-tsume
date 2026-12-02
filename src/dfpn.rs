@@ -665,6 +665,10 @@ struct EstWitness {
     proof: Option<Proof>,
 }
 
+// Stage 1 prototype (design: docs/research/muse/FRONTIER_ARENA_DESIGN.md):
+// not yet wired into `DfpnSolver`; exercised by its identity tests.
+#[allow(dead_code)]
+pub(crate) mod frontier_arena;
 pub(crate) mod frontier_witness;
 
 /// Bounded AND/OR used for initial estimation under [`Control`].
