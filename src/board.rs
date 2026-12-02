@@ -45,8 +45,12 @@ impl Move {
             return None;
         }
         let b = s.as_bytes();
-        if b.len() >= 4 && b[1] == b'*' {
-            let kind = PieceKind::from_sfen_char(b[0] as char)?;
+        if b.len() == 4 && b[1] == b'*' {
+            // Drops are limited to hand kinds. Parsing through
+            // `HandKind` rejects the king (`K*5e`) and promoted kinds,
+            // which are never legal and used to reach `make_move`'s
+            // unwrap and panic. A drop token is exactly four bytes.
+            let kind = HandKind::from_piece_char(b[0] as char)?.to_piece_kind();
             let to = usi_to_sq(&s[2..4])?;
             return Some(Move {
                 from: None,
@@ -212,9 +216,8 @@ impl Board {
         }
         for (rank, row) in rows.iter().enumerate() {
             let mut file: i32 = 0;
-            let mut chars = row.chars().peekable();
             let mut promote_next = false;
-            while let Some(c) = chars.next() {
+            for c in row.chars() {
                 if c == '+' {
                     promote_next = true;
                     continue;
@@ -411,6 +414,10 @@ impl Board {
 
     /// Apply a (pseudo-legal or legal) move in place, returning a [`MoveUndo`]
     /// token for zero-allocation rollback via [`Board::unmake_move`].
+    ///
+    /// This is the search hot path and trusts the move generators; it
+    /// can panic on an arbitrary [`Move`]. Use [`Board::try_apply`] for
+    /// untrusted input.
     #[inline]
     pub fn make_move(&mut self, mv: Move) -> MoveUndo {
         let prev_hash = self.hash;
@@ -534,14 +541,43 @@ impl Board {
 
     /// Apply a (pseudo-legal or legal) move, returning the new board.
     /// The Zobrist hashes and cached king squares are updated incrementally.
+    ///
+    /// Like [`Board::make_move`], this assumes input produced by the move
+    /// generators; it can panic on an arbitrary [`Move`]. Use
+    /// [`Board::try_apply`] for untrusted input.
     pub fn apply(&self, mv: Move) -> Board {
         let mut b = self.clone();
         b.make_move(mv);
         b
     }
 
+    /// Apply `mv` only when it is a fully legal move for the side to
+    /// move, returning `None` otherwise.
+    ///
+    /// [`Board::apply`] and [`Board::make_move`] assume generated input:
+    /// on an arbitrary [`Move`] they can panic (empty origin, king
+    /// promotion, king drop, dropping a piece that is not in hand) or
+    /// silently violate the position invariants (dropping onto an
+    /// occupied square, moving the opponent's pieces). Use this checked
+    /// entry point for untrusted input such as USI/KIF text.
+    pub fn try_apply(&self, mv: Move) -> Option<Board> {
+        crate::movegen::legal_moves(self)
+            .contains(&mv)
+            .then(|| self.apply(mv))
+    }
+
     /// Position key for repetition detection / memoisation (Zobrist hash).
     pub fn key(&self) -> u64 {
         self.hash
+    }
+
+    /// Collision-resistant position identity for memoisation.
+    ///
+    /// [`Board::key`] is a single 64-bit Zobrist value. Pairing it with
+    /// the independent second board hash gives roughly 128 bits, which
+    /// matters for caches that feed verifiers: a collision there would
+    /// return a verdict computed for a different position.
+    pub fn position_key(&self) -> (u64, u64) {
+        (self.hash, self.board_hash2)
     }
 }
