@@ -24,6 +24,13 @@ opt-level = 3
 
 [features]
 research-frontier-witness = []
+# Research-only partial-board proof footprints (`src/footprint.rs`,
+# ported from PR #15 Step 5.2). The module is a library primitive only:
+# nothing in the default solver consumes it, and any future consumer
+# must route conclusions through the verified boundary
+# (`TtSolver::solve_verified`); see
+# docs/research/muse/PROOFFOOTPRINT_CERTIFICATION_BOUNDARY.md.
+research-footprint = []
 # Research-only access to the raw (unverified) TT search verdict
 # (`TtSolver::solve_unverified`). The default public API returns only
 # certified verdicts (`TtSolver::solve_verified`); see finding F5 in
