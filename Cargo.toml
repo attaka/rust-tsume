@@ -9,6 +9,15 @@ readme = "README.md"
 repository = "https://github.com/attaka/rust-tsume"
 keywords = ["shogi", "tsume", "solver", "dfpn", "usi"]
 categories = ["games", "algorithms"]
+# Keep third-party benchmark/position data out of the crates.io package.
+# See THIRD_PARTY_NOTICES.md.
+include = [
+    "src/**",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/THIRD_PARTY_NOTICES.md",
+]
 
 [profile.release]
 opt-level = 3

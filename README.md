@@ -106,4 +106,5 @@ go mate 60000
 
 ## ライセンス
 
-MIT または Apache-2.0 のデュアルライセンス（[`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)）。利用時はいずれかを選択できる。
+- **ソースコード**（`src/`, `tests/`, `examples/`, ビルド設定）: MIT または Apache-2.0 のデュアルライセンス（[`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)）。利用時はいずれかを選択できる。ライセンスの選択は著作権者（Kotaro Ataka）による。
+- **第三者作の詰将棋作品・局面データ**（`bench/`, `docs/research/`, `results_foundation/` の一部）: 本プロジェクトのライセンス対象外。権利は各作者・出典元に帰属する。詳細と出典は [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) を参照。
