@@ -49,13 +49,28 @@ pub struct UsiOptions {
 impl Default for UsiOptions {
     fn default() -> Self {
         UsiOptions {
-            hash_mb: 256,
+            // `USI_Hash` is the TT size in MiB. The default comes from
+            // `RT_TT_MB` when set, otherwise `DfpnSolver`'s default.
+            hash_mb: std::env::var("RT_TT_MB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(crate::dfpn::DEFAULT_TT_MB as u64)
+                .max(1),
             use_dfpn: true,
             node_limit: 10_000_000,
             max_plies: 31,
             arena_cap: 3_000_000,
         }
     }
+}
+
+/// Build the df-pn solver for a USI search. `USI_Hash` is applied here:
+/// it used to be accepted by `setoption` but never reached the engine.
+fn make_dfpn(budget: u64, options: &UsiOptions) -> DfpnSolver {
+    let mut dfpn = DfpnSolver::new(budget);
+    dfpn.set_arena_cap(options.arena_cap);
+    dfpn.set_tt_mb(options.hash_mb as usize);
+    dfpn
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -380,8 +395,7 @@ pub fn solve_mate(
     }
 
     // Phase 2: df-pn (unbounded proof; Nomate here is a real proof).
-    let mut dfpn = DfpnSolver::new(budget);
-    dfpn.set_arena_cap(options.arena_cap);
+    let mut dfpn = make_dfpn(budget, options);
     dfpn.set_cancellation(stop.clone(), deadline);
     match dfpn.solve(board) {
         DfpnResult::Mate { pv, .. } if verify_pv_excl(board, &pv) => UsiMateResult::Mate(pv),
@@ -454,7 +468,10 @@ pub fn run() {
             "usi" => {
                 output.emit(&format!("id name {ENGINE_NAME}"));
                 output.emit(&format!("id author {ENGINE_AUTHOR}"));
-                output.emit("option name USI_Hash type spin default 256 min 1 max 4096");
+                let hash_mb = options.lock().unwrap().hash_mb;
+                output.emit(&format!(
+                    "option name USI_Hash type spin default {hash_mb} min 1 max 4096"
+                ));
                 output.emit("option name USI_Ponder type check default false");
                 output.emit("option name UseDFPN type check default true");
                 output
@@ -538,5 +555,30 @@ pub fn run() {
     }
     if let Some(h) = handle.take() {
         let _ = h.join();
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn usi_hash_reaches_the_tt_engine() {
+        let options = UsiOptions {
+            hash_mb: 32,
+            ..UsiOptions::default()
+        };
+        let solver = make_dfpn(1_000, &options);
+        assert_eq!(solver.tt_mb(), 32);
+    }
+
+    #[test]
+    fn default_hash_matches_default_tt_size() {
+        if std::env::var_os("RT_TT_MB").is_none() {
+            assert_eq!(
+                UsiOptions::default().hash_mb,
+                crate::dfpn::DEFAULT_TT_MB as u64
+            );
+        }
     }
 }
