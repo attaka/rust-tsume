@@ -93,6 +93,16 @@ pub const DEFAULT_TT_MB: usize = 64;
 /// fabricate a parent's threshold decision.
 const EST_CLAMP: u32 = 1_000_000;
 
+/// Default wall-clock cap (ms) for the post-deadline salvage step in
+/// `refine_mate` (Issue #117). When minimization is cut by the deadline after
+/// producing a verified improvement, the salvage finishes proof-cache
+/// registration and mudaai filtering under this short, fixed cap instead of
+/// the already-expired caller deadline. The actual work is normally
+/// sub-millisecond, so 1 s is a generous but bounded "short" cap; exceeding it
+/// degrades to `Unknown` (never a mate/nomate verdict). Overridable for tests
+/// via [`DfpnSolver::set_salvage_deadline_ms`].
+pub const SALVAGE_DEADLINE_MS: u64 = 1_000;
+
 /// How `DfpnSolver` computes initial `(pn, dn)` priors on newly created nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EstMode {
@@ -335,6 +345,10 @@ pub struct DfpnSolver {
     last_timings: SolveTimings,
     /// Independent resource cap for root proof-tree fallback rebuilds (Phase B-2).
     root_rebuild_budget: RootRebuildBudget,
+    /// Wall-clock cap (ms) for the post-deadline salvage step in `refine_mate`
+    /// (Issue #117). See [`SALVAGE_DEADLINE_MS`]; overridable for tests via
+    /// [`DfpnSolver::set_salvage_deadline_ms`].
+    salvage_deadline_ms: u64,
     /// Per-search arena storing subproofs retained from `estimate()` (Phase C-1).
     proof_dag: ProofDag,
     /// Retain full subproofs from `estimate()` for zero-re-search root DAG extraction (Phase C-1).
@@ -977,6 +991,7 @@ impl DfpnSolver {
                     Err(_) => RootRebuildBudget::default().max_ms,
                 },
             },
+            salvage_deadline_ms: SALVAGE_DEADLINE_MS,
             proof_dag: ProofDag::new(),
             keep_proofs: std::env::var("RT_KEEP_PROOFS")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -1203,6 +1218,13 @@ impl DfpnSolver {
 
     pub fn root_rebuild_budget(&self) -> RootRebuildBudget {
         self.root_rebuild_budget
+    }
+
+    /// Override the wall-clock cap (ms) for the post-deadline salvage step
+    /// (`SALVAGE_DEADLINE_MS` by default). Tests use `0` to make the salvage
+    /// deterministically exceed its cap and return `Unknown`.
+    pub fn set_salvage_deadline_ms(&mut self, ms: u64) {
+        self.salvage_deadline_ms = ms;
     }
 
     pub fn set_keep_proofs(&mut self, on: bool) {
@@ -1967,12 +1989,19 @@ impl DfpnSolver {
                                 // `check_proof_dag_for` +
                                 // `verify_proof_dag_covering` inside the
                                 // minimization loop, and `pv_minimal` stays
-                                // false. The mudaai finish runs under a
-                                // fresh node-budgeted control (the shared
-                                // deadline has already passed); an external
-                                // cancel still aborts it via `stop_arc`,
-                                // and any control error degrades to
-                                // `Unknown` as before.
+                                // false.
+                                //
+                                // Contract (Issue #117): the mudaai finish and
+                                // proof-cache registration run under a fresh
+                                // control with a SHORT, fixed wall-clock cap
+                                // (`SALVAGE_DEADLINE_MS`) plus a node budget.
+                                // The shared solve deadline has already passed,
+                                // so propagating it would abort the salvage
+                                // immediately; instead the short cap bounds the
+                                // post-deadline work. Exceeding either the cap
+                                // or the node budget (or an external cancel via
+                                // `stop_arc`) degrades the result to `Unknown`
+                                // below -- never a mate/nomate verdict.
                                 if let (Some(bp), Some(pv2)) =
                                     (best_proof.as_ref(), best_pv.as_ref())
                                 {
@@ -1980,8 +2009,16 @@ impl DfpnSolver {
                                         self.last_proven_bound = Some(best_plies);
                                         self.last_covering_proof_dag = Some(Arc::clone(bp));
                                         self.last_proof_dag = Some(Arc::clone(bp));
-                                        let mut salvage_ctl =
-                                            Control::new(stop_arc.as_deref(), None, Some(200_000));
+                                        let mut salvage_ctl = Control::new(
+                                            stop_arc.as_deref(),
+                                            Some(
+                                                Instant::now()
+                                                    + Duration::from_millis(
+                                                        self.salvage_deadline_ms,
+                                                    ),
+                                            ),
+                                            Some(200_000),
+                                        );
                                         let _ = self.ppt.insert_dag_controlled(
                                             board,
                                             Arc::clone(bp),
@@ -4059,5 +4096,48 @@ mod tests {
             pos.certify_acyclic_unbounded_disproofs(&mut ctl_mb),
             Err(StopReason::MemoryBudget)
         );
+    }
+
+    #[test]
+    fn finish_with_mudaai_returns_unknown_on_expired_deadline() {
+        // Regression (Issue #117): the post-deadline salvage step must degrade
+        // to `Unknown` when its wall-clock cap is exceeded -- never return a
+        // mate/nomate verdict. `finish_with_mudaai` is exactly the function the
+        // salvage path calls under the capped control.
+        let b = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
+        let pv = vec![Move::from_usi("G*1b").unwrap()];
+        let mut solver = DfpnSolver::new(1_000_000);
+        let mut ctl = Control::new(None, Some(Instant::now() - Duration::from_millis(5)), None);
+        match solver.finish_with_mudaai(&b, pv, false, 0, 0, &mut ctl) {
+            DfpnResult::Unknown { .. } => {}
+            other => panic!("expected Unknown on expired deadline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn finish_with_mudaai_returns_mate_on_future_deadline() {
+        // The normal-case verdict is unchanged: with a future deadline the
+        // mudaai finish still returns the correct (non-minimal) Mate.
+        let b = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
+        let pv = vec![Move::from_usi("G*1b").unwrap()];
+        let mut solver = DfpnSolver::new(1_000_000);
+        let mut ctl = Control::new(None, Some(Instant::now() + Duration::from_secs(60)), None);
+        match solver.finish_with_mudaai(&b, pv.clone(), false, 0, 0, &mut ctl) {
+            DfpnResult::Mate { pv: out_pv, .. } => {
+                assert_eq!(out_pv, pv, "normal-case verdict must be unchanged");
+            }
+            other => panic!("expected Mate on future deadline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn salvage_deadline_defaults_to_the_public_constant() {
+        // Documents the knob contract: the default is `SALVAGE_DEADLINE_MS`
+        // and `set_salvage_deadline_ms` overrides it (tests use 0 to make the
+        // salvage deterministically exceed its cap).
+        let mut solver = DfpnSolver::new(1_000);
+        assert_eq!(solver.salvage_deadline_ms, SALVAGE_DEADLINE_MS);
+        solver.set_salvage_deadline_ms(0);
+        assert_eq!(solver.salvage_deadline_ms, 0);
     }
 }
