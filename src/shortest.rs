@@ -284,8 +284,8 @@ impl SharedBounds {
     /// GHI stopgap (AGENTS.md Theorem 2 caveat).
     ///
     /// The transfer is gated by `DfpnSolver::set_tt_disproof_transfer`
-    /// (default off); default-on adoption is decided separately on
-    /// the 50-problem benchmark.
+    /// (default on, adopted after the 50-problem benchmark in
+    /// Issue #25 comment 7391190509).
     pub(crate) fn record_transferred_disproof(&mut self, fact: TransferredDisproof) {
         self.transferred.push(fact);
     }

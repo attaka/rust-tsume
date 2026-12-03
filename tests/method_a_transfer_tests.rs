@@ -1,6 +1,6 @@
 //! Regression tests for Method A (proof -> refine transfer of
 //! certified disproof facts, `DfpnSolver::set_tt_disproof_transfer`,
-//! cap `TT_DISPROOF_TRANSFER_CAP` = 16,384, default off).
+//! cap `TT_DISPROOF_TRANSFER_CAP` = 16,384, default on).
 //!
 //! Independent-review conditions (Issue #25 comment 7384051693):
 //! item 2a (on/off differential) and 2d (root sentinel) live here;
@@ -44,12 +44,13 @@ fn method_a_transfer_on_off_differential() {
     // Review condition 2a. No deadline is set and the visit budget is
     // generous, so nothing here is under deadline pressure: any
     // on/off difference would be a semantic difference, not a
-    // scheduling artifact. The flag must also default to off.
+    // scheduling artifact. The flag must also default to on
+    // (default-on adoption, Issue #25 comment 7391190509).
     let mut default_solver = DfpnSolver::new(10_000_000);
     default_solver.set_use_tt_engine(true);
     assert!(
-        !default_solver.tt_disproof_transfer(),
-        "transfer must default to off"
+        default_solver.tt_disproof_transfer(),
+        "transfer must default to on"
     );
 
     let corpus = [

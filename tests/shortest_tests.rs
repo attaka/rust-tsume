@@ -526,6 +526,11 @@ fn adversarial_c5_stale_stopgap_and_disproof_seed_policy_soundness() {
         ] {
             let mut solver = DfpnSolver::new(5_000_000);
             solver.set_disproof_seed_policy(seed_policy);
+            // Method A is a separate disproof-seeding channel and is
+            // on by default; disable it so this comparison isolates
+            // DisproofSeedPolicy (with Policy::Off, nothing may be
+            // seeded at all).
+            solver.set_tt_disproof_transfer(false);
             match solver.solve(&board) {
                 DfpnResult::Mate { pv, pv_minimal, .. } => {
                     assert!(pv_minimal, "{name} {seed_policy:?}");
