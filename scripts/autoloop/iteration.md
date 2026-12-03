@@ -38,6 +38,11 @@ iteration is done. Do not ask the user anything.
      `.github/workflows/**`, `LICENSE*`, or `Cargo.toml`, or changes default
      behavior in a way that is not covered by new tests, also add
      `needs-human` and explain why in the PR body.
+   - If the diff touches a **protected path** (the semantics / verdict-core
+     list in `AUTOLOOP.md`, enforced by `guard.py` from the file list), the
+     supervisor will not merge the PR even with the `autoloop` label: add
+     `needs-human` and state in the PR body that the change needs an
+     independent review and a manual merge.
    - **Do not merge the PR.** The supervisor does that on a later tick.
 10. If a gate fails twice, or the task needs a design decision, stop: write the
     findings and next step in `AUTOLOOP.md`, open a `needs-human` PR with only
