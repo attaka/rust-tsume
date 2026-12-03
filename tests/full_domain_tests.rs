@@ -1,5 +1,5 @@
 use rust_tsume::board::Board;
-use rust_tsume::full_domain::{first_move_uniqueness, FirstMoveUniqueness};
+use rust_tsume::full_domain::{first_move_uniqueness_fresh_root, FirstMoveUniqueness};
 use rust_tsume::oracle::{oracle_solve, oracle_solve_as, OracleVerdict};
 use rust_tsume::piece::Color;
 
@@ -35,7 +35,7 @@ fn all_checks_nonmate_is_nomate() {
     // no mating material. All checks proven non-mate -> NoMate.
     let board = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b G 1").unwrap();
     assert_eq!(
-        first_move_uniqueness(&board, 100_000),
+        first_move_uniqueness_fresh_root(&board, 100_000),
         FirstMoveUniqueness::NoMate
     );
 }
@@ -46,7 +46,7 @@ fn two_mating_moves_is_multiple() {
     // uniqueness; the enumeration need not be exhaustive.
     let board = Board::from_sfen("8k/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
     assert_eq!(
-        first_move_uniqueness(&board, 100_000),
+        first_move_uniqueness_fresh_root(&board, 100_000),
         FirstMoveUniqueness::Multiple
     );
 }
@@ -58,7 +58,7 @@ fn tiny_cap_yields_unknown_never_nomate() {
     // non-mate). Unresolved checks are never counted as non-mate.
     let board = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b G 1").unwrap();
     assert_eq!(
-        first_move_uniqueness(&board, 1),
+        first_move_uniqueness_fresh_root(&board, 1),
         FirstMoveUniqueness::Unknown
     );
 }
@@ -71,7 +71,7 @@ fn one_mate_plus_unknown_is_unknown() {
     // and never NoMate.
     let board = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b G 1").unwrap();
     assert_eq!(
-        first_move_uniqueness(&board, 100_000),
+        first_move_uniqueness_fresh_root(&board, 100_000),
         FirstMoveUniqueness::Unknown
     );
 }
@@ -83,7 +83,7 @@ fn two_mates_plus_unknown_is_multiple() {
     // the result is Multiple.
     let board = Board::from_sfen("8k/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
     assert_eq!(
-        first_move_uniqueness(&board, 2),
+        first_move_uniqueness_fresh_root(&board, 2),
         FirstMoveUniqueness::Multiple
     );
 }
@@ -94,7 +94,7 @@ fn zero_checking_moves_is_nomate() {
     // checking-move set means no mating move, so NoMate.
     let board = Board::from_sfen("9/9/9/9/4k4/9/9/9/4K4 b - 1").unwrap();
     assert_eq!(
-        first_move_uniqueness(&board, 100_000),
+        first_move_uniqueness_fresh_root(&board, 100_000),
         FirstMoveUniqueness::NoMate
     );
 }

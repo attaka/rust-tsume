@@ -22,6 +22,15 @@
 //!   (`ExactKey`, comparing full squares, hands, and turn rather than
 //!   Zobrist hashes alone) and direct evasion generation, eliminating
 //!   redundant re-enumeration and `to_sfen()` string overhead.
+//!
+//! Two evaluation contracts share this machinery and must not be
+//! substituted for one another (decided 2026-12-03): contract A
+//! ([`oracle_solve_as`]) is the positional query above — every
+//! position is a fresh root with empty history. Contract B
+//! ([`oracle_solve_as_root_visited`]) evaluates a position in the
+//! first-repetition-failure game with a pre-visited original root,
+//! implemented by registering the root's exact state as a non-mating
+//! absorbing state during enumeration.
 
 use crate::board::{Board, Move};
 use crate::movegen::{checking_moves, evasion_moves, in_check, legal_moves};
@@ -186,6 +195,32 @@ pub fn solve_graph(graph: &Graph) -> Vec<Option<u32>> {
     solve_slices(&graph.kinds, &graph.children, &graph.mate_leaf, &[])
 }
 
+/// Contract B (root-visited) evaluation of an abstract graph: the
+/// first-repetition-failure game in which `root` is already visited
+/// before play begins.
+///
+/// This is the graph-level counterpart of
+/// [`oracle_solve_as_root_visited`]. By the audit's transformation
+/// model, the history game is equivalent to the positional game on the
+/// graph in which `root` is replaced by a non-mating absorbing state
+/// (an AND node with no children that is not a mate leaf): any line
+/// that reaches `root` again is a first-repetition failure for the
+/// attacker. The returned distances are ranks in the *transformed*
+/// graph; `dist[root]` itself is meaningless (the root's own children
+/// are discarded) and callers classify the root's children from their
+/// transformed distances.
+///
+/// Precondition: `root < graph.kinds.len()`.
+pub fn solve_graph_root_visited(graph: &Graph, root: usize) -> Vec<Option<u32>> {
+    let mut kinds = graph.kinds.clone();
+    let mut children = graph.children.clone();
+    let mut mate_leaf = graph.mate_leaf.clone();
+    kinds[root] = NodeKind::And;
+    children[root] = Vec::new();
+    mate_leaf[root] = false;
+    solve_slices(&kinds, &children, &mate_leaf, &[])
+}
+
 /// Oracle verdict for a shogi position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OracleVerdict {
@@ -234,6 +269,11 @@ struct GraphBuilder {
     depth: Vec<u32>,
     is_frontier: Vec<bool>,
     cached_moves: Vec<Option<Vec<Move>>>,
+    /// Contract B only: the pre-visited root's exact key. A node whose
+    /// key matches is registered as a non-mating absorbing state and
+    /// never expanded. `None` under contract A (positional) evaluation.
+    visited_root: Option<ExactKey>,
+    is_absorbing: Vec<bool>,
 }
 
 impl GraphBuilder {
@@ -242,6 +282,7 @@ impl GraphBuilder {
         if let Some(&i) = self.index.get(&key) {
             return (i, false);
         }
+        let absorbing = self.visited_root.as_ref() == Some(&key);
         let i = self.boards.len();
         self.index.insert(key, i);
         self.boards.push(b.clone());
@@ -255,6 +296,7 @@ impl GraphBuilder {
         self.depth.push(depth);
         self.is_frontier.push(true);
         self.cached_moves.push(None);
+        self.is_absorbing.push(absorbing);
         (i, true)
     }
 }
@@ -282,7 +324,52 @@ pub fn oracle_solve(board: &Board, cap: usize) -> (OracleVerdict, usize) {
 /// The root becomes an AND node (defender to move); `Mate(k)` still means
 /// "the attacker forces mate in `k` plies", `NoMate` means the defender
 /// avoids mate.
+///
+/// This is contract A (positional): every position is evaluated as a
+/// fresh root with empty history, under the positional least fixed
+/// point in which a cycle is a defender escape.
 pub fn oracle_solve_as(board: &Board, attacker: Color, cap: usize) -> (OracleVerdict, usize) {
+    oracle_solve_impl(board, attacker, cap, None)
+}
+
+/// Contract B (root-visited) evaluation: like [`oracle_solve_as`], but
+/// `board` is evaluated in the first-repetition-failure game whose
+/// pre-visited set is `{visited_root}` — the original root, already
+/// visited before the first move was played.
+///
+/// Implementation model (equivalent to the history game): while
+/// enumerating the reachable graph of `board`, any node whose exact
+/// state (squares + hands + side to move) equals `visited_root` is
+/// registered as a non-mating absorbing state and never expanded, and
+/// the positional least fixed point is taken over the transformed
+/// graph. Repetitions of any *other* state are, as under contract A,
+/// defender escapes by the positional semantics.
+///
+/// `cap` has the same meaning and accounting unit as in
+/// [`oracle_solve_as`] (reachable-graph node cap; the second return
+/// value is the number of nodes consumed), and exceeding it yields
+/// [`OracleVerdict::Unknown`] — never `NoMate`. A `Mate(d)` distance
+/// is the rank in the transformed graph, a different quantity from
+/// the contract-A distance of the same position; the two must not be
+/// conflated.
+///
+/// The value is computed independently of contract A: no contract-A
+/// result is used to shortcut this evaluation.
+pub fn oracle_solve_as_root_visited(
+    board: &Board,
+    attacker: Color,
+    visited_root: &Board,
+    cap: usize,
+) -> (OracleVerdict, usize) {
+    oracle_solve_impl(board, attacker, cap, Some(visited_root))
+}
+
+fn oracle_solve_impl(
+    board: &Board,
+    attacker: Color,
+    cap: usize,
+    visited_root: Option<&Board>,
+) -> (OracleVerdict, usize) {
     let mut gb = GraphBuilder {
         attacker,
         index: HashMap::new(),
@@ -293,6 +380,8 @@ pub fn oracle_solve_as(board: &Board, attacker: Color, cap: usize) -> (OracleVer
         depth: Vec::new(),
         is_frontier: Vec::new(),
         cached_moves: Vec::new(),
+        visited_root: visited_root.map(ExactKey::from_board),
+        is_absorbing: Vec::new(),
     };
     gb.push(board, 0);
     if gb.boards.len() > cap {
@@ -308,6 +397,14 @@ pub fn oracle_solve_as(board: &Board, attacker: Color, cap: usize) -> (OracleVer
         while let Some(u) = frontier.pop_front() {
             if gb.boards.len() > cap {
                 return (OracleVerdict::Unknown, cap);
+            }
+            if gb.is_absorbing[u] {
+                // Contract B: reaching the pre-visited root again is a
+                // first-repetition failure, i.e. a non-mating terminal.
+                // The node is never expanded; expanding it would
+                // evaluate the position under contract A instead.
+                gb.is_frontier[u] = false;
+                continue;
             }
             let d = gb.depth[u];
             let is_defender = gb.boards[u].turn != gb.attacker;
