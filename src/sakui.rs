@@ -23,10 +23,29 @@
 //! (Until 2026-12-01 this module returned plain `bool` and counted
 //! budget exhaustion as "does not mate", which could report a work
 //! with an unexamined mating alternative as complete. Review P0-1.)
+//!
+//! The alternative search is a two-stage contract (Issue #55, P0
+//! fix; design in `docs/research/muse/NOMINAL_FIX_COMPARISON.md`).
+//! The bounded search above is only the fast prover: its `Yes` is a
+//! sound proof of mate within the nominal remaining length, but its
+//! `No` is *not* a proof of the negation, because it counts plies
+//! strictly and absorbs futile interpositions only at terminal
+//! nodes (SEMANTICS.md sec. 6, P0-3). Alternatives the fast prover
+//! does not prove are therefore handed to a decider
+//! ([`decide_mate_within_nominal`]) that delegates the predicate to
+//! the mudaai-exclusion search, whose counting is nominal
+//! throughout. The report's [`SakuiOutcome`] summarises the result
+//! three-valued: `Complete` only when every alternative was decided
+//! in the line's favour, `Incomplete` only with a verified
+//! counterexample ([`SakuiReport::counterexample`]), and `Unknown`
+//! when some alternative stayed undecided. `holds` is kept for
+//! compatibility and means exactly `outcome == Complete`.
 
 use crate::board::{Board, Move};
+use crate::control::Control;
 use crate::movegen::{checking_moves, is_mated, legal_moves};
-use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo};
+use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo, verify_line_modulo_controlled};
+use crate::solver::{SolveResult, Solver};
 use std::collections::HashMap;
 
 /// Three-valued outcome of a bounded mate query: the proposition
@@ -55,12 +74,71 @@ pub struct AltCheck {
     pub ok: bool,
 }
 
+/// Three-valued summary of a [`SakuiReport`]: whether the composed
+/// line's completeness was proven, was refuted by a verified
+/// counterexample, or could not be decided within budget. This is
+/// the completeness summary of one verification; it is unrelated to
+/// `derive::SakuiOutcome`, which reports whether a line could be
+/// derived at all.
+///
+/// The derivation rules (Issue #55; `QUANTITY_LAYER_DISCIPLINE.md`
+/// sec. 4) are: `Incomplete` requires an exhibited, verified
+/// counterexample -- budget exhaustion never counts as one.
+/// `Unknown` is not a negative verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SakuiOutcome {
+    /// Every defence and every attacker alternative was decided
+    /// under nominal (mudaai-exclusion) counting, and the composed
+    /// line's claims all held.
+    Complete,
+    /// A verified counterexample exists: the line itself was refuted,
+    /// a defence provably escapes mate within the nominal remaining
+    /// length, or an attacker alternative provably also mates
+    /// (余詰). For the alternative cases the counterexample is in
+    /// [`SakuiReport::counterexample`].
+    Incomplete,
+    /// At least one alternative (or the line verification itself)
+    /// could not be decided within budget, and no counterexample was
+    /// verified either.
+    Unknown,
+}
+
+/// A verified counterexample against a composed line: one
+/// alternative move, at one ply, whose status was *proven* against
+/// the line (never merely unexamined).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SakuiCounterexample {
+    /// 1-based ply number of the line position at which the
+    /// alternative occurs.
+    pub ply: usize,
+    /// The alternative move itself.
+    pub mv: Move,
+    /// True when the alternative is an attacker move that provably
+    /// also mates within the nominal remaining length (余詰);
+    /// false when it is a defence that provably does *not* mate
+    /// within the nominal remaining length (an escape).
+    pub attacker_alternative: bool,
+    /// Nominal plies remaining at that ply; the bound within which
+    /// the counterexample was proven.
+    pub nominal_remaining: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SakuiReport {
     pub line_valid: bool,
     pub defences: Vec<AltCheck>,
     pub attackers: Vec<AltCheck>,
+    /// Kept for compatibility: exactly `outcome == Complete`. A
+    /// `false` here does not distinguish "refuted" from "undecided";
+    /// read [`SakuiReport::outcome`] for that.
     pub holds: bool,
+    /// Three-valued summary of the verification.
+    pub outcome: SakuiOutcome,
+    /// The first verified counterexample, when `outcome` is
+    /// `Incomplete` because of an alternative. `None` when the line
+    /// itself was refuted (then `line_valid` is false) and whenever
+    /// the outcome is `Complete` or `Unknown`.
+    pub counterexample: Option<SakuiCounterexample>,
 }
 
 struct Ctx {
@@ -154,13 +232,191 @@ fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
     }
 }
 
+/// The decider's dedicated node budget: per alternative, the
+/// caller's fast-prover budget times this multiplier, shared by
+/// every decider leaf that alternative reaches (the allocation the
+/// comparison document leaves to measurement). Sizing: at the
+/// default fast budget of 2M this gives a 128M pool; the hardest
+/// measured alternative -- an interposition defence at the root of
+/// z010, whose collapsed branch is a defender-node refutation at
+/// nominal depth 18 -- needs 64M nodes in total (52.5M for that
+/// leaf alone), so the pool is twice the measured need, while the
+/// fast budget itself is roughly 25x too small for such leaves.
+/// Scaling with the caller's budget preserves the contract of
+/// [`verify_sakui_with_budget`]: a budget of 0 starves the decider
+/// exactly like the fast prover, so exhaustion stays `Unknown`,
+/// never a verdict.
+const DECIDER_BUDGET_MULTIPLIER: u64 = 64;
+
+/// The decider of the two-stage contract: decide the predicate
+/// "mate within `nominal_plies` nominal plies from `board`" by
+/// delegating to the mudaai-exclusion search ([`Solver`]), whose
+/// counting is nominal throughout. The policy is the exclusion
+/// search's operational reading (OPERATIONAL_ANALOG), fixed in
+/// `docs/research/muse/NOMINAL_FIX_COMPARISON.md`; the difference
+/// from the definitional side (SEMANTICS.md sec. 4, S4/S5) is a
+/// specification difference managed by that fixed policy, not a
+/// unit mismatch. `board` is an attacker node when
+/// `attacker_to_move` holds, and a defender node (in check)
+/// otherwise. The search draws nodes from the alternative's shared
+/// decider pool (`pool`); an empty pool is `Unknown`, never a
+/// verdict.
+fn decide_mate_within_nominal(
+    board: &Board,
+    nominal_plies: usize,
+    attacker_to_move: bool,
+    pool: &mut u64,
+) -> Verdict {
+    if *pool == 0 {
+        return Verdict::Unknown;
+    }
+    let mut solver = Solver::new(*pool);
+    let result = if attacker_to_move {
+        solver.solve(board, nominal_plies)
+    } else {
+        solver.solve_defender(board, nominal_plies)
+    };
+    let (verdict, used) = match result {
+        SolveResult::Mate { nodes, .. } => (Verdict::Yes, nodes),
+        SolveResult::NoMateWithinDepth { nodes } => (Verdict::No, nodes),
+        SolveResult::Unknown { nodes } => (Verdict::Unknown, nodes),
+    };
+    *pool = pool.saturating_sub(used);
+    verdict
+}
+
+/// Decide one alternative defence `alt` at the defender node
+/// `parent`, where `nominal_at_parent` is the nominal plies
+/// remaining counted *from that node* (the chosen defence's
+/// remaining plus the one ply the defence itself occupies).
+///
+/// The predicate lives at the parent node, not at the child: when
+/// `alt` is an interposition, whether the pair (interposition +
+/// capture) collapses to 0 plies is a property of this edge, and no
+/// query issued at the child alone can express it (the child cannot
+/// distinguish "the move just played was an interposition whose
+/// capture is free" from an ordinary position). The one-node
+/// unfolding below is the reference rule of SEMANTICS.md sec. 7 --
+/// the same rule the game-value oracle in the test suite
+/// implements -- and every recursive predicate it reaches is
+/// delegated to the exclusion search via
+/// [`decide_mate_within_nominal`]; no counting is re-implemented
+/// here.
+fn decide_defence_alternative(
+    parent: &Board,
+    alt: Move,
+    nominal_at_parent: usize,
+    pool: &mut u64,
+) -> Verdict {
+    let child = parent.apply(alt);
+    if !crate::mudaai::is_interposition(parent, alt) {
+        // A real defence consumes one nominal ply; the rest is the
+        // attacker-node predicate at the child. (The caller passes
+        // nominal_at_parent = remaining_after + 1, so this is the
+        // same bound the fast prover used.)
+        return decide_mate_within_nominal(&child, nominal_at_parent - 1, true, pool);
+    }
+    // Interposition: the pair collapses if some capture of the
+    // interposed piece leaves a defender node that mates within
+    // the full nominal remaining (the pair costs 0). Otherwise the
+    // interposition counts in full: any checking answer (capture
+    // included, now at full price) must leave a defender node
+    // mating within two fewer plies.
+    let mut saw_unknown = false;
+    for cap in checking_moves(&child) {
+        if cap.from.is_none() || cap.to != alt.to {
+            continue;
+        }
+        match decide_mate_within_nominal(&child.apply(cap), nominal_at_parent, false, pool) {
+            Verdict::Yes => return Verdict::Yes,
+            Verdict::No => {}
+            Verdict::Unknown => saw_unknown = true,
+        }
+    }
+    if nominal_at_parent >= 2 {
+        for mv in checking_moves(&child) {
+            match decide_mate_within_nominal(&child.apply(mv), nominal_at_parent - 2, false, pool)
+            {
+                Verdict::Yes => return Verdict::Yes,
+                Verdict::No => {}
+                Verdict::Unknown => saw_unknown = true,
+            }
+        }
+    }
+    if saw_unknown {
+        Verdict::Unknown
+    } else {
+        Verdict::No
+    }
+}
+
+/// Decide the defender-node predicate "every defence mates within
+/// `nominal_at_parent` nominal plies counted from `board`" (the
+/// predicate an attacker alternative must *fail* for the composed
+/// line to hold). One proven escape decides the node `No`; the node
+/// is `Yes` only when every defence is proven to mate.
+///
+/// The node is decided defence by defence rather than with one
+/// whole-node exclusion search: a whole-node `NoMateWithinDepth`
+/// search must exhaust the nominal tree, while an escape is usually
+/// witnessed by a single defence -- the same defence the fast
+/// prover's strict search already found escaping -- whose nominal
+/// refutation is one attacker-node query. Defences are tried in
+/// legal-move order (the fast prover's order), the fast prover is
+/// consulted per defence first, and only undecided defences go to
+/// [`decide_defence_alternative`].
+fn decide_defender_node(
+    board: &Board,
+    nominal_at_parent: usize,
+    fast_budget: u64,
+    pool: &mut u64,
+) -> Verdict {
+    if is_mated(board) {
+        return Verdict::Yes;
+    }
+    match is_mate_modulo_checked(board) {
+        Some(true) => return Verdict::Yes,
+        Some(false) => {}
+        // The modulo check itself ran out of budget: stay honest,
+        // as in the fast prover's defender node.
+        None => return Verdict::Unknown,
+    }
+    if nominal_at_parent == 0 {
+        return Verdict::No;
+    }
+    let mut saw_unknown = false;
+    for d in legal_moves(board) {
+        let child = board.apply(d);
+        let mut ctx = Ctx::new(fast_budget);
+        let decided = match attacker_mates(&child, nominal_at_parent - 1, &mut ctx) {
+            Verdict::Yes => Verdict::Yes,
+            _ => decide_defence_alternative(board, d, nominal_at_parent, pool),
+        };
+        match decided {
+            Verdict::Yes => {}
+            Verdict::No => return Verdict::No,
+            Verdict::Unknown => saw_unknown = true,
+        }
+    }
+    if saw_unknown {
+        Verdict::Unknown
+    } else {
+        Verdict::Yes
+    }
+}
+
 pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
     verify_sakui_with_budget(board, line, 2_000_000)
 }
 
 /// [`verify_sakui`] with an explicit per-alternative node budget
-/// (exposed so tests can exercise the `Unknown` path without a
-/// position that needs millions of nodes).
+/// for the fast prover (exposed so tests can exercise the
+/// `Unknown` path without a position that needs millions of
+/// nodes). The decider's budget is separate: each undecided
+/// alternative gets a fresh shared decider pool of
+/// `budget * DECIDER_BUDGET_MULTIPLIER` nodes for its exclusion
+/// searches, so one alternative's exhaustion never propagates to
+/// another alternative's verdict.
 /// Nominal (mudaai-filtered) plies remaining from ply `i`.
 ///
 /// The alternative search must use the composed line's *nominal* length.
@@ -179,20 +435,46 @@ fn nominal_remaining(positions: &[Board], line: &[Move], i: usize) -> usize {
 }
 
 pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> SakuiReport {
-    let line_valid = verify_line_modulo(board, line);
-    if !line_valid {
-        // The line itself is not a legal mating line (or does not
-        // mate): there is nothing further to check. Building the
-        // position list anyway would `apply` illegal moves and
-        // panic on input such as a move from an empty square
-        // (review round 2, P1-2).
-        return SakuiReport {
-            line_valid: false,
-            defences: Vec::new(),
-            attackers: Vec::new(),
-            holds: false,
-        };
+    // The summary must distinguish a refuted line from a line whose
+    // verification merely ran out of budget, so use the controlled
+    // form of the line check: `Ok(false)` is a refutation, `Err` is
+    // exhaustion. (The bool form flattens both to `false`, and
+    // `Incomplete` may only be claimed for a refutation.)
+    let mut ctl = Control::unlimited();
+    match verify_line_modulo_controlled(board, line, board.turn, &mut ctl) {
+        Ok(true) => {}
+        Ok(false) => {
+            // The line itself is refuted (an illegal move, the wrong
+            // side to move at the end, or verified not to mate):
+            // that is a verified counterexample against the line as
+            // claimed. Building the position list anyway would
+            // `apply` illegal moves and panic on input such as a
+            // move from an empty square (review round 2, P1-2).
+            return SakuiReport {
+                line_valid: false,
+                defences: Vec::new(),
+                attackers: Vec::new(),
+                holds: false,
+                outcome: SakuiOutcome::Incomplete,
+                counterexample: None,
+            };
+        }
+        Err(_) => {
+            // Verification exhausted its budget before deciding the
+            // line either way: nothing is proven in either
+            // direction, and the line's legality is not fully
+            // established, so do not build positions from it.
+            return SakuiReport {
+                line_valid: false,
+                defences: Vec::new(),
+                attackers: Vec::new(),
+                holds: false,
+                outcome: SakuiOutcome::Unknown,
+                counterexample: None,
+            };
+        }
     }
+    let line_valid = true;
     let mut positions: Vec<Board> = vec![board.clone()];
     for mv in line {
         let next = positions.last().unwrap().apply(*mv);
@@ -200,6 +482,7 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
     }
     let mut defences = Vec::new();
     let mut attackers = Vec::new();
+    let mut counterexample: Option<SakuiCounterexample> = None;
     for i in 0..line.len() {
         let pos = &positions[i];
         let remaining_after = nominal_remaining(&positions, line, i);
@@ -214,9 +497,34 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             for alt in &alts {
                 let child = pos.apply(*alt);
                 let mut ctx = Ctx::new(budget);
-                match attacker_mates(&child, remaining_after, &mut ctx) {
+                // Fast prover first; its `Yes` is a proof. Its `No`
+                // and `Unknown` prove nothing about the nominal
+                // predicate (P0-3), so the decider decides those.
+                // The decider is queried at this defender node with
+                // the nominal remaining counted from the node
+                // (remaining_after + 1): for an interposition
+                // alternative the pair collapse is a property of
+                // the edge from here, invisible from the child.
+                let decided = match attacker_mates(&child, remaining_after, &mut ctx) {
+                    Verdict::Yes => Verdict::Yes,
+                    _ => {
+                        let mut pool = budget.saturating_mul(DECIDER_BUDGET_MULTIPLIER);
+                        decide_defence_alternative(pos, *alt, remaining_after + 1, &mut pool)
+                    }
+                };
+                match decided {
                     Verdict::Yes => mating += 1,
-                    Verdict::No => {}
+                    Verdict::No => {
+                        // Proven escape: a verified counterexample.
+                        if counterexample.is_none() {
+                            counterexample = Some(SakuiCounterexample {
+                                ply: i + 1,
+                                mv: *alt,
+                                attacker_alternative: false,
+                                nominal_remaining: remaining_after,
+                            });
+                        }
+                    }
                     Verdict::Unknown => unknown += 1,
                 }
             }
@@ -238,8 +546,27 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             for alt in &alts {
                 let child = pos.apply(*alt);
                 let mut ctx = Ctx::new(budget);
-                match defender_fails(&child, remaining_after, &mut ctx) {
-                    Verdict::Yes => mating += 1,
+                let decided = match defender_fails(&child, remaining_after, &mut ctx) {
+                    Verdict::Yes => Verdict::Yes,
+                    _ => {
+                        let mut pool = budget.saturating_mul(DECIDER_BUDGET_MULTIPLIER);
+                        decide_defender_node(&child, remaining_after, budget, &mut pool)
+                    }
+                };
+                match decided {
+                    Verdict::Yes => {
+                        mating += 1;
+                        // A proven mating alternative is a verified
+                        // counterexample (余詰).
+                        if counterexample.is_none() {
+                            counterexample = Some(SakuiCounterexample {
+                                ply: i + 1,
+                                mv: *alt,
+                                attacker_alternative: true,
+                                nominal_remaining: remaining_after,
+                            });
+                        }
+                    }
                     Verdict::No => {}
                     Verdict::Unknown => unknown += 1,
                 }
@@ -253,12 +580,33 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             });
         }
     }
-    let holds = line_valid && defences.iter().all(|d| d.ok) && attackers.iter().all(|a| a.ok);
+    let any_unknown = defences
+        .iter()
+        .chain(attackers.iter())
+        .any(|c| c.unknown_alternatives > 0);
+    let outcome = if counterexample.is_some() {
+        // A verified counterexample outranks undecided alternatives.
+        SakuiOutcome::Incomplete
+    } else if any_unknown {
+        SakuiOutcome::Unknown
+    } else if defences.iter().all(|d| d.ok) && attackers.iter().all(|a| a.ok) {
+        SakuiOutcome::Complete
+    } else {
+        // Unreachable by construction: a not-ok check with no
+        // unknowns means some alternative was decided against the
+        // line, which is recorded as a counterexample above. Stay
+        // honest rather than claiming a refutation we cannot
+        // exhibit.
+        SakuiOutcome::Unknown
+    };
+    let holds = outcome == SakuiOutcome::Complete;
     SakuiReport {
         line_valid,
         defences,
         attackers,
         holds,
+        outcome,
+        counterexample,
     }
 }
 
