@@ -462,6 +462,12 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
 
 /// Equal-length defender variations: alternative defences whose continuation
 /// mate length equals the chosen defence's continuation. `(ply, move)`.
+///
+/// This lists only *proven* equal-length variations. An empty list does
+/// **not** by itself prove defender uniqueness: a defender ply whose
+/// chosen continuation length is `None` was never measured, so no
+/// comparison was possible there. Use [`defender_uniqueness`] for the
+/// three-valued classification.
 pub fn equal_length_variations(analysis: &LineAnalysis) -> Vec<(usize, Move)> {
     let mut out = Vec::new();
     for p in &analysis.plies {
@@ -478,6 +484,72 @@ pub fn equal_length_variations(analysis: &LineAnalysis) -> Vec<(usize, Move)> {
         }
     }
     out
+}
+
+/// Three-valued defender uniqueness of a line analysis.
+///
+/// Defender uniqueness is the claim that no alternative defence mates
+/// in exactly the chosen defence's continuation length. Like every
+/// other verdict in this crate, the claim is only made when it was
+/// actually proven; a budget-starved analysis must not be read as
+/// uniqueness. (Until 2026-12-03 `derive_sakui` used a plain `bool`
+/// here and treated "no proven equal-length variation" as uniqueness,
+/// so an analysis in which *nothing* had been measured reported the
+/// line defender-unique. Unknown full-path audit, Issue #36.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefenderUniqueness {
+    /// Every defender ply was fully determined (chosen continuation
+    /// length measured, every alternative's verdict and — when it
+    /// mates — its length measured) and no alternative defence mates
+    /// in the chosen length.
+    Unique,
+    /// An alternative defence provably mates in the chosen
+    /// continuation length (同手数の変化).
+    NotUnique,
+    /// At least one defender ply could not be fully determined
+    /// within budget: the chosen continuation length is unknown, an
+    /// alternative's verdict is `Unknown`, or a mating alternative's
+    /// length is unknown. Uniqueness is neither proven nor refuted.
+    Undetermined,
+}
+
+/// Classify the defender uniqueness of `analysis`.
+///
+/// A proven equal-length variation refutes uniqueness outright. Any
+/// undetermined defender ply leaves the question open. `Unique` is
+/// returned only when every defender ply was fully determined and no
+/// equal-length variation exists. An invalid line proves nothing, so
+/// it is `Undetermined`.
+pub fn defender_uniqueness(analysis: &LineAnalysis) -> DefenderUniqueness {
+    if !analysis.line_valid {
+        return DefenderUniqueness::Undetermined;
+    }
+    let mut saw_undetermined = false;
+    for p in &analysis.plies {
+        if p.attacker {
+            continue;
+        }
+        let Some(chosen_len) = p.chosen_mate_in else {
+            saw_undetermined = true;
+            continue;
+        };
+        for a in &p.alternatives {
+            match a.verdict {
+                Verdict::Yes => match a.mate_in {
+                    Some(n) if n == chosen_len => return DefenderUniqueness::NotUnique,
+                    Some(_) => {}
+                    None => saw_undetermined = true,
+                },
+                Verdict::No => {}
+                Verdict::Unknown => saw_undetermined = true,
+            }
+        }
+    }
+    if saw_undetermined {
+        DefenderUniqueness::Undetermined
+    } else {
+        DefenderUniqueness::Unique
+    }
 }
 
 /// Natural-language rendering of a line analysis (goal 5). Measurements and
