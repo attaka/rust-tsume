@@ -225,6 +225,8 @@ pub(super) struct BoundedTt {
     mask: usize,
     generation: u8,
     stored_entries: usize,
+    #[cfg(feature = "research-hs2-shadow")]
+    shadow: crate::research_hs2::ShadowCache,
 }
 
 impl BoundedTt {
@@ -235,6 +237,8 @@ impl BoundedTt {
             mask: n - 1,
             generation: 0,
             stored_entries: 0,
+            #[cfg(feature = "research-hs2-shadow")]
+            shadow: crate::research_hs2::ShadowCache::new(4096, std::env::var_os("RT_HS2_SHADOW").is_some()),
         }
     }
 
@@ -1659,6 +1663,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             if pn_n >= thpn || dn_n >= thdn {
                 let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
                 if reprove_avoid.is_none() {
+                    #[cfg(feature = "research-hs2-shadow")]
+                    self.tt.shadow.record(board, self.attacker_color, is_or, rem.0, pn_n, dn_n);
                     self.tt.store(
                         board.board_hash,
                         board.board_hash2,
@@ -2159,6 +2165,20 @@ pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "research-hs2-shadow")]
+    #[test]
+    #[ignore = "research probe requires a local position in RT_HS2_SFEN"]
+    fn hs2_shadow_bounded_probe() {
+        let sfen = std::env::var("RT_HS2_SFEN").expect("RT_HS2_SFEN is required");
+        let board = Board::from_sfen(&sfen).expect("valid SFEN");
+        let mut tt = BoundedTt::with_clusters(1 << 15);
+        let mut bounds = SharedBounds::new(board.turn, true);
+        let mut ctl = Control::new(None, None, Some(100_000));
+        let mut search = BoundedTtDfpn::new(&mut tt, &mut bounds, false, &mut ctl);
+        let result = search.solve(&board, true, MateLen::from_plies(19));
+        println!("hs2_probe visits={} pn={} dn={} stop={:?}", search.visits, result.pn, result.dn, result.stop_reason);
+    }
 
     #[test]
     fn clamp_cluster_count_bounds_oversized_requests() {
