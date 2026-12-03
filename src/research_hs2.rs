@@ -1,6 +1,6 @@
-//! Write-only experiment for board-level unresolved estimates.
+//! Board-level unresolved estimates for experimental move ordering.
 //!
-//! Entries never flow back to search. Exact board comparison is retained even
+//! Entries can break ties between unresolved children. Exact comparison is retained even
 //! when board hashes collide. The cache is reset with the enclosing TT.
 use crate::board::Board;
 use crate::piece::{Color, Piece};
@@ -18,6 +18,7 @@ struct Hint {
     key: BoardKey,
     pn: u32,
     dn: u32,
+    hands: ([u8; 7], [u8; 7]),
 }
 
 pub(crate) struct ShadowCache {
@@ -25,6 +26,9 @@ pub(crate) struct ShadowCache {
     enabled: bool,
     rank: bool,
     rank_changes: u64,
+    cross_hand_hits: u64,
+    hint_hits: u64,
+    same_hand_only: bool,
     writes: u64,
     updates: u64,
     replacements: u64,
@@ -38,6 +42,9 @@ impl ShadowCache {
             enabled,
             rank: enabled && std::env::var_os("RT_HS2_RANK").is_some(),
             rank_changes: 0,
+            cross_hand_hits: 0,
+            hint_hits: 0,
+            same_hand_only: std::env::var_os("RT_HS2_SAME_HAND").is_some(),
             writes: 0,
             updates: 0,
             replacements: 0,
@@ -53,7 +60,7 @@ impl ShadowCache {
     }
 
     pub(crate) fn lookup(
-        &self,
+        &mut self,
         board: &Board,
         attacker: Color,
         is_or: bool,
@@ -71,7 +78,16 @@ impl ShadowCache {
             is_or,
             remaining,
         };
-        (entry.key == key).then_some((entry.pn, entry.dn))
+        if entry.key != key {
+            return None;
+        }
+        let cross_hand = entry.hands != (board.hand_black, board.hand_white);
+        self.hint_hits += 1;
+        self.cross_hand_hits += u64::from(cross_hand);
+        if cross_hand && self.same_hand_only {
+            return None;
+        }
+        Some((entry.pn, entry.dn))
     }
 
     pub(crate) fn record(
@@ -104,7 +120,12 @@ impl ShadowCache {
                 self.replacements += 1;
             }
         }
-        *slot = Some(Hint { key, pn, dn });
+        *slot = Some(Hint {
+            key,
+            pn,
+            dn,
+            hands: (board.hand_black, board.hand_white),
+        });
         self.writes += 1;
     }
 }
@@ -118,10 +139,19 @@ mod tests {
         let board = Board::from_sfen("4k4/9/9/9/9/9/9/9/K8 b G 1").unwrap();
         let different_hands = Board::from_sfen("4k4/9/9/9/9/9/9/9/K8 b S 1").unwrap();
         let mut cache = ShadowCache::new(1, true);
+        cache.same_hand_only = false;
         cache.record(&board, Color::Black, true, 7, 2, 3);
         cache.record(&different_hands, Color::Black, true, 7, 4, 5);
         assert_eq!((cache.writes, cache.updates, cache.replacements), (2, 1, 0));
         assert_eq!(cache.lookup(&board, Color::Black, true, 7), Some((4, 5)));
+        assert_eq!(cache.cross_hand_hits, 1);
+        cache.same_hand_only = true;
+        assert_eq!(cache.lookup(&board, Color::Black, true, 7), None);
+        assert_eq!(
+            cache.lookup(&different_hands, Color::Black, true, 7),
+            Some((4, 5))
+        );
+        assert_eq!(cache.cross_hand_hits, 2);
         assert_eq!(cache.lookup(&board, Color::Black, true, 8), None);
         assert_eq!(cache.lookup(&board, Color::White, true, 7), None);
         assert_eq!(cache.lookup(&board, Color::Black, false, 7), None);
@@ -153,12 +183,14 @@ impl Drop for ShadowCache {
     fn drop(&mut self) {
         if self.enabled && std::env::var_os("RT_HS2_SHADOW_STATS").is_some() {
             eprintln!(
-                "hs2_shadow writes={} updates={} replacements={} capacity={} rank_changes={}",
+                "hs2_shadow writes={} updates={} replacements={} capacity={} rank_changes={} hint_hits={} cross_hand_hits={}",
                 self.writes,
                 self.updates,
                 self.replacements,
                 self.slots.len(),
-                self.rank_changes
+                self.rank_changes,
+                self.hint_hits,
+                self.cross_hand_hits
             );
         }
     }
