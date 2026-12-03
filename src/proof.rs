@@ -99,6 +99,11 @@ fn check(board: &Board, proof: &Proof, attacker: Color) -> bool {
     check_strict_ctl(board, proof, attacker, &mut ctl).unwrap_or(false)
 }
 
+/// Covering verification uses the same recursion depth cap as TT proof
+/// extraction (`tt_dfpn::MAX_EXTRACT_DEPTH`). Deeper traversal returns
+/// `Ok(None)`.
+const MAX_VERIFY_DEPTH: usize = 2048;
+
 /// Integrated single-pass covering validation, current-board upper-bound
 /// computation, and longest-line extraction (Phase A-2).
 ///
@@ -110,12 +115,6 @@ fn check(board: &Board, proof: &Proof, attacker: Color) -> bool {
 /// board. Returns `Ok(None)` if the proof does not cover the current
 /// position, `Ok(Some(VerifiedProof))` when valid, or `Err(StopReason)`
 /// if interrupted by `ctl`.
-/// Recursion depth cap for proof verification. Mirrors the extraction cap
-/// (`tt_dfpn::MAX_EXTRACT_DEPTH`) so a deeply nested (or malicious) proof or
-/// DAG can never overflow the call stack: exceeding it degrades verification
-/// to `None`/Unknown, never a false positive.
-const MAX_VERIFY_DEPTH: usize = 4096;
-
 pub fn verify_proof_covering(
     board: &Board,
     proof: &Proof,

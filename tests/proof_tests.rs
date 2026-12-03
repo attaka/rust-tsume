@@ -395,3 +395,75 @@ fn build_proof_dag_for_with_control_matches_z076_and_verifies() {
     assert_eq!(reused_vp.upper_bound, 9);
     assert!(check_proof_dag(&b, &reused_dag));
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "2 MiB stack check requires a release build"
+)]
+fn covering_verifiers_respect_depth_cap_on_two_mib_stack() {
+    use rust_tsume::board::Move;
+    use rust_tsume::movegen::{checking_moves, legal_moves};
+
+    let board = Board::from_sfen("k8/9/9/9/9/9/9/9/1R6K b - 1").unwrap();
+    let mut position = board.clone();
+    let mut line = Vec::new();
+    // Repeat a legal rook check and king evasion cycle to exercise the
+    // recursion limit. The chain has no valid mating leaf.
+    let moves = ["8i9i", "9a8a", "9i8i", "8a9a"];
+    for ply in 0..3201 {
+        let mv = Move::from_usi(moves[ply % 4]).unwrap();
+        if ply % 2 == 0 {
+            assert!(checking_moves(&position).contains(&mv));
+        } else {
+            // The verifier must descend this reply before checking any siblings.
+            assert_eq!(legal_moves(&position).first(), Some(&mv), "ply {ply}");
+        }
+        line.push(mv);
+        position = position.apply(mv);
+    }
+
+    for depth in [2047, 2048, 2049, 3201] {
+        let mut tree = Proof::Mated;
+        let mut dag = ProofDag::new();
+        let mut root = dag.add_defend(Vec::new());
+        for (ply, &mv) in line[..depth].iter().enumerate().rev() {
+            if ply % 2 == 0 {
+                tree = Proof::Attack {
+                    mv,
+                    child: Box::new(tree),
+                };
+                root = dag.add_attack(mv, root);
+            } else {
+                tree = Proof::Defend {
+                    replies: vec![(mv, tree)],
+                };
+                root = dag.add_defend(vec![(mv, root)]);
+            }
+        }
+        dag.set_root(root);
+
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let expected_visits = (depth.min(2048) + 1) as u64;
+                    let mut ctl = Control::unlimited();
+                    assert!(matches!(
+                        verify_proof_covering(&board, &tree, board.turn, &mut ctl),
+                        Ok(None)
+                    ));
+                    assert_eq!(ctl.nodes_used(), expected_visits, "tree depth {depth}");
+                    let mut ctl = Control::unlimited();
+                    assert!(matches!(
+                        verify_proof_dag_covering(&board, &dag, board.turn, &mut ctl),
+                        Ok(None)
+                    ));
+                    assert_eq!(ctl.nodes_used(), expected_visits, "DAG depth {depth}");
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        });
+    }
+}
