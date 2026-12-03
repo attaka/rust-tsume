@@ -51,7 +51,7 @@ FIELDS = [
     "proof_only", "dominance", "keep_proofs", "visit_budget", "mem_limit_mb",
     "root_rebuild_nodes", "root_rebuild_ms_cap", "solve_mode", "min_policy", "disproof_seed",
     "cache_phase", "verdict",
-    "pvlen", "proven_bound", "pv_minimal", "min_iters", "min_visits",
+    "pvlen_line", "proven_bound_strict", "nominal_certified", "pv_minimal", "min_iters", "min_visits",
     "min_proof_hits", "min_disproof_hits", "min_ghi_aborts",
     "min_ghi_repairs", "min_seeded_disproofs",
     "proof_ms", "post_ms", "total_ms",
@@ -513,8 +513,9 @@ def main() -> int:
                                         note = f"{note}; {extra}" if note else extra
                                     row.update({
                                         "verdict": r["verdict"],
-                                        "pvlen": r["pvlen"],
-                                        "proven_bound": r["proven_bound"],
+                                        "pvlen_line": r["pvlen_line"],
+                                        "proven_bound_strict": r["proven_bound_strict"],
+                                        "nominal_certified": r.get("nominal_certified", "uncertified"),
                                         "pv_minimal": r["pv_minimal"],
                                         "min_iters": r.get("min_iters", ""),
                                         "min_visits": r.get("min_visits", ""),

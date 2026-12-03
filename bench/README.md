@@ -94,7 +94,7 @@ python3 bench/run_matrix.py \
 
 - `git_sha` / `sfen_hash` / `rep`：実行時点の HEAD、SFEN 先頭 SHA-256（12桁）、独立反復番号。`run_id`：実行バッチ（UTC）。
 - `est_depth` / `est_budget` / `est_lazy` / `proof_only` / `dominance` / `visit_budget`：設定値そのもの。
-- `verdict` / `pvlen` / `proven_bound` / `pv_minimal`：判定結果、出力 PV 長、`DfpnSolver::last_proven_upper_bound()`（未知時は `-1`）、厳密最短・無駄合除外確認済みフラグ。
+- `verdict` / `pvlen_line` / `proven_bound_strict` / `nominal_certified` / `pv_minimal`：判定結果、出力 PV の手順長（Full モードでは無駄合フィルタ後の modulo 計数、ProofOnly 系では厳密計数の witness 手順長。いずれも1手順の長さであり認証されたゲーム値ではない）、厳密手数の認証済み上限である `DfpnSolver::last_proven_upper_bound()`（未知時は `-1`。`pv_minimal=1` のとき厳密値そのもの）、公称値の両側認証の結果（認証を実施していない計測では常に `uncertified`＝未認証。手順長を公称値として記録しない）、厳密最短・無駄合除外確認済みフラグ。
 - `proof_ms`：ソルバー内部の証明フェーズ時間（`DfpnSolver::last_proof_ms`）。
 - `total_ms` / `post_ms`：`solve()` 呼び出し全体の壁時計と `total_ms − proof_ms`。
 - Phase B 内訳列（ms、`DfpnSolver::last_timings()` 由来）：

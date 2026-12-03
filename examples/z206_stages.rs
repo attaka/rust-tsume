@@ -29,6 +29,16 @@
 //!
 //! Output: one `Z206STAGE` line with tab-separated key=value
 //! fields, including peak RSS (Linux VmHWM).
+//!
+//! Length fields are labelled by counting basis (Issue #55, C2):
+//! the df-pn stages report `pvlen_line` (the returned PV's length:
+//! a modulo count for the filtered Full-mode line, a strict count
+//! for ProofOnly / ProofDagOnly witness lines) and
+//! `proven_bound_strict` (certified upper bound on the strict mate
+//! length); the solver stages run in strict mode and report
+//! `pvlen_strict`. `nominal_certified` is `uncertified` here: no
+//! stage performs the two-sided nominal certification, and no line
+//! length in this output is a certified nominal value.
 
 use rust_tsume::board::Board;
 use rust_tsume::dfpn::{DfpnResult, DfpnSolver, SolveMode};
@@ -98,7 +108,7 @@ fn main() {
                 DfpnResult::Unknown { visits, nodes } => ("unknown", -1, 0, *visits, *nodes),
             };
             println!(
-                "Z206STAGE\tstage={stage}\tverdict={verdict}\tpvlen={pvlen}\tpv_minimal={pv_minimal}\tproven_bound={}\tproof_ms={}\ttotal_ms={total_ms}\tvisits={visits}\tnodes={nodes}\test_nodes={}\tmax_depth={}\tproof_dag_nodes={}\tproof_dag_bytes={}\troot_dag_nodes={}\troot_dag_bytes={}\tcovering_dag_nodes={}\tcovering_dag_bytes={}\tharvest_verify_ms={:.2}\troot_verify_ms={:.2}\trefine_andor_ms={:.2}\tmudaai_filter_ms={:.2}\tpeak_rss_kb={}",
+                "Z206STAGE\tstage={stage}\tverdict={verdict}\tpvlen_line={pvlen}\tpv_minimal={pv_minimal}\tproven_bound_strict={}\tnominal_certified=uncertified\tproof_ms={}\ttotal_ms={total_ms}\tvisits={visits}\tnodes={nodes}\test_nodes={}\tmax_depth={}\tproof_dag_nodes={}\tproof_dag_bytes={}\troot_dag_nodes={}\troot_dag_bytes={}\tcovering_dag_nodes={}\tcovering_dag_bytes={}\tharvest_verify_ms={:.2}\troot_verify_ms={:.2}\trefine_andor_ms={:.2}\tmudaai_filter_ms={:.2}\tpeak_rss_kb={}",
                 solver
                     .last_proven_upper_bound()
                     .map(|b| b as i64)
@@ -190,7 +200,7 @@ fn main() {
                 SolveResult::Unknown { .. } => ("unknown", -1),
             };
             println!(
-                "Z206STAGE\tstage={stage}\tbound={bound}\tverdict={verdict}\tpvlen={pvlen}\ttotal_ms={total_ms}\tpeak_rss_kb={}",
+                "Z206STAGE\tstage={stage}\tbound={bound}\tverdict={verdict}\tpvlen_strict={pvlen}\tnominal_certified=uncertified\ttotal_ms={total_ms}\tpeak_rss_kb={}",
                 peak_rss_kb()
             );
         }
