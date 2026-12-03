@@ -274,8 +274,17 @@ fn gen_oracle_moves(b: &Board, attacker: Color) -> Vec<Move> {
 /// Enumerate the tsume graph of `board` incrementally (attacker = side
 /// to move) and solve it exactly via `O(V + E)` backward propagation.
 pub fn oracle_solve(board: &Board, cap: usize) -> (OracleVerdict, usize) {
+    oracle_solve_as(board, board.turn, cap)
+}
+
+/// Like [`oracle_solve`], but with an explicit `attacker`, so a
+/// defender-to-move root can be solved from the attacker's perspective.
+/// The root becomes an AND node (defender to move); `Mate(k)` still means
+/// "the attacker forces mate in `k` plies", `NoMate` means the defender
+/// avoids mate.
+pub fn oracle_solve_as(board: &Board, attacker: Color, cap: usize) -> (OracleVerdict, usize) {
     let mut gb = GraphBuilder {
-        attacker: board.turn,
+        attacker,
         index: HashMap::new(),
         boards: Vec::new(),
         kinds: Vec::new(),

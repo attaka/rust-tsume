@@ -4,6 +4,7 @@ pub mod derive;
 pub mod dfpn;
 pub mod explain;
 pub mod features;
+pub mod full_domain;
 pub mod kif;
 pub mod movegen;
 pub mod mudaai;
