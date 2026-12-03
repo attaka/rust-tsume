@@ -981,9 +981,14 @@ impl DfpnSolver {
                 Some("adaptive") => EstMode::Adaptive,
                 _ => EstMode::Legacy,
             },
+            // Delayed AND-interposition expansion is the default: the
+            // 50-work bench (Issue #25, configurations D/DA) solved 50/50
+            // cold and warm with no verdict regressions. `RT_DELAYED_INTER=0`
+            // (or `false`) restores immediate expansion of every
+            // interposition.
             delayed_interpositions: std::env::var("RT_DELAYED_INTER")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true),
             and_inter_start: HashMap::new(),
             t_estimate_ns: 0,
             t_expand_ns: 0,

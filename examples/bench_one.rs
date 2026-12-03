@@ -20,9 +20,10 @@
 //!   RT_BENCH_ROOT_REBUILD_MS     override root rebuild time cap in ms (`none` = None)
 //!   RT_EST_DEPTH / RT_EST_BUDGET / RT_EST_LAZY   estimation knobs
 //!   RT_EST_MODE                legacy | static | adaptive (default legacy)
-//!   RT_DELAYED_INTER           1 = group/defer redundant AND drop interpositions
+//!   RT_DELAYED_INTER           group/defer redundant AND drop interpositions (default 1; 0 disables)
 //!   RT_TT_ENGINE               1 = fixed-memory 8-way compact TT df-pn+ engine
 //!   RT_TT_MB                   TT size in MiB when RT_TT_ENGINE=1 (default 256)
+//!   RT_AGG_MAXCOUNT            shtsume max+count pn/dn aggregation in the TT engine (default 1; 0 = classical sum)
 //!   RT_DFPN_PROFILE            1 = profile split on stderr
 //!
 //! BENCH1 length fields (Issue #55, C2 two-tier output): all lengths are

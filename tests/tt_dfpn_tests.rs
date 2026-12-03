@@ -306,7 +306,7 @@ fn dfpn_default_configuration_is_the_verified_tt_engine() {
 
     let mut s = DfpnSolver::new(200_000);
     assert_eq!(s.est_mode(), EstMode::Legacy);
-    assert!(!s.delayed_interpositions());
+    assert!(s.delayed_interpositions());
     assert!(s.use_tt_engine());
     assert_eq!(s.tt_mb(), rust_tsume::dfpn::DEFAULT_TT_MB);
     assert_eq!(s.tt_mb(), 64);
