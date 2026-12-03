@@ -1,6 +1,6 @@
 use rust_tsume::board::Board;
 use rust_tsume::derive::{derive_sakui, SakuiOutcome};
-use rust_tsume::sakui::Verdict;
+use rust_tsume::sakui::{DefenderUniqueness, Verdict};
 
 #[test]
 fn derives_a_unique_mate_in_one() {
@@ -12,7 +12,11 @@ fn derives_a_unique_mate_in_one() {
             assert!(d.report.holds);
             assert!(d.analysis.line_valid);
             assert!(!d.flags.tsumekawari);
-            assert!(d.flags.defender_unique);
+            assert_eq!(
+                d.flags.defender_uniqueness,
+                DefenderUniqueness::Unique,
+                "a mate in 1 has no defender ply, so uniqueness is vacuous but proven: {d:?}"
+            );
             assert!(d.flags.strict_unique);
             assert!(!d.flags.surplus);
         }

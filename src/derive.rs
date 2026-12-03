@@ -12,7 +12,8 @@ use crate::dfpn::{DfpnResult, DfpnSolver};
 use crate::mudaai;
 use crate::proof::verify_proof_dag_covering;
 use crate::sakui::{
-    analyze_line, equal_length_variations, verify_sakui, LineAnalysis, SakuiReport, Verdict,
+    analyze_line, defender_uniqueness, verify_sakui, DefenderUniqueness, LineAnalysis, SakuiReport,
+    Verdict,
 };
 
 /// Goal 4 classification flags for a derived line.
@@ -20,9 +21,13 @@ use crate::sakui::{
 pub struct SakuiFlags {
     /// No attack alternative mates within the nominal length and the line holds.
     pub unique: bool,
-    /// No defender variation has the same continuation mate length.
-    pub defender_unique: bool,
-    /// Both attacker and defender uniqueness hold.
+    /// Whether any defender variation has the same continuation mate
+    /// length, three-valued: `Unique` only when every defender ply
+    /// was fully determined within budget and no equal-length
+    /// variation exists; `Undetermined` when some ply could not be
+    /// measured. Never silently `Unique` on an unmeasured analysis.
+    pub defender_uniqueness: DefenderUniqueness,
+    /// Both attacker and defender uniqueness hold (proven).
     pub strict_unique: bool,
     /// Some attacker alternative also mates (余詰 / non-uniqueness).
     pub tsumekawari: bool,
@@ -85,12 +90,11 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
             let final_board = line.iter().fold(board.clone(), |b, mv| b.apply(*mv));
             let surplus = final_board.hand(attacker).iter().any(|&n| n > 0);
             let unique = report.holds && !tsumekawari;
-            let equal_vars = equal_length_variations(&analysis);
-            let defender_unique = equal_vars.is_empty();
+            let defender_uniqueness = defender_uniqueness(&analysis);
             let flags = SakuiFlags {
                 unique,
-                defender_unique,
-                strict_unique: unique && defender_unique,
+                defender_uniqueness,
+                strict_unique: unique && defender_uniqueness == DefenderUniqueness::Unique,
                 tsumekawari,
                 variations,
                 surplus,
