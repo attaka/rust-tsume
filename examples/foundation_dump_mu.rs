@@ -52,6 +52,11 @@ struct Pos {
     sfen: String,
 }
 
+/// Read a trusted benchmark corpus. Positions are parsed downstream with
+/// [`Board::from_sfen_unchecked`] because the corpus intentionally includes
+/// edge cases with impossible material (e.g. `edge_crowded` has three
+/// bishops) that the strict `from_sfen` material check rejects. The corpus is
+/// a curated local file, not untrusted input.
 fn read_corpus(path: &str) -> Vec<Pos> {
     let text = std::fs::read_to_string(path).expect("read corpus");
     let mut out = Vec::new();
@@ -89,7 +94,8 @@ fn mate_in_1(board: &Board) -> bool {
 fn do_dump(corpus: &[Pos]) {
     println!("board_size_bytes={}", std::mem::size_of::<Board>());
     for p in corpus {
-        let board = Board::from_sfen(&p.sfen).unwrap_or_else(|e| panic!("{}: {}", p.name, e));
+        let board =
+            Board::from_sfen_unchecked(&p.sfen).unwrap_or_else(|e| panic!("{}: {}", p.name, e));
         let checks = sorted_usi(&checking_moves(&board));
         let legal = sorted_usi(&legal_moves(&board));
         let in_chk = in_check(&board, board.turn);
@@ -136,7 +142,7 @@ fn bench_op<F: FnMut() -> u64>(reps: usize, mut f: F) -> (f64, u64) {
         let t = Instant::now();
         let mut sink = 0u64;
         for _ in 0..iters {
-            sink += f();
+            sink = sink.wrapping_add(f());
         }
         black_box(sink);
         let el = t.elapsed().as_nanos() as f64;
@@ -152,7 +158,7 @@ fn bench_op<F: FnMut() -> u64>(reps: usize, mut f: F) -> (f64, u64) {
         let t = Instant::now();
         let mut sink = 0u64;
         for _ in 0..iters {
-            sink += f();
+            sink = sink.wrapping_add(f());
         }
         black_box(sink);
         let el = t.elapsed().as_nanos() as f64;
@@ -166,7 +172,8 @@ fn do_bench(corpus: &[Pos], reps: usize) {
     println!("board_size_bytes={}", std::mem::size_of::<Board>());
     println!("name\tcategory\top\tns_per_op\tallocs_per_op\tresult_n");
     for p in corpus {
-        let board = Board::from_sfen(&p.sfen).unwrap_or_else(|e| panic!("{}: {}", p.name, e));
+        let board =
+            Board::from_sfen_unchecked(&p.sfen).unwrap_or_else(|e| panic!("{}: {}", p.name, e));
         let b = board.clone();
         let (ns, al) = bench_op(reps, move || checking_moves(&b).len() as u64);
         println!(
@@ -319,7 +326,8 @@ fn perft(board: &mut Board, depth: usize, attacker_turn: bool) -> u64 {
 fn do_perft(corpus: &[Pos], depth: usize, reps: usize) {
     println!("name\tdepth\tnodes\tns_per_node_median\tnodes_per_sec");
     for p in corpus {
-        let board = Board::from_sfen(&p.sfen).unwrap_or_else(|e| panic!("{}: {}", p.name, e));
+        let board =
+            Board::from_sfen_unchecked(&p.sfen).unwrap_or_else(|e| panic!("{}: {}", p.name, e));
         if in_check(&board, board.turn) {
             println!("{}\t{}\tSKIP_ROOT_IN_CHECK\t-\t-", p.name, depth);
             continue;
