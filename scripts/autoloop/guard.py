@@ -15,6 +15,14 @@ The protected-path decision is made from the PR's own file list,
 never from labels: the `needs-human` label is applied by the PR
 author (self-report), and PR #83 -- a sakui semantics change --
 reached main with no label and no independent review.
+
+Both sides of a rename/copy are checked: the files API reports the
+new path in `filename` and the old path in `previous_filename`, and
+checking `filename` alone let a PR rename a protected file away
+(src/sakui.rs -> src/sakui_impl.rs) and pass. The module-directory
+form of a protected file (src/sakui/** for src/sakui.rs) and the
+guard's own configuration files (see GUARD_CONFIG_PATHS) are
+protected for the same reason.
 """
 import json
 import subprocess
@@ -47,12 +55,44 @@ PROTECTED_PATHS = {
     "src/soundness.rs",
 }
 
+# The guard's own configuration. A PR that rewrites the protected
+# list, the guard, or the pipeline that runs it must never be merged
+# by that same pipeline without a human looking at it.
+GUARD_CONFIG_PATHS = {
+    "scripts/autoloop/guard.py",
+    "scripts/autoloop/supervisor.sh",
+    "scripts/autoloop/local_gate.sh",
+}
+
+
+def _protected_reason(path):
+    """Why `path` is never auto-merged, or None if it is unprotected."""
+    if path in PROTECTED_PATHS or path in GUARD_CONFIG_PATHS:
+        return f"protected path (independent review required): {path}"
+    # Module-directory form of a protected file: src/sakui.rs can be
+    # reorganised into src/sakui/mod.rs plus siblings, so everything
+    # under the directory named after a protected file is protected.
+    for protected in PROTECTED_PATHS:
+        if protected.endswith(".rs") and path.startswith(protected[:-3] + "/"):
+            return f"protected path (independent review required): {path}"
+    return None
+
+
+def _human_only_reason(path):
+    """Why `path` is human-only (workflows, licenses, manifest)."""
+    if path.startswith(".github/workflows/") or path.startswith("LICENSE"):
+        return f"protected file: {path}"
+    if path == "Cargo.toml":
+        return "Cargo.toml is human-only"
+    return None
+
 
 def evaluate(labels, is_draft, gate_exists, files, added_lines):
     """Pure auto-merge decision. Returns (ok, reason).
 
     `files` is the pulls/{n}/files API payload (dicts with
-    `filename`, `status`, `additions`, `deletions`); `added_lines`
+    `filename`, `status`, `additions`, `deletions`, and -- for
+    renames and copies -- `previous_filename`); `added_lines`
     is the added lines of the PR diff (lines starting with '+').
     """
     if is_draft:
@@ -70,14 +110,20 @@ def evaluate(labels, is_draft, gate_exists, files, added_lines):
         return False, f"too many changed lines: {changed}"
     for f in files:
         name = f["filename"]
+        # Check BOTH sides of a rename/copy. The files API reports
+        # the new path in `filename` and the old path in
+        # `previous_filename`; checking `filename` alone let a PR
+        # rename a protected file away and pass the guard.
+        paths = [name]
+        prev = f.get("previous_filename")
+        if prev:
+            paths.append(prev)
+        for path in paths:
+            reason = _protected_reason(path) or _human_only_reason(path)
+            if reason:
+                return False, reason
         if f.get("status") == "removed":
             return False, f"deletes {name}"
-        if name.startswith(".github/workflows/") or name.startswith("LICENSE"):
-            return False, f"protected file: {name}"
-        if name == "Cargo.toml":
-            return False, "Cargo.toml is human-only"
-        if name in PROTECTED_PATHS:
-            return False, f"protected path (independent review required): {name}"
     for ln in added_lines:
         # Strip the diff '+' marker first: checking the raw line would
         # only ever match an `unsafe` written at column 0.
