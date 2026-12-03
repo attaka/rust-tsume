@@ -2,6 +2,8 @@ pub mod board;
 pub mod control;
 pub mod derive;
 pub mod dfpn;
+#[cfg(feature = "research-footprint")]
+pub mod footprint;
 pub mod explain;
 pub mod features;
 pub mod full_domain;
