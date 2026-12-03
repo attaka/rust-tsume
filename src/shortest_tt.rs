@@ -180,6 +180,137 @@ impl Default for BCluster {
     }
 }
 
+// ---------------------------------------------------------------------------
+// R-A probe instrumentation (experimental branch `research/z144-probe-trace`).
+//
+// Everything in this section is inert unless `RT_PROBE_TRACE=1` is set in the
+// environment: no counters are kept, no trace lines are printed, and the
+// search takes exactly the same decisions as the uninstrumented build. The
+// optional `RT_PROBE_VISIT_CAP` (per-`BoundedTtDfpn`-instance visit cap,
+// i.e. per minimization iteration) is likewise opt-in and defaults to off;
+// it exists so capacity A/B runs can stop every probe at the same visit
+// count. Neither knob is read anywhere else, and neither can change a
+// verdict when unset.
+// ---------------------------------------------------------------------------
+
+struct ProbeTraceConfig {
+    enabled: bool,
+    every: u64,
+    visit_cap: u64,
+}
+
+fn probe_trace_config() -> &'static ProbeTraceConfig {
+    use std::sync::OnceLock;
+    static CFG: OnceLock<ProbeTraceConfig> = OnceLock::new();
+    CFG.get_or_init(|| ProbeTraceConfig {
+        enabled: std::env::var("RT_PROBE_TRACE").map(|v| v == "1").unwrap_or(false),
+        every: std::env::var("RT_PROBE_TRACE_EVERY")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1_000_000),
+        visit_cap: std::env::var("RT_PROBE_VISIT_CAP")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0),
+    })
+}
+
+/// splitmix64-style mix of the TT identity of a node (board hashes, node
+/// kind, packed hands) into a single set key.
+fn probe_key(board_hash: u64, board_hash2: u64, is_or: bool, atk_bits: u32, def_bits: u32) -> u64 {
+    let mut x = board_hash
+        ^ board_hash2.rotate_left(23)
+        ^ ((atk_bits as u64) << 32)
+        ^ u64::from(def_bits)
+        ^ u64::from(is_or);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let k = x ^ (x >> 31);
+    if k == 0 {
+        1
+    } else {
+        k
+    }
+}
+
+/// Open-addressing set of u64 keys used to count distinct expanded nodes.
+/// Grows to at most `PROBE_SET_MAX_SLOTS` slots; beyond that it saturates
+/// (stops inserting) and reports the saturation instead of exhausting RAM.
+struct ProbeSet {
+    slots: Vec<u64>,
+    mask: usize,
+    len: usize,
+    saturated: bool,
+}
+
+const PROBE_SET_MAX_SLOTS: usize = 1 << 28;
+
+impl ProbeSet {
+    fn new() -> Self {
+        let n = 1usize << 16;
+        Self {
+            slots: vec![0; n],
+            mask: n - 1,
+            len: 0,
+            saturated: false,
+        }
+    }
+
+    fn insert_raw(&mut self, key: u64) {
+        let mut i = (key as usize) & self.mask;
+        loop {
+            let cur = self.slots[i];
+            if cur == 0 {
+                self.slots[i] = key;
+                self.len += 1;
+                return;
+            }
+            if cur == key {
+                return;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let old = std::mem::replace(self, ProbeSet::new());
+        self.slots = vec![0; old.slots.len() * 2];
+        self.mask = self.slots.len() - 1;
+        for &k in old.slots.iter() {
+            if k != 0 {
+                self.insert_raw(k);
+            }
+        }
+    }
+
+    fn insert(&mut self, key: u64) {
+        if self.saturated {
+            return;
+        }
+        if (self.len + 1) * 10 > self.slots.len() * 7 {
+            if self.slots.len() >= PROBE_SET_MAX_SLOTS {
+                self.saturated = true;
+                return;
+            }
+            self.grow();
+        }
+        self.insert_raw(key);
+    }
+}
+
+struct ProbeTrace {
+    every: u64,
+    next_at: u64,
+    started: std::time::Instant,
+    distinct: ProbeSet,
+    last_root_pn: u32,
+    last_root_dn: u32,
+    samples: u64,
+    evict_base: u64,
+    samekey_base: u64,
+}
+
 enum BLookupHit {
     Proven {
         plen: MateLen,
@@ -208,6 +339,12 @@ pub(super) struct BoundedTt {
     mask: usize,
     generation: u8,
     stored_entries: usize,
+    /// R-A instrumentation: stores that overwrote a valid entry belonging
+    /// to a different position (true evictions).
+    evictions: u64,
+    /// R-A instrumentation: stores that replaced a valid entry for the
+    /// same position key but a different hand signature.
+    same_key_replacements: u64,
 }
 
 impl BoundedTt {
@@ -218,12 +355,29 @@ impl BoundedTt {
             mask: n - 1,
             generation: 0,
             stored_entries: 0,
+            evictions: 0,
+            same_key_replacements: 0,
         }
     }
 
     #[inline]
     pub(super) fn stored_entries(&self) -> usize {
         self.stored_entries
+    }
+
+    #[inline]
+    pub(super) fn num_clusters(&self) -> usize {
+        self.clusters.len()
+    }
+
+    #[inline]
+    pub(super) fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    #[inline]
+    pub(super) fn same_key_replacements(&self) -> u64 {
+        self.same_key_replacements
     }
 
     #[inline]
@@ -434,6 +588,16 @@ impl BoundedTt {
             self.stored_entries += 1;
             slot
         } else {
+            // No empty way in the cluster: this store overwrites the valid
+            // entry in `worst_slot`. Classify it for the R-A counters
+            // (counting only; the replacement choice itself is unchanged).
+            let old = cluster.slots[worst_slot];
+            if cluster.tags[worst_slot] == key_lo && old.key_hi == key_hi && old.is_or() == is_or
+            {
+                self.same_key_replacements += 1;
+            } else {
+                self.evictions += 1;
+            }
             worst_slot
         };
         let norm_plen = if proven_len >= MateLen::ZERO {
@@ -523,6 +687,8 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     pub(super) disproof_reuse_hits: u64,
     pub(super) aborted: bool,
     pub(super) stop_reason: Option<StopReason>,
+    /// R-A instrumentation state; `None` unless `RT_PROBE_TRACE=1`.
+    trace: Option<ProbeTrace>,
     path: Vec<u64>,
     path_counts: [u16; 256],
     move_arena: Vec<Move>,
@@ -555,6 +721,21 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             disproof_reuse_hits: 0,
             aborted: false,
             stop_reason: None,
+            trace: if probe_trace_config().enabled {
+                Some(ProbeTrace {
+                    every: probe_trace_config().every,
+                    next_at: 0,
+                    started: std::time::Instant::now(),
+                    distinct: ProbeSet::new(),
+                    last_root_pn: 1,
+                    last_root_dn: 1,
+                    samples: 0,
+                    evict_base: 0,
+                    samekey_base: 0,
+                })
+            } else {
+                None
+            },
             path: Vec::with_capacity(256),
             path_counts: [0u16; 256],
             move_arena: Vec::with_capacity(4096),
@@ -577,8 +758,44 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         root_is_attacker: bool,
         rem: MateLen,
     ) -> BoundedSearchResult {
+        if let Some(tr) = &mut self.trace {
+            // Snapshot the overwrite counters after bounds seeding (which
+            // happens before this solver is constructed) so the reported
+            // deltas cover only this search.
+            tr.evict_base = self.tt.evictions();
+            tr.samekey_base = self.tt.same_key_replacements();
+            tr.started = std::time::Instant::now();
+            eprintln!(
+                "PROBE_BEGIN target_plies={} clusters={} visit_cap={}",
+                rem.plies().unwrap_or(usize::MAX),
+                self.tt.num_clusters(),
+                probe_trace_config().visit_cap,
+            );
+        }
         let mut work = board.clone();
         let out = self.search_node(&mut work, root_is_attacker, rem, INF, INF, None);
+        if let Some(tr) = &self.trace {
+            eprintln!(
+                "PROBE_END target_plies={} visits={} result_pn={} result_dn={} root_pn={} root_dn={} distinct={} distinct_saturated={} tt_stored={} tt_evictions={} tt_same_key_replacements={} proof_hits={} disproof_hits={} samples={} elapsed_ms={}",
+                rem.plies().unwrap_or(usize::MAX),
+                self.visits,
+                out.pn,
+                out.dn,
+                tr.last_root_pn,
+                tr.last_root_dn,
+                tr.distinct.len,
+                u8::from(tr.distinct.saturated),
+                self.tt.stored_entries(),
+                self.tt.evictions().saturating_sub(tr.evict_base),
+                self.tt
+                    .same_key_replacements()
+                    .saturating_sub(tr.samekey_base),
+                self.proof_reuse_hits,
+                self.disproof_reuse_hits,
+                tr.samples,
+                tr.started.elapsed().as_millis(),
+            );
+        }
         BoundedSearchResult {
             pn: out.pn,
             dn: out.dn,
@@ -594,6 +811,15 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             return false;
         }
         self.visits += 1;
+        // Opt-in A/B visit cap (`RT_PROBE_VISIT_CAP`, unset by default):
+        // stops this probe instance at an exact visit count with the same
+        // outward signal as a node-budget stop.
+        let cap = probe_trace_config().visit_cap;
+        if cap > 0 && self.visits >= cap {
+            self.aborted = true;
+            self.stop_reason = Some(StopReason::NodeBudget);
+            return false;
+        }
         if let Err(reason) = self.ctl.step() {
             self.aborted = true;
             self.stop_reason = Some(reason);
@@ -1262,6 +1488,19 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             self.child_arena.push(child);
         }
 
+        if let Some(tr) = &mut self.trace {
+            // This node reached the expansion stage: record its TT
+            // identity for the distinct-expanded-positions count.
+            let key = probe_key(
+                board.board_hash,
+                board.board_hash2,
+                is_or,
+                cur_atk_bits,
+                cur_def_bits,
+            );
+            tr.distinct.insert(key);
+        }
+
         let out = self.search_inner_loop(
             board,
             is_or,
@@ -1411,6 +1650,35 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 }
                 (pn_sum, dn_min, clear_refute.or(any_refute))
             };
+
+            if is_root {
+                if let Some(tr) = &mut self.trace {
+                    // The root's pn/dn only change here, when a child
+                    // descent has returned and the values are recomputed;
+                    // sampling at this point captures every change.
+                    tr.last_root_pn = pn_n;
+                    tr.last_root_dn = dn_n;
+                    if self.visits >= tr.next_at {
+                        tr.next_at = self.visits.saturating_add(tr.every);
+                        tr.samples += 1;
+                        eprintln!(
+                            "PROBE_TRACE t_ms={} visits={} root_pn={} root_dn={} distinct={} tt_stored={} tt_evictions={} tt_same_key_replacements={} proof_hits={} disproof_hits={}",
+                            tr.started.elapsed().as_millis(),
+                            self.visits,
+                            pn_n,
+                            dn_n,
+                            tr.distinct.len,
+                            self.tt.stored_entries(),
+                            self.tt.evictions().saturating_sub(tr.evict_base),
+                            self.tt
+                                .same_key_replacements()
+                                .saturating_sub(tr.samekey_base),
+                            self.proof_reuse_hits,
+                            self.disproof_reuse_hits,
+                        );
+                    }
+                }
+            }
 
             if pn_n == 0 {
                 let (atk_need, def_cap, win_mv, plen) = if is_or {
