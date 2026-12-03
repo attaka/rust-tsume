@@ -225,6 +225,8 @@ pub(super) struct BoundedTt {
     mask: usize,
     generation: u8,
     stored_entries: usize,
+    #[cfg(feature = "research-hs2-shadow")]
+    shadow: crate::research_hs2::ShadowCache,
 }
 
 impl BoundedTt {
@@ -235,6 +237,8 @@ impl BoundedTt {
             mask: n - 1,
             generation: 0,
             stored_entries: 0,
+            #[cfg(feature = "research-hs2-shadow")]
+            shadow: crate::research_hs2::ShadowCache::new(4096, std::env::var_os("RT_HS2_SHADOW").is_some()),
         }
     }
 
@@ -548,6 +552,8 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     scratch_real: MoveList,
     scratch_inter: MoveList,
     scratch_deferred: MoveList,
+    #[cfg(all(test, feature = "research-hs2-shadow"))]
+    root_progress: (u32, u32, usize, usize),
     _marker: std::marker::PhantomData<&'b ()>,
 }
 
@@ -580,6 +586,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             scratch_real: MoveList::new(),
             scratch_inter: MoveList::new(),
             scratch_deferred: MoveList::new(),
+            #[cfg(all(test, feature = "research-hs2-shadow"))]
+            root_progress: (0, 0, 0, 0),
             _marker: std::marker::PhantomData,
         }
     }
@@ -1429,6 +1437,15 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 (pn_sum, dn_min, clear_refute.or(any_refute))
             };
 
+            #[cfg(all(test, feature = "research-hs2-shadow"))]
+            if is_root {
+                let refuted = children
+                    .iter()
+                    .filter(|child| child.dn == 0 && child.has_bound && !child.hd)
+                    .count();
+                self.root_progress = (pn_n, dn_n, refuted, total_moves);
+            }
+
             if pn_n == 0 {
                 let (atk_need, def_cap, win_mv, plen) = if is_or {
                     let wi = settled_idx.expect("OR pn==0 must have winning child");
@@ -1659,6 +1676,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             if pn_n >= thpn || dn_n >= thdn {
                 let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
                 if reprove_avoid.is_none() {
+                    #[cfg(feature = "research-hs2-shadow")]
+                    self.tt.shadow.record(board, self.attacker_color, is_or, rem.0, pn_n, dn_n);
                     self.tt.store(
                         board.board_hash,
                         board.board_hash2,
@@ -1709,6 +1728,35 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     proven_len: MateLen::UNBOUNDED_PLUS_1,
                     disproven_len: MateLen::MINUS_1,
                 };
+            }
+            #[cfg(feature = "research-hs2-shadow")]
+            if self.tt.shadow.rank_enabled() && reprove_avoid.is_none() {
+                if let Some(base) = best_i {
+                    let base_move = children[base].mv;
+                    let undo = board.make_move(base_move);
+                    let mut score = self.tt.shadow.lookup(board, self.attacker_color, !is_or, rem_c.0)
+                        .map(|(pn, dn)| if is_or { pn } else { dn });
+                    board.unmake_move(base_move, undo);
+                    if score.is_some() {
+                        for (index, child) in children.iter().enumerate() {
+                            let key = if is_or { child.pn } else { child.dn };
+                            if index == base || key != best_k || child.pn == 0 || child.dn == 0 || child.reprove_blocked {
+                                continue;
+                            }
+                            let undo = board.make_move(child.mv);
+                            let candidate = self.tt.shadow.lookup(board, self.attacker_color, !is_or, rem_c.0)
+                                .map(|(pn, dn)| if is_or { pn } else { dn });
+                            board.unmake_move(child.mv, undo);
+                            if let (Some(candidate), Some(current)) = (candidate, score) {
+                                if candidate < current {
+                                    score = Some(candidate);
+                                    best_i = Some(index);
+                                    self.tt.shadow.note_rank_change();
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let best_i = best_i.unwrap();
             let second_val = if best_i == m1_idx { m2 } else { m1 };
@@ -2159,6 +2207,34 @@ pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "research-hs2-shadow")]
+    #[test]
+    #[ignore = "research probe requires a local position in RT_HS2_SFEN"]
+    fn hs2_shadow_bounded_probe() {
+        let sfen = std::env::var("RT_HS2_SFEN").expect("RT_HS2_SFEN is required");
+        let board = Board::from_sfen(&sfen).expect("valid SFEN");
+        let setting = |key, default| {
+            std::env::var(key).map_or(default, |value| value.parse::<u64>().unwrap())
+        };
+        let clusters = setting("RT_HS2_CLUSTERS", 1 << 15);
+        let visits = setting("RT_HS2_VISITS", 100_000);
+        let target = setting("RT_HS2_TARGET", 19);
+        let millis = setting("RT_HS2_DEADLINE_MS", 0);
+        let deadline = (millis > 0)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(millis));
+        let mut tt = BoundedTt::with_clusters(clusters.try_into().unwrap());
+        let mut bounds = SharedBounds::new(board.turn, true);
+        let mut ctl = Control::new(None, deadline, Some(visits));
+        let mut search = BoundedTtDfpn::new(&mut tt, &mut bounds, false, &mut ctl);
+        let result = search.solve(&board, true, MateLen::from_plies(target.try_into().unwrap()));
+        let (root_pn, root_dn, refuted, checks) = search.root_progress;
+        println!(
+            "hs2_probe visits={} pn={} dn={} hd={} stop={:?} root_pn={} root_dn={} refuted={} checks={}",
+            search.visits, result.pn, result.dn, result.hd, result.stop_reason,
+            root_pn, root_dn, refuted, checks
+        );
+    }
 
     #[test]
     fn clamp_cluster_count_bounds_oversized_requests() {

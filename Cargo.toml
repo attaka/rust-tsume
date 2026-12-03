@@ -24,6 +24,8 @@ opt-level = 3
 
 [features]
 research-frontier-witness = []
+# Experimental write-only board-level estimate cache.
+research-hs2-shadow = []
 # Research-only partial-board proof footprints (`src/footprint.rs`,
 # ported from PR #15 Step 5.2). The module is a library primitive only:
 # nothing in the default solver consumes it, and any future consumer

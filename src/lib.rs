@@ -21,3 +21,6 @@ pub mod solver;
 pub mod soundness;
 pub mod tt_dfpn;
 pub mod usi;
+
+#[cfg(feature = "research-hs2-shadow")]
+mod research_hs2;
