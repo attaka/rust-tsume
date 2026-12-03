@@ -525,3 +525,12 @@ GHI（P0-1）と無駄合の意味論（P0-3）は即時修正の対象から外
 - 上限超過時（壁時計またはノード予算、あるいは外部キャンセル）は、無駄合除去とキャッシュ登録の残りを打ち切るが、手元にある検証済みの手順（検証済み改善証明、なければ初期証明）を `pv_minimal=false` の `Mate` としてそのまま返す。不詰の確定判定は返さず、検証済み証明があるのに `Unknown` へ劣化させることもしない。（PR #135 の初期実装はこの点で本契約と食い違い、後処理の時間切れで初期証明を捨てて `Unknown` を返していた。2026-12-03 の修正 PR で是正。）
 - 呼び出し側締切の単純伝播は**不採用**（締切が既に経過しているため、伝播すると救済が即座に失敗し、検証済み改善証明を常に捨ててしまう）。
 
+## 作品完全性チェック `--check` の契約（2026-12-03、Issue #128）
+
+`src/check.rs` は解題（`solve`）と作品としての完全性検証（`check`）を分離する（REQ-001）。`--check` の出力は次の契約に従う。
+
+- **解題結果の独立報告**：`solution: nominal mate in <公称手数>: <USI 手順> (proven_bound_strict=<厳密上限>, nominal_certified=uncertified)`。公称手数は無駄合除去後の作意候補であり、認証済みではないため `nominal_certified` は常に `uncertified`。厳密上限は C2 名称 `proven_bound_strict` で、公称手数と異なり得る（REQ-003）。
+- **欠陥評価**：`NonLimitedDefence`（非限定）は `SakuiFlags::defender_uniqueness == NotUnique`、すなわち**同手数の**玉方変化が証明された場合に限る。`SakuiFlags::variations` は「公称残り手数以内に詰む短い変化を含む」検出事実であり、欠陥へ写像しない（REQ-005 の検出事実と欠陥評価の分離）。`Undetermined` は未証明なので欠陥にしない。この写像は z082 型（短い変化のみ）の誤分類の修正であり、`src/check.rs` の単体テストと z147 の回帰テストで固定する。
+- **未検証範囲の明示**：`unverified: report_holds=<true|false|none> unknown_alternatives=<n> defender_unique_undetermined=<bool>` を常に出力する。`report_holds` は `SakuiReport::holds` の値（解が証明できない場合は `none`）であり、`false` は「Complete でない」（欠陥が証明済み、または予算内で未決）を意味する。`unknown_alternatives` は全 `AltCheck::unknown_alternatives` の総和。`defender_unique_undetermined` は同手数変化の検査が `alt_budget` 内に終わらなかったことを示し、この場合 `NonLimitedDefence` の不在は証明されていない。完全性検証は有界（`alt_budget`）なので、欠陥が証明されない限り `Complete` ではなく `CompleteWithNotes` を返し、`Complete` は現行実装では生成しない。
+- **現行の限界**：`--check` の代替手検証は有界であり、予算切れは `Unknown` のまま残す。z082 の SFEN は利用条件未確認のためリポジトリに収録せず、短変化を持ち同手数変化が証明されていない z147 を恒久回帰として用いる（Issue #128 に記録）。z147 の同手数検査は `alt_budget` 内では Undetermined であり、欠陥なしの主張ではなく「未証明」として `defender_unique_undetermined=true` を出す。
+

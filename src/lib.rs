@@ -1,11 +1,12 @@
 pub mod board;
+pub mod check;
 pub mod control;
 pub mod derive;
 pub mod dfpn;
-#[cfg(feature = "research-footprint")]
-pub mod footprint;
 pub mod explain;
 pub mod features;
+#[cfg(feature = "research-footprint")]
+pub mod footprint;
 pub mod full_domain;
 pub mod kif;
 pub mod movegen;
