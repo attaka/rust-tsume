@@ -1716,6 +1716,35 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     disproven_len: MateLen::MINUS_1,
                 };
             }
+            #[cfg(feature = "research-hs2-shadow")]
+            if self.tt.shadow.rank_enabled() && reprove_avoid.is_none() {
+                if let Some(base) = best_i {
+                    let base_move = children[base].mv;
+                    let undo = board.make_move(base_move);
+                    let mut score = self.tt.shadow.lookup(board, self.attacker_color, !is_or, rem_c.0)
+                        .map(|(pn, dn)| if is_or { pn } else { dn });
+                    board.unmake_move(base_move, undo);
+                    if score.is_some() {
+                        for (index, child) in children.iter().enumerate() {
+                            let key = if is_or { child.pn } else { child.dn };
+                            if index == base || key != best_k || child.pn == 0 || child.dn == 0 || child.reprove_blocked {
+                                continue;
+                            }
+                            let undo = board.make_move(child.mv);
+                            let candidate = self.tt.shadow.lookup(board, self.attacker_color, !is_or, rem_c.0)
+                                .map(|(pn, dn)| if is_or { pn } else { dn });
+                            board.unmake_move(child.mv, undo);
+                            if let (Some(candidate), Some(current)) = (candidate, score) {
+                                if candidate < current {
+                                    score = Some(candidate);
+                                    best_i = Some(index);
+                                    self.tt.shadow.note_rank_change();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let best_i = best_i.unwrap();
             let second_val = if best_i == m1_idx { m2 } else { m1 };
 

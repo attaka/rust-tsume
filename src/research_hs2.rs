@@ -16,13 +16,15 @@ struct BoardKey {
 
 struct Hint {
     key: BoardKey,
-    _pn: u32,
-    _dn: u32,
+    pn: u32,
+    dn: u32,
 }
 
 pub(crate) struct ShadowCache {
     slots: Vec<Option<Hint>>,
     enabled: bool,
+    rank: bool,
+    rank_changes: u64,
     writes: u64,
     updates: u64,
     replacements: u64,
@@ -34,10 +36,42 @@ impl ShadowCache {
         Self {
             slots: std::iter::repeat_with(|| None).take(capacity).collect(),
             enabled,
+            rank: enabled && std::env::var_os("RT_HS2_RANK").is_some(),
+            rank_changes: 0,
             writes: 0,
             updates: 0,
             replacements: 0,
         }
+    }
+
+    pub(crate) fn rank_enabled(&self) -> bool {
+        self.rank
+    }
+
+    pub(crate) fn note_rank_change(&mut self) {
+        self.rank_changes += 1;
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        board: &Board,
+        attacker: Color,
+        is_or: bool,
+        remaining: u16,
+    ) -> Option<(u32, u32)> {
+        if !self.enabled {
+            return None;
+        }
+        let index = (board.board_hash as usize) & (self.slots.len() - 1);
+        let entry = self.slots[index].as_ref()?;
+        let key = BoardKey {
+            squares: board.squares,
+            turn: board.turn,
+            attacker,
+            is_or,
+            remaining,
+        };
+        (entry.key == key).then_some((entry.pn, entry.dn))
     }
 
     pub(crate) fn record(
@@ -70,11 +104,7 @@ impl ShadowCache {
                 self.replacements += 1;
             }
         }
-        *slot = Some(Hint {
-            key,
-            _pn: pn,
-            _dn: dn,
-        });
+        *slot = Some(Hint { key, pn, dn });
         self.writes += 1;
     }
 }
@@ -91,6 +121,13 @@ mod tests {
         cache.record(&board, Color::Black, true, 7, 2, 3);
         cache.record(&different_hands, Color::Black, true, 7, 4, 5);
         assert_eq!((cache.writes, cache.updates, cache.replacements), (2, 1, 0));
+        assert_eq!(cache.lookup(&board, Color::Black, true, 7), Some((4, 5)));
+        assert_eq!(cache.lookup(&board, Color::Black, true, 8), None);
+        assert_eq!(cache.lookup(&board, Color::White, true, 7), None);
+        assert_eq!(cache.lookup(&board, Color::Black, false, 7), None);
+        let other_board = Board::from_sfen("3k5/9/9/9/9/9/9/9/K8 b G 1").unwrap();
+        assert_eq!(cache.lookup(&other_board, Color::Black, true, 7), None);
+
         cache.record(&board, Color::Black, true, 9, 2, 3);
         cache.record(&board, Color::White, true, 9, 2, 3);
         cache.record(&board, Color::White, false, 9, 2, 3);
@@ -116,11 +153,12 @@ impl Drop for ShadowCache {
     fn drop(&mut self) {
         if self.enabled && std::env::var_os("RT_HS2_SHADOW_STATS").is_some() {
             eprintln!(
-                "hs2_shadow writes={} updates={} replacements={} capacity={}",
+                "hs2_shadow writes={} updates={} replacements={} capacity={} rank_changes={}",
                 self.writes,
                 self.updates,
                 self.replacements,
-                self.slots.len()
+                self.slots.len(),
+                self.rank_changes
             );
         }
     }
