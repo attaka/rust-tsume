@@ -5,6 +5,15 @@
 //! reachable tsume graph, so results here are sound claims (bounded only by
 //! the node `cap`), unlike the budget-bounded alternative checking in
 //! `derive_sakui`.
+//!
+//! # Game semantics presupposed
+//! The oracle models tsume as a finite reachability game over a *positional*
+//! state key (board squares + hands + side to move); history is not part of
+//! the key. Mate is the least fixed point: a cycle (repetition / sennichite)
+//! is a defender escape, hence `NoMate`. This is a working model, not a
+//! formally verified one — agreement with the shogi rules rests on
+//! differential tests, and the GHI/千日手 treatment is a known open item,
+//! not a proven property.
 
 use crate::board::Board;
 use crate::movegen::checking_moves;

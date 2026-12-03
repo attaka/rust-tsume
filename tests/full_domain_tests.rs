@@ -62,3 +62,39 @@ fn tiny_cap_yields_unknown_never_nomate() {
         FirstMoveUniqueness::Unknown
     );
 }
+
+#[test]
+fn one_mate_plus_unknown_is_unknown() {
+    // Exactly one mating move (G*5b, per sakui_derive_line_tests), but the
+    // other checking gold drops have NoMate proofs exceeding the cap, so the
+    // result is Unknown: never Unique (requires proving the rest non-mate)
+    // and never NoMate.
+    let board = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b G 1").unwrap();
+    assert_eq!(
+        first_move_uniqueness(&board, 100_000),
+        FirstMoveUniqueness::Unknown
+    );
+}
+
+#[test]
+fn two_mates_plus_unknown_is_multiple() {
+    // Cap 2 is too small to resolve the non-mating checks (they would be
+    // Unknown), but the two mating moves still resolve (mated children), so
+    // the result is Multiple.
+    let board = Board::from_sfen("8k/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
+    assert_eq!(
+        first_move_uniqueness(&board, 2),
+        FirstMoveUniqueness::Multiple
+    );
+}
+
+#[test]
+fn zero_checking_moves_is_nomate() {
+    // No legal checking move at all (both kings, empty hands): the empty
+    // checking-move set means no mating move, so NoMate.
+    let board = Board::from_sfen("9/9/9/9/4k4/9/9/9/4K4 b - 1").unwrap();
+    assert_eq!(
+        first_move_uniqueness(&board, 100_000),
+        FirstMoveUniqueness::NoMate
+    );
+}
