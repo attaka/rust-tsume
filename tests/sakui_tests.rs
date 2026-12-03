@@ -204,6 +204,61 @@ fn mudaai_pair_midline_defence_counted_as_escape_known_limitation() {
 }
 
 #[test]
+fn mudaai_pair_midline_minimal_counterexample() {
+    // Minimised form of the known limitation above (P0 analysis,
+    // Issue #55): greedy piece removal / relocation preserving the
+    // full phenomenon reduces the originally found instance to four
+    // pieces -- gote king 1a, bishop 3d, lance 3e, rook 2i, gote hand
+    // pawn. The sente king is inessential and the lance tightens from
+    // 3h to 3e; bishop, lance, rook and the king are all essential.
+    // This test pins the minimal reproduction so the limitation has a
+    // smallest permanent witness; the test above keeps the originally
+    // found instance. Both must flip together when the alternative
+    // search learns modulo counting (Issue #55 (A)/(B)).
+    //
+    // Defence accounting at ply 2 (9 legal defences): the claimed
+    // 1a2a, plus 8 alternatives of which exactly 2 mate strictly --
+    // 1a2b, and P*1b, whose capture 1i1b+ promotes and the dragon
+    // covers 2a. The escapes are exactly the interpositions
+    // P*1c..P*1h: each mates modulo via the long line asserted below
+    // (the promoted bishop 3d1b+ covers 2b with its orthogonal step),
+    // and after each capture the real defence 1a2a remains, so the
+    // terminal mate-modulo shortcut cannot absorb the pair.
+    let board = Board::from_sfen("8k/9/9/6B2/6L2/9/9/9/7R1 b p 1").unwrap();
+    let claimed = usi_line("2i1i 1a2a 3d1b+");
+    assert!(verify_line_modulo(&board, &claimed));
+    for sq in ["1c", "1d", "1e", "1f", "1g", "1h"] {
+        let long = usi_line(&format!("2i1i P*{sq} 1i{sq} 1a2a 3d1b+"));
+        assert!(verify_line_modulo(&board, &long), "long line through P*{sq}");
+        let (filtered, removed) = filter_pv(&board, &long);
+        assert_eq!(removed, 1, "P*{sq} pair must be futile");
+        assert_eq!(filtered, claimed, "P*{sq} line must filter to the claimed line");
+    }
+    let pos1 = board.apply(claimed[0]);
+    let mut memo = HashMap::new();
+    assert!(
+        modulo_oracle::d_mates(&pos1, 2, &mut memo, 0),
+        "every defence mates modulo within the nominal remaining length"
+    );
+    let mut cur = board.clone();
+    for m in usi_line("2i1i P*1c 1i1c") {
+        cur = cur.apply(m);
+    }
+    assert!(!is_mated(&cur));
+    assert_eq!(is_mate_modulo_checked(&cur), Some(false));
+    // Current behaviour (the limitation), with the exact accounting.
+    let report = verify_sakui(&board, &claimed);
+    assert!(report.line_valid);
+    assert_eq!(report.defences.len(), 1);
+    assert_eq!(report.defences[0].alternatives, 8);
+    assert_eq!(report.defences[0].mating_alternatives, 2);
+    assert_eq!(report.defences[0].unknown_alternatives, 0);
+    assert!(!report.defences[0].ok);
+    assert!(report.attackers.iter().all(|a| a.ok));
+    assert!(!report.holds);
+}
+
+#[test]
 fn mudaai_interposition_is_not_a_false_alternative() {
     // Review P2: the same composed mate in one, written with the futile
     // interposition P*1e / 1f1e, must not turn the longer 1d3b+ into a
