@@ -1029,6 +1029,25 @@ pub fn verify_disproof_certificate(
     Ok(seen.len() == cert.len())
 }
 
+/// A certified (terminal) disproof fact exported from the proof TT
+/// (see [`TtSolver::export_disproof_facts`]). The hand bounds are
+/// attacker-relative packed hands, verbatim from the TT entry: the
+/// fact certifies "no forced mate" for every position with the same
+/// board whose attacker hand is component-wise `<= hand_atk` and
+/// whose defender hand is component-wise `>= hand_def` — exactly the
+/// coverage rule of the proof TT's own dominance lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TtDisproofFact {
+    pub key_lo: u64,
+    pub key_hi: u64,
+    pub is_or: bool,
+    pub hand_atk: u32,
+    pub hand_def: u32,
+    /// Certified subtree size recorded on the entry; used only to
+    /// prioritize which facts are transferred under a count cap.
+    pub amount: u32,
+}
+
 pub struct TtSolver {
     tt: TtTable,
     attacker_color: Color,
@@ -1184,6 +1203,33 @@ impl TtSolver {
             est_ns_by_depth: self.est_ns_by_depth.clone(),
             pn_trace: self.pn_trace.clone(),
         }
+    }
+
+    /// Export the live terminal (`dn == 0`, `pn != 0`) entries of the
+    /// proof TT as certified disproof facts (Method A transfer). Each
+    /// fact is verbatim: the board hashes, the node kind, and the
+    /// attacker-relative hand bounds under which the disproof was
+    /// certified (`hand_atk` is the attacker hand cap, `hand_def` is
+    /// the defender hand need), plus the certified subtree size
+    /// (`amount`) used only to prioritize the transfer. Terminal
+    /// entries are hd-free by the store-time invariant.
+    pub fn export_disproof_facts(&self) -> Vec<TtDisproofFact> {
+        let mut out = Vec::new();
+        for cluster in &self.tt.clusters {
+            for e in cluster {
+                if e.valid() && e.dn == 0 && e.pn != 0 {
+                    out.push(TtDisproofFact {
+                        key_lo: e.key_lo,
+                        key_hi: e.key_hi,
+                        is_or: e.is_or(),
+                        hand_atk: e.hand_atk,
+                        hand_def: e.hand_def,
+                        amount: e.amount,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Verified solve: runs the raw search, then only returns a definite
@@ -2905,5 +2951,71 @@ mod tests {
             Err(StopReason::MemoryBudget) => {}
             Err(other) => panic!("unexpected stop reason: {other:?}"),
         }
+    }
+
+    #[test]
+    fn export_disproof_facts_never_exports_history_dependent_entries() {
+        // Regression (Method A independent review, condition 2b): the
+        // proof -> refine transfer relies on the proof TT's store
+        // discipline — a `dn == 0` entry is stored only from a clear
+        // aggregation (every child `!hd` with `dh` present) or from a
+        // true leaf, and terminal stores mask the hd bit. This
+        // repetition-prone position (rook vs bare king) makes the
+        // search store history-dependent aggregates, so the export is
+        // exercised exactly where repetition-derived contamination
+        // could enter. Every exported fact must come from an hd-free
+        // terminal entry, and the export must cover all of them.
+        let board = Board::from_sfen("9/9/9/9/4k4/9/9/9/4R4 b - 1").unwrap();
+        let mut solver = TtSolver::new(4);
+        solver.configure(true, true, 2_000_000, None, None);
+        let _ = solver.solve_verified(&board, &mut Control::unlimited());
+
+        let mut hd_entries = 0usize;
+        let mut terminal: Vec<(u64, u64, bool, u32, u32, u32)> = Vec::new();
+        for cluster in &solver.tt.clusters {
+            for e in cluster {
+                if !e.valid() {
+                    continue;
+                }
+                if e.hd() {
+                    hd_entries += 1;
+                }
+                if e.dn == 0 && e.pn != 0 {
+                    assert!(
+                        !e.hd(),
+                        "terminal disproof entry must be history-independent"
+                    );
+                    terminal.push((
+                        e.key_lo,
+                        e.key_hi,
+                        e.is_or(),
+                        e.hand_atk,
+                        e.hand_def,
+                        e.amount,
+                    ));
+                }
+            }
+        }
+        assert!(
+            hd_entries > 0,
+            "precondition: the search must store history-dependent entries"
+        );
+        assert!(
+            !terminal.is_empty(),
+            "precondition: the search must store terminal disproof entries"
+        );
+
+        let mut exported: Vec<(u64, u64, bool, u32, u32, u32)> = solver
+            .export_disproof_facts()
+            .iter()
+            .map(|f| {
+                (
+                    f.key_lo, f.key_hi, f.is_or, f.hand_atk, f.hand_def, f.amount,
+                )
+            })
+            .collect();
+        terminal.sort();
+        exported.sort();
+        assert_eq!(exported, terminal);
     }
 }

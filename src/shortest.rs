@@ -209,12 +209,29 @@ struct IndexedProof {
 ///
 /// Unverified external disproof insertion is intentionally disallowed: external callers
 /// must use [`SharedBounds::record_verified_disproof`].
+/// A certified unbounded disproof fact transferred verbatim from the
+/// proof TT (Method A). Keyed by board hashes with attacker-relative
+/// packed hand bounds, exactly as stored in the proof TT entry: the
+/// fact covers a query position with the same board whose attacker
+/// hand is component-wise `<= hand_atk` and whose defender hand is
+/// component-wise `>= hand_def` (the proof TT's own dominance
+/// coverage rule). The bounds are never widened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TransferredDisproof {
+    pub key_lo: u64,
+    pub key_hi: u64,
+    pub is_or: bool,
+    pub hand_atk: u32,
+    pub hand_def: u32,
+}
+
 pub struct SharedBounds {
     attacker: Color,
     entries: HashMap<ExactBoardKey, BoundEntry>,
     dom: HashMap<u64, Vec<BoundedDomEntry>>,
     proofs: HashMap<ExactBoardKey, IndexedProof>,
     use_dominance: bool,
+    transferred: Vec<TransferredDisproof>,
 }
 
 impl SharedBounds {
@@ -225,7 +242,56 @@ impl SharedBounds {
             dom: HashMap::new(),
             proofs: HashMap::new(),
             use_dominance,
+            transferred: Vec::new(),
         }
+    }
+
+    /// Record a certified unbounded disproof transferred verbatim
+    /// from the proof TT (Method A). The only producer is
+    /// `TtSolver::export_disproof_facts`, which exports live terminal
+    /// (`dn == 0`, `pn != 0`) entries only, so no estimate ever enters
+    /// through this path.
+    ///
+    /// Soundness basis: a `dn == 0` entry is stored only from a clear
+    /// aggregation (every child certified with `dh` present and no
+    /// history dependence) or from a true leaf, and the store path
+    /// forces the history-dependence flag off for terminal values, so
+    /// repetition-derived disproofs — generated history-dependent and
+    /// never satisfying the clear condition — cannot be among the
+    /// exported facts. The facts are seeded into every minimization
+    /// iteration's `BoundedTt` by `seed_bounds_into_tt` with
+    /// `disproven_len = MateLen::UNBOUNDED`, under the same dominance
+    /// coverage rule the proof TT itself used; the bounds are never
+    /// widened.
+    ///
+    /// Residual risk: unlike [`SharedBounds::record_verified_disproof`]
+    /// and the `CertifiedAcyclic` seeding path, this transfer performs
+    /// no independent certificate re-verification at record time; it
+    /// relies on the proof TT's store discipline — the same trust the
+    /// engine itself places in its internal disproof lookups, but
+    /// weaker than the root `NoMate` verification boundary, which
+    /// re-verifies a `DisproofCertificate` without consulting the TT.
+    /// If the proof TT's history-dependence propagation or hand-bounds
+    /// composition contained an implementation error, this path has no
+    /// independent check that would catch it. The exposure is limited
+    /// to the minimality claim (L2): the root verdict (mate existence,
+    /// L1) and the certified upper bound never depend on the seeds,
+    /// because every bound improvement in the minimization loop still
+    /// passes the proof-DAG verification; a wrong seed can only make
+    /// the bounded search report a disproof at `best - 2` that does
+    /// not hold, i.e. corrupt `pv_minimal`. Note also that
+    /// dominance-routed disproofs are conditionally sound under the
+    /// GHI stopgap (AGENTS.md Theorem 2 caveat).
+    ///
+    /// The transfer is gated by `DfpnSolver::set_tt_disproof_transfer`
+    /// (default off); default-on adoption is decided separately on
+    /// the 50-problem benchmark.
+    pub(crate) fn record_transferred_disproof(&mut self, fact: TransferredDisproof) {
+        self.transferred.push(fact);
+    }
+
+    pub(crate) fn transferred_disproofs(&self) -> &[TransferredDisproof] {
+        &self.transferred
     }
 
     pub fn attacker(&self) -> Color {

@@ -105,6 +105,18 @@ const EST_CLAMP: u32 = 1_000_000;
 /// via [`DfpnSolver::set_salvage_deadline_ms`].
 pub const SALVAGE_DEADLINE_MS: u64 = 1_000;
 
+/// Method A: maximum number of certified disproof facts transferred
+/// from the proof TT into Phase S `SharedBounds`, chosen
+/// largest-certified-subtree first (`amount` descending). 16,384 is
+/// 6.25% of the default `BoundedTt` capacity (1<<15 clusters x 8 ways
+/// = 262,144 slots). The value was fixed by the mitigation experiment
+/// (Issue #25 comment 7383868275): at this cap, z053's ExactMinimal
+/// reach fully recovered to the transfer-off level while z211 kept
+/// reaching ExactMinimal, and the independent review (Issue #25
+/// comment 7384051693) approved merging Method A with this cap behind
+/// a default-off flag.
+pub const TT_DISPROOF_TRANSFER_CAP: usize = 16_384;
+
 /// How `DfpnSolver` computes initial `(pn, dn)` priors on newly created nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EstMode {
@@ -377,6 +389,21 @@ pub struct DfpnSolver {
     use_tt_engine: bool,
     /// Transposition table size in MiB when `use_tt_engine` is enabled.
     tt_mb: usize,
+    /// Method A (default off): transfer certified disproof facts from
+    /// the proof TT into Phase S `SharedBounds` at the proof/refine
+    /// boundary. When off, no facts are exported or recorded and
+    /// behavior is unchanged.
+    tt_disproof_transfer: bool,
+    /// Facts exported by the most recent fresh TT proof on this
+    /// instance, retained so a warm (proof-pieces cache-hit) refine of
+    /// the same root board can reuse them. Guarded by
+    /// `tt_disproof_facts_root` (the root board's hash) so facts are
+    /// never applied to a different position's refine.
+    tt_disproof_facts: Vec<crate::tt_dfpn::TtDisproofFact>,
+    tt_disproof_facts_root: u64,
+    /// Optional override of [`TT_DISPROOF_TRANSFER_CAP`]
+    /// (`None` = compiled default).
+    tt_disproof_transfer_cap: Option<usize>,
 }
 
 /// Independent resource cap for root fallback `build_proof_for_with_control`
@@ -1017,6 +1044,10 @@ impl DfpnSolver {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(DEFAULT_TT_MB)
                 .max(1),
+            tt_disproof_transfer: false,
+            tt_disproof_facts: Vec::new(),
+            tt_disproof_facts_root: 0,
+            tt_disproof_transfer_cap: None,
         }
     }
 
@@ -1281,6 +1312,31 @@ impl DfpnSolver {
 
     pub fn set_disproof_seed_budget(&mut self, budget: Option<u64>) {
         self.disproof_seed_budget = budget;
+    }
+
+    /// Method A: enable transferring certified disproof facts from
+    /// the proof TT into Phase S minimization (see
+    /// [`TT_DISPROOF_TRANSFER_CAP`]). Default off; when off, behavior
+    /// is identical to the unmodified solver.
+    pub fn set_tt_disproof_transfer(&mut self, on: bool) {
+        self.tt_disproof_transfer = on;
+    }
+
+    pub fn tt_disproof_transfer(&self) -> bool {
+        self.tt_disproof_transfer
+    }
+
+    /// Override the transfer cap (number of retained facts, `amount`
+    /// descending). `None` restores the compiled default
+    /// [`TT_DISPROOF_TRANSFER_CAP`].
+    pub fn set_tt_disproof_transfer_cap(&mut self, cap: Option<usize>) {
+        self.tt_disproof_transfer_cap = cap;
+    }
+
+    /// Number of disproof facts currently retained for transfer
+    /// (0 until a fresh TT proof runs with the transfer enabled).
+    pub fn tt_disproof_facts_len(&self) -> usize {
+        self.tt_disproof_facts.len()
     }
 
     pub fn last_shortest_stats(&self) -> Option<&ShortestStats> {
@@ -1774,6 +1830,23 @@ impl DfpnSolver {
                         pv_minimal: false,
                     };
                 }
+                // Method A: at the proof/refine boundary, export the
+                // proof TT's live certified disproof facts (terminal
+                // entries only, verbatim hand bounds) so `refine_mate`
+                // can transfer them into `SharedBounds`. Largest
+                // certified subtrees first, capped; the facts are
+                // retained on the instance (guarded by the root board
+                // hash) for a warm refine of the same board.
+                if self.tt_disproof_transfer {
+                    let mut facts = engine.export_disproof_facts();
+                    facts.sort_by_key(|f| std::cmp::Reverse(f.amount));
+                    facts.truncate(
+                        self.tt_disproof_transfer_cap
+                            .unwrap_or(TT_DISPROOF_TRANSFER_CAP),
+                    );
+                    self.tt_disproof_facts = facts;
+                    self.tt_disproof_facts_root = board.hash;
+                }
                 self.refine_mate(
                     board,
                     vp.pv,
@@ -1959,6 +2032,30 @@ impl DfpnSolver {
                                 seeded_count = 0;
                             }
                         }
+                    }
+                    // Method A: transfer the certified disproof facts
+                    // exported from the proof TT at the proof/refine
+                    // boundary (retained on this instance for a warm
+                    // refine of the same root board) into
+                    // `SharedBounds`. They are seeded verbatim into
+                    // every iteration's `BoundedTt` by
+                    // `seed_bounds_into_tt`.
+                    if self.tt_disproof_transfer
+                        && self.tt_disproof_facts_root == board.hash
+                        && !self.tt_disproof_facts.is_empty()
+                    {
+                        for fact in &self.tt_disproof_facts {
+                            bounds.record_transferred_disproof(
+                                crate::shortest::TransferredDisproof {
+                                    key_lo: fact.key_lo,
+                                    key_hi: fact.key_hi,
+                                    is_or: fact.is_or,
+                                    hand_atk: fact.hand_atk,
+                                    hand_def: fact.hand_def,
+                                },
+                            );
+                        }
+                        seeded_count += self.tt_disproof_facts.len();
                     }
                     // Use a dedicated Control for minimization so a NodeBudget / MemoryBudget
                     // sticky stop inside `seed_ctl` never aborts Phase S minimization, while
@@ -4315,5 +4412,45 @@ mod tests {
             elapsed <= bound,
             "solve took {elapsed:?}, exceeding deadline + salvage cap + margin ({bound:?})"
         );
+    }
+
+    #[test]
+    fn tt_disproof_transfer_cap_keeps_largest_certified_subtrees() {
+        // Regression (Method A independent review, condition 2c): with
+        // a cap below the exported count, exactly `cap` facts are
+        // retained, in `amount`-descending order, and they are the
+        // top-`cap` of the uncapped retention on the same position
+        // (the search is deterministic under a fixed configuration).
+        let b = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+
+        let mut uncapped = DfpnSolver::new(10_000_000);
+        uncapped.set_use_tt_engine(true);
+        uncapped.set_tt_mb(4);
+        uncapped.set_tt_disproof_transfer(true);
+        let _ = uncapped.solve(&b);
+        let total = uncapped.tt_disproof_facts_len();
+        assert!(
+            total > 3,
+            "precondition: the position must export more than 3 facts, got {total}"
+        );
+        let full_amounts: Vec<u32> = uncapped
+            .tt_disproof_facts
+            .iter()
+            .map(|f| f.amount)
+            .collect();
+        assert!(
+            full_amounts.windows(2).all(|w| w[0] >= w[1]),
+            "retained facts must be amount-descending: {full_amounts:?}"
+        );
+
+        let mut capped = DfpnSolver::new(10_000_000);
+        capped.set_use_tt_engine(true);
+        capped.set_tt_mb(4);
+        capped.set_tt_disproof_transfer(true);
+        capped.set_tt_disproof_transfer_cap(Some(3));
+        let _ = capped.solve(&b);
+        assert_eq!(capped.tt_disproof_facts_len(), 3);
+        let capped_amounts: Vec<u32> = capped.tt_disproof_facts.iter().map(|f| f.amount).collect();
+        assert_eq!(capped_amounts, full_amounts[..3]);
     }
 }

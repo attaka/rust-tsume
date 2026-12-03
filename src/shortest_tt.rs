@@ -2389,6 +2389,28 @@ pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use
             );
         }
     }
+    // Method A: certified unbounded disproofs transferred verbatim
+    // from the proof TT. Same store shape as the `SharedBounds`
+    // disproof entries above (`disproven_len = UNBOUNDED`, never
+    // widened); the hand bounds are already attacker-relative,
+    // exactly as the proof TT stored them.
+    for f in bounds.transferred_disproofs() {
+        tt.store(
+            f.key_lo,
+            f.key_hi,
+            f.is_or,
+            f.hand_atk,
+            f.hand_def,
+            INF,
+            0,
+            MateLen::UNBOUNDED,
+            MateLen::UNBOUNDED_PLUS_1,
+            MateLen::MINUS_1,
+            1,
+            None,
+            use_dom,
+        );
+    }
     if use_guidance {
         for (k, ip) in &bounds.proofs {
             let plen = MateLen::from_plies(ip.exact_plies);
