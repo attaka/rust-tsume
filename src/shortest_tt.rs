@@ -203,6 +203,20 @@ enum BLookupHit {
     Miss,
 }
 
+/// Upper bound on the cluster count honored by [`BoundedTt::with_clusters`].
+/// `RT_MIN_TT_CLUSTERS` is a power-of-two cluster count for capacity
+/// experiments; requests above this bound (≈1.6 GiB of clusters) are rejected
+/// so an oversized value cannot overflow the `Vec` byte size and panic with
+/// "capacity overflow" (regression: `RT_MIN_TT_CLUSTERS=2^63`).
+pub(super) const MAX_TT_CLUSTERS: usize = 1 << 22;
+
+/// Clamp a requested cluster count to a safe power of two in
+/// `[64, MAX_TT_CLUSTERS]`. Kept separate from the allocation so the bound is
+/// unit-testable without allocating gigabytes.
+pub(super) fn clamp_cluster_count(requested: usize) -> usize {
+    requested.min(MAX_TT_CLUSTERS).next_power_of_two().max(64)
+}
+
 pub(super) struct BoundedTt {
     clusters: Vec<BCluster>,
     mask: usize,
@@ -212,7 +226,7 @@ pub(super) struct BoundedTt {
 
 impl BoundedTt {
     pub(super) fn with_clusters(num_clusters: usize) -> Self {
-        let n = num_clusters.next_power_of_two().max(64);
+        let n = clamp_cluster_count(num_clusters);
         Self {
             clusters: vec![BCluster::default(); n],
             mask: n - 1,
@@ -2136,5 +2150,26 @@ pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_cluster_count_bounds_oversized_requests() {
+        // Regression: `RT_MIN_TT_CLUSTERS=2^63` (i64::MAX + 1) used to pass the
+        // power-of-two filter in `min_tt_clusters` and panic with
+        // "capacity overflow" on `vec![BCluster::default(); 2^63]`.
+        assert_eq!(clamp_cluster_count(1 << 63), MAX_TT_CLUSTERS);
+        assert_eq!(clamp_cluster_count(usize::MAX), MAX_TT_CLUSTERS);
+        assert_eq!(clamp_cluster_count(MAX_TT_CLUSTERS), MAX_TT_CLUSTERS);
+        assert_eq!(clamp_cluster_count(MAX_TT_CLUSTERS + 1), MAX_TT_CLUSTERS);
+        assert_eq!(clamp_cluster_count(0), 64);
+        assert_eq!(clamp_cluster_count(1), 64);
+        assert_eq!(clamp_cluster_count(64), 64);
+        assert_eq!(clamp_cluster_count(65), 128);
+        assert_eq!(clamp_cluster_count(100), 128);
     }
 }
