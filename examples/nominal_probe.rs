@@ -66,9 +66,10 @@ fn run_probe(name: &str, board: &Board) {
     let cap = 1_000_000usize;
     for policy in NominalPolicy::all() {
         let report = nominal_solve(board, cap, policy);
-        let tag = match (policy.yardstick, policy.delta, policy.empty_real_fold) {
-            (a, b, c) => format!("{a:?}/{b:?}/{c:?}"),
-        };
+        let tag = format!(
+            "{:?}/{:?}/{:?}",
+            policy.yardstick, policy.delta, policy.empty_real_fold
+        );
         match report.verdict {
             NominalVerdict::ExactMate { nominal, strict } => {
                 println!(
