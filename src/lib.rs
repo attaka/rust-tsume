@@ -7,6 +7,7 @@ pub mod features;
 pub mod kif;
 pub mod movegen;
 pub mod mudaai;
+pub mod nominal_oracle;
 pub mod oracle;
 pub mod piece;
 pub mod proof;
