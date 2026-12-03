@@ -205,9 +205,12 @@ enum BLookupHit {
 
 /// Upper bound on the cluster count honored by [`BoundedTt::with_clusters`].
 /// `RT_MIN_TT_CLUSTERS` is a power-of-two cluster count for capacity
-/// experiments; requests above this bound (≈1.6 GiB of clusters) are rejected
-/// so an oversized value cannot overflow the `Vec` byte size and panic with
-/// "capacity overflow" (regression: `RT_MIN_TT_CLUSTERS=2^63`).
+/// experiments; requests above this bound (≈1.5 GiB of clusters) are clamped
+/// to it on every path — the constructor argument via
+/// [`clamp_cluster_count`] and the env knob via
+/// `shortest::resolve_min_tt_clusters` — so an oversized value cannot
+/// overflow the `Vec` byte size and panic with "capacity overflow"
+/// (regression: `RT_MIN_TT_CLUSTERS=2^63`).
 pub(super) const MAX_TT_CLUSTERS: usize = 1 << 22;
 
 /// Clamp a requested cluster count to a safe power of two in
