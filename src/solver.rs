@@ -251,6 +251,66 @@ impl Solver {
         SolveResult::NoMateWithinDepth { nodes: last_nodes }
     }
 
+    /// Defender-root form of [`Solver::solve`]: the side to move is
+    /// the defender, and `board` must be in check. `Mate` means every
+    /// defence ends in mate within `max_plies` plies counted from
+    /// this node, under the same accounting the search applies below
+    /// an attacker move; `NoMateWithinDepth` means some defence
+    /// provably escapes that bound; `Unknown` means the node budget
+    /// ran out first. The PV of a `Mate` result starts with a defence
+    /// and may be empty (the position is already strict mate or mate
+    /// modulo mudaai).
+    ///
+    /// This entry point exists so callers holding a defender node
+    /// (the sakui decider, Issue #55) can delegate the nominal
+    /// predicate to the exclusion search instead of re-implementing
+    /// its counting. It adds no semantics of its own.
+    pub fn solve_defender(&mut self, board: &Board, max_plies: usize) -> SolveResult {
+        let result = self.run_defender(board, max_plies);
+        // Safety net, mirroring `solve`: a returned PV is verified
+        // independently; if a transposition-table defect ever
+        // produced a bad line, redo the search once with the table
+        // disabled, and never present an unverified line as mate.
+        if let SolveResult::Mate { pv, .. } = &result {
+            if !verify_defender_pv(board, pv) && self.use_tt {
+                self.use_tt = false;
+                let retry = self.run_defender(board, max_plies);
+                if let SolveResult::Mate { pv: pv2, nodes, .. } = &retry {
+                    if !verify_defender_pv(board, pv2) {
+                        return SolveResult::Unknown { nodes: *nodes };
+                    }
+                }
+                return retry;
+            }
+        }
+        result
+    }
+
+    fn run_defender(&mut self, board: &Board, max_plies: usize) -> SolveResult {
+        self.mate_memo.clear();
+        self.fail_memo.clear();
+        self.futile_cache.clear();
+        self.rep_events = 0;
+        self.nodes = 0;
+        self.aborted = false;
+        let mut path = HashSet::new();
+        path.insert(board.key());
+        let found = if self.exclude_mudaai {
+            self.search_excl_defender(board, max_plies, &mut path)
+        } else {
+            self.search(board, max_plies, false, &mut path)
+        };
+        match found {
+            Some(pv) => SolveResult::Mate {
+                plies: pv.len(),
+                pv,
+                nodes: self.nodes,
+            },
+            None if self.aborted => SolveResult::Unknown { nodes: self.nodes },
+            None => SolveResult::NoMateWithinDepth { nodes: self.nodes },
+        }
+    }
+
     fn count_node(&mut self) -> bool {
         self.nodes += 1;
         if self.nodes > self.node_limit {
@@ -703,6 +763,18 @@ impl Solver {
 /// the verification for PVs produced in mudaai-exclusion mode.
 pub fn verify_pv_excl(board: &Board, pv: &[Move]) -> bool {
     crate::mudaai::verify_line_modulo(board, pv)
+}
+
+/// Independent verification of a PV returned from a defender node
+/// ([`Solver::solve_defender`]): the attacker is the side *not* to
+/// move at `board`. An empty PV claims the position is already
+/// strict mate or mate modulo mudaai; a non-empty PV must replay to
+/// strict mate or mate modulo under the role-explicit line verifier.
+fn verify_defender_pv(board: &Board, pv: &[Move]) -> bool {
+    if pv.is_empty() {
+        return is_mated(board) || crate::mudaai::is_mate_modulo(board);
+    }
+    crate::mudaai::verify_line_modulo_for(board, pv, board.turn.opp())
 }
 
 /// Independently verify a claimed mate line: every attacker move is a
