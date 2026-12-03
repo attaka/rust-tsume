@@ -99,6 +99,11 @@ fn check(board: &Board, proof: &Proof, attacker: Color) -> bool {
     check_strict_ctl(board, proof, attacker, &mut ctl).unwrap_or(false)
 }
 
+/// Covering verification uses the same recursion depth cap as TT proof
+/// extraction (`tt_dfpn::MAX_EXTRACT_DEPTH`). Deeper traversal returns
+/// `Ok(None)`.
+const MAX_VERIFY_DEPTH: usize = 2048;
+
 /// Integrated single-pass covering validation, current-board upper-bound
 /// computation, and longest-line extraction (Phase A-2).
 ///
@@ -117,7 +122,8 @@ pub fn verify_proof_covering(
     ctl: &mut Control,
 ) -> Result<Option<VerifiedProof>, StopReason> {
     let start_nodes = ctl.nodes_used();
-    let Some((upper_bound, mut rev_pv)) = verify_covering_rec(board, proof, attacker, ctl)? else {
+    let Some((upper_bound, mut rev_pv)) = verify_covering_rec(board, proof, attacker, ctl, 0)?
+    else {
         return Ok(None);
     };
     rev_pv.reverse();
@@ -133,7 +139,11 @@ fn verify_covering_rec(
     proof: &Proof,
     attacker: Color,
     ctl: &mut Control,
+    depth: usize,
 ) -> Result<Option<(usize, Vec<Move>)>, StopReason> {
+    if depth > MAX_VERIFY_DEPTH {
+        return Ok(None);
+    }
     ctl.step()?;
     match proof {
         Proof::Mated => {
@@ -151,7 +161,7 @@ fn verify_covering_rec(
                 return Ok(None);
             }
             let Some((sub_ub, mut rev_pv)) =
-                verify_covering_rec(&board.apply(*mv), child, attacker, ctl)?
+                verify_covering_rec(&board.apply(*mv), child, attacker, ctl, depth + 1)?
             else {
                 return Ok(None);
             };
@@ -176,7 +186,7 @@ fn verify_covering_rec(
                     return Ok(None);
                 };
                 let Some((sub_ub, sub_rev_pv)) =
-                    verify_covering_rec(&board.apply(mv), sub, attacker, ctl)?
+                    verify_covering_rec(&board.apply(mv), sub, attacker, ctl, depth + 1)?
                 else {
                     return Ok(None);
                 };
@@ -967,6 +977,7 @@ pub fn specialize_proof_dag_for_controlled(
 
 type CoveringMemoVal = Option<(usize, Option<(Move, ProofId)>)>;
 
+#[allow(clippy::too_many_arguments)]
 fn verify_dag_covering_rec(
     board: &Board,
     id: ProofId,
@@ -975,7 +986,11 @@ fn verify_dag_covering_rec(
     visiting: &mut [bool],
     memo: &mut HashMap<(ProofId, ExactBoardKey), CoveringMemoVal>,
     ctl: &mut Control,
+    depth: usize,
 ) -> Result<Option<usize>, StopReason> {
+    if depth > MAX_VERIFY_DEPTH {
+        return Ok(None);
+    }
     ctl.step()?;
     let idx = id.0 as usize;
     if idx >= dag.nodes.len() || visiting[idx] {
@@ -1008,6 +1023,7 @@ fn verify_dag_covering_rec(
                 visiting,
                 memo,
                 ctl,
+                depth + 1,
             )? {
                 Ok(Some((1 + sub_ub, Some((*mv, *child)))))
             } else {
@@ -1041,6 +1057,7 @@ fn verify_dag_covering_rec(
                             visiting,
                             memo,
                             ctl,
+                            depth + 1,
                         )?
                         else {
                             failed = true;
@@ -1087,6 +1104,7 @@ pub fn verify_proof_dag_covering(
         &mut visiting,
         &mut memo,
         ctl,
+        0,
     )?
     else {
         return Ok(None);
