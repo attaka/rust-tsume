@@ -115,6 +115,16 @@ Issue #55 の修正仕様（別文書）に従う。
    降格済み（Issue #55）。今後も同型の読みをしない。
 3. ベンチ・表示で `proven_bound` や `pvlen` を公称手数と呼ぶ記述：
    表示層の混同として是正対象とする（本書 第2・3節の割当てを正とする）。
+4. `verify_line_modulo` の bool への潰れ（`src/mudaai.rs`）：
+   `verify_line_modulo_controlled` は `mate_modulo` の予算枯渇
+   （`MATE_MODULO_NODE_BUDGET`＝50,000 ノード・深さ40上限）、
+   期限、取消で `Err(StopReason)` を返すが、`verify_line_modulo_for`
+   はこれを `unwrap_or(false)` で `false` に潰す。このため
+   `verify_sakui` の `line_valid: false` は「手順が反証された」
+   ことと「検証が枯渇した」ことを区別できない。制御形 API は
+   `Result` で区別可能であり、三値の要約の導出では `Err` を
+   Unknown へ送らなければならない（本書 第4節の Incomplete の
+   定義による。振り分けの仕様は修正仕様文書 第4節1項に定める）。
 
 ## 5. 修正への含意
 

@@ -17,6 +17,18 @@ MateModulo(P, R)（P は玉方ノード、R は公称残り手数）である。
 - **No は不完全**：MateModulo が真でも No を返しうる（4駒反例で実証）。
   No は「厳密な導出が見つからなかった」ことにすぎず、modulo 意味論
   での否定の証明ではない。
+- **Yes の健全性の前提（未検証）**：Yes の健全性は、代替ノードの
+  述語の R（`sakui::nominal_remaining`）が真の公称残りであることを
+  前提とする。R は `mudaai::filter_pv` 経由で計算される。
+  `filter_pv_controlled` は候補手順の検証
+  （`verify_line_modulo_controlled`）が枯渇すると `Err(StopReason)`
+  を伝播させるが、公開形の `filter_pv` は `unwrap_or_else` で
+  畳みなしの手順（厳密長）を静かに返すため、R は厳密残りにまで
+  膨らみうる。その場合に決定される述語は MateModulo(P, R) では
+  なく MateModulo(P, R')（R' > R）であり、受け側の完全性検査が
+  健全でない方向に弱まる可能性がある。この経路が実作品で到達
+  可能かどうかは未計測であり、本項は確定した欠陥ではなく
+  未検証の前提として記録する（欠陥の主主張には影響しない）。
 
 帰結として、現行の判定が証明になるのは「全ての応手が Yes」の場合
 （受け完全性の証明）だけである。受け側の not-ok は反例の証明ではなく、
@@ -43,7 +55,11 @@ Incomplete／Unknown）を型に必要とする理由である。
 - 計算量：未決定の代替ノードごとに、公称深さ ≤ 残り手数の有界探索。
   最悪の場合は代替ノード数 × 個別探索の積になるが、高速な証明器
   （現行探索）で Yes が付いた代替手には不要であり、TT の共有で
-  緩和できる。実作品での到達性は第1段階の実測が裏付ける。
+  緩和できる。実作品での到達性の裏付けは、第1段階で両側認証が
+  完了した z177・z123 の範囲に限る（z045・z041 は第1段階では
+  600秒で両側とも Unknown であり、より長い手順での到達性は
+  確認されていない）。なお到達不能は Unknown に落ちるため
+  健全性には影響せず、到達性は完全性の側の問題である。
 - 実装リスク：既存の生産機械を再利用するため最も低い。意味論の
   読み（ポリシー）を固定する判断が前提になる。
 
@@ -121,7 +137,19 @@ Incomplete／Unknown）を型に必要とする理由である。
    ```rust
    pub enum SakuiOutcome { Complete, Incomplete, Unknown }
    ```
-   導出規則：`line_valid` が偽なら Incomplete（手順自体が反例）。
+   導出規則：手順の検証が反証された場合に限り Incomplete（手順
+   自体が反例）。ここで「反証」と「検証の枯渇」を区別すること。
+   現行の `line_valid`（`verify_line_modulo` の bool）は両方を
+   含む：`verify_line_modulo_controlled` は `mate_modulo` の
+   予算枯渇（`MATE_MODULO_NODE_BUDGET`＝50,000 ノード・深さ
+   40 上限）・期限・取消で `Err(StopReason)` を返すが、
+   `verify_line_modulo_for` はこれを `unwrap_or(false)` で
+   `false` に潰す。要約の導出には制御形の `Result` を用い、
+   `Ok(false)`（違法手・終端の手番不一致・詰み／mate modulo
+   でないことが検証された場合）を Incomplete とし、`Err` は
+   本書の Incomplete の定義（検証済みの反例を要する）に従い
+   Unknown へ送ること。bool の `line_valid` だけから
+   Incomplete を導いてはならない。
    いずれかの AltCheck に `unknown_alternatives > 0` があれば
    Unknown（ただし反例が確定している場合は Incomplete を優先する：
    受け側で「公称残り以内に詰まないこと」が決定器で証明された応手が
