@@ -172,7 +172,10 @@ fn check_separates_solution_from_completeness() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("solution: mate in 1"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("solution: nominal mate in 1"),
+        "stdout: {stdout}"
+    );
     assert!(
         stdout.contains("completeness: CompleteWithNotes"),
         "stdout: {stdout}"
@@ -197,7 +200,10 @@ fn check_reports_side_solution_separately() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("solution: mate in 1"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("solution: nominal mate in 1"),
+        "stdout: {stdout}"
+    );
     assert!(
         stdout.contains("completeness: Incomplete"),
         "stdout: {stdout}"

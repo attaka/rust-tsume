@@ -49,8 +49,12 @@ pub enum Defect {
 pub struct Solution {
     /// Nominal (mudaai-filtered) longest-defence line.
     pub line: Vec<Move>,
-    /// Proven forced-mate upper bound of the covering proof.
-    pub bound: usize,
+    /// Nominal mate length (`== line.len()`), the composed value.
+    pub nominal_len: usize,
+    /// Proven forced-mate upper bound under strict (mudaai-allowing) rules.
+    /// May exceed `nominal_len` when futile interpositions lengthen the
+    /// strict value (REQ-003: report both separately).
+    pub strict_bound: usize,
 }
 
 /// A completed check: the solution and the completeness assessment are
@@ -99,8 +103,9 @@ pub fn check_composition(board: &Board, node_limit: u64, alt_budget: u64) -> Che
             };
             CheckResult {
                 solution: Some(Solution {
+                    nominal_len: d.line.len(),
                     line: d.line,
-                    bound: d.bound,
+                    strict_bound: d.bound,
                 }),
                 completeness,
                 defects,

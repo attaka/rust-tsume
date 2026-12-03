@@ -151,10 +151,10 @@ fn main() {
             Some(sol) => {
                 let usi: Vec<String> = sol.line.iter().map(|m| m.to_usi()).collect();
                 println!(
-                    "solution: mate in {}: {} (bound={})",
-                    sol.line.len(),
+                    "solution: nominal mate in {}: {} (strict_bound={})",
+                    sol.nominal_len,
                     usi.join(" "),
-                    sol.bound
+                    sol.strict_bound
                 );
             }
             None => println!("solution: none (no mate proven)"),
