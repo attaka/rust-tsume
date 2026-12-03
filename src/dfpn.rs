@@ -425,6 +425,31 @@ pub struct SolveTimings {
     pub tt_est_calls_by_depth: Vec<u64>,
     pub tt_est_ns_by_depth: Vec<u64>,
     pub tt_pn_trace: Vec<(u64, u32, u32)>,
+    /// Probe experiment (`RT_GUIDE_PROBE_MODE`) statistics, copied
+    /// from the TT engine's search stats.
+    pub tt_probe_mode: String,
+    pub tt_probe_calls: u64,
+    pub tt_probe_expansions: u64,
+    pub tt_probe_moves: u64,
+    pub tt_probe_ns: u64,
+    pub tt_probe_terminals: u64,
+    pub tt_probe_fb_revisit: u64,
+    pub tt_probe_fb_cutoff: u64,
+    pub tt_probe_fb_budget: u64,
+    pub tt_probe_global_exhausted: bool,
+    pub tt_probe_groups: u64,
+    pub tt_probe_groups_disc: u64,
+    pub tt_probe_rank_changed: u64,
+    pub tt_probe_calls_by_ply: Vec<u64>,
+    pub tt_probe_exp_by_ply: Vec<u64>,
+    pub tt_probe_exp_by_probe_ply: Vec<u64>,
+    pub tt_probe_exhausted_at_visits: Option<u64>,
+    pub tt_probe_exhausted_at_ms: Option<u64>,
+    pub tt_probe_skip_parent_budget: u64,
+    pub tt_probe_skip_global_budget: u64,
+    pub tt_probe_truncated_calls: u64,
+    pub tt_probe_distinct_states: u64,
+    pub tt_probe_reprobes: u64,
 }
 
 pub(crate) fn sat_add(a: u32, b: u32) -> u32 {
@@ -1673,6 +1698,29 @@ impl DfpnSolver {
         self.last_timings.tt_est_calls_by_depth = stats.est_calls_by_depth.clone();
         self.last_timings.tt_est_ns_by_depth = stats.est_ns_by_depth.clone();
         self.last_timings.tt_pn_trace = stats.pn_trace.clone();
+        self.last_timings.tt_probe_mode = stats.probe_mode.to_string();
+        self.last_timings.tt_probe_calls = stats.probe_calls;
+        self.last_timings.tt_probe_expansions = stats.probe_expansions;
+        self.last_timings.tt_probe_moves = stats.probe_moves;
+        self.last_timings.tt_probe_ns = stats.probe_ns;
+        self.last_timings.tt_probe_terminals = stats.probe_terminals;
+        self.last_timings.tt_probe_fb_revisit = stats.probe_fb_revisit;
+        self.last_timings.tt_probe_fb_cutoff = stats.probe_fb_cutoff;
+        self.last_timings.tt_probe_fb_budget = stats.probe_fb_budget;
+        self.last_timings.tt_probe_global_exhausted = stats.probe_global_exhausted;
+        self.last_timings.tt_probe_groups = stats.probe_groups;
+        self.last_timings.tt_probe_groups_disc = stats.probe_groups_disc;
+        self.last_timings.tt_probe_rank_changed = stats.probe_rank_changed;
+        self.last_timings.tt_probe_calls_by_ply = stats.probe_calls_by_ply.to_vec();
+        self.last_timings.tt_probe_exp_by_ply = stats.probe_exp_by_ply.to_vec();
+        self.last_timings.tt_probe_exp_by_probe_ply = stats.probe_exp_by_probe_ply.to_vec();
+        self.last_timings.tt_probe_exhausted_at_visits = stats.probe_exhausted_at_visits;
+        self.last_timings.tt_probe_exhausted_at_ms = stats.probe_exhausted_at_ms;
+        self.last_timings.tt_probe_skip_parent_budget = stats.probe_skip_parent_budget;
+        self.last_timings.tt_probe_skip_global_budget = stats.probe_skip_global_budget;
+        self.last_timings.tt_probe_truncated_calls = stats.probe_truncated_calls;
+        self.last_timings.tt_probe_distinct_states = stats.probe_distinct_states;
+        self.last_timings.tt_probe_reprobes = stats.probe_reprobes;
         self.last_proof_ms = stats.proof_ms;
         self.last_timings.proof_search_us = stats.proof_us;
         self.max_depth = stats.max_depth;

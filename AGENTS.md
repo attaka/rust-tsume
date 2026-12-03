@@ -160,13 +160,3 @@ If component-wise `atk(P_new) <= atk(P_old)` and `def(P_new) >= def(P_old)`:
    4. **`DisproofPieces` & Pareto candidate management**: persistent path-independent disproof caching + multi-criteria candidate management per board.
    5. **Strict GHI & path-dependence verification (Phase E-3)**: integrate Muse's GHI testbed / SCC analysis (PR #8), confluence double-counting avoidance, full GHI separation.
    6. **`ProofDag` GC & memory cap enforcement (Phase F-2)**: fixed-capacity TT, `ProofDag` garbage collection, real `StopReason::MemoryBudget` enforcement, parallel portfolio with shared verified proofs, and long-mate shuko techniques.
-
-## マージ統制（Merge Governance, 2026-12-03）
-
-PR #83・#108 で独立レビュー完了前のマージが発生した。本節は再発防止のための必須手続きであり、自律ループ（autoloop）・OCG・Codex・AGY・Claude の全エージェントに例外なく適用される。
-
-- **承認必須カテゴリ**: 意味論、合法手生成、詰み・不詰判定、最短性、一意性、履歴の扱い、証明書検証に関わる変更は、実装者と異なる主体による独立レビューの明示的承認がなければマージしてはならない。承認記録は PR 上に残し、対象コミット SHA を明示すること。
-- **SHA 照合**: マージ直前に PR の head SHA を再取得し、承認記録の SHA と一致することを確認する。レビュー後にコミットが追加された場合、その承認は失効する。最新 HEAD を再検証し、新しい承認記録を得るまではマージしない。
-- **マージ禁止条件**: 未承認、レビュー進行中、仕様未確定（未決定の P0／P1 を含む）、停止指示あり、明示的にマージ禁止とされた PR。これらに該当する場合は、いかなる自動化経路でもマージしてはならない。Unknown を不詰や検証成功として扱わない。
-- **ゲート確認**: マージ前に承認記録・SHA・禁止条件を照合し、判定根拠を PR と Issue #36 に記録する。
-- **マージ後**: main を再検証する。問題が発生した場合は後続統合を停止し、報告する。

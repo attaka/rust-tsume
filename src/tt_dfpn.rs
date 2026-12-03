@@ -25,6 +25,82 @@ use std::time::Instant;
 const EST_CLAMP: u32 = 1_000_000;
 pub(crate) const MAX_HAND: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
 
+/// Experiment (H-B guidance, candidate 3): operating mode of the
+/// shallow-probe initial-estimate calibration, selected once per
+/// solver by `RT_GUIDE_PROBE_MODE`. `Off` (the default) never runs a
+/// probe and leaves the static-estimate path byte-for-byte identical
+/// to the pre-experiment engine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProbeMode {
+    Off,
+    /// Run probes and collect statistics only; initial values stay
+    /// exactly the static estimates (isolates the pure probe cost).
+    Measure,
+    /// Use probe results only as a bounded re-ranking signal among
+    /// siblings whose static selection key ties; `(pn, dn)` values
+    /// themselves are never modified.
+    Rank,
+    /// Substitute the (clamped) probe aggregate as the initial value.
+    Raw,
+}
+
+impl ProbeMode {
+    fn from_env() -> Self {
+        match std::env::var("RT_GUIDE_PROBE_MODE").ok().as_deref() {
+            Some("measure") => ProbeMode::Measure,
+            Some("rank") => ProbeMode::Rank,
+            Some("raw") => ProbeMode::Raw,
+            _ => ProbeMode::Off,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ProbeMode::Off => "off",
+            ProbeMode::Measure => "measure",
+            ProbeMode::Rank => "rank",
+            ProbeMode::Raw => "raw",
+        }
+    }
+}
+
+/// Fixed probe budgets (experiment constants, deliberately not
+/// env-tunable: no parameter sweep). One "expansion" is one probe node
+/// whose moves are generated.
+const PROBE_CHILD_EXPANSIONS: u32 = 32;
+/// Plies of probe expansion below the child being initialised.
+const PROBE_MAX_PLIES: usize = 4;
+/// Probes only run for children at most this many plies below the root.
+const PROBE_MAX_CHILD_PLY: usize = 8;
+/// Total probe expansions shared by all children of one parent.
+const PROBE_PARENT_EXPANSIONS: u32 = 256;
+/// Total probe expansions per `solve` call; once exhausted, every
+/// further initialisation falls back to the static estimate.
+const PROBE_GLOBAL_EXPANSIONS: u64 = 500_000;
+
+/// Per-parent probe budget, created by `search_inner` for one
+/// children-build episode and shared by that parent's `init_child`
+/// calls (initial awake set plus later delayed awakenings).
+struct ProbeParentBudget {
+    left: u32,
+    share: u32,
+}
+
+impl ProbeParentBudget {
+    fn new(awake_count: usize) -> Self {
+        let share = if awake_count == 0 {
+            PROBE_CHILD_EXPANSIONS
+        } else {
+            (PROBE_PARENT_EXPANSIONS / awake_count as u32)
+                .clamp(1, PROBE_CHILD_EXPANSIONS)
+        };
+        Self {
+            left: PROBE_PARENT_EXPANSIONS,
+            share,
+        }
+    }
+}
+
 /// Maximum recursion depth (in AND/OR node levels) for certificate
 /// extraction (`extract_rec` / `extract_disproof_rec`). Extraction is
 /// part of the certification boundary: it must fail (`None` / `false`,
@@ -823,6 +899,13 @@ struct ChildState {
     ph: Option<([u8; 7], [u8; 7])>,
     dh: Option<([u8; 7], [u8; 7])>,
     reprove_blocked: bool,
+    /// Raw probe aggregate `(pn, dn)` when this child was initialised
+    /// from the static path with the probe experiment active
+    /// (`RT_GUIDE_PROBE_MODE` != off); `None` otherwise. Probe values
+    /// are guidance material only: they may contain `0` / `INF` from
+    /// probe-local terminals and must never be consumed as definite
+    /// values by the shared search.
+    probe: Option<(u32, u32)>,
 }
 
 type SearchNodeOut = (
@@ -873,6 +956,49 @@ pub struct TtSearchStats {
     pub est_calls_by_depth: Vec<u64>,
     pub est_ns_by_depth: Vec<u64>,
     pub pn_trace: Vec<(u64, u32, u32)>,
+    /// Probe experiment (`RT_GUIDE_PROBE_MODE`) statistics; all zero
+    /// (and `probe_mode == "off"`) when the experiment is disabled.
+    pub probe_mode: &'static str,
+    pub probe_calls: u64,
+    pub probe_expansions: u64,
+    pub probe_moves: u64,
+    pub probe_ns: u64,
+    pub probe_terminals: u64,
+    pub probe_fb_revisit: u64,
+    pub probe_fb_cutoff: u64,
+    pub probe_fb_budget: u64,
+    pub probe_global_exhausted: bool,
+    pub probe_groups: u64,
+    pub probe_groups_disc: u64,
+    pub probe_rank_changed: u64,
+    /// Probe calls / probe expansions broken down by the probed
+    /// child's ply below the root (index 0..=8; probes only run at
+    /// ply <= `PROBE_MAX_CHILD_PLY`).
+    pub probe_calls_by_ply: [u64; 9],
+    pub probe_exp_by_ply: [u64; 9],
+    /// Probe expansions broken down by the ply inside the probe
+    /// (index 0 is the probed child itself).
+    pub probe_exp_by_probe_ply: [u64; 5],
+    /// Outer `visits` / elapsed ms at the moment the global probe
+    /// budget (`PROBE_GLOBAL_EXPANSIONS`) first reached zero;
+    /// `None` when the budget was never exhausted.
+    pub probe_exhausted_at_visits: Option<u64>,
+    pub probe_exhausted_at_ms: Option<u64>,
+    /// Probe initialisations skipped because the per-parent budget
+    /// was spent (the global budget still had room).
+    pub probe_skip_parent_budget: u64,
+    /// Probe initialisations skipped because the global budget was
+    /// already exhausted.
+    pub probe_skip_global_budget: u64,
+    /// Probes that consumed their entire per-child allowance (the
+    /// budget reached zero during the probe, so the cap was binding
+    /// or exactly met).
+    pub probe_truncated_calls: u64,
+    /// Distinct child states probed / probes of an already-probed
+    /// child state. Measurement only: the underlying record is never
+    /// read by the search (see the solver field).
+    pub probe_distinct_states: u64,
+    pub probe_reprobes: u64,
 }
 
 /// A positional defender strategy certifying `NoMate` under the engine
@@ -1061,6 +1187,39 @@ pub struct TtSolver {
     depth_rounds: bool,
     /// Ply cap of the current round (`None` = uncapped).
     depth_cap: Option<usize>,
+    /// Experiment (H-B guidance, candidate 3): shallow-probe
+    /// calibration mode (`RT_GUIDE_PROBE_MODE`); `Off` by default.
+    probe_mode: ProbeMode,
+    /// Remaining global probe-expansion budget for the current solve.
+    probe_global_left: u64,
+    probe_calls: u64,
+    probe_expansions: u64,
+    probe_moves: u64,
+    probe_ns: u64,
+    probe_terminals: u64,
+    probe_fb_revisit: u64,
+    probe_fb_cutoff: u64,
+    probe_fb_budget: u64,
+    probe_global_exhausted: bool,
+    probe_groups: u64,
+    probe_groups_disc: u64,
+    probe_rank_changed: u64,
+    probe_calls_by_ply: [u64; 9],
+    probe_exp_by_ply: [u64; 9],
+    probe_exp_by_probe_ply: [u64; 5],
+    probe_exhausted_at_visits: Option<u64>,
+    probe_exhausted_at_ms: Option<u64>,
+    probe_skip_parent_budget: u64,
+    probe_skip_global_budget: u64,
+    probe_truncated_calls: u64,
+    /// MEASUREMENT ONLY: hashes of child states a probe ran on,
+    /// kept solely so re-probes of the same state can be counted
+    /// for the experiment statistics. The search must NEVER read
+    /// this set (no membership test may influence any estimate,
+    /// threshold, ordering, or verdict); it is write-only from the
+    /// search's perspective.
+    probe_seen: HashSet<u64>,
+    probe_reprobes: u64,
 }
 
 impl TtSolver {
@@ -1093,6 +1252,30 @@ impl TtSolver {
                 .unwrap_or(0),
             depth_rounds: std::env::var("RT_GUIDE_ROUNDS").map(|v| v == "1").unwrap_or(false),
             depth_cap: None,
+            probe_mode: ProbeMode::from_env(),
+            probe_global_left: PROBE_GLOBAL_EXPANSIONS,
+            probe_calls: 0,
+            probe_expansions: 0,
+            probe_moves: 0,
+            probe_ns: 0,
+            probe_terminals: 0,
+            probe_fb_revisit: 0,
+            probe_fb_cutoff: 0,
+            probe_fb_budget: 0,
+            probe_global_exhausted: false,
+            probe_groups: 0,
+            probe_groups_disc: 0,
+            probe_rank_changed: 0,
+            probe_calls_by_ply: [0; 9],
+            probe_exp_by_ply: [0; 9],
+            probe_exp_by_probe_ply: [0; 5],
+            probe_exhausted_at_visits: None,
+            probe_exhausted_at_ms: None,
+            probe_skip_parent_budget: 0,
+            probe_skip_global_budget: 0,
+            probe_truncated_calls: 0,
+            probe_seen: HashSet::new(),
+            probe_reprobes: 0,
         }
     }
 
@@ -1154,6 +1337,29 @@ impl TtSolver {
         self.dom_disproof_hits = 0;
         self.aborted = false;
         self.path.clear();
+        self.probe_global_left = PROBE_GLOBAL_EXPANSIONS;
+        self.probe_calls = 0;
+        self.probe_expansions = 0;
+        self.probe_moves = 0;
+        self.probe_ns = 0;
+        self.probe_terminals = 0;
+        self.probe_fb_revisit = 0;
+        self.probe_fb_cutoff = 0;
+        self.probe_fb_budget = 0;
+        self.probe_global_exhausted = false;
+        self.probe_groups = 0;
+        self.probe_groups_disc = 0;
+        self.probe_rank_changed = 0;
+        self.probe_calls_by_ply = [0; 9];
+        self.probe_exp_by_ply = [0; 9];
+        self.probe_exp_by_probe_ply = [0; 5];
+        self.probe_exhausted_at_visits = None;
+        self.probe_exhausted_at_ms = None;
+        self.probe_skip_parent_budget = 0;
+        self.probe_skip_global_budget = 0;
+        self.probe_truncated_calls = 0;
+        self.probe_seen.clear();
+        self.probe_reprobes = 0;
 
         let mut work = board.clone();
         let t0 = Instant::now();
@@ -1214,6 +1420,29 @@ impl TtSolver {
             est_calls_by_depth: self.est_calls_by_depth.clone(),
             est_ns_by_depth: self.est_ns_by_depth.clone(),
             pn_trace: self.pn_trace.clone(),
+            probe_mode: self.probe_mode.label(),
+            probe_calls: self.probe_calls,
+            probe_expansions: self.probe_expansions,
+            probe_moves: self.probe_moves,
+            probe_ns: self.probe_ns,
+            probe_terminals: self.probe_terminals,
+            probe_fb_revisit: self.probe_fb_revisit,
+            probe_fb_cutoff: self.probe_fb_cutoff,
+            probe_fb_budget: self.probe_fb_budget,
+            probe_global_exhausted: self.probe_global_exhausted,
+            probe_groups: self.probe_groups,
+            probe_groups_disc: self.probe_groups_disc,
+            probe_rank_changed: self.probe_rank_changed,
+            probe_calls_by_ply: self.probe_calls_by_ply,
+            probe_exp_by_ply: self.probe_exp_by_ply,
+            probe_exp_by_probe_ply: self.probe_exp_by_probe_ply,
+            probe_exhausted_at_visits: self.probe_exhausted_at_visits,
+            probe_exhausted_at_ms: self.probe_exhausted_at_ms,
+            probe_skip_parent_budget: self.probe_skip_parent_budget,
+            probe_skip_global_budget: self.probe_skip_global_budget,
+            probe_truncated_calls: self.probe_truncated_calls,
+            probe_distinct_states: self.probe_seen.len() as u64,
+            probe_reprobes: self.probe_reprobes,
         }
     }
 
@@ -1479,6 +1708,7 @@ impl TtSolver {
         mv: Move,
         child_is_or: bool,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+        probe_budget: &mut ProbeParentBudget,
     ) -> ChildState {
         let was_king_move = mv.from == board.king_sq(board.turn);
         let parent_captured = if mv.from.is_some() {
@@ -1511,6 +1741,7 @@ impl TtSolver {
                 ph: None,
                 dh: None,
                 reprove_blocked,
+                probe: None,
             };
         }
 
@@ -1545,6 +1776,7 @@ impl TtSolver {
                     ph: Some(proof_hand),
                     dh: None,
                     reprove_blocked,
+                    probe: None,
                 };
             }
             LookupHit::Disproven {
@@ -1570,6 +1802,7 @@ impl TtSolver {
                     ph: None,
                     dh: Some((atk_cap, def_need)),
                     reprove_blocked,
+                    probe: None,
                 };
             }
             LookupHit::Exact { pn, dn, hd, .. } => {
@@ -1591,6 +1824,7 @@ impl TtSolver {
                     ph: None,
                     dh: None,
                     reprove_blocked,
+                    probe: None,
                 };
             }
             LookupHit::Miss => {}
@@ -1637,6 +1871,7 @@ impl TtSolver {
                 ph: Some((atk_need, def_cap)),
                 dh: None,
                 reprove_blocked,
+                probe: None,
             };
         }
 
@@ -1665,6 +1900,84 @@ impl TtSolver {
         let est_depth = (self.path.len() + 1).min(255);
         self.est_calls_by_depth[est_depth] += 1;
         self.est_ns_by_depth[est_depth] += est_elapsed;
+
+        // Experiment (H-B guidance, candidate 3): shallow-probe
+        // calibration. Runs only on this fresh static path, only for
+        // shallow children (the child's ply from the root is
+        // `self.path.len()` here), and only while the per-parent and
+        // global budgets last. The probe is a purely local
+        // computation: it never reads or writes the shared TT, and
+        // its aggregate is guidance material only.
+        let mut probe_result: Option<(u32, u32)> = None;
+        if self.probe_mode != ProbeMode::Off && self.path.len() <= PROBE_MAX_CHILD_PLY {
+            // The probed child's ply below the root (0..=8 here).
+            let child_ply = self.path.len();
+            let allowance = probe_budget
+                .share
+                .min(probe_budget.left)
+                .min(self.probe_global_left.min(u64::from(u32::MAX)) as u32);
+            if allowance > 0 {
+                let t_probe = Instant::now();
+                let mut budget = allowance;
+                let mut local_path = vec![child_hash];
+                let raw = self.probe_eval(
+                    board,
+                    child_is_or,
+                    PROBE_MAX_PLIES,
+                    &mut budget,
+                    &mut local_path,
+                );
+                let used = allowance - budget;
+                probe_budget.left -= used;
+                self.probe_global_left -= u64::from(used);
+                if self.probe_global_left == 0 {
+                    self.probe_global_exhausted = true;
+                    if self.probe_exhausted_at_visits.is_none() {
+                        // First moment the global budget reached
+                        // zero: snapshot the outer search progress.
+                        self.probe_exhausted_at_visits = Some(self.visits);
+                        self.probe_exhausted_at_ms =
+                            Some(self.start.elapsed().as_millis() as u64);
+                    }
+                }
+                self.probe_calls += 1;
+                self.probe_calls_by_ply[child_ply] += 1;
+                self.probe_exp_by_ply[child_ply] += u64::from(used);
+                if budget == 0 {
+                    // The probe consumed its entire per-child
+                    // allowance, so the cap was binding (or exactly
+                    // met); probes that finish inside their allowance
+                    // are not counted here.
+                    self.probe_truncated_calls += 1;
+                }
+                // Measurement only: record that this child state was
+                // probed so a later probe of the same state counts as
+                // a re-probe. `probe_seen` is never read back by the
+                // search; the insert outcome feeds statistics only.
+                if !self.probe_seen.insert(child_hash) {
+                    self.probe_reprobes += 1;
+                }
+                self.probe_ns +=
+                    t_probe.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                probe_result = Some(raw);
+                if self.probe_mode == ProbeMode::Raw {
+                    // Substitute the probe aggregate, clamped to
+                    // positive finite guidance values: probe-local
+                    // terminals (0 / INF) must never enter the shared
+                    // search as definite values.
+                    pn = raw.0.clamp(1, EST_CLAMP);
+                    dn = raw.1.clamp(1, EST_CLAMP);
+                }
+            } else if self.probe_global_left == 0 {
+                self.probe_global_exhausted = true;
+                self.probe_skip_global_budget += 1;
+            } else {
+                // Allowance is zero only because the per-parent
+                // budget is spent (the share is clamped to >= 1 and
+                // the global budget still has room here).
+                self.probe_skip_parent_budget += 1;
+            }
+        }
         board.unmake_move(mv, undo);
         ChildState {
             mv,
@@ -1680,6 +1993,202 @@ impl TtSolver {
             ph: None,
             dh: None,
             reprove_blocked,
+            probe: probe_result,
+        }
+    }
+
+    /// Recursive local probe evaluation for the calibration
+    /// experiment. `board` is the node position; `plies_left` bounds
+    /// how many further plies may be expanded below this node;
+    /// `budget` is the remaining expansion allowance for this probe.
+    /// Aggregation mirrors the main search exactly (OR: pn = min,
+    /// dn = sum; AND: pn = sum + deferred penalty, dn = min, with the
+    /// same delayed-evasion composition). Leaves reached through
+    /// budget exhaustion, the ply cap, or a path revisit fall back to
+    /// the child's static estimate. The returned pair is a raw probe
+    /// aggregate: it may contain `0` / `INF` from probe-local
+    /// terminals and is never a definite value for the shared search.
+    fn probe_eval(
+        &mut self,
+        board: &mut Board,
+        is_or: bool,
+        plies_left: usize,
+        budget: &mut u32,
+        local_path: &mut Vec<u64>,
+    ) -> (u32, u32) {
+        debug_assert!(*budget > 0);
+        *budget -= 1;
+        self.probe_expansions += 1;
+        // Ply inside the probe: the probed child itself is ply 0
+        // (`plies_left == PROBE_MAX_PLIES`); each recursion level
+        // below it decrements `plies_left`.
+        let probe_ply = PROBE_MAX_PLIES.saturating_sub(plies_left).min(4);
+        self.probe_exp_by_probe_ply[probe_ply] += 1;
+        let def_color = self.attacker_color.opp();
+        if is_or {
+            let mut checks = checking_moves(board);
+            self.probe_moves += checks.len() as u64;
+            if checks.is_empty() {
+                self.probe_terminals += 1;
+                return (INF, 0);
+            }
+            order_checking_moves(board, &mut checks);
+            let mut pn = INF;
+            let mut dn = 0u32;
+            for mv in checks {
+                let (v_pn, v_dn) =
+                    self.probe_child(board, mv, false, plies_left, budget, local_path, def_color);
+                pn = pn.min(v_pn);
+                dn = sat_add(dn, v_dn);
+            }
+            (pn, dn)
+        } else {
+            if is_mated(board) {
+                self.probe_terminals += 1;
+                return (0, INF);
+            }
+            let (real, inter) = evasion_moves(board);
+            if real.is_empty() && inter.is_empty() {
+                self.probe_terminals += 1;
+                return (0, INF);
+            }
+            let (moves, defer_start) = build_delayed_evasions(board, real, inter);
+            self.probe_moves += moves.len() as u64;
+            let deferred = moves.len() - defer_start;
+            let mut pn = if deferred > 0 {
+                (deferred as u32).div_ceil(8)
+            } else {
+                0
+            };
+            let mut dn = INF;
+            for &mv in &moves[..defer_start] {
+                let (v_pn, v_dn) =
+                    self.probe_child(board, mv, true, plies_left, budget, local_path, def_color);
+                pn = sat_add(pn, v_pn);
+                dn = dn.min(v_dn);
+            }
+            if deferred > 0 && dn == INF {
+                dn = 1;
+            }
+            (pn, dn)
+        }
+    }
+
+    /// Evaluate one child inside a probe: recurse while plies and
+    /// budget remain and the child is not a path revisit; otherwise
+    /// fall back to the child's static estimate.
+    #[allow(clippy::too_many_arguments)]
+    fn probe_child(
+        &mut self,
+        board: &mut Board,
+        mv: Move,
+        child_is_or: bool,
+        plies_left: usize,
+        budget: &mut u32,
+        local_path: &mut Vec<u64>,
+        def_color: Color,
+    ) -> (u32, u32) {
+        let was_king_move = mv.from == board.king_sq(board.turn);
+        let captured = if mv.from.is_some() {
+            board.squares[mv.to as usize]
+        } else {
+            None
+        };
+        let undo = board.make_move(mv);
+        let hash = board.hash;
+        let value = if self.path.contains(&hash) || local_path.contains(&hash) {
+            self.probe_fb_revisit += 1;
+            Self::probe_static(board, mv, captured, was_king_move, child_is_or, def_color)
+        } else if plies_left <= 1 {
+            self.probe_fb_cutoff += 1;
+            Self::probe_static(board, mv, captured, was_king_move, child_is_or, def_color)
+        } else if *budget == 0 {
+            self.probe_fb_budget += 1;
+            Self::probe_static(board, mv, captured, was_king_move, child_is_or, def_color)
+        } else {
+            local_path.push(hash);
+            let v = self.probe_eval(board, child_is_or, plies_left - 1, budget, local_path);
+            local_path.pop();
+            v
+        };
+        board.unmake_move(mv, undo);
+        value
+    }
+
+    /// The static estimate used as a probe leaf value (identical to
+    /// the value `init_child` would assign the child).
+    fn probe_static(
+        board: &Board,
+        mv: Move,
+        captured: Option<Piece>,
+        was_king_move: bool,
+        child_is_or: bool,
+        def_color: Color,
+    ) -> (u32, u32) {
+        if child_is_or {
+            static_eval_or_post(board, mv, captured, was_king_move, def_color)
+        } else {
+            static_eval_and_post(board, mv, captured, def_color)
+        }
+    }
+
+    /// Rank adjustment for the probe experiment: within each group of
+    /// siblings whose static selection key ties (OR parent: child pn;
+    /// AND parent: child dn), reorder the probed children among
+    /// themselves by their probe aggregate. Children without a probe
+    /// result keep their positions, and no `(pn, dn)` value is ever
+    /// modified, so the static scale is preserved exactly. With
+    /// `apply == false` (measure mode) only the would-be change counts
+    /// are recorded.
+    fn probe_rank_pass(&mut self, children: &mut [ChildState], parent_is_or: bool, apply: bool) {
+        let sel_key = |c: &ChildState| if parent_is_or { c.pn } else { c.dn };
+        let probe_key = |c: &ChildState| {
+            let (ppn, pdn) = c.probe.expect("probed child");
+            if parent_is_or {
+                (ppn, std::cmp::Reverse(pdn))
+            } else {
+                (pdn, std::cmp::Reverse(ppn))
+            }
+        };
+        let mut grouped = vec![false; children.len()];
+        for start in 0..children.len() {
+            if grouped[start] {
+                continue;
+            }
+            let k = sel_key(&children[start]);
+            let mut probed: Vec<usize> = Vec::new();
+            for (idx, c) in children.iter().enumerate() {
+                if !grouped[idx] && sel_key(c) == k {
+                    grouped[idx] = true;
+                    if c.probe.is_some() {
+                        probed.push(idx);
+                    }
+                }
+            }
+            if probed.len() < 2 {
+                continue;
+            }
+            self.probe_groups += 1;
+            let first_key = probe_key(&children[probed[0]]);
+            if probed.iter().any(|&idx| probe_key(&children[idx]) != first_key) {
+                self.probe_groups_disc += 1;
+            }
+            let mut sorted = probed.clone();
+            sorted.sort_by_key(|&idx| probe_key(&children[idx]));
+            let mut changed = 0u64;
+            for (pos, &dst) in probed.iter().enumerate() {
+                if sorted[pos] != dst {
+                    changed += 1;
+                }
+            }
+            self.probe_rank_changed += changed;
+            if apply && changed > 0 {
+                let occupants: Vec<ChildState> =
+                    sorted.iter().map(|&s| children[s].clone()).collect();
+                for (pos, &dst) in probed.iter().enumerate() {
+                    children[dst] = occupants[pos].clone();
+                }
+            }
         }
     }
 
@@ -1894,9 +2403,14 @@ impl TtSolver {
         }
 
         let initial_awake = defer_start.min(moves.len());
+        let mut probe_budget = ProbeParentBudget::new(initial_awake);
         let mut children = Vec::with_capacity(moves.len());
         for &mv in &moves[..initial_awake] {
-            children.push(self.init_child(board, mv, !is_or, reprove_avoid));
+            children.push(self.init_child(board, mv, !is_or, reprove_avoid, &mut probe_budget));
+        }
+        if self.probe_mode == ProbeMode::Rank || self.probe_mode == ProbeMode::Measure {
+            let apply = self.probe_mode == ProbeMode::Rank;
+            self.probe_rank_pass(&mut children, is_or, apply);
         }
 
         let mut loop_hd = false;
@@ -2158,7 +2672,13 @@ impl TtSolver {
             if best_i.is_none() {
                 if !is_or && deferred_remaining > 0 {
                     let next_mv = moves[children.len()];
-                    children.push(self.init_child(board, next_mv, !is_or, reprove_avoid));
+                    children.push(self.init_child(
+                        board,
+                        next_mv,
+                        !is_or,
+                        reprove_avoid,
+                        &mut probe_budget,
+                    ));
                     continue;
                 }
                 return (pn_n, dn_n, true, None, None);
@@ -2192,7 +2712,13 @@ impl TtSolver {
             if bpn >= thpn_c || bdn >= thdn_c {
                 if !is_or && deferred_remaining > 0 {
                     let next_mv = moves[children.len()];
-                    children.push(self.init_child(board, next_mv, !is_or, reprove_avoid));
+                    children.push(self.init_child(
+                        board,
+                        next_mv,
+                        !is_or,
+                        reprove_avoid,
+                        &mut probe_budget,
+                    ));
                     continue;
                 }
                 return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
