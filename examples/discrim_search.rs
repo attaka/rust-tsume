@@ -157,9 +157,9 @@ fn main() {
                 (policy, nominal_solve(&board, cap, policy))
             })
             .collect();
-        let all_exact = reports.iter().all(|(_, r)| {
-            matches!(r.verdict, NominalVerdict::ExactMate { .. })
-        });
+        let all_exact = reports
+            .iter()
+            .all(|(_, r)| matches!(r.verdict, NominalVerdict::ExactMate { .. }));
         if !all_exact {
             continue;
         }
@@ -171,16 +171,15 @@ fn main() {
                 _ => unreachable!(),
             })
             .collect();
-        let distinct: std::collections::BTreeSet<u32> =
-            vals.iter().map(|&(_, n, _)| n).collect();
+        let distinct: std::collections::BTreeSet<u32> = vals.iter().map(|&(_, n, _)| n).collect();
         if distinct.len() > 1 {
             discriminators += 1;
-            println!(
-                "DISCRIMINATOR tried={tried}: {}",
-                board.to_sfen()
-            );
+            println!("DISCRIMINATOR tried={tried}: {}", board.to_sfen());
             for (p, n, s) in &vals {
-                println!("    {:?}/{:?}: nominal={n} strict={s}", p.yardstick, p.delta);
+                println!(
+                    "    {:?}/{:?}: nominal={n} strict={s}",
+                    p.yardstick, p.delta
+                );
             }
             let rep = nominal_solve(
                 &board,
@@ -191,11 +190,13 @@ fn main() {
                     empty_real_fold: EmptyRealFold::ChainTerminal,
                 },
             );
-            println!("    witness: {} ({} folded)", rep.witness.join(" "), rep.witness_folded_pairs);
+            println!(
+                "    witness: {} ({} folded)",
+                rep.witness.join(" "),
+                rep.witness_folded_pairs
+            );
             println!();
         }
     }
-    println!(
-        "scan done: tried={tried} exact_mates={mates} discriminators={discriminators}"
-    );
+    println!("scan done: tried={tried} exact_mates={mates} discriminators={discriminators}");
 }
