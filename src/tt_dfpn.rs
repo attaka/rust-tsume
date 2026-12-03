@@ -1034,6 +1034,15 @@ pub struct TtSolver {
     attacker_color: Color,
     use_dominance: bool,
     delayed_interpositions: bool,
+    /// Experiment (shtsume port, 2026-12-03): when true, the AND-node pn
+    /// and OR-node dn aggregations use shtsume's `proof_number` /
+    /// `disproof_number` form (max over children + number of unsettled
+    /// children - 1) instead of the classical sum. Guidance only: the
+    /// terminal conditions are preserved (AND pn == 0 iff every child
+    /// is proven; OR dn == 0 iff every child is disproven; the min-based
+    /// sides are untouched). Enabled with
+    /// `RT_AGG_MAXCOUNT=1`; default off keeps the classical sum.
+    agg_maxcount: bool,
     visit_budget: u64,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
@@ -1060,6 +1069,7 @@ impl TtSolver {
             attacker_color: Color::Black,
             use_dominance: true,
             delayed_interpositions: true,
+            agg_maxcount: std::env::var("RT_AGG_MAXCOUNT").as_deref() == Ok("1"),
             visit_budget: 100_000_000,
             stop: None,
             deadline: None,
@@ -1857,6 +1867,12 @@ impl TtSolver {
             let deferred_remaining = moves.len() - children.len();
             let any_child_hd = children.iter().any(|c| c.hd);
 
+            // For the max+count aggregation experiment: `mc_k` is the
+            // number of unsettled children on the aggregated side (dn for
+            // OR, pn for AND) and `mc_defer_pen` the AND defer penalty;
+            // both are reused by the child-threshold computation below.
+            let mut mc_k = 0u32;
+            let mut mc_defer_pen = 0u32;
             let (pn_n, dn_n, settled_idx) = if is_or {
                 let mut pn_min = INF;
                 let mut dn_sum = 0u32;
@@ -1870,13 +1886,37 @@ impl TtSolver {
                     }
                     dn_sum = sat_add(dn_sum, c.dn);
                 }
-                (pn_min, dn_sum, winner)
+                if self.agg_maxcount {
+                    // shtsume `disproof_number`: dn = 0 iff EVERY child
+                    // is disproven (same terminal condition as the sum);
+                    // otherwise max dn over the live (dn != 0) children
+                    // + (#live - 1). Disproven children drop out of the
+                    // aggregate entirely instead of contributing.
+                    let mut dn_max = 0u32;
+                    for c in children.iter() {
+                        if c.dn != 0 {
+                            mc_k += 1;
+                            if c.dn > dn_max {
+                                dn_max = c.dn;
+                            }
+                        }
+                    }
+                    let dn_agg = if mc_k == 0 {
+                        0
+                    } else {
+                        sat_add(dn_max, mc_k - 1)
+                    };
+                    (pn_min, dn_agg, winner)
+                } else {
+                    (pn_min, dn_sum, winner)
+                }
             } else {
                 let defer_pen = if deferred_remaining > 0 {
                     (deferred_remaining as u32).div_ceil(8)
                 } else {
                     0
                 };
+                mc_defer_pen = defer_pen;
                 let mut dn_min = INF;
                 let mut pn_sum = defer_pen;
                 let mut clear_refute = None;
@@ -1898,7 +1938,29 @@ impl TtSolver {
                 if deferred_remaining > 0 && dn_min == INF {
                     dn_min = 1;
                 }
-                (pn_sum, dn_min, clear_refute.or(any_refute))
+                if self.agg_maxcount {
+                    // shtsume `proof_number`: pn = defer penalty + (max
+                    // child pn + (#unproven - 1)); 0 iff every awakened
+                    // child is proven (defer_pen keeps pn > 0 while
+                    // deferred moves remain).
+                    let mut pn_max = 0u32;
+                    for c in children.iter() {
+                        if c.pn != 0 {
+                            mc_k += 1;
+                            if c.pn > pn_max {
+                                pn_max = c.pn;
+                            }
+                        }
+                    }
+                    let agg = if mc_k == 0 {
+                        0
+                    } else {
+                        sat_add(pn_max, mc_k - 1)
+                    };
+                    (sat_add(defer_pen, agg), dn_min, clear_refute.or(any_refute))
+                } else {
+                    (pn_sum, dn_min, clear_refute.or(any_refute))
+                }
             };
 
             if pn_n == 0 {
@@ -2112,6 +2174,14 @@ impl TtSolver {
             }
 
             let (bpn, bdn) = (children[best_i].pn, children[best_i].dn);
+            // Child thresholds keep the classical slack-transfer shape
+            // (th - node aggregate + child value) in both modes; the
+            // max+count experiment changes only the aggregate values
+            // pn_n / dn_n, so the progress invariant (child threshold
+            // strictly exceeds the child's current value whenever the
+            // parent aggregate is below the parent threshold) is
+            // inherited unchanged.
+            let _ = (mc_k, mc_defer_pen);
             let (thpn_c, thdn_c) = if is_or {
                 (
                     thpn.min(sat_add(second_val, 1)),
