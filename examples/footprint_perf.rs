@@ -23,26 +23,36 @@
 //!   (an upper bound for design (b), not a promised saving).
 //! - Lookup cost: full-scan `matches()` and the real `LemmaTable`
 //!   (32/bucket cap + eviction) timed over Q_A + Q_C.
-#![cfg(feature = "research-footprint")]
-
-// Stub entry point for builds without the `research-footprint`
-// feature: the harness above is cfg-gated out entirely, but the
-// example target still needs a `main` (E0601 otherwise).
+// The harness is research-only: every item below is gated on
+// the `research-footprint` feature individually (a crate-level
+// `#![cfg(...)]` would strip the stub `main` as well and the
+// example target would fail with E0601 when the feature is off).
 #[cfg(not(feature = "research-footprint"))]
 fn main() {}
 
+#[cfg(feature = "research-footprint")]
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "research-footprint")]
 use std::time::Instant;
 
+#[cfg(feature = "research-footprint")]
 use rust_tsume::board::Board;
+#[cfg(feature = "research-footprint")]
 use rust_tsume::control::Control;
+#[cfg(feature = "research-footprint")]
 use rust_tsume::dfpn::{DfpnResult, DfpnSolver, SolveMode};
+#[cfg(feature = "research-footprint")]
 use rust_tsume::footprint::{extract_footprint_from_dag, Footprint, LemmaTable, ProofLemma};
+#[cfg(feature = "research-footprint")]
 use rust_tsume::movegen::{checking_moves, is_mated, legal_moves};
+#[cfg(feature = "research-footprint")]
 use rust_tsume::piece::Color;
+#[cfg(feature = "research-footprint")]
 use rust_tsume::proof::{check_proof_dag_for_controlled, ProofDag, ProofDagNode, ProofId};
+#[cfg(feature = "research-footprint")]
 use rust_tsume::tt_dfpn::{TtSolver, TtVerifiedVerdict};
 
+#[cfg(feature = "research-footprint")]
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
@@ -52,6 +62,7 @@ fn splitmix64(state: &mut u64) -> u64 {
 }
 
 /// Position identity key: SFEN without the move-number token.
+#[cfg(feature = "research-footprint")]
 fn pos_key(board: &Board) -> String {
     let s = board.to_sfen();
     match s.rfind(' ') {
@@ -67,6 +78,7 @@ fn pos_key(board: &Board) -> String {
 /// budget and an OR-position cap keep heavily shared DAGs (z147:
 /// ~158k nodes) tractable; traversal order is the DAG's stored order,
 /// so sampling is deterministic.
+#[cfg(feature = "research-footprint")]
 struct OrCollector {
     nodes: Vec<(Board, ProofId)>,
     seen: HashSet<String>,
@@ -75,6 +87,7 @@ struct OrCollector {
     capped: bool,
 }
 
+#[cfg(feature = "research-footprint")]
 fn collect_or_nodes(board: &Board, dag: &ProofDag, attacker: Color) -> OrCollector {
     fn rec(
         board: &Board,
@@ -120,6 +133,7 @@ fn collect_or_nodes(board: &Board, dag: &ProofDag, attacker: Color) -> OrCollect
     out
 }
 
+#[cfg(feature = "research-footprint")]
 fn dedupe_boards(boards: &[Board]) -> Vec<Board> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -131,6 +145,7 @@ fn dedupe_boards(boards: &[Board]) -> Vec<Board> {
     out
 }
 
+#[cfg(feature = "research-footprint")]
 struct SourceData {
     dag: ProofDag,
     /// Deduped OR positions of the source DAG.
@@ -147,6 +162,7 @@ struct SourceData {
     walk_capped: bool,
 }
 
+#[cfg(feature = "research-footprint")]
 fn solve_dag(board: &Board, mode: SolveMode) -> (DfpnResult, ProofDag, f64) {
     // Same configuration as the ported footprint tests (2M visits,
     // 4 MiB TT): larger budgets let the z147 search grow until the
@@ -169,6 +185,7 @@ fn solve_dag(board: &Board, mode: SolveMode) -> (DfpnResult, ProofDag, f64) {
     (res, dag, ms)
 }
 
+#[cfg(feature = "research-footprint")]
 fn build_source(board: &Board) -> SourceData {
     let attacker = board.turn;
     let (res, dag, ms) = solve_dag(board, SolveMode::ProofDagOnly);
@@ -247,6 +264,7 @@ fn build_source(board: &Board) -> SourceData {
     }
 }
 
+#[cfg(feature = "research-footprint")]
 fn playout_positions(root: &Board, attacker: Color, seed: u64, playouts: usize) -> Vec<Board> {
     let mut rng = seed;
     let mut seen = HashSet::new();
@@ -280,6 +298,7 @@ fn playout_positions(root: &Board, attacker: Color, seed: u64, playouts: usize) 
     out
 }
 
+#[cfg(feature = "research-footprint")]
 #[derive(Default)]
 struct ClassCounts {
     n: usize,
@@ -289,6 +308,7 @@ struct ClassCounts {
     table_fp_only: usize,
 }
 
+#[cfg(feature = "research-footprint")]
 fn classify(
     src: &SourceData,
     queries: &[Board],
@@ -346,6 +366,7 @@ fn classify(
     (counts, fp_only_positions, scan_ms, table_ms)
 }
 
+#[cfg(feature = "research-footprint")]
 fn flush() {
     use std::io::Write;
     let _ = std::io::stdout().flush();
@@ -355,6 +376,7 @@ fn flush() {
 /// against lemmas extracted at *other* positions of the same proof
 /// (self-source lemmas excluded). Measures intra-proof cross-matching
 /// without the trivial self-hit.
+#[cfg(feature = "research-footprint")]
 fn classify_self(src: &SourceData, attacker: Color) -> (usize, usize) {
     let mut cross = 0usize;
     for q in &src.or_positions {
@@ -370,6 +392,7 @@ fn classify_self(src: &SourceData, attacker: Color) -> (usize, usize) {
     (src.or_positions.len(), cross)
 }
 
+#[cfg(feature = "research-footprint")]
 fn standalone_cost(board: &Board) -> (String, u64, f64, bool) {
     let mut solver = TtSolver::new(64);
     solver.configure(
@@ -396,6 +419,7 @@ fn standalone_cost(board: &Board) -> (String, u64, f64, bool) {
     (kind.to_string(), st.raw.visits, ms, dag_ok)
 }
 
+#[cfg(feature = "research-footprint")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let tsv_path = args.get(1).expect("usage: footprint_perf <problems.tsv>");
