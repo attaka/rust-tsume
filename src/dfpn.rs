@@ -99,7 +99,9 @@ const EST_CLAMP: u32 = 1_000_000;
 /// registration and mudaai filtering under this short, fixed cap instead of
 /// the already-expired caller deadline. The actual work is normally
 /// sub-millisecond, so 1 s is a generous but bounded "short" cap; exceeding it
-/// degrades to `Unknown` (never a mate/nomate verdict). Overridable for tests
+/// only abandons the remaining filtering/cache work -- the verified line in
+/// hand is still returned as a non-minimal `Mate` (never a nomate verdict,
+/// and never `Unknown` while a verified proof exists). Overridable for tests
 /// via [`DfpnSolver::set_salvage_deadline_ms`].
 pub const SALVAGE_DEADLINE_MS: u64 = 1_000;
 
@@ -1791,6 +1793,17 @@ impl DfpnSolver {
     /// out and the result verified modulo mudaai (2026-12-01, at
     /// the user's direction the search itself no longer excludes
     /// interpositions; exclusion happens only here, at the end).
+    /// Final confirmation step for a line that is *already verified*:
+    /// every caller passes a line backed by a checked proof (a verified
+    /// proof DAG, an exact-minimal outcome, or a line whose proof passed
+    /// the minimization loop's independent verification). The
+    /// futile-interposition filtering here only ever shortens that line,
+    /// so if the filtering or its re-verification is cut by `post_ctl`
+    /// (deadline / cancellation / budget), the original verified line is
+    /// returned unchanged as `Mate` -- a post-processing timeout must
+    /// never discard a proven mate and degrade it to `Unknown`
+    /// (Issue #117 acceptance criteria; the PR #135 behaviour of
+    /// degrading to `Unknown` here was a defect).
     fn finish_with_mudaai(
         &mut self,
         board: &Board,
@@ -1804,7 +1817,12 @@ impl DfpnSolver {
         let Ok((filtered, removed)) = crate::mudaai::filter_pv_controlled(board, &line, post_ctl)
         else {
             self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-            return DfpnResult::Unknown { visits, nodes };
+            return DfpnResult::Mate {
+                pv: line,
+                visits,
+                nodes,
+                pv_minimal,
+            };
         };
         if removed > 0 {
             let verified = crate::mudaai::verify_line_modulo_controlled(
@@ -1821,7 +1839,14 @@ impl DfpnSolver {
                     };
                 }
                 Ok(false) => {}
-                Err(_) => return DfpnResult::Unknown { visits, nodes },
+                Err(_) => {
+                    return DfpnResult::Mate {
+                        pv: line,
+                        visits,
+                        nodes,
+                        pv_minimal,
+                    }
+                }
             }
         } else {
             self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
@@ -1845,7 +1870,16 @@ impl DfpnSolver {
         let stop_arc = self.stop.clone();
         let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
         if post_ctl.check_now().is_err() {
-            return DfpnResult::Unknown { visits, nodes };
+            // The deadline has already passed, but `pv` is a verified
+            // mate line (checked by the caller before refinement):
+            // return it unrefined instead of discarding the proof
+            // (Issue #117 acceptance criteria).
+            return DfpnResult::Mate {
+                pv,
+                visits,
+                nodes,
+                pv_minimal: false,
+            };
         }
         let mut fallback_pv = pv;
         if let ProvenBound::Known(ub) = bound {
@@ -1871,7 +1905,16 @@ impl DfpnSolver {
                         crate::solver::SolveResult::Unknown { .. }
                             if post_ctl.check_now().is_err() =>
                         {
-                            return DfpnResult::Unknown { visits, nodes };
+                            // Refinement ran out of time; the incoming
+                            // verified line still stands (Issue #117).
+                            return self.finish_with_mudaai(
+                                board,
+                                fallback_pv,
+                                false,
+                                visits,
+                                nodes,
+                                &mut post_ctl,
+                            );
                         }
                         _ => {}
                     }
@@ -1899,7 +1942,18 @@ impl DfpnSolver {
                             }
                             Err(StopReason::Cancelled | StopReason::Deadline) => {
                                 self.aborted = true;
-                                return DfpnResult::Unknown { visits, nodes };
+                                // Seeding was cut, but the incoming
+                                // verified line still stands: finish with
+                                // it instead of discarding the proof
+                                // (Issue #117).
+                                return self.finish_with_mudaai(
+                                    board,
+                                    fallback_pv,
+                                    false,
+                                    visits,
+                                    nodes,
+                                    &mut post_ctl,
+                                );
                             }
                             Err(StopReason::NodeBudget | StopReason::MemoryBudget) => {
                                 seeded_count = 0;
@@ -1998,10 +2052,21 @@ impl DfpnSolver {
                                 // The shared solve deadline has already passed,
                                 // so propagating it would abort the salvage
                                 // immediately; instead the short cap bounds the
-                                // post-deadline work. Exceeding either the cap
-                                // or the node budget (or an external cancel via
-                                // `stop_arc`) degrades the result to `Unknown`
-                                // below -- never a mate/nomate verdict.
+                                // post-deadline work. Exceeding the cap only
+                                // abandons the remaining finish work: the
+                                // verified line in hand (the improvement, or
+                                // the incoming initial proof below) is still
+                                // returned as a non-minimal `Mate` -- never a
+                                // nomate verdict, and never `Unknown` while a
+                                // verified proof exists.
+                                let mut salvage_ctl = Control::new(
+                                    stop_arc.as_deref(),
+                                    Some(
+                                        Instant::now()
+                                            + Duration::from_millis(self.salvage_deadline_ms),
+                                    ),
+                                    Some(200_000),
+                                );
                                 if let (Some(bp), Some(pv2)) =
                                     (best_proof.as_ref(), best_pv.as_ref())
                                 {
@@ -2009,16 +2074,6 @@ impl DfpnSolver {
                                         self.last_proven_bound = Some(best_plies);
                                         self.last_covering_proof_dag = Some(Arc::clone(bp));
                                         self.last_proof_dag = Some(Arc::clone(bp));
-                                        let mut salvage_ctl = Control::new(
-                                            stop_arc.as_deref(),
-                                            Some(
-                                                Instant::now()
-                                                    + Duration::from_millis(
-                                                        self.salvage_deadline_ms,
-                                                    ),
-                                            ),
-                                            Some(200_000),
-                                        );
                                         let _ = self.ppt.insert_dag_controlled(
                                             board,
                                             Arc::clone(bp),
@@ -2035,7 +2090,21 @@ impl DfpnSolver {
                                         );
                                     }
                                 }
-                                return DfpnResult::Unknown { visits, nodes };
+                                // No verified improvement survived the
+                                // deadline: fall back to the incoming
+                                // verified line (the initial proof) rather
+                                // than discarding it (Issue #117 acceptance
+                                // criteria). `finish_with_mudaai` returns
+                                // that line unchanged even if the filtering
+                                // itself exceeds the salvage cap.
+                                return self.finish_with_mudaai(
+                                    board,
+                                    fallback_pv,
+                                    false,
+                                    visits,
+                                    nodes,
+                                    &mut salvage_ctl,
+                                );
                             }
                             if let Some(bp) = best_proof {
                                 if visits > 0 && best_plies < ub {
@@ -4099,18 +4168,30 @@ mod tests {
     }
 
     #[test]
-    fn finish_with_mudaai_returns_unknown_on_expired_deadline() {
-        // Regression (Issue #117): the post-deadline salvage step must degrade
-        // to `Unknown` when its wall-clock cap is exceeded -- never return a
-        // mate/nomate verdict. `finish_with_mudaai` is exactly the function the
-        // salvage path calls under the capped control.
+    fn finish_with_mudaai_returns_original_line_on_expired_deadline() {
+        // Regression (Issue #117, corrected after PR #135): the line handed
+        // to `finish_with_mudaai` is already verified, so a post-processing
+        // timeout during the mudaai finish must return that line unchanged
+        // as a (non-minimal) `Mate` -- never degrade a proven mate to
+        // `Unknown`. `finish_with_mudaai` is exactly the function the
+        // salvage path calls under the capped control. (PR #135's version
+        // of this test asserted the opposite, defective behaviour.)
         let b = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
         let pv = vec![Move::from_usi("G*1b").unwrap()];
         let mut solver = DfpnSolver::new(1_000_000);
         let mut ctl = Control::new(None, Some(Instant::now() - Duration::from_millis(5)), None);
-        match solver.finish_with_mudaai(&b, pv, false, 0, 0, &mut ctl) {
-            DfpnResult::Unknown { .. } => {}
-            other => panic!("expected Unknown on expired deadline, got {other:?}"),
+        match solver.finish_with_mudaai(&b, pv.clone(), false, 0, 0, &mut ctl) {
+            DfpnResult::Mate {
+                pv: out_pv,
+                pv_minimal,
+                ..
+            } => {
+                assert_eq!(out_pv, pv, "the verified line must be returned unchanged");
+                assert!(!pv_minimal);
+            }
+            other => {
+                panic!("expected Mate with the original line on expired deadline, got {other:?}")
+            }
         }
     }
 
@@ -4139,5 +4220,62 @@ mod tests {
         assert_eq!(solver.salvage_deadline_ms, SALVAGE_DEADLINE_MS);
         solver.set_salvage_deadline_ms(0);
         assert_eq!(solver.salvage_deadline_ms, 0);
+    }
+
+    #[test]
+    fn solve_returns_initial_proof_when_refinement_times_out() {
+        // End-to-end regression (Issue #117; defect found in PR #135 after
+        // merge): when post-processing (refinement) is cut by the deadline
+        // after a verified proof has been obtained, `solve` must return the
+        // initial proof as a non-minimal `Mate` -- never degrade it to
+        // `Unknown` -- and the total wall clock must stay within
+        // deadline + salvage cap + margin.
+        //
+        // Setup: an undeadlined solve of z076 registers the verified proof
+        // in the proof cache. The second solve recovers that proof from the
+        // cache (non-TT path), so the tiny deadline lands inside
+        // `refine_mate`, whose minimization is cut almost immediately with
+        // no verified improvement in hand -- exactly the salvage route.
+        let board =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let mut solver = DfpnSolver::new(1_000_000);
+        match solver.solve(&board) {
+            DfpnResult::Mate { .. } => {}
+            other => panic!("expected z076 Mate on the undeadlined solve, got {other:?}"),
+        }
+        assert!(
+            solver.proof_pieces_len() > 0,
+            "the first solve must register the verified proof in the cache"
+        );
+        solver.set_use_tt_engine(false);
+        let deadline = Duration::from_millis(10);
+        solver.set_cancellation(None, Some(Instant::now() + deadline));
+        let t0 = Instant::now();
+        let res = solver.solve(&board);
+        let elapsed = t0.elapsed();
+        match res {
+            DfpnResult::Mate { pv, pv_minimal, .. } => {
+                assert!(
+                    !pv_minimal,
+                    "the salvaged initial proof is not certified minimal"
+                );
+                // The salvaged line is a mate-modulo line in the solver's
+                // default (mudaai-exclusion) semantics, so it is checked
+                // with the independent verifier for such lines
+                // (`verify_pv_excl`), not the strict-mate `verify_pv`.
+                assert!(
+                    crate::solver::verify_pv_excl(&board, &pv),
+                    "the returned line must be a genuine verified mate line"
+                );
+            }
+            other => panic!("expected the initial proof salvaged as Mate, got {other:?}"),
+        }
+        // Contract (Issue #117): total wall clock <= caller deadline +
+        // salvage cap + margin.
+        let bound = deadline + Duration::from_millis(SALVAGE_DEADLINE_MS) + Duration::from_secs(2);
+        assert!(
+            elapsed <= bound,
+            "solve took {elapsed:?}, exceeding deadline + salvage cap + margin ({bound:?})"
+        );
     }
 }
