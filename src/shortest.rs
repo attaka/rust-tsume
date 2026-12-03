@@ -1581,7 +1581,7 @@ fn min_tt_clusters() -> usize {
         std::env::var("RT_MIN_TT_CLUSTERS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n >= 64 && n.is_power_of_two())
+            .filter(|&n| n >= 64 && n.is_power_of_two() && n <= shortest_tt::MAX_TT_CLUSTERS)
             .unwrap_or(1 << 15)
     })
 }
