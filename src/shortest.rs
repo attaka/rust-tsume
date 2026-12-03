@@ -1568,21 +1568,69 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
     }
 }
 
+/// Default cluster count for the per-iteration bounded-search TT when
+/// `RT_MIN_TT_CLUSTERS` is unset or unparseable (the historical `1 << 15`,
+/// ≈12 MiB).
+const DEFAULT_MIN_TT_CLUSTERS: usize = 1 << 15;
+
+/// Resolve a raw `RT_MIN_TT_CLUSTERS` value to the effective cluster count.
+///
+/// Returns the effective count and, when the requested value cannot be
+/// honored exactly, a warning describing the adjustment. Parseable values go
+/// through [`shortest_tt::clamp_cluster_count`] — the same rule the argument
+/// path (`BoundedTt::with_clusters`) applies — so an oversized request
+/// clamps to `MAX_TT_CLUSTERS` instead of silently falling back to the
+/// default. The pre-fix filter silently discarded out-of-range requests,
+/// which discarded the operator's intent and silently changed the measured
+/// conditions of capacity experiments (e.g. the z144 R-B protocol's
+/// `1 << 23` arm ran at the `1 << 15` default). Unparseable values fall back
+/// to the default, also with a warning. Kept separate from the env read so
+/// the resolution is unit-testable without allocating the TT.
+fn resolve_min_tt_clusters(raw: Option<&str>) -> (usize, Option<String>) {
+    let Some(raw) = raw else {
+        return (DEFAULT_MIN_TT_CLUSTERS, None);
+    };
+    match raw.parse::<usize>() {
+        Ok(requested) => {
+            let effective = shortest_tt::clamp_cluster_count(requested);
+            let warning = (effective != requested).then(|| {
+                format!(
+                    "RT_MIN_TT_CLUSTERS={requested} cannot be honored exactly \
+                     (cluster counts are powers of two within [64, {}]); \
+                     using {effective} clusters instead",
+                    shortest_tt::MAX_TT_CLUSTERS
+                )
+            });
+            (effective, warning)
+        }
+        Err(_) => (
+            DEFAULT_MIN_TT_CLUSTERS,
+            Some(format!(
+                "RT_MIN_TT_CLUSTERS={raw:?} is not a valid cluster count; \
+                 using the default {DEFAULT_MIN_TT_CLUSTERS} clusters instead"
+            )),
+        ),
+    }
+}
+
 /// Number of clusters for the per-iteration bounded-search TT
 /// (`BoundedTtDfpn`). Defaults to the historical `1 << 15` (≈12 MiB);
 /// overridable via `RT_MIN_TT_CLUSTERS` (a power-of-two cluster count)
-/// for capacity experiments. TT capacity only affects search efficiency:
+/// for capacity experiments. Out-of-range requests are clamped (see
+/// [`resolve_min_tt_clusters`]) and reported on stderr, never silently
+/// replaced. TT capacity only affects search efficiency:
 /// extracted proofs and disproofs are independently verified, and bounded
 /// disproofs are never widened, so this knob cannot change verdicts.
 fn min_tt_clusters() -> usize {
     use std::sync::OnceLock;
     static CLUSTERS: OnceLock<usize> = OnceLock::new();
     *CLUSTERS.get_or_init(|| {
-        std::env::var("RT_MIN_TT_CLUSTERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n >= 64 && n.is_power_of_two() && n <= shortest_tt::MAX_TT_CLUSTERS)
-            .unwrap_or(1 << 15)
+        let raw = std::env::var("RT_MIN_TT_CLUSTERS").ok();
+        let (effective, warning) = resolve_min_tt_clusters(raw.as_deref());
+        if let Some(warning) = warning {
+            eprintln!("warning: {warning}");
+        }
+        effective
     })
 }
 
@@ -2754,5 +2802,60 @@ pub mod graph_model {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_min_tt_clusters_honors_valid_values_exactly() {
+        // Unset resolves to the historical default, without a warning.
+        assert_eq!(
+            resolve_min_tt_clusters(None),
+            (DEFAULT_MIN_TT_CLUSTERS, None)
+        );
+        assert_eq!(resolve_min_tt_clusters(Some("64")), (64, None));
+        assert_eq!(resolve_min_tt_clusters(Some("32768")), (1 << 15, None));
+        assert_eq!(resolve_min_tt_clusters(Some("2097152")), (1 << 21, None));
+        // MAX itself is a legitimate request and is honored exactly.
+        assert_eq!(
+            resolve_min_tt_clusters(Some("4194304")),
+            (shortest_tt::MAX_TT_CLUSTERS, None)
+        );
+    }
+
+    #[test]
+    fn resolve_min_tt_clusters_clamps_oversized_requests_with_warning() {
+        // The z144 R-B protocol's `1 << 23` arm: must clamp to MAX, not fall
+        // back to the `1 << 15` default (the pre-fix silent fallback).
+        let (effective, warning) = resolve_min_tt_clusters(Some("8388608"));
+        assert_eq!(effective, shortest_tt::MAX_TT_CLUSTERS);
+        assert!(warning.is_some());
+        // The historical panic value clamps instead of overflowing.
+        let (effective, warning) = resolve_min_tt_clusters(Some("9223372036854775808"));
+        assert_eq!(effective, shortest_tt::MAX_TT_CLUSTERS);
+        assert!(warning.is_some());
+        // Just above MAX clamps as well.
+        let (effective, warning) = resolve_min_tt_clusters(Some("4194305"));
+        assert_eq!(effective, shortest_tt::MAX_TT_CLUSTERS);
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn resolve_min_tt_clusters_adjusts_other_bad_values_with_warning() {
+        // Below the minimum cluster count: raised to 64, with a warning.
+        let (effective, warning) = resolve_min_tt_clusters(Some("32"));
+        assert_eq!(effective, 64);
+        assert!(warning.is_some());
+        // Not a power of two: rounded up like every other path, with a warning.
+        let (effective, warning) = resolve_min_tt_clusters(Some("100"));
+        assert_eq!(effective, 128);
+        assert!(warning.is_some());
+        // Unparseable: default, with a warning (never silent).
+        let (effective, warning) = resolve_min_tt_clusters(Some("not-a-number"));
+        assert_eq!(effective, DEFAULT_MIN_TT_CLUSTERS);
+        assert!(warning.is_some());
     }
 }
