@@ -1,4 +1,5 @@
 pub mod board;
+pub mod check;
 pub mod control;
 pub mod derive;
 pub mod dfpn;
