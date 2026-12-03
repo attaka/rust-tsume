@@ -909,6 +909,23 @@ impl DisproofCertificate {
     }
 }
 
+/// Approximate live byte footprint of a [`DisproofCertificate`]'s
+/// collections. Used for shared memory-budget enforcement across TT
+/// certification (issue #32 / finding F4): certificate extraction and
+/// replay verification charge this metric against one shared `Control`.
+fn disproof_cert_bytes(cert: &DisproofCertificate) -> usize {
+    let key = std::mem::size_of::<ExactBoardKey>();
+    cert.or_nodes
+        .len()
+        .saturating_mul(key)
+        .saturating_add(cert.and_nodes.len().saturating_mul(key))
+        .saturating_add(
+            cert.choices
+                .len()
+                .saturating_mul(key.saturating_add(std::mem::size_of::<Move>())),
+        )
+}
+
 /// A verdict of [`TtSolver::solve_verified`]. Definite variants carry the
 /// certificate that an independent replay-based verifier accepted, so a
 /// consumer never receives a bare definite claim from the TT engine.
@@ -964,6 +981,14 @@ pub fn verify_disproof_certificate(
             continue;
         }
         ctl.step()?;
+        let boards_bytes = boards
+            .len()
+            .saturating_mul(std::mem::size_of::<Board>() + std::mem::size_of::<ExactBoardKey>())
+            .saturating_add(
+                seen.len()
+                    .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
+            );
+        ctl.check_memory(boards_bytes)?;
         let board = boards
             .get(&key)
             .expect("every queued key has a replayed board")
@@ -1311,6 +1336,18 @@ impl TtSolver {
             return Ok(false);
         }
         ctl.step()?;
+        let cert_bytes = disproof_cert_bytes(cert)
+            .saturating_add(
+                failed
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
+            )
+            .saturating_add(
+                on_stack
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
+            );
+        ctl.check_memory(cert_bytes)?;
         let key = ExactBoardKey::from_board(board);
         if (is_or && cert.or_nodes.contains(&key)) || (!is_or && cert.and_nodes.contains(&key)) {
             return Ok(true);
@@ -2259,6 +2296,19 @@ impl TtSolver {
             return Ok(None);
         }
         ctl.step()?;
+        let dag_bytes = dag
+            .nodes
+            .len()
+            .saturating_mul(std::mem::size_of::<crate::proof::ProofDagNode>())
+            .saturating_add(memo.len().saturating_mul(
+                std::mem::size_of::<ExactBoardKey>() + std::mem::size_of::<crate::proof::ProofId>(),
+            ))
+            .saturating_add(
+                on_stack
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
+            );
+        ctl.check_memory(dag_bytes)?;
         let key = ExactBoardKey::from_board(board);
         if let Some(&pid) = memo.get(&key) {
             return Ok(Some(pid));
@@ -2752,5 +2802,38 @@ mod tests {
             .find(|e| e.valid() && e.pn == 0)
             .expect("terminal entry must exist after overwrite");
         assert!(!e.hd(), "terminal overwrite must clear the taint bit");
+    }
+
+    #[test]
+    fn memory_budget_never_yields_a_definite_tt_verdict() {
+        // Shared memory budget (issue #32 / finding F4): a tiny budget
+        // must turn TT certification into an abort or an Unknown, never
+        // a definite verdict.
+        let (root, _cert) = rich_valid_cert();
+        let mut engine = TtSolver::with_clusters_for_test(64);
+        engine.configure(true, true, 500_000, None, None);
+
+        // Positive control: with an ordinary budget the same position
+        // certifies as a definite NoMate.
+        let mut full = Control::new(None, None, Some(1_000_000));
+        let full_stats = engine
+            .solve_verified(&root, &mut full)
+            .expect("full-budget certification must not abort");
+        assert!(
+            matches!(full_stats.verdict, TtVerifiedVerdict::NoMate(_)),
+            "positive control must certify NoMate"
+        );
+
+        // Tiny shared memory budget: certification must abort or
+        // downgrade, never return a definite verdict.
+        let mut tiny = Control::unlimited().with_memory_budget(1);
+        match engine.solve_verified(&root, &mut tiny) {
+            Ok(stats) => assert!(
+                matches!(stats.verdict, TtVerifiedVerdict::Unknown),
+                "tiny memory budget must not yield a definite verdict"
+            ),
+            Err(StopReason::MemoryBudget) => {}
+            Err(other) => panic!("unexpected stop reason: {other:?}"),
+        }
     }
 }
