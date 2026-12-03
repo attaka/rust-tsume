@@ -4231,24 +4231,62 @@ mod tests {
         // `Unknown` -- and the total wall clock must stay within
         // deadline + salvage cap + margin.
         //
-        // Setup: an undeadlined solve of z076 registers the verified proof
-        // in the proof cache. The second solve recovers that proof from the
-        // cache (non-TT path), so the tiny deadline lands inside
-        // `refine_mate`, whose minimization is cut almost immediately with
-        // no verified improvement in hand -- exactly the salvage route.
+        // Setup: a `ProofDagOnly` solve of z010 registers the verified
+        // proof in the proof cache (registration precedes refinement in
+        // every mode, so skipping the setup solve's own refinement does
+        // not change the scenario). The timed solve recovers that proof
+        // from the cache (non-TT path), so the deadline lands inside
+        // `refine_mate`, whose minimization is cut with no verified
+        // improvement in hand -- exactly the salvage route.
+        //
+        // Deadline placement (load robustness): the cache-restore phase at
+        // the start of the timed solve (lookup + proof-DAG re-verification)
+        // shares the caller's deadline, and a deadline expiring there
+        // legitimately returns `Unknown` -- the proof is not yet in hand.
+        // A fixed tiny deadline is therefore load-sensitive: with the
+        // original z076 fixture the restore (~6 ms) and the refinement
+        // (~20 ms) are the same order of magnitude, and under parallel
+        // test load either phase can end up on the wrong side of a fixed
+        // deadline (PR #139 review: 2 of 3 full-suite runs failed on
+        // correct code). This fixture separates the phases by cost
+        // instead: z010's restore is ~3 ms while its refinement needs
+        // ~200 ms of CPU time, a ~60x ratio. The restore is first timed
+        // undeadlined under the identical configuration (`ProofDagOnly`
+        // returns right after the restore), and the timed deadline is set
+        // to eight times the slowest observed restore, clamped to
+        // [10 ms, 100 ms]: the factor absorbs load swings between the
+        // pre-pass and the timed solve, while the clamp keeps the
+        // deadline far below the refinement's CPU-time floor, so the
+        // refinement cannot complete within it at any load level.
         let board =
-            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+            Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
+                .unwrap();
         let mut solver = DfpnSolver::new(1_000_000);
+        solver.set_solve_mode(SolveMode::ProofDagOnly);
         match solver.solve(&board) {
             DfpnResult::Mate { .. } => {}
-            other => panic!("expected z076 Mate on the undeadlined solve, got {other:?}"),
+            other => panic!("expected z010 Mate on the setup solve, got {other:?}"),
         }
         assert!(
             solver.proof_pieces_len() > 0,
-            "the first solve must register the verified proof in the cache"
+            "the setup solve must register the verified proof in the cache"
         );
         solver.set_use_tt_engine(false);
-        let deadline = Duration::from_millis(10);
+        // Pre-pass: run the restore phase alone, undeadlined, under the
+        // same configuration as the timed solve, and take the slowest of
+        // three runs as the restore cost on this machine right now.
+        let mut restore_max = Duration::ZERO;
+        for _ in 0..3 {
+            let t = Instant::now();
+            match solver.solve(&board) {
+                DfpnResult::Mate { .. } => {}
+                other => panic!("expected z010 Mate on the restore pre-pass, got {other:?}"),
+            }
+            restore_max = restore_max.max(t.elapsed());
+        }
+        solver.set_solve_mode(SolveMode::Full);
+        let deadline =
+            (restore_max * 8).clamp(Duration::from_millis(10), Duration::from_millis(100));
         solver.set_cancellation(None, Some(Instant::now() + deadline));
         let t0 = Instant::now();
         let res = solver.solve(&board);
