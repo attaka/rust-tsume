@@ -114,7 +114,9 @@ pub const SALVAGE_DEADLINE_MS: u64 = 1_000;
 /// reach fully recovered to the transfer-off level while z211 kept
 /// reaching ExactMinimal, and the independent review (Issue #25
 /// comment 7384051693) approved merging Method A with this cap behind
-/// a default-off flag.
+/// a flag. The flag initially defaulted to off; the default was
+/// switched on after the 50-problem benchmark (Issue #25 comment
+/// 7391190509) confirmed verdict/bound parity with the transfer off.
 pub const TT_DISPROOF_TRANSFER_CAP: usize = 16_384;
 
 /// How `DfpnSolver` computes initial `(pn, dn)` priors on newly created nodes.
@@ -389,10 +391,11 @@ pub struct DfpnSolver {
     use_tt_engine: bool,
     /// Transposition table size in MiB when `use_tt_engine` is enabled.
     tt_mb: usize,
-    /// Method A (default off): transfer certified disproof facts from
+    /// Method A (default on): transfer certified disproof facts from
     /// the proof TT into Phase S `SharedBounds` at the proof/refine
-    /// boundary. When off, no facts are exported or recorded and
-    /// behavior is unchanged.
+    /// boundary. When explicitly disabled via
+    /// `set_tt_disproof_transfer(false)`, no facts are exported or
+    /// recorded and behavior is unchanged.
     tt_disproof_transfer: bool,
     /// Facts exported by the most recent fresh TT proof on this
     /// instance, retained so a warm (proof-pieces cache-hit) refine of
@@ -1049,7 +1052,10 @@ impl DfpnSolver {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(DEFAULT_TT_MB)
                 .max(1),
-            tt_disproof_transfer: false,
+            // Method A is on by default (50-problem benchmark,
+            // Issue #25 comment 7391190509); opt out with
+            // `set_tt_disproof_transfer(false)`.
+            tt_disproof_transfer: true,
             tt_disproof_facts: Vec::new(),
             tt_disproof_facts_root: 0,
             tt_disproof_transfer_cap: None,
@@ -1321,8 +1327,8 @@ impl DfpnSolver {
 
     /// Method A: enable transferring certified disproof facts from
     /// the proof TT into Phase S minimization (see
-    /// [`TT_DISPROOF_TRANSFER_CAP`]). Default off; when off, behavior
-    /// is identical to the unmodified solver.
+    /// [`TT_DISPROOF_TRANSFER_CAP`]). Default on; passing `false`
+    /// restores behavior identical to the unmodified solver.
     pub fn set_tt_disproof_transfer(&mut self, on: bool) {
         self.tt_disproof_transfer = on;
     }
