@@ -188,12 +188,16 @@ fn main() {
             } => {
                 let usi: Vec<String> = pv.iter().map(|m| m.to_usi()).collect();
                 println!(
-                    "dfpn mate in {}: {} (visits={}, nodes={}, pv_minimal={})",
+                    "dfpn mate in {} plies (returned PV length): {} (visits={}, nodes={}, pv_minimal={}, proven_bound_strict={}, nominal_certified=uncertified)",
                     pv.len(),
                     usi.join(" "),
                     visits,
                     nodes,
-                    pv_minimal
+                    pv_minimal,
+                    solver
+                        .last_proven_upper_bound()
+                        .map(|b| b as i64)
+                        .unwrap_or(-1)
                 );
                 // In ProofOnly mode the CLI skips the mudaai filter
                 // too (the solver already skipped refinement): the
@@ -205,7 +209,7 @@ fn main() {
                     if removed > 0 {
                         let usi_f: Vec<String> = filtered.iter().map(|m| m.to_usi()).collect();
                         println!(
-                            "without mudaai ({} pair(s) removed): mate in {}: {}",
+                            "without mudaai ({} pair(s) removed): {} plies (modulo line length; nominal value not certified): {}",
                             removed,
                             filtered.len(),
                             usi_f.join(" ")
@@ -234,7 +238,7 @@ fn main() {
             let usi: Vec<String> = pv.iter().map(|m| m.to_usi()).collect();
             let verified = verify_pv_excl(&board, &pv);
             println!(
-                "mate in {}: {} (nodes={}, pv_verified={})",
+                "mate in {} plies (modulo count, futile pairs excluded; nominal value not certified): {} (nodes={}, pv_verified={})",
                 plies,
                 usi.join(" "),
                 nodes,
@@ -244,7 +248,7 @@ fn main() {
             if removed > 0 {
                 let usi_f: Vec<String> = filtered.iter().map(|m| m.to_usi()).collect();
                 println!(
-                    "without mudaai ({} pair(s) removed): mate in {}: {}",
+                    "without mudaai ({} pair(s) removed): {} plies (modulo line length; nominal value not certified): {}",
                     removed,
                     filtered.len(),
                     usi_f.join(" ")

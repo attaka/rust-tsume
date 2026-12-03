@@ -11,6 +11,15 @@ Supports:
 Records all required integration metrics:
   proof_ms, verify_ms, shortest_ms, sakui_ms, total_ms, visits, nodes, peak_rss_kb,
   unknown_rate (summary), and 1T / parallel mode comparison.
+
+Length columns (Issue #55, C2 two-tier output): `pvlen_line` is the length of
+the line each engine returned, in that engine's own counting basis (rt Full
+mode: modulo count of the filtered line; KHO: strict count; shtsume: nominal
+count). It is one line's length, not a certified game value.
+`proven_bound_strict` is a certified upper bound on the strict mate length
+(-1 when the harness records none). `nominal_certified` is `uncertified` for
+every engine here: this runner performs no two-sided nominal certification,
+and no line length above may be read as a certified nominal value.
 """
 
 from __future__ import annotations
@@ -132,8 +141,9 @@ def run_rt_bench_one(
         wall_ms = int((time.monotonic() - t0) * 1000)
         return {
             "verdict": "timeout",
-            "pvlen": "-1",
-            "proven_bound": "-1",
+            "pvlen_line": "-1",
+            "proven_bound_strict": "-1",
+            "nominal_certified": "uncertified",
             "pv_minimal": "0",
             "proof_ms": str(wall_ms),
             "verify_ms": "0.00",
@@ -157,8 +167,9 @@ def run_rt_bench_one(
     if not kv:
         return {
             "verdict": "error",
-            "pvlen": "-1",
-            "proven_bound": "-1",
+            "pvlen_line": "-1",
+            "proven_bound_strict": "-1",
+            "nominal_certified": "uncertified",
             "pv_minimal": "0",
             "proof_ms": str(wall_ms),
             "verify_ms": "0.00",
@@ -179,8 +190,9 @@ def run_rt_bench_one(
     sakui_ms = _kv_f_ms(kv, "mudaai_filter_ms", 0.0)
     return {
         "verdict": kv.get("verdict", "unknown"),
-        "pvlen": kv.get("pvlen", "-1"),
-        "proven_bound": kv.get("proven_bound", "-1"),
+        "pvlen_line": kv.get("pvlen_line", "-1"),
+        "proven_bound_strict": kv.get("proven_bound_strict", "-1"),
+        "nominal_certified": kv.get("nominal_certified", "uncertified"),
         "pv_minimal": kv.get("pv_minimal", "0"),
         "proof_ms": kv.get("proof_ms", str(wall_ms)),
         "verify_ms": f"{verify_ms:.2f}",
@@ -260,8 +272,9 @@ def run_kh(kh_bin: Path, sfen: str, threads: int, tt_mb: int, dl_ms: int, post_l
     post_ms = max(0, elapsed_ms - proof_ms) if post_level != "None" else 0
     return {
         "verdict": verdict,
-        "pvlen": str(pvlen),
-        "proven_bound": str(pvlen) if verdict == "mate" else "-1",
+        "pvlen_line": str(pvlen),
+        "proven_bound_strict": str(pvlen) if verdict == "mate" else "-1",
+        "nominal_certified": "uncertified",
         "pv_minimal": "1" if (verdict == "mate" and post_level == "MinLength") else "0",
         "proof_ms": str(proof_ms),
         "verify_ms": "0.00",
@@ -336,8 +349,9 @@ def run_shtsume(sh_bin: Path, sfen: str, tt_mb: int, dl_ms: int, level: int) -> 
         pass
     return {
         "verdict": verdict,
-        "pvlen": str(pvlen),
-        "proven_bound": "-1",
+        "pvlen_line": str(pvlen),
+        "proven_bound_strict": "-1",
+        "nominal_certified": "uncertified",
         "pv_minimal": "0",
         "proof_ms": str(elapsed_ms),
         "verify_ms": "0.00",
@@ -396,8 +410,9 @@ def main() -> int:
         "solve_mode",
         "threads",
         "verdict",
-        "pvlen",
-        "proven_bound",
+        "pvlen_line",
+        "proven_bound_strict",
+        "nominal_certified",
         "pv_minimal",
         "proof_ms",
         "verify_ms",
@@ -465,7 +480,7 @@ def main() -> int:
                 writer.writerow(row)
                 f.flush()
                 print(
-                    f"[{mode:10s}] {prob['id']:22s} verdict={v:7s} pv={r['pvlen']:>3s} "
+                    f"[{mode:10s}] {prob['id']:22s} verdict={v:7s} pv={r['pvlen_line']:>3s} "
                     f"proof={r['proof_ms']:>6s}ms verify={r['verify_ms']:>6s}ms post={r['post_ms']:>6s}ms "
                     f"tot={r['total_ms']:>6s}ms rss={r['peak_rss_kb']}KB"
                 )

@@ -301,8 +301,9 @@ def main() -> int:
                             )
                         row.update({
                             "verdict": r["verdict"],
-                            "pvlen": r["pvlen"],
-                            "proven_bound": r["proven_bound"],
+                            "pvlen_line": r["pvlen_line"],
+                            "proven_bound_strict": r["proven_bound_strict"],
+                            "nominal_certified": r.get("nominal_certified", "uncertified"),
                             "pv_minimal": r["pv_minimal"],
                             "min_iters": r.get("min_iters", ""),
                             "min_visits": r.get("min_visits", ""),

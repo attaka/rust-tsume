@@ -24,6 +24,21 @@
 //!   RT_TT_ENGINE               1 = fixed-memory 8-way compact TT df-pn+ engine
 //!   RT_TT_MB                   TT size in MiB when RT_TT_ENGINE=1 (default 256)
 //!   RT_DFPN_PROFILE            1 = profile split on stderr
+//!
+//! BENCH1 length fields (Issue #55, C2 two-tier output): all lengths are
+//! labelled by their counting basis. `pvlen_line` is the length of the PV
+//! returned by the solver: in Full mode that is the mudaai-filtered line
+//! (a modulo count), in ProofOnly / ProofDagOnly modes it is a strict
+//! witness line (a strict count). It is one line's length, never a
+//! certified game value. `proven_bound_strict` is the certified upper
+//! bound on the strict mate length (-1 when no bound was proven); with
+//! `pv_minimal=1` it is the exact strict value. A filtered PV length
+//! (`FILTERED_PV len_modulo`) must never be reported as a nominal value.
+//! `nominal_certified` carries the two-sided nominal certification result
+//! (mate at n with a modulo-verified PV, plus no mate within n-2): it is
+//! the certified value when such a certification was performed and passed,
+//! and `uncertified` otherwise. bench_one never performs nominal
+//! certification, so it always reports `nominal_certified=uncertified`.
 use rust_tsume::board::Board;
 use rust_tsume::control::{Control, StopReason};
 use rust_tsume::dfpn::{DfpnResult, DfpnSolver, EstMode, SolveMode};
@@ -256,7 +271,7 @@ fn main() {
         let delayed_inter = usize::from(solver.delayed_interpositions());
         let tt_engine = usize::from(solver.use_tt_engine());
         println!(
-            "BENCH1\tphase={phase}\tmin_policy={min_policy_label}\tdisproof_seed={disproof_seed_label}\test_mode={est_mode_label}\tdelayed_inter={delayed_inter}\ttt_engine={tt_engine}\tmin_iters={}\tmin_visits={}\tmin_proof_hits={}\tmin_disproof_hits={}\tmin_ghi_aborts={}\tmin_ghi_repairs={}\tmin_seeded_disproofs={}\test_generated={generated}\tfrontier_hits={hits}\tverdict={verdict}\tpvlen={pvlen}\tproven_bound={proven_bound}\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\thas_exact_dag={has_exact_dag}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}\ttt_hits={}\ttt_misses={}\ttt_stores={}\ttt_replacements={}\ttt_est_calls={}\ttt_est_ms={}\tt_depth_visits={}\tt_est_calls_by_depth={}\tt_est_us_by_depth={}\tt_pn_trace={}",
+            "BENCH1\tphase={phase}\tmin_policy={min_policy_label}\tdisproof_seed={disproof_seed_label}\test_mode={est_mode_label}\tdelayed_inter={delayed_inter}\ttt_engine={tt_engine}\tmin_iters={}\tmin_visits={}\tmin_proof_hits={}\tmin_disproof_hits={}\tmin_ghi_aborts={}\tmin_ghi_repairs={}\tmin_seeded_disproofs={}\test_generated={generated}\tfrontier_hits={hits}\tverdict={verdict}\tpvlen_line={pvlen}\tproven_bound_strict={proven_bound}\tnominal_certified=uncertified\tpv_minimal={pv_minimal}\troot_rebuild_nodes={}\troot_rebuild_ms_cap={rrb_ms_cap}\tkeep_proofs={}\thas_exact_dag={has_exact_dag}\tproof_ms={proof_ms}\ttotal_ms={total_ms}\tpost_ms={}\troot_pp_ms={}\tharvest_extract_ms={}\tharvest_verify_ms={}\troot_rebuild_ms={}\troot_verify_ms={}\trebuild_used_nodes={}\trebuild_calls={}\trebuild_memo_hits={}\trebuild_clone_calls={}\trebuild_clone_nodes={}\trebuild_clone_ms={}\trebuild_movegen_ms={}\trebuild_sfen_ms={}\trebuild_stop={}\tpv_extract_ms={}\trefine_andor_ms={}\tmudaai_filter_ms={}\tpp_harvested={}\tpp_root_rebuilt={}\troot_extracted_direct={}\tproof_dag_nodes={}\tproof_dag_bytes={}\test_proofs_stored={}\twarm_pp_hit={warm_pp_hit}\test_nodes={}\tmax_depth={}\tvisits={visits}\tnodes={nodes}\tdom_hits={}\tpp_hits={pp_hits_delta}\tpeak_rss_kb={}\ttt_hits={}\ttt_misses={}\ttt_stores={}\ttt_replacements={}\ttt_est_calls={}\ttt_est_ms={}\tt_depth_visits={}\tt_est_calls_by_depth={}\tt_est_us_by_depth={}\tt_pn_trace={}",
             sstats.iterations,
             sstats.bounded_visits,
             sstats.proof_reuse_hits,
@@ -308,7 +323,7 @@ fn main() {
         if print_pv {
             if let DfpnResult::Mate { pv, .. } = &result {
                 let raw_usi: Vec<String> = pv.iter().map(|m| m.to_usi()).collect();
-                println!("PV\tlen={}\t{}", pv.len(), raw_usi.join(" "));
+                println!("PV\tlen_line={}\t{}", pv.len(), raw_usi.join(" "));
                 let tf = Instant::now();
                 let mut f_ctl = Control::unlimited();
                 let (filtered, removed) =
@@ -322,7 +337,7 @@ fn main() {
                 let filter_us = tf.elapsed().as_micros() as u64;
                 let filt_usi: Vec<String> = filtered.iter().map(|m| m.to_usi()).collect();
                 println!(
-                    "FILTERED_PV\tlen={}\tremoved={removed}\tverified={}\tfilter_ms={}\t{}",
+                    "FILTERED_PV\tlen_modulo={}\tremoved={removed}\tverified={}\tfilter_ms={}\t{}",
                     filtered.len(),
                     usize::from(verified),
                     fmt_ms(filter_us),
