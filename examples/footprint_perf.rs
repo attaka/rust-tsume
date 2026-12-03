@@ -25,6 +25,12 @@
 //!   (32/bucket cap + eviction) timed over Q_A + Q_C.
 #![cfg(feature = "research-footprint")]
 
+// Stub entry point for builds without the `research-footprint`
+// feature: the harness above is cfg-gated out entirely, but the
+// example target still needs a `main` (E0601 otherwise).
+#[cfg(not(feature = "research-footprint"))]
+fn main() {}
+
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
