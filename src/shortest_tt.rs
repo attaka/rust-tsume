@@ -787,6 +787,43 @@ struct NodeOut {
     disproven_len: MateLen,
 }
 
+/// P3 stage 1 (D3): shtsume-style max+count aggregation for the bounded
+/// probe, gated by `RT_MIN_AGG_MAXCOUNT=1`; default off = the historical
+/// sum aggregation, byte-identical to the pre-change search.
+///
+/// When enabled, the OR node's `dn` and the AND node's `pn` aggregate
+/// over children as `max(live values) + (#live - 1)` instead of the sum
+/// (a child is live on the aggregated side while its value there is
+/// nonzero), mirroring the `tt_dfpn` port (`RT_AGG_MAXCOUNT`). The
+/// aggregate is guidance only: it feeds the node values and the
+/// classical slack-transfer child thresholds, and its terminal
+/// conditions agree with the sum (OR `dn == 0` iff every child is
+/// disproven; AND `pn == 0` iff the defer penalty is 0 and every
+/// awakened child is proven). Extracted proofs and bounded disproofs
+/// are verified independently of the probe exactly as before, so the
+/// flag cannot change verdicts — only how quickly the probe converges.
+/// Design and experiment record: Issue #25 (P3 analysis).
+fn probe_agg_maxcount() -> bool {
+    use std::sync::OnceLock;
+    static CFG: OnceLock<bool> = OnceLock::new();
+    *CFG.get_or_init(|| {
+        std::env::var("RT_MIN_AGG_MAXCOUNT")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// max+count aggregate over the live (nonzero) values on one side of a
+/// node: 0 when no child is live, otherwise `max + (count - 1)`,
+/// saturating at `INF` like every other pn/dn computation here.
+fn agg_maxcount_value(live_max: u32, live_cnt: u32) -> u32 {
+    if live_cnt == 0 {
+        0
+    } else {
+        sat_add(live_max, live_cnt - 1)
+    }
+}
+
 pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     tt: &'a mut BoundedTt,
     pub(super) bounds: &'a mut SharedBounds,
@@ -797,6 +834,12 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     pub(super) visits: u64,
     pub(super) proof_reuse_hits: u64,
     pub(super) disproof_reuse_hits: u64,
+    /// P3 stage 1 (D3): shtsume-style max+count aggregation on the sum
+    /// side of the probe's node aggregation (mirrors `tt_dfpn`'s
+    /// `RT_AGG_MAXCOUNT` port). Gated by `RT_MIN_AGG_MAXCOUNT=1` (see
+    /// [`probe_agg_maxcount`]); default off = historical sum
+    /// aggregation.
+    agg_maxcount: bool,
     pub(super) aborted: bool,
     pub(super) stop_reason: Option<StopReason>,
     path: Vec<u64>,
@@ -829,6 +872,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             visits: 0,
             proof_reuse_hits: 0,
             disproof_reuse_hits: 0,
+            agg_maxcount: probe_agg_maxcount(),
             aborted: false,
             stop_reason: None,
             path: Vec::with_capacity(256),
@@ -1613,6 +1657,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             let (pn_n, dn_n, settled_idx) = if is_or {
                 let mut pn_min = INF;
                 let mut dn_sum = 0u32;
+                let mut dn_live_max = 0u32;
+                let mut dn_live_cnt = 0u32;
                 let mut winner = None;
                 let mut winner_plen = MateLen::UNBOUNDED_PLUS_1;
                 for (i, c) in children.iter().enumerate() {
@@ -1627,6 +1673,12 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         winner_plen = c.proven_len;
                     }
                     dn_sum = sat_add(dn_sum, c.dn);
+                    if self.agg_maxcount && c.dn != 0 {
+                        dn_live_cnt += 1;
+                        if c.dn > dn_live_max {
+                            dn_live_max = c.dn;
+                        }
+                    }
                     let k = c.pn;
                     if k < m1 {
                         m2 = m1;
@@ -1641,7 +1693,18 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         best_i = Some(i);
                     }
                 }
-                (pn_min, dn_sum, winner)
+                // With max+count aggregation the dn side is
+                // `max + (#live - 1)` over the live (dn != 0) children
+                // instead of the sum; disproven children drop out of
+                // the aggregate entirely. `dn_n == 0` iff every child
+                // is disproven — the same terminal condition as the
+                // sum (mirrors the `tt_dfpn` port).
+                let dn_n = if self.agg_maxcount {
+                    agg_maxcount_value(dn_live_max, dn_live_cnt)
+                } else {
+                    dn_sum
+                };
+                (pn_min, dn_n, winner)
             } else {
                 let defer_pen = if deferred_remaining > 0 {
                     (deferred_remaining as u32).div_ceil(8)
@@ -1650,6 +1713,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 };
                 let mut dn_min = INF;
                 let mut pn_sum = defer_pen;
+                let mut pn_live_max = 0u32;
+                let mut pn_live_cnt = 0u32;
                 let mut clear_refute = None;
                 let mut any_refute = None;
                 for (i, c) in children.iter().enumerate() {
@@ -1668,6 +1733,12 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         }
                     }
                     pn_sum = sat_add(pn_sum, c.pn);
+                    if self.agg_maxcount && c.pn != 0 {
+                        pn_live_cnt += 1;
+                        if c.pn > pn_live_max {
+                            pn_live_max = c.pn;
+                        }
+                    }
                     let k = c.dn;
                     if k < m1 {
                         m2 = m1;
@@ -1685,7 +1756,19 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 if deferred_remaining > 0 && dn_min == INF {
                     dn_min = 1;
                 }
-                (pn_sum, dn_min, clear_refute.or(any_refute))
+                // With max+count aggregation the pn side is the defer
+                // penalty plus `max + (#live - 1)` over the live
+                // (pn != 0) awakened children instead of the sum;
+                // proven children drop out of the aggregate entirely.
+                // The aggregate is 0 iff the defer penalty is 0 and
+                // every awakened child is proven — the same terminal
+                // condition as the sum (mirrors the `tt_dfpn` port).
+                let pn_n = if self.agg_maxcount {
+                    sat_add(defer_pen, agg_maxcount_value(pn_live_max, pn_live_cnt))
+                } else {
+                    pn_sum
+                };
+                (pn_n, dn_min, clear_refute.or(any_refute))
             };
 
             if pn_n == 0 {
@@ -2455,6 +2538,29 @@ mod tests {
         assert_eq!(clamp_cluster_count(64), 64);
         assert_eq!(clamp_cluster_count(65), 128);
         assert_eq!(clamp_cluster_count(100), 128);
+    }
+
+    #[test]
+    fn agg_maxcount_value_is_max_plus_live_count_minus_one() {
+        // No live children: 0 — the terminal value the sum also
+        // produces when every child is settled on this side, so the
+        // aggregation swap preserves the terminal conditions.
+        assert_eq!(agg_maxcount_value(0, 0), 0);
+        // A single live child contributes exactly its own value.
+        assert_eq!(agg_maxcount_value(7, 1), 7);
+        assert_eq!(agg_maxcount_value(1, 1), 1);
+        // max + (count - 1): settled children contribute nothing,
+        // unlike the sum.
+        assert_eq!(agg_maxcount_value(7, 4), 10);
+        assert_eq!(agg_maxcount_value(3, 5), 7);
+        // Strictly below the sum whenever at least two live children
+        // have values above 1 (the guidance difference the port
+        // relies on), and never above it.
+        assert!(agg_maxcount_value(50, 3) < 50 + 40 + 30);
+        assert!(agg_maxcount_value(2, 6) <= 2 * 6);
+        // Saturates at INF like sat_add.
+        assert_eq!(agg_maxcount_value(INF, 3), INF);
+        assert_eq!(agg_maxcount_value(INF - 2, 5), INF);
     }
 }
 
