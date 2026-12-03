@@ -24,10 +24,24 @@ A PR is merged only when **all** of these hold:
 3. the diff is ≤ 300 changed lines and ≤ 5 files;
 4. no file is deleted, no `#[ignore]` or `unsafe` is added;
 5. `.github/workflows/**`, `LICENSE*`, and `Cargo.toml` are untouched;
-6. `scripts/autoloop/guard.py` accepts it.
+6. no protected path is touched (item 7);
+7. `scripts/autoloop/guard.py` accepts it.
 
-Anything else waits for a human. Core verifier changes that do not fit the
-budget get `needs-human` even when the gate is green.
+Protected paths (semantics definitions and the verdict core):
+`SEMANTICS.md`, `SOUNDNESS.md`, `GHI.md`, `src/sakui.rs`,
+`src/mudaai.rs`, `src/dfpn.rs`, `src/tt_dfpn.rs`, `src/shortest.rs`,
+`src/shortest_tt.rs`, `src/proof.rs`, `src/proofpieces.rs`,
+`src/oracle.rs`, `src/soundness.rs`. A PR touching any of these is
+**never auto-merged**, whatever its size, labels, or gate result: it
+requires an independent review and a manual merge. The guard decides
+this from the PR's file list, not from the `needs-human` label --
+that label is applied by the PR author (self-report), and PR #83 (a
+sakui semantics change) reached `main` with no label and no review
+precisely because the old rule only routed core verifier changes to
+a human when they exceeded the size budget. The label stays as a
+courtesy signal; it is no longer load-bearing.
+
+Anything else waits for a human.
 
 CI is advisory for autoloop PRs: the local gate decides. When Actions is
 available, re-run CI on `main` after merge and revert if it goes red.

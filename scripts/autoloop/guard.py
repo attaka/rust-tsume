@@ -3,10 +3,18 @@
 
 Exit 0 only when the PR is safe to merge under AUTOLOOP.md:
 - label `autoloop`, not `needs-human`, not draft
-- every CI check green
+- local gate passed for the exact PR head SHA
 - <= 300 changed lines, <= 5 files, no deleted files
 - no added `#[ignore]` or `unsafe`
 - .github/workflows/**, LICENSE*, Cargo.toml untouched
+- no protected path touched (see PROTECTED_PATHS): semantics and
+  verdict-core changes are never auto-merged, whatever the labels
+  say. They require an independent review and a manual merge.
+
+The protected-path decision is made from the PR's own file list,
+never from labels: the `needs-human` label is applied by the PR
+author (self-report), and PR #83 -- a sakui semantics change --
+reached main with no label and no independent review.
 """
 import json
 import subprocess
@@ -15,6 +23,68 @@ from pathlib import Path
 
 REPO = "attaka/rust-tsume"
 ROOT = Path(__file__).resolve().parents[2]
+
+# Paths whose changes can alter verdicts or the semantics they rest
+# on. A PR touching any of these is never auto-merged by the
+# supervisor; it waits for an independent review and a manual merge.
+PROTECTED_PATHS = {
+    # Semantics definitions
+    "SEMANTICS.md",
+    "SOUNDNESS.md",
+    "GHI.md",
+    # Sakui verification and nominal (modulo) counting
+    "src/sakui.rs",
+    "src/mudaai.rs",
+    # Search cores and proven-bound machinery
+    "src/dfpn.rs",
+    "src/tt_dfpn.rs",
+    "src/shortest.rs",
+    "src/shortest_tt.rs",
+    # Proof / disproof certificates and the reference oracle
+    "src/proof.rs",
+    "src/proofpieces.rs",
+    "src/oracle.rs",
+    "src/soundness.rs",
+}
+
+
+def evaluate(labels, is_draft, gate_exists, files, added_lines):
+    """Pure auto-merge decision. Returns (ok, reason).
+
+    `files` is the pulls/{n}/files API payload (dicts with
+    `filename`, `status`, `additions`, `deletions`); `added_lines`
+    is the added lines of the PR diff (lines starting with '+').
+    """
+    if is_draft:
+        return False, "draft"
+    if "autoloop" not in labels:
+        return False, "missing autoloop label"
+    if "needs-human" in labels:
+        return False, "needs-human"
+    if not gate_exists:
+        return False, "no local gate for the PR head"
+    if len(files) > 5:
+        return False, f"too many files: {len(files)}"
+    changed = sum(f.get("additions", 0) + f.get("deletions", 0) for f in files)
+    if changed > 300:
+        return False, f"too many changed lines: {changed}"
+    for f in files:
+        name = f["filename"]
+        if f.get("status") == "removed":
+            return False, f"deletes {name}"
+        if name.startswith(".github/workflows/") or name.startswith("LICENSE"):
+            return False, f"protected file: {name}"
+        if name == "Cargo.toml":
+            return False, "Cargo.toml is human-only"
+        if name in PROTECTED_PATHS:
+            return False, f"protected path (independent review required): {name}"
+    for ln in added_lines:
+        # Strip the diff '+' marker first: checking the raw line would
+        # only ever match an `unsafe` written at column 0.
+        code = ln[1:].strip() if ln.startswith("+") else ln.strip()
+        if "#[ignore]" in ln or code.startswith("unsafe ") or code.startswith("unsafe{"):
+            return False, f"forbidden addition: {ln.strip()[:80]}"
+    return True, "ok"
 
 
 def gh(args):
@@ -30,62 +100,31 @@ def main(pr):
         return 1
     info = json.loads(out)
     labels = {l["name"] for l in info.get("labels", [])}
-    if info.get("isDraft"):
-        print("draft")
-        return 1
-    if "autoloop" not in labels:
-        print("missing autoloop label")
-        return 1
-    if "needs-human" in labels:
-        print("needs-human")
-        return 1
 
     # Local gate is authoritative for autoloop PRs (CI remains a
     # backstop on main). The key is the exact PR head SHA.
     rc_sha, sha = gh(["pr", "view", str(pr), "--repo", REPO,
                       "--json", "headRefOid", "--jq", ".headRefOid"])
     gate = ROOT / "scripts" / "autoloop" / "gate" / sha.strip()
-    if rc_sha != 0 or not gate.exists():
-        print("no local gate for the PR head")
-        return 1
-    print(f"using local gate {gate.name}")
+    gate_exists = rc_sha == 0 and gate.exists()
+    if gate_exists:
+        print(f"using local gate {gate.name}")
 
     rc, out = gh(["api", f"repos/{REPO}/pulls/{pr}/files?per_page=100"])
     if rc != 0:
         print("cannot list files")
         return 1
     files = json.loads(out)
-    if len(files) > 5:
-        print(f"too many files: {len(files)}")
-        return 1
-    changed = sum(f.get("additions", 0) + f.get("deletions", 0) for f in files)
-    if changed > 300:
-        print(f"too many changed lines: {changed}")
-        return 1
-    for f in files:
-        name = f["filename"]
-        if f.get("status") == "removed":
-            print(f"deletes {name}")
-            return 1
-        if name.startswith(".github/workflows/") or name.startswith("LICENSE"):
-            print(f"protected file: {name}")
-            return 1
-        if name == "Cargo.toml":
-            print("Cargo.toml is human-only")
-            return 1
 
     rc, patch = gh(["pr", "diff", str(pr), "--repo", REPO])
     if rc != 0:
         print("cannot read diff")
         return 1
     added = [ln for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
-    for ln in added:
-        if "#[ignore]" in ln or ln.strip().startswith("unsafe "):
-            print(f"forbidden addition: {ln.strip()[:80]}")
-            return 1
 
-    print("ok")
-    return 0
+    ok, reason = evaluate(labels, bool(info.get("isDraft")), gate_exists, files, added)
+    print(reason)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

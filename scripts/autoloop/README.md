@@ -48,5 +48,10 @@ Adjust the thresholds in `supervisor.sh` if needed.
   (CI-equivalent local tests) and `guard.py` accepts the size/labels/paths
   (≤300 lines, ≤5 files, no deleted files, no `#[ignore]`/`unsafe`,
   protected files untouched, no `needs-human` label).
+- PRs touching a protected path (semantics definitions and the verdict
+  core, listed in `AUTOLOOP.md` and `guard.py`) are never auto-merged:
+  the guard rejects them from the diff itself, regardless of labels.
+  They need an independent review and a manual merge. The guard's
+  decision logic is covered by `test_guard.py`.
 - Everything else is left open for a human.
 - The loop never pushes to `main` directly.
