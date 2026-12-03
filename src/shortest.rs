@@ -1639,6 +1639,35 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
 /// ≈12 MiB).
 const DEFAULT_MIN_TT_CLUSTERS: usize = 1 << 15;
 
+/// Cluster count for the per-iteration bounded-search TT when the
+/// large-capacity opt-in is set (`RT_MIN_TT_LARGE=1`, see
+/// [`min_tt_large_capacity`]) and `RT_MIN_TT_CLUSTERS` is unset:
+/// `1 << 18` clusters (2,097,152 slots, ≈100 MiB). P3 stage 1 (D1):
+/// the stalling probes of the six L2-unreached works need
+/// 0.94M–2.10M unique states against the historical default's
+/// 262,144 slots, so they thrash on eviction and re-expansion;
+/// capacity and aggregation are complementary there, not substitutes
+/// (the largest probe still fills ≈99.99% of this capacity). Design
+/// and experiment record: Issue #25 (P3 analysis).
+const LARGE_MIN_TT_CLUSTERS: usize = 1 << 18;
+
+/// P3 stage 1 (D1) opt-in: when true and `RT_MIN_TT_CLUSTERS` is
+/// unset, the per-iteration bounded-search TT defaults to
+/// [`LARGE_MIN_TT_CLUSTERS`] instead of [`DEFAULT_MIN_TT_CLUSTERS`].
+/// An explicit `RT_MIN_TT_CLUSTERS` always wins over the flag (see
+/// [`resolve_min_tt_clusters_with_large`]). Default off keeps the
+/// historical capacity — and its per-iteration initialization cost —
+/// byte-identical.
+fn min_tt_large_capacity() -> bool {
+    use std::sync::OnceLock;
+    static CFG: OnceLock<bool> = OnceLock::new();
+    *CFG.get_or_init(|| {
+        std::env::var("RT_MIN_TT_LARGE")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
 /// Resolve a raw `RT_MIN_TT_CLUSTERS` value to the effective cluster count.
 ///
 /// Returns the effective count and, when the requested value cannot be
@@ -1679,20 +1708,36 @@ fn resolve_min_tt_clusters(raw: Option<&str>) -> (usize, Option<String>) {
     }
 }
 
+/// [`resolve_min_tt_clusters`] plus the D1 large-capacity opt-in: the
+/// opt-in only replaces the *unset* default. An explicit value —
+/// valid or not — keeps the historical resolution (including its
+/// clamp / fallback-and-warning behavior), so an operator's explicit
+/// setting is never silently overridden by the flag.
+fn resolve_min_tt_clusters_with_large(raw: Option<&str>, large: bool) -> (usize, Option<String>) {
+    if raw.is_none() && large {
+        return (LARGE_MIN_TT_CLUSTERS, None);
+    }
+    resolve_min_tt_clusters(raw)
+}
+
 /// Number of clusters for the per-iteration bounded-search TT
 /// (`BoundedTtDfpn`). Defaults to the historical `1 << 15` (≈12 MiB);
 /// overridable via `RT_MIN_TT_CLUSTERS` (a power-of-two cluster count)
-/// for capacity experiments. Out-of-range requests are clamped (see
-/// [`resolve_min_tt_clusters`]) and reported on stderr, never silently
-/// replaced. TT capacity only affects search efficiency:
-/// extracted proofs and disproofs are independently verified, and bounded
-/// disproofs are never widened, so this knob cannot change verdicts.
+/// for capacity experiments, or raised to `1 << 18` by the
+/// `RT_MIN_TT_LARGE=1` opt-in when `RT_MIN_TT_CLUSTERS` is unset (see
+/// [`resolve_min_tt_clusters_with_large`]). Out-of-range requests are
+/// clamped (see [`resolve_min_tt_clusters`]) and reported on stderr,
+/// never silently replaced. TT capacity only affects search
+/// efficiency: extracted proofs and disproofs are independently
+/// verified, and bounded disproofs are never widened, so this knob
+/// cannot change verdicts.
 fn min_tt_clusters() -> usize {
     use std::sync::OnceLock;
     static CLUSTERS: OnceLock<usize> = OnceLock::new();
     *CLUSTERS.get_or_init(|| {
         let raw = std::env::var("RT_MIN_TT_CLUSTERS").ok();
-        let (effective, warning) = resolve_min_tt_clusters(raw.as_deref());
+        let (effective, warning) =
+            resolve_min_tt_clusters_with_large(raw.as_deref(), min_tt_large_capacity());
         if let Some(warning) = warning {
             eprintln!("warning: {warning}");
         }
@@ -2921,6 +2966,35 @@ mod tests {
         assert!(warning.is_some());
         // Unparseable: default, with a warning (never silent).
         let (effective, warning) = resolve_min_tt_clusters(Some("not-a-number"));
+        assert_eq!(effective, DEFAULT_MIN_TT_CLUSTERS);
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn resolve_min_tt_clusters_with_large_only_replaces_the_unset_default() {
+        // Unset + opt-in: the large capacity, no warning.
+        assert_eq!(
+            resolve_min_tt_clusters_with_large(None, true),
+            (LARGE_MIN_TT_CLUSTERS, None)
+        );
+        // Unset without the opt-in: the historical default.
+        assert_eq!(
+            resolve_min_tt_clusters_with_large(None, false),
+            (DEFAULT_MIN_TT_CLUSTERS, None)
+        );
+        // An explicit value always wins over the flag and resolves
+        // exactly as before.
+        assert_eq!(
+            resolve_min_tt_clusters_with_large(Some("64"), true),
+            (64, None)
+        );
+        assert_eq!(
+            resolve_min_tt_clusters_with_large(Some("32768"), true),
+            (1 << 15, None)
+        );
+        // An explicit but unparseable value keeps the historical
+        // fallback (default + warning); the flag does not rescue it.
+        let (effective, warning) = resolve_min_tt_clusters_with_large(Some("not-a-number"), true);
         assert_eq!(effective, DEFAULT_MIN_TT_CLUSTERS);
         assert!(warning.is_some());
     }
