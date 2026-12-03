@@ -2,7 +2,7 @@ use rust_tsume::board::Board;
 use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
 
 const USAGE: &str = "\
-usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--explain] [--analyze] [--sakui \"<USI moves>\"] [--max-plies N] [--node-limit N]
+usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--sakui \"<USI moves>\"] [--max-plies N] [--node-limit N]
        rust-tsume --kif-to-usi <KIF file>
        rust-tsume [usi|--usi]";
 
@@ -86,6 +86,7 @@ fn main() {
     let mut proof_only = false;
     let mut explain = false;
     let mut analyze = false;
+    let mut check = false;
     let mut sakui_line: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
@@ -113,6 +114,10 @@ fn main() {
                 analyze = true;
                 i += 1;
             }
+            "--check" => {
+                check = true;
+                i += 1;
+            }
             "--sakui" => {
                 sakui_line = Some(take_value(&args, &mut i, "--sakui").to_string());
             }
@@ -131,6 +136,37 @@ fn main() {
     });
     if analyze && sakui_line.is_none() {
         die("--analyze requires --sakui");
+    }
+    if check {
+        if sakui_line.is_some() {
+            die("--check and --sakui are mutually exclusive");
+        }
+        // REQ-001: report the solve result and the completeness assessment
+        // separately. The solve result is the derived line and its proven
+        // bound; the completeness assessment (Complete/CompleteWithNotes/
+        // Incomplete/Unknown) is a distinct determination.
+        use rust_tsume::check::check_composition;
+        let r = check_composition(&board, node_limit, 2_000_000);
+        match r.solution {
+            Some(sol) => {
+                let usi: Vec<String> = sol.line.iter().map(|m| m.to_usi()).collect();
+                println!(
+                    "solution: mate in {}: {} (bound={})",
+                    sol.line.len(),
+                    usi.join(" "),
+                    sol.bound
+                );
+            }
+            None => println!("solution: none (no mate proven)"),
+        }
+        println!("completeness: {:?}", r.completeness);
+        if r.defects.is_empty() {
+            println!("defects: none");
+        } else {
+            let ds: Vec<String> = r.defects.iter().map(|d| format!("{d:?}")).collect();
+            println!("defects: {}", ds.join(", "));
+        }
+        return;
     }
     if let Some(line_str) = sakui_line {
         use rust_tsume::board::Move;

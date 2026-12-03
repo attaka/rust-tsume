@@ -159,3 +159,48 @@ fn analyze_prints_sakui_alternatives() {
     assert!(stdout.contains("ply 1 (attacker)"), "stdout: {stdout}");
     assert!(stdout.contains("alt "), "stdout: {stdout}");
 }
+
+#[test]
+fn check_separates_solution_from_completeness() {
+    // Unique mate in one: the solve result and the (bounded) completeness
+    // assessment are reported as separate lines (REQ-001).
+    let out = run(&[SFEN, "--check", "--node-limit", "100000"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("solution: mate in 1"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("completeness: CompleteWithNotes"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("defects: none"), "stdout: {stdout}");
+}
+
+#[test]
+fn check_reports_side_solution_separately() {
+    // G*1b and G*2b both mate: a proven 余詰. The solve result is still
+    // reported, separately from the Incomplete assessment.
+    let out = run(&[
+        "8k/9/7PP/9/9/9/9/9/4K4 b 2G 1",
+        "--check",
+        "--node-limit",
+        "100000",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("solution: mate in 1"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("completeness: Incomplete"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("SideSolution"), "stdout: {stdout}");
+}
