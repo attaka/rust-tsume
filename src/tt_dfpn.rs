@@ -1059,8 +1059,9 @@ pub struct TtSolver {
     /// children - 1) instead of the classical sum. Guidance only: the
     /// terminal conditions are preserved (AND pn == 0 iff every child
     /// is proven; OR dn == 0 iff every child is disproven; the min-based
-    /// sides are untouched). Enabled with
-    /// `RT_AGG_MAXCOUNT=1`; default off keeps the classical sum.
+    /// sides are untouched). Default on since the 50-work bench
+    /// (Issue #25, configuration DA) verified it; `RT_AGG_MAXCOUNT=0`
+    /// (or `false`) restores the classical sum.
     agg_maxcount: bool,
     visit_budget: u64,
     stop: Option<Arc<AtomicBool>>,
@@ -1088,7 +1089,9 @@ impl TtSolver {
             attacker_color: Color::Black,
             use_dominance: true,
             delayed_interpositions: true,
-            agg_maxcount: std::env::var("RT_AGG_MAXCOUNT").as_deref() == Ok("1"),
+            agg_maxcount: std::env::var("RT_AGG_MAXCOUNT")
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true),
             visit_budget: 100_000_000,
             stop: None,
             deadline: None,

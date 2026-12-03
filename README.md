@@ -84,7 +84,8 @@ go mate 60000
 | `RT_EST_DEPTH` | `3` | 末端推定の深さ |
 | `RT_EST_BUDGET` | `1200` | 末端推定のノード予算 |
 | `RT_EST_LAZY` | `0` | `1` で末端推定を遅延実行 |
-| `RT_DELAYED_INTER` | `0` | `1` で合駒の遅延展開を使う |
+| `RT_DELAYED_INTER` | `1` | `0` / `false` で合駒の遅延展開を使わない |
+| `RT_AGG_MAXCOUNT` | `1` | `0` / `false` で TT エンジンの pn/dn 集約を古典的な合計に戻す（既定は shtsume 型の max＋未確定子数−1） |
 | `RT_KEEP_PROOFS` | `1` | `0` で証明 DAG を保持しない |
 | `RT_ROOT_REBUILD_NODES` | `50000` | ルート再構築のノード上限 |
 | `RT_ROOT_REBUILD_MS` | 無制限 | ルート再構築の時間上限（`none` で無制限） |
