@@ -120,6 +120,10 @@ const BMETA_VALID: u32 = 1;
 const BMETA_IS_OR: u32 = 1 << 1;
 const BMETA_GEN_SHIFT: u32 = 2;
 const BMETA_GEN_MASK: u32 = 0xFF << BMETA_GEN_SHIFT;
+/// H-S2/S2-A: marks a slot as a per-board aggregate of undecided
+/// estimates (see the S2-A section below). Never set unless the
+/// aggregation is enabled for the table.
+const BMETA_AGG: u32 = 1 << 10;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -146,6 +150,11 @@ impl BTtSlot {
     #[inline(always)]
     fn is_or(self) -> bool {
         (self.meta & BMETA_IS_OR) != 0
+    }
+
+    #[inline(always)]
+    fn is_agg(self) -> bool {
+        (self.meta & BMETA_AGG) != 0
     }
 
     #[inline(always)]
@@ -177,6 +186,105 @@ impl Default for BCluster {
             tags: [0u64; B_CLUSTER_WAYS],
             slots: [BTtSlot::default(); B_CLUSTER_WAYS],
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// H-S2 / S2-A: per-board aggregation of undecided estimates
+// (design and verification record: docs/research/s2a_aggregation.md).
+//
+// Inert unless `RT_TT_S2A=1` is set in the environment: with the flag
+// unset, `store`/`lookup_keys` run exactly the pre-change code paths.
+// When enabled, undecided stores (pn > 0, dn > 0, no terminal bound)
+// for the same board and the same `est_rem` are folded into a single
+// aggregate slot instead of occupying one slot per hand signature.
+// Terminal entries are never aggregated and never merged into an
+// aggregate slot. The synthesized value is an explicitly documented
+// heuristic: undecided estimates have no monotonicity in the hands, so
+// no dominance-style justification applies; the design rests on the
+// R-G census showing every read of an undecided entry is guidance
+// only (initial child estimates and move ordering), never pruning or
+// a definite judgment. `RT_TT_S2A_OP` selects the synthesis operator;
+// the default is `max`, the operator that passed the z144 experiment
+// and the 50-problem regression (the optimistic `min` operator
+// thrashed and regressed the certified bound there).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum S2aOp {
+    /// pn = min, dn = min (optimistic).
+    Min,
+    /// pn = max, dn = max (pessimistic).
+    Max,
+    /// Take the incoming estimate (extends the current
+    /// latest-wins merge to the board level; order-dependent).
+    Latest,
+}
+
+fn s2a_config() -> Option<S2aOp> {
+    use std::sync::OnceLock;
+    static CFG: OnceLock<Option<S2aOp>> = OnceLock::new();
+    *CFG.get_or_init(|| {
+        if std::env::var("RT_TT_S2A")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+        {
+            match std::env::var("RT_TT_S2A_OP").ok().as_deref() {
+                Some("min") => Some(S2aOp::Min),
+                Some("latest") => Some(S2aOp::Latest),
+                _ => Some(S2aOp::Max),
+            }
+        } else {
+            None
+        }
+    })
+}
+
+/// Fold one undecided contributor into an aggregate (or to-be
+/// aggregate) slot in place. Both the slot and the incoming values
+/// are undecided estimates (pn, dn > 0); every operator preserves
+/// pn, dn > 0. The representative contributor (whose hands and
+/// best_mv the slot carries) is the one with the larger amount,
+/// with ties going to the lexicographically larger hand pair, so
+/// Min/Max folds are independent of arrival order; Latest always
+/// takes the incoming contributor. `amount` keeps the maximum, so
+/// aggregates are not over-protected in victim selection.
+#[allow(clippy::too_many_arguments)]
+fn s2a_fold_into(
+    slot: &mut BTtSlot,
+    op: S2aOp,
+    pn: u32,
+    dn: u32,
+    amount: u32,
+    hand_atk: u32,
+    hand_def: u32,
+    best_mv_packed: u16,
+) {
+    let (new_pn, new_dn) = match op {
+        S2aOp::Min => (slot.pn.min(pn), slot.dn.min(dn)),
+        S2aOp::Max => (slot.pn.max(pn), slot.dn.max(dn)),
+        S2aOp::Latest => (pn, dn),
+    };
+    let take_incoming = match op {
+        S2aOp::Latest => true,
+        _ => {
+            amount > slot.amount
+                || (amount == slot.amount && (hand_atk, hand_def) > (slot.hand_atk, slot.hand_def))
+        }
+    };
+    if take_incoming {
+        slot.hand_atk = hand_atk;
+        slot.hand_def = hand_def;
+        if best_mv_packed != 0 {
+            slot.best_mv = best_mv_packed;
+        }
+    } else if slot.best_mv == 0 {
+        slot.best_mv = best_mv_packed;
+    }
+    slot.pn = new_pn;
+    slot.dn = new_dn;
+    if amount > slot.amount {
+        slot.amount = amount;
     }
 }
 
@@ -225,22 +333,55 @@ pub(super) struct BoundedTt {
     mask: usize,
     generation: u8,
     stored_entries: usize,
+    /// H-S2/S2-A: aggregation operator for this table (`None` =
+    /// aggregation disabled, the default). Fixed at construction.
+    s2a_op: Option<S2aOp>,
+    /// H-S2/S2-A counters (stay 0 while aggregation is disabled).
+    /// `agg_hits` is a `Cell` because `lookup_keys` takes `&self`.
+    agg_hits: std::cell::Cell<u64>,
+    agg_folds: u64,
+    agg_converts: u64,
 }
 
 impl BoundedTt {
     pub(super) fn with_clusters(num_clusters: usize) -> Self {
+        Self::with_clusters_op(num_clusters, s2a_config())
+    }
+
+    fn with_clusters_op(num_clusters: usize, s2a_op: Option<S2aOp>) -> Self {
         let n = clamp_cluster_count(num_clusters);
         Self {
             clusters: vec![BCluster::default(); n],
             mask: n - 1,
             generation: 0,
             stored_entries: 0,
+            s2a_op,
+            agg_hits: std::cell::Cell::new(0),
+            agg_folds: 0,
+            agg_converts: 0,
         }
     }
 
     #[inline]
     pub(super) fn stored_entries(&self) -> usize {
         self.stored_entries
+    }
+
+    /// Whether S2-A aggregation is active for this table. Kept as
+    /// part of the table's inspection surface for tests and future
+    /// diagnostics.
+    #[inline]
+    #[allow(dead_code)]
+    pub(super) fn s2a_enabled(&self) -> bool {
+        self.s2a_op.is_some()
+    }
+
+    /// (aggregate lookup hits, folds into an aggregate, conversions
+    /// of an exact entry into an aggregate) for this table.
+    #[inline]
+    #[allow(dead_code)]
+    pub(super) fn agg_stats(&self) -> (u64, u64, u64) {
+        (self.agg_hits.get(), self.agg_folds, self.agg_converts)
     }
 
     #[inline]
@@ -278,12 +419,30 @@ impl BoundedTt {
     ) -> BLookupHit {
         let cluster = &self.clusters[self.cluster_idx(key_lo)];
         let mut exact_slot: Option<BTtSlot> = None;
+        let mut agg_slot: Option<BTtSlot> = None;
+        let mut agg_rem_slot: Option<BTtSlot> = None;
         for i in 0..B_CLUSTER_WAYS {
             if cluster.tags[i] != key_lo {
                 continue;
             }
             let e = cluster.slots[i];
             if !e.valid() || e.key_hi != key_hi || e.is_or() != is_or {
+                continue;
+            }
+            if e.is_agg() {
+                // H-S2/S2-A: an aggregate never satisfies the terminal
+                // checks (it carries no terminal bound) and is never
+                // the exact slot; it is consulted only as the
+                // post-scan fallback below. Aggregates are keyed by
+                // `est_rem`, and several (one per `est_rem`) may
+                // coexist in a cluster, so the first one and the
+                // first one matching this `rem` are tracked apart.
+                if agg_slot.is_none() {
+                    agg_slot = Some(e);
+                }
+                if agg_rem_slot.is_none() && e.est_rem == rem.0 {
+                    agg_rem_slot = Some(e);
+                }
                 continue;
             }
             let plen = MateLen(e.proven_len);
@@ -317,7 +476,14 @@ impl BoundedTt {
             if e.hand_atk == cur_atk && e.hand_def == cur_def {
                 exact_slot = Some(e);
                 if !use_dominance {
-                    break;
+                    // With aggregation enabled, keep scanning while
+                    // no `est_rem`-matching aggregate has been seen:
+                    // one may sit behind this slot, and the fallback
+                    // below must not miss it. (No other slot can
+                    // match this identity, so continuing is safe.)
+                    if self.s2a_op.is_none() || agg_rem_slot.is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -330,6 +496,27 @@ impl BoundedTt {
                     best_mv: e.best_mv(),
                 };
             }
+        }
+        // H-S2/S2-A fallback: only after the exact entry failed to
+        // produce an Exact hit, and only with a matching `est_rem`.
+        if let Some(e) = agg_rem_slot {
+            if e.pn > 0 && e.dn > 0 {
+                self.agg_hits.set(self.agg_hits.get() + 1);
+                return BLookupHit::Exact {
+                    pn: e.pn,
+                    dn: e.dn,
+                    best_mv: e.best_mv(),
+                };
+            }
+        }
+        if let Some(e) = exact_slot {
+            if e.best_mv != 0 {
+                return BLookupHit::Hint {
+                    best_mv: e.best_mv(),
+                };
+            }
+        }
+        if let Some(e) = agg_rem_slot.or(agg_slot) {
             if e.best_mv != 0 {
                 return BLookupHit::Hint {
                     best_mv: e.best_mv(),
@@ -362,6 +549,16 @@ impl BoundedTt {
         let mut empty_slot: Option<usize> = None;
         let mut worst_slot: usize = 0;
         let mut worst_prio: u64 = u64::MAX;
+        // H-S2/S2-A: an incoming store is aggregation-eligible only
+        // in the exact shape of the threshold-cutoff store (strictly
+        // undecided: positive estimates and no terminal bound).
+        let s2a_undecided = self.s2a_op.is_some()
+            && pn > 0
+            && dn > 0
+            && proven_len == MateLen::UNBOUNDED_PLUS_1
+            && disproven_len == MateLen::MINUS_1;
+        let mut agg_slot: Option<usize> = None;
+        let mut conv_slot: Option<usize> = None;
 
         for i in 0..B_CLUSTER_WAYS {
             let e = &mut cluster.slots[i];
@@ -372,7 +569,17 @@ impl BoundedTt {
                 continue;
             }
             if cluster.tags[i] == key_lo && e.key_hi == key_hi && e.is_or() == is_or {
-                if e.hand_atk == hand_atk && e.hand_def == hand_def {
+                if e.is_agg() {
+                    // H-S2/S2-A: an aggregate slot never merges with
+                    // an incoming store in place (in particular a
+                    // terminal store must not write its bound into
+                    // it). An eligible undecided store with the same
+                    // `est_rem` folds into it after the scan; the
+                    // slot otherwise stays a plain victim candidate.
+                    if s2a_undecided && agg_slot.is_none() && e.est_rem == est_rem.0 {
+                        agg_slot = Some(i);
+                    }
+                } else if e.hand_atk == hand_atk && e.hand_def == hand_def {
                     let cur_dlen = MateLen(e.disproven_len);
                     let cur_plen = if e.proven_len >= MateLen::ZERO.0 {
                         MateLen(e.proven_len)
@@ -434,6 +641,19 @@ impl BoundedTt {
                         return;
                     }
                 }
+                // H-S2/S2-A: remember the first strictly-undecided
+                // non-aggregate slot for this board and `est_rem`
+                // (different hands) as the conversion candidate for
+                // after the scan.
+                if s2a_undecided
+                    && conv_slot.is_none()
+                    && !e.is_agg()
+                    && e.proven_len == MateLen::UNBOUNDED_PLUS_1.0
+                    && e.disproven_len == MateLen::MINUS_1.0
+                    && e.est_rem == est_rem.0
+                {
+                    conv_slot = Some(i);
+                }
             }
             let has_term = u64::from(
                 e.proven_len >= MateLen::ZERO.0 && MateLen(e.proven_len) <= MateLen::UNBOUNDED
@@ -444,6 +664,45 @@ impl BoundedTt {
             if prio < worst_prio {
                 worst_prio = prio;
                 worst_slot = i;
+            }
+        }
+
+        // H-S2/S2-A: fold into the board's aggregate, or convert the
+        // remembered exact entry into the aggregate. Neither consumes
+        // a new slot nor overwrites an existing entry.
+        if s2a_undecided {
+            let op = self.s2a_op.expect("s2a_undecided implies enabled");
+            if let Some(i) = agg_slot {
+                let e = &mut cluster.slots[i];
+                s2a_fold_into(
+                    e,
+                    op,
+                    pn,
+                    dn,
+                    amount,
+                    hand_atk,
+                    hand_def,
+                    pack_move(best_mv),
+                );
+                e.meta = BTtSlot::pack_meta(is_or, gen) | BMETA_AGG;
+                self.agg_folds += 1;
+                return;
+            }
+            if let Some(i) = conv_slot {
+                let e = &mut cluster.slots[i];
+                s2a_fold_into(
+                    e,
+                    op,
+                    pn,
+                    dn,
+                    amount,
+                    hand_atk,
+                    hand_def,
+                    pack_move(best_mv),
+                );
+                e.meta = BTtSlot::pack_meta(is_or, gen) | BMETA_AGG;
+                self.agg_converts += 1;
+                return;
             }
         }
 
@@ -2174,5 +2433,184 @@ mod tests {
         assert_eq!(clamp_cluster_count(64), 64);
         assert_eq!(clamp_cluster_count(65), 128);
         assert_eq!(clamp_cluster_count(100), 128);
+    }
+}
+
+#[cfg(test)]
+mod s2a_tests {
+    use super::*;
+
+    const LO: u64 = 0x1000;
+    const HI: u64 = 0xAAAA;
+
+    fn undec_store(
+        tt: &mut BoundedTt,
+        hand_atk: u32,
+        hand_def: u32,
+        pn: u32,
+        dn: u32,
+        est_rem: usize,
+        amount: u32,
+    ) {
+        tt.store(
+            LO,
+            HI,
+            true,
+            hand_atk,
+            hand_def,
+            pn,
+            dn,
+            MateLen::MINUS_1,
+            MateLen::UNBOUNDED_PLUS_1,
+            MateLen::from_plies(est_rem),
+            amount,
+            None,
+            false,
+        );
+    }
+
+    fn lookup(tt: &BoundedTt, hand_atk: u32, hand_def: u32, rem: usize) -> BLookupHit {
+        tt.lookup_keys(
+            LO,
+            HI,
+            hand_atk,
+            hand_def,
+            true,
+            MateLen::from_plies(rem),
+            false,
+        )
+    }
+
+    #[test]
+    fn s2a_disabled_keeps_signatures_separate() {
+        let mut tt = BoundedTt::with_clusters_op(64, None);
+        undec_store(&mut tt, 10, 20, 5, 7, 9, 3);
+        undec_store(&mut tt, 11, 20, 3, 9, 9, 5);
+        assert_eq!(tt.stored_entries(), 2);
+        match lookup(&tt, 11, 20, 9) {
+            BLookupHit::Exact { pn, dn, .. } => assert_eq!((pn, dn), (3, 9)),
+            _ => panic!("expected exact hit for stored signature"),
+        }
+        match lookup(&tt, 12, 20, 9) {
+            BLookupHit::Miss => {}
+            _ => panic!("expected miss for unseen signature while disabled"),
+        }
+    }
+
+    #[test]
+    fn s2a_min_aggregates_per_board_and_rem() {
+        let mut tt = BoundedTt::with_clusters_op(64, Some(S2aOp::Min));
+        undec_store(&mut tt, 10, 20, 5, 7, 9, 3);
+        undec_store(&mut tt, 11, 20, 3, 9, 9, 5);
+        // The second signature converted the entry into the
+        // aggregate: still a single slot for the board.
+        assert_eq!(tt.stored_entries(), 1);
+        let (hits, folds, converts) = tt.agg_stats();
+        assert_eq!((folds, converts), (0, 1));
+        // A third, unseen signature is served by the aggregate with
+        // the synthesized (min, min) estimate.
+        match lookup(&tt, 12, 20, 9) {
+            BLookupHit::Exact { pn, dn, .. } => assert_eq!((pn, dn), (3, 7)),
+            _ => panic!("expected aggregate exact hit"),
+        }
+        assert_eq!(tt.agg_stats().0, hits + 1);
+        // A different est_rem is not served by the aggregate.
+        match lookup(&tt, 12, 20, 11) {
+            BLookupHit::Miss => {}
+            _ => panic!("expected miss for different est_rem"),
+        }
+        // A further signature folds in without a new slot.
+        undec_store(&mut tt, 13, 20, 8, 2, 9, 1);
+        assert_eq!(tt.stored_entries(), 1);
+        assert_eq!(tt.agg_stats().1, 1);
+        match lookup(&tt, 14, 20, 9) {
+            BLookupHit::Exact { pn, dn, .. } => assert_eq!((pn, dn), (3, 2)),
+            _ => panic!("expected aggregate exact hit after fold"),
+        }
+    }
+
+    #[test]
+    fn s2a_max_aggregates_with_pessimistic_synthesis() {
+        let mut tt = BoundedTt::with_clusters_op(64, Some(S2aOp::Max));
+        undec_store(&mut tt, 10, 20, 5, 7, 9, 3);
+        undec_store(&mut tt, 11, 20, 3, 9, 9, 5);
+        assert_eq!(tt.stored_entries(), 1);
+        // The synthesized estimate is the component-wise maximum.
+        match lookup(&tt, 12, 20, 9) {
+            BLookupHit::Exact { pn, dn, .. } => assert_eq!((pn, dn), (5, 9)),
+            _ => panic!("expected aggregate exact hit"),
+        }
+        // Folding a larger estimate raises the aggregate; folding a
+        // smaller one leaves it unchanged.
+        undec_store(&mut tt, 13, 20, 8, 2, 9, 1);
+        match lookup(&tt, 14, 20, 9) {
+            BLookupHit::Exact { pn, dn, .. } => assert_eq!((pn, dn), (8, 9)),
+            _ => panic!("expected aggregate exact hit after fold"),
+        }
+        undec_store(&mut tt, 15, 20, 1, 1, 9, 1);
+        match lookup(&tt, 16, 20, 9) {
+            BLookupHit::Exact { pn, dn, .. } => assert_eq!((pn, dn), (8, 9)),
+            _ => panic!("expected aggregate exact hit after small fold"),
+        }
+    }
+
+    #[test]
+    fn s2a_multiple_est_rem_aggregates_coexist() {
+        let mut tt = BoundedTt::with_clusters_op(64, Some(S2aOp::Min));
+        // Aggregate for est_rem = 9: (min pn, min dn) = (3, 7).
+        undec_store(&mut tt, 10, 20, 5, 7, 9, 3);
+        undec_store(&mut tt, 11, 20, 3, 9, 9, 5);
+        // Aggregate for est_rem = 11: (min pn, min dn) = (2, 6).
+        undec_store(&mut tt, 10, 20, 4, 8, 11, 3);
+        undec_store(&mut tt, 11, 20, 2, 6, 11, 5);
+        assert_eq!(tt.stored_entries(), 2);
+        // Each lookup must be served by the aggregate of its own
+        // est_rem, even though the other aggregate sits in the same
+        // cluster (and is scanned first).
+        match lookup(&tt, 12, 20, 11) {
+            BLookupHit::Exact { pn, dn, .. } => assert_eq!((pn, dn), (2, 6)),
+            _ => panic!("expected aggregate exact hit for est_rem 11"),
+        }
+        match lookup(&tt, 12, 20, 9) {
+            BLookupHit::Exact { pn, dn, .. } => assert_eq!((pn, dn), (3, 7)),
+            _ => panic!("expected aggregate exact hit for est_rem 9"),
+        }
+    }
+
+    #[test]
+    fn s2a_terminal_store_never_merges_into_aggregate() {
+        let mut tt = BoundedTt::with_clusters_op(64, Some(S2aOp::Min));
+        undec_store(&mut tt, 10, 20, 5, 7, 9, 3);
+        undec_store(&mut tt, 11, 20, 3, 9, 9, 5);
+        assert_eq!(tt.stored_entries(), 1);
+        // Terminal store for the representative hand (11, 20) must
+        // land in its own slot, not in the aggregate.
+        tt.store(
+            LO,
+            HI,
+            true,
+            11,
+            20,
+            0,
+            INF,
+            MateLen::MINUS_1,
+            MateLen::from_plies(5),
+            MateLen::from_plies(9),
+            1,
+            None,
+            false,
+        );
+        assert_eq!(tt.stored_entries(), 2);
+        match lookup(&tt, 11, 20, 9) {
+            BLookupHit::Proven { plen, .. } => {
+                assert_eq!(plen, MateLen::from_plies(5));
+            }
+            _ => panic!("expected proven hit from the terminal entry"),
+        }
+        // The aggregate still serves other signatures.
+        match lookup(&tt, 12, 20, 9) {
+            BLookupHit::Exact { pn, dn, .. } => assert_eq!((pn, dn), (3, 7)),
+            _ => panic!("expected aggregate exact hit after terminal store"),
+        }
     }
 }
