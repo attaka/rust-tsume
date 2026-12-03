@@ -1051,6 +1051,16 @@ pub struct TtSolver {
     pn_trace: Vec<(u64, u32, u32)>,
     next_trace: u64,
     start: Instant,
+    /// Experiment (H-B guidance): depth-weighted initial estimates.
+    /// `RT_GUIDE_DW=K` (K >= 1) scales a fresh static estimate at ply
+    /// depth `d` by `(K + d) / K`; 0 disables (default behaviour).
+    depth_weight_k: u32,
+    /// Experiment (H-B guidance): depth-capped iterative rounds
+    /// (`RT_GUIDE_ROUNDS=1`). The root search repeats with a rising
+    /// ply cap; the TT is kept across rounds.
+    depth_rounds: bool,
+    /// Ply cap of the current round (`None` = uncapped).
+    depth_cap: Option<usize>,
 }
 
 impl TtSolver {
@@ -1077,6 +1087,12 @@ impl TtSolver {
             pn_trace: Vec::new(),
             next_trace: 1_000_000,
             start: Instant::now(),
+            depth_weight_k: std::env::var("RT_GUIDE_DW")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            depth_rounds: std::env::var("RT_GUIDE_ROUNDS").map(|v| v == "1").unwrap_or(false),
+            depth_cap: None,
         }
     }
 
@@ -1141,7 +1157,32 @@ impl TtSolver {
 
         let mut work = board.clone();
         let t0 = Instant::now();
-        let (pn, dn, hd, _, _) = self.search_node(&mut work, true, INF, INF, None);
+        let (pn, dn, hd) = if self.depth_rounds {
+            // Depth-capped iterative rounds (experiment, H-B): repeat the
+            // root search with a rising ply cap, keeping the TT across
+            // rounds. A capped round can only return a genuine proof
+            // (terminals are detected at any depth) or an unresolved
+            // aggregate; it never fabricates a disproof.
+            let mut out = (1, 1, false);
+            for cap in [9usize, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31] {
+                self.depth_cap = Some(cap);
+                let (p, d, h, _, _) = self.search_node(&mut work, true, INF, INF, None);
+                out = (p, d, h);
+                if self.aborted || p == 0 || (d == 0 && !h) {
+                    break;
+                }
+            }
+            if !self.aborted && out.0 != 0 && !(out.1 == 0 && !out.2) {
+                self.depth_cap = None;
+                let (p, d, h, _, _) = self.search_node(&mut work, true, INF, INF, None);
+                out = (p, d, h);
+            }
+            self.depth_cap = None;
+            out
+        } else {
+            let (p, d, h, _, _) = self.search_node(&mut work, true, INF, INF, None);
+            (p, d, h)
+        };
         let elapsed = t0.elapsed();
 
         let verdict = if self.aborted {
@@ -1601,11 +1642,23 @@ impl TtSolver {
 
         let def_color = self.attacker_color.opp();
         let t_est = Instant::now();
-        let (pn, dn) = if child_is_or {
+        let (mut pn, mut dn) = if child_is_or {
             static_eval_or_post(board, mv, parent_captured, was_king_move, def_color)
         } else {
             static_eval_and_post(board, mv, parent_captured, def_color)
         };
+        if self.depth_weight_k > 0 {
+            // Depth-weighted initial estimate (experiment, H-B): a fresh
+            // frontier leaf at ply depth `d` costs `(K + d) / K` times its
+            // static estimate, in both the proof and disproof direction.
+            // Only fresh static estimates are scaled; stored TT aggregates
+            // keep their meaning. Definite verdicts never originate from
+            // estimates, so this only reallocates search effort.
+            let k = u64::from(self.depth_weight_k);
+            let d = self.path.len() as u64;
+            pn = (u64::from(pn) * (k + d) / k) as u32;
+            dn = (u64::from(dn) * (k + d) / k) as u32;
+        }
         self.est_calls += 1;
         let est_elapsed = t_est.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         self.est_ns += est_elapsed;
@@ -2056,6 +2109,18 @@ impl TtSolver {
                         }
                     }
                     return (INF, 0, true, None, None);
+                }
+            }
+
+            if let Some(cap) = self.depth_cap {
+                if self.path.len() > cap {
+                    // Depth-capped round (experiment, H-B): do not expand
+                    // this node and do not store the aggregate; the
+                    // children stay frontier leaves with their initial
+                    // estimates. Terminal children were already detected
+                    // by `init_child`, so a proof of `cap` plies can
+                    // still complete through the parent aggregate above.
+                    return (pn_n, dn_n, any_child_hd, None, None);
                 }
             }
 
