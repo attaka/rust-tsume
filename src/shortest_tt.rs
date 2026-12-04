@@ -788,8 +788,12 @@ struct NodeOut {
 }
 
 /// P3 stage 1 (D3): shtsume-style max+count aggregation for the bounded
-/// probe, gated by `RT_MIN_AGG_MAXCOUNT=1`; default off = the historical
-/// sum aggregation, byte-identical to the pre-change search.
+/// probe. Default **on** since the default-on adoption (formal
+/// regression: verdicts and certified bounds unchanged on all works,
+/// minimal-mate reach 44/50 → 48/50 cold and warm, zero misjudgments;
+/// records: Issue #25, P3 stage 1 regression reports). Set
+/// `RT_MIN_AGG_MAXCOUNT=0` (or `false`) to restore the historical sum
+/// aggregation, byte-identical to the pre-change search.
 ///
 /// When enabled, the OR node's `dn` and the AND node's `pn` aggregate
 /// over children as `max(live values) + (#live - 1)` instead of the sum
@@ -808,8 +812,8 @@ fn probe_agg_maxcount() -> bool {
     static CFG: OnceLock<bool> = OnceLock::new();
     *CFG.get_or_init(|| {
         std::env::var("RT_MIN_AGG_MAXCOUNT")
-            .map(|v| v == "1")
-            .unwrap_or(false)
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true)
     })
 }
 
@@ -836,9 +840,9 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     pub(super) disproof_reuse_hits: u64,
     /// P3 stage 1 (D3): shtsume-style max+count aggregation on the sum
     /// side of the probe's node aggregation (mirrors `tt_dfpn`'s
-    /// `RT_AGG_MAXCOUNT` port). Gated by `RT_MIN_AGG_MAXCOUNT=1` (see
-    /// [`probe_agg_maxcount`]); default off = historical sum
-    /// aggregation.
+    /// `RT_AGG_MAXCOUNT` port). Default on (see
+    /// [`probe_agg_maxcount`]); `RT_MIN_AGG_MAXCOUNT=0` restores the
+    /// historical sum aggregation.
     agg_maxcount: bool,
     pub(super) aborted: bool,
     pub(super) stop_reason: Option<StopReason>,

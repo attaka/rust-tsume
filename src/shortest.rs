@@ -1634,37 +1634,47 @@ impl<'a, 'c> BoundedDfpn<'a, 'c> {
     }
 }
 
-/// Default cluster count for the per-iteration bounded-search TT when
-/// `RT_MIN_TT_CLUSTERS` is unset or unparseable (the historical `1 << 15`,
-/// ≈12 MiB).
+/// Fallback cluster count for the per-iteration bounded-search TT:
+/// used when an explicit `RT_MIN_TT_CLUSTERS` is unparseable, and as
+/// the effective default when the D1 large capacity is opted out
+/// (`RT_MIN_TT_LARGE=0`, see [`min_tt_large_capacity`]). The
+/// historical `1 << 15` (≈12 MiB).
 const DEFAULT_MIN_TT_CLUSTERS: usize = 1 << 15;
 
-/// Cluster count for the per-iteration bounded-search TT when the
-/// large-capacity opt-in is set (`RT_MIN_TT_LARGE=1`, see
-/// [`min_tt_large_capacity`]) and `RT_MIN_TT_CLUSTERS` is unset:
-/// `1 << 18` clusters (2,097,152 slots, ≈100 MiB). P3 stage 1 (D1):
-/// the stalling probes of the six L2-unreached works need
-/// 0.94M–2.10M unique states against the historical default's
-/// 262,144 slots, so they thrash on eviction and re-expansion;
-/// capacity and aggregation are complementary there, not substitutes
-/// (the largest probe still fills ≈99.99% of this capacity). Design
-/// and experiment record: Issue #25 (P3 analysis).
+/// Cluster count for the per-iteration bounded-search TT when
+/// `RT_MIN_TT_CLUSTERS` is unset and the D1 large capacity is in
+/// effect (the default, see [`min_tt_large_capacity`]): `1 << 18`
+/// clusters (2,097,152 slots, ≈100 MiB). P3 stage 1 (D1): the
+/// stalling probes of the six L2-unreached works need 0.94M–2.10M
+/// unique states against the historical default's 262,144 slots, so
+/// they thrash on eviction and re-expansion; capacity and aggregation
+/// are complementary there, not substitutes (the largest probe still
+/// fills ≈99.99% of this capacity). Design and experiment record:
+/// Issue #25 (P3 analysis).
 const LARGE_MIN_TT_CLUSTERS: usize = 1 << 18;
 
-/// P3 stage 1 (D1) opt-in: when true and `RT_MIN_TT_CLUSTERS` is
-/// unset, the per-iteration bounded-search TT defaults to
+/// P3 stage 1 (D1): when true and `RT_MIN_TT_CLUSTERS` is unset, the
+/// per-iteration bounded-search TT defaults to
 /// [`LARGE_MIN_TT_CLUSTERS`] instead of [`DEFAULT_MIN_TT_CLUSTERS`].
 /// An explicit `RT_MIN_TT_CLUSTERS` always wins over the flag (see
-/// [`resolve_min_tt_clusters_with_large`]). Default off keeps the
-/// historical capacity — and its per-iteration initialization cost —
-/// byte-identical.
+/// [`resolve_min_tt_clusters_with_large`]).
+///
+/// Default **on** (the default-on adoption followed the formal
+/// regression: verdicts and certified bounds unchanged on all works,
+/// minimal-mate reach 44/50 → 48/50 cold and warm, total time −25.6%
+/// cold / −36.1% warm; the cost is memory — peak RSS up to ≈507 MiB
+/// in the bench — and a small per-iteration initialization increase.
+/// Records: Issue #25, P3 stage 1 regression reports). Set
+/// `RT_MIN_TT_LARGE=0` (or `false`) to restore the historical
+/// capacity — and its per-iteration initialization cost —
+/// byte-identically.
 fn min_tt_large_capacity() -> bool {
     use std::sync::OnceLock;
     static CFG: OnceLock<bool> = OnceLock::new();
     *CFG.get_or_init(|| {
         std::env::var("RT_MIN_TT_LARGE")
-            .map(|v| v == "1")
-            .unwrap_or(false)
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true)
     })
 }
 
@@ -1708,8 +1718,8 @@ fn resolve_min_tt_clusters(raw: Option<&str>) -> (usize, Option<String>) {
     }
 }
 
-/// [`resolve_min_tt_clusters`] plus the D1 large-capacity opt-in: the
-/// opt-in only replaces the *unset* default. An explicit value —
+/// [`resolve_min_tt_clusters`] plus the D1 large capacity: the flag
+/// only replaces the *unset* default. An explicit value —
 /// valid or not — keeps the historical resolution (including its
 /// clamp / fallback-and-warning behavior), so an operator's explicit
 /// setting is never silently overridden by the flag.
@@ -1721,10 +1731,11 @@ fn resolve_min_tt_clusters_with_large(raw: Option<&str>, large: bool) -> (usize,
 }
 
 /// Number of clusters for the per-iteration bounded-search TT
-/// (`BoundedTtDfpn`). Defaults to the historical `1 << 15` (≈12 MiB);
-/// overridable via `RT_MIN_TT_CLUSTERS` (a power-of-two cluster count)
-/// for capacity experiments, or raised to `1 << 18` by the
-/// `RT_MIN_TT_LARGE=1` opt-in when `RT_MIN_TT_CLUSTERS` is unset (see
+/// (`BoundedTtDfpn`). Defaults to `1 << 18` (≈100 MiB) since the P3
+/// stage 1 (D1) default-on adoption; `RT_MIN_TT_LARGE=0` restores
+/// the historical `1 << 15` (≈12 MiB) default, and an explicit
+/// `RT_MIN_TT_CLUSTERS` (a power-of-two cluster count) always wins
+/// over the flag when set (see
 /// [`resolve_min_tt_clusters_with_large`]). Out-of-range requests are
 /// clamped (see [`resolve_min_tt_clusters`]) and reported on stderr,
 /// never silently replaced. TT capacity only affects search
