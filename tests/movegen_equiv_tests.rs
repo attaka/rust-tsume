@@ -86,7 +86,9 @@ fn evasion_and_checking_equivalence_on_known_lines() {
     // z076 strict line (interposition-rich: P*8g, P*7f blocks).
     walk_line(
         "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
-        &["7e7b+", "6d5d", "7f5f", "P*8g", "9h8g", "P*7f", "8g7f", "L*6e", "7f6e"],
+        &[
+            "7e7b+", "6d5d", "7f5f", "P*8g", "9h8g", "P*7f", "8g7f", "L*6e", "7f6e",
+        ],
     );
     // z147 mudaai-excluded line (pawn interposition chains in the defences
     // that the walk passes through).
