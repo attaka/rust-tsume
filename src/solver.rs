@@ -434,14 +434,36 @@ impl Solver {
             self.note_mate(key0, &[]);
             return Some(Vec::new());
         }
-        if real.is_empty() && crate::mudaai::is_mate_modulo(board) {
-            // Mate modulo mudaai costs 0 plies by definition, so it
-            // holds even with no plies left; check it before the
-            // budget guard and before judging blocks one by one.
-            self.note_mate(key0, &[]);
-            return Some(Vec::new());
+        // With no real defences, whether this node may end the PV
+        // here (0 plies) is decided by the mate-modulo criterion, so
+        // ask for the checked verdict. `None` means the modulo check
+        // itself ran out of budget: the position may still be mate
+        // modulo mudaai, which the ply-counting judgements below
+        // cannot be trusted to refute. In that case keep looking
+        // for a concrete mating line, but any verdict that would
+        // rest on "not mate modulo" (the 0-ply fail just below, an
+        // escaping interposition in pass 2, the all-futile
+        // termination) must stay Unknown instead of becoming a
+        // definite (and possibly cached) fail.
+        let mut modulo_undecided = false;
+        if real.is_empty() {
+            match crate::mudaai::is_mate_modulo_checked(board) {
+                Some(true) => {
+                    // Mate modulo mudaai costs 0 plies by definition, so it
+                    // holds even with no plies left; check it before the
+                    // budget guard and before judging blocks one by one.
+                    self.note_mate(key0, &[]);
+                    return Some(Vec::new());
+                }
+                Some(false) => {}
+                None => modulo_undecided = true,
+            }
         }
         if plies_left == 0 {
+            if modulo_undecided {
+                self.aborted = true;
+                return None;
+            }
             self.note_fail(key0, plies_left, rep0);
             return None;
         }
@@ -490,6 +512,14 @@ impl Solver {
                     }
                 }
                 Inter::Escape => {
+                    if modulo_undecided {
+                        // The escape only proves "not mate within
+                        // plies_left" if the position is not mate
+                        // modulo, which is exactly what could not
+                        // be decided. Stay Unknown.
+                        self.aborted = true;
+                        return None;
+                    }
                     self.note_fail(key0, plies_left, rep0);
                     return None;
                 }
@@ -502,13 +532,23 @@ impl Solver {
         if best.is_none() {
             // No real defences and every interposition futile: the
             // PV may end here only if the position is mate modulo
-            // mudaai under the capture-collapsible criterion.
-            return if crate::mudaai::is_mate_modulo(board) {
-                self.note_mate(key0, &[]);
-                Some(Vec::new())
-            } else {
-                self.note_fail(key0, plies_left, rep0);
-                None
+            // mudaai under the capture-collapsible criterion. Use
+            // the checked verdict: if the modulo check ran out of
+            // budget, the node is undecided -- never record or
+            // return a definite fail for it.
+            return match crate::mudaai::is_mate_modulo_checked(board) {
+                Some(true) => {
+                    self.note_mate(key0, &[]);
+                    Some(Vec::new())
+                }
+                Some(false) => {
+                    self.note_fail(key0, plies_left, rep0);
+                    None
+                }
+                None => {
+                    self.aborted = true;
+                    None
+                }
             };
         }
         let pv = best.unwrap_or_default();
