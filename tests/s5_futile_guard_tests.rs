@@ -18,13 +18,7 @@ use rust_tsume::solver::{SolveResult, Solver};
 /// Solve with a given futility-cache configuration and return
 /// (is_mate, plies). `tt` toggles the transposition table; the
 /// futility cache is independent of it.
-fn solve_cfg(
-    sfen: &str,
-    max_plies: usize,
-    tt: bool,
-    guard: bool,
-    cache: bool,
-) -> (bool, usize) {
+fn solve_cfg(sfen: &str, max_plies: usize, tt: bool, guard: bool, cache: bool) -> (bool, usize) {
     let board = Board::from_sfen(sfen).unwrap();
     let mut solver = Solver::new(20_000_000);
     solver.set_use_tt(tt);
@@ -37,12 +31,7 @@ fn solve_cfg(
     }
 }
 
-fn assert_configs_agree_tt(
-    sfen: &str,
-    max_plies: usize,
-    expect: (bool, usize),
-    tts: &[bool],
-) {
+fn assert_configs_agree_tt(sfen: &str, max_plies: usize, expect: (bool, usize), tts: &[bool]) {
     for &tt in tts {
         for (guard, cache) in [(true, true), (false, true), (true, false)] {
             let got = solve_cfg(sfen, max_plies, tt, guard, cache);
