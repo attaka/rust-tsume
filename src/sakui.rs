@@ -335,8 +335,7 @@ fn decide_defence_alternative(
     }
     if nominal_at_parent >= 2 {
         for mv in checking_moves(&child) {
-            match decide_mate_within_nominal(&child.apply(mv), nominal_at_parent - 2, false, pool)
-            {
+            match decide_mate_within_nominal(&child.apply(mv), nominal_at_parent - 2, false, pool) {
                 Verdict::Yes => return Verdict::Yes,
                 Verdict::No => {}
                 Verdict::Unknown => saw_unknown = true,
