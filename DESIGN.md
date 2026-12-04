@@ -304,7 +304,7 @@ USIプロトコル対応（`go mate`）は v1 で追加する。
 # 公称探索（読み筋に無駄合を出さない、2026-12-01 本人指示で実装）
 
 「rt はスクラッチだから読み筋にも無駄合いでてきたりしないようにしたい」
-という指示で、PV の意味論を冗長手数から公称手数へ切り替えた。
+という指示で、PV の意味論を冗長手数から作品評価手数へ切り替えた。
 後処理フィルタ（v0.5）ではなく、探索そのものが無駄合を選ばない。
 
 ## 仕様（`Solver` の既定モード、`set_nominal(false)` で従来の厳密探索）
@@ -512,7 +512,7 @@ GHI（P0-1）と無駄合の意味論（P0-3）は即時修正の対象から外
 - **0-1 証明駒の整数アンダーフロー（P0）**：`attacker_hand_requirement` の必要持駒計算を i32 演算＋0 クランプに変更した。捕獲で持駒が増えた局面では、その打ちは捕獲で賄われるため必要数は 0 になる。`saturating_sub` してから 1 を加える方式は、捕獲だけで打てる場合にも初期持駒を要求するため採用しない（計画書の指摘通り）。回帰テスト：捕獲2回＋打ち直しで必要数 0、初期持駒からの打ちで必要数 1。
 - **0-2 攻方・玉方の役割（P0）**：`attacker_hand_requirement`／`insert`／`lookup` が `attacker: Color` を明示的に取る。キャッシュキーにも攻方を含める。玉方ノードから収穫した証明木も正しい役割で記録されるようになった（従来は `board.turn`＝玉方を攻方とみなし、持駒条件が入れ替わった壊れたエントリを作っていた）。PV 検証は `verify_pv_for`（solver）を追加し、手番と役割で判定する。従来の `verify_pv` はインデックスの偶奇で攻方を決めており、make_child の再利用照会では玉方開始の手順を常に弾いていた。
 - **0-3 再利用条件の健全性（P0）**：`lookup` は持駒の優越条件に加えて、独立チェッカー `check_proof_for` で証明木全体を現局面で検証してから手順を抽出する。優越条件だけでは、玉方持駒の減少で攻方の歩打ちが打ち歩詰め化するようなケースを防げない。検証できない木は再利用せず、通常の探索にフォールバックする。回帰テスト：応手が欠損した木は再利用されない／玉方持駒が減って木が検証不能になった場合は再利用されない。
-- **0-4 証明と PV 生成の分離（P1）**：精錬処理を `refine_mate` に共通化し、通常モードのキャッシュヒットも同じ精錬（最短再探索＋無駄合除去）を通す。精錬の上限は抽出手順の長さではなく証明木の最長手順（`proof_plies`）。抽出手順は先行応手をたどる一本道で、局面の厳密最短より短くなり得る（z076：抽出 3 手・冗長 9 手）。上限を取り違えると、正しい証明があるのに有界再探索が「詰みなし」を返す。z076 の 2 回目の solve が初回と同じ作意 3 手・`pv_minimal = true` を返すことをテストで固定した。
+- **0-4 証明と PV 生成の分離（P1）**：精錬処理を `refine_mate` に共通化し、通常モードのキャッシュヒットも同じ精錬（最短再探索＋無駄合除去）を通す。精錬の上限は抽出手順の長さではなく証明木の最長手順（`proof_plies`）。抽出手順は先行応手をたどる一本道で、局面の冗長手数より短くなり得る（z076：抽出 3 手・冗長 9 手）。上限を取り違えると、正しい証明があるのに有界再探索が「詰みなし」を返す。z076 の 2 回目の solve が初回と同じ作意 3 手・`pv_minimal = true` を返すことをテストで固定した。
 - **0-5 証明木構築の予算・キャンセル（P1）**：`populate_proof_pieces` の全処理（arena walk、ノード別の全探索再構築、ルート fallback）が単一プール（`min(visit_budget, 2_000_000)`）を共有し、キャンセル／期限でも停止する。全探索ビルダーは使用ノード数を返さないため、割当て全額を消費として計上する保守的な会計にした。walk はプールの半分を上限とし、ルート fallback の枯渇を防ぐ。初版の統合では walk がプールを全額消費してルートが未登録になり、z076 再利用テストが検出した。
 - **推定マトリクスの状態**：`bench/est_matrix.csv` は z010・z177 の全設定と z147 の 2 設定まで計測した時点で計測ドライバを喪失し（`/tmp` 上のハーネス消失）、中断した。残り（z147 の残り設定、z027、z134『驚愕の曠野』）は未計測。記録済みの値は参考値として保持する（計画書 1-1）。再計測時はハーネスを `~/workspace` 配下に置く。
 - **品質ゲート**：`cargo test --all-targets` は debug／release とも全 64 件通過（ignore 1 件）。`cargo fmt --check` と clippy の警告はコードベース全体に既存分があり、今回の変更に起因する新規警告はない。全面整形は最小修正の原則により行わず、別途判断とする。
@@ -529,8 +529,8 @@ GHI（P0-1）と無駄合の意味論（P0-3）は即時修正の対象から外
 
 `src/check.rs` は解題（`solve`）と作品としての完全性検証（`check`）を分離する（REQ-001）。`--check` の出力は次の契約に従う。
 
-- **解題結果の独立報告**：`solution: nominal mate in <公称手数>: <USI 手順> (proven_bound_strict=<全合法手基準の詰手数上界>, nominal_certified=uncertified)`。公称手数は無駄合除去後の作意候補であり、認証済みではないため `nominal_certified` は常に `uncertified`。全合法手基準の詰手数上界は C2 名称 `proven_bound_strict` で、作意手数と異なり得る（REQ-003）。
-- **欠陥評価**：`NonLimitedDefence`（非限定）は `SakuiFlags::defender_uniqueness == NotUnique`、すなわち**同手数の**玉方変化が証明された場合に限る。`SakuiFlags::variations` は「公称残り手数以内に詰む短い変化を含む」検出事実であり、欠陥へ写像しない（REQ-005 の検出事実と欠陥評価の分離）。`Undetermined` は未証明なので欠陥にしない。この写像は z082 型（短い変化のみ）の誤分類の修正であり、`src/check.rs` の単体テストと z147 の回帰テストで固定する。
+- **解題結果の独立報告**：`solution: nominal mate in <PV手順長>: <USI 手順> (proven_bound_strict=<全合法手基準の詰手数上界>, nominal_certified=uncertified)`。PV手順長は無駄合除去後の作意候補であり、認証済みではないため `nominal_certified` は常に `uncertified`。全合法手基準の詰手数上界は C2 名称 `proven_bound_strict` で、作意手数と異なり得る（REQ-003）。
+- **欠陥評価**：`NonLimitedDefence`（非限定）は `SakuiFlags::defender_uniqueness == NotUnique`、すなわち**同手数の**玉方変化が証明された場合に限る。`SakuiFlags::variations` は「作品評価残り手数以内に詰む短い変化を含む」検出事実であり、欠陥へ写像しない（REQ-005 の検出事実と欠陥評価の分離）。`Undetermined` は未証明なので欠陥にしない。この写像は z082 型（短い変化のみ）の誤分類の修正であり、`src/check.rs` の単体テストと z147 の回帰テストで固定する。
 - **未検証範囲の明示**：`unverified: report_holds=<true|false|none> unknown_alternatives=<n> defender_unique_undetermined=<bool>` を常に出力する。`report_holds` は `SakuiReport::holds` の値（解が証明できない場合は `none`）であり、`false` は「Complete でない」（欠陥が証明済み、または予算内で未決）を意味する。`unknown_alternatives` は全 `AltCheck::unknown_alternatives` の総和。`defender_unique_undetermined` は同手数変化の検査が `alt_budget` 内に終わらなかったことを示し、この場合 `NonLimitedDefence` の不在は証明されていない。完全性検証は有界（`alt_budget`）なので、欠陥が証明されない限り `Complete` ではなく `CompleteWithNotes` を返し、`Complete` は現行実装では生成しない。
 - **現行の限界**：`--check` の代替手検証は有界であり、予算切れは `Unknown` のまま残す。z082 の SFEN は利用条件未確認のためリポジトリに収録せず、短変化を持ち同手数変化が証明されていない z147 を恒久回帰として用いる（Issue #128 に記録）。z147 の同手数検査は `alt_budget` 内では Undetermined であり、欠陥なしの主張ではなく「未証明」として `defender_unique_undetermined=true` を出す。
 
