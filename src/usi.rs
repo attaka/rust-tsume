@@ -305,10 +305,13 @@ pub fn format_bestmove_result(result: &UsiMateResult) -> String {
 /// interposition+capture pairs out of the found line and verifying
 /// the shortened line modulo mudaai. Pairs that cannot be removed
 /// (meaningful interpositions -- 中合 -- and movement-dependent
-/// ones) stay in the line.
+/// ones) stay in the line. A tail of futile interpositions after
+/// the last real defence is instead truncated at the earliest
+/// mate-modulo prefix (`truncate_pv`), which never splices moves
+/// and therefore also covers movement-dependent tails.
 fn finalize_pv(board: &Board, pv: &[Move]) -> Vec<Move> {
-    let (filtered, removed) = crate::mudaai::filter_pv(board, pv);
-    if removed > 0 && crate::mudaai::verify_line_modulo(board, &filtered) {
+    let (filtered, removed, cut) = crate::mudaai::filter_and_truncate_pv(board, pv);
+    if (removed > 0 || cut > 0) && crate::mudaai::verify_line_modulo(board, &filtered) {
         filtered
     } else {
         pv.to_vec()
