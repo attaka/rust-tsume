@@ -6,8 +6,8 @@
 
 use rust_tsume::analysis::BackingKind;
 use rust_tsume::analysis_gen::{
-    classify_interposition_in_line, generate_record, scan_line, GenConfig, InterpositionClass,
-    PlyScan,
+    classify_interposition_in_line, generate_record, measure_defence_branches, scan_line,
+    GenConfig, InterpositionClass, PlyScan,
 };
 use rust_tsume::board::{sq_to_usi, Board, Move};
 use rust_tsume::piece::PieceKind;
@@ -447,4 +447,40 @@ fn generation_z010_names_and_claims() {
     assert!(chains.contains(&&vec![7, 9]));
     assert!(chains.contains(&&vec![11, 15]));
     assert!(chains.contains(&&vec![17, 19]));
+}
+
+/// z010 ply 14: every alternative defence mates, and the exact
+/// composed-nominal measurement must see through two effects
+/// that defeated the solver-PV measurement at stage 1:
+/// (1) the interpositions P*6f / N*6f / R*6f, whose capture pair
+/// collapses in the composed line, so the returned PV failed
+/// the composed filter check and the branches stayed unmeasured
+/// at any node limit; (2) S*6f / G*6f / B*6f, where the solver's
+/// PV mates with the captured piece (nominal 4) while the
+/// attacker can instead mate with the rook drop R*5f, which
+/// needs no captured piece, so the pair collapses and the exact
+/// composed value is 2. The chosen defence (capturing the gold)
+/// is the unique longest at 6, so equal_length must be Some(0).
+#[test]
+fn z010_ply14_branch_totals_are_exact_composed_values() {
+    let (board, line) = z010();
+    // Position before ply 13 (the attacker move preceding the
+    // ply-14 defence).
+    let mut pos = board;
+    for mv in &line[..12] {
+        pos = pos.apply(*mv);
+    }
+    let (detail, _pvs) = measure_defence_branches(&pos, &line[12..], 4_000_000, 6);
+    assert_eq!(detail.chosen_total, 6);
+    assert_eq!(detail.branches.len(), 8);
+    for branch in &detail.branches {
+        assert_eq!(branch.outcome, "mate", "branch {}", branch.alternative);
+        assert_eq!(
+            branch.total,
+            Some(2),
+            "branch {} must resist exactly 2 nominal plies",
+            branch.alternative
+        );
+    }
+    assert_eq!(detail.equal_length, Some(0));
 }

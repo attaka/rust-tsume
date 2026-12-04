@@ -51,7 +51,7 @@ use crate::board::{file_of, rank_of, sq_to_usi, Board, Move, Square};
 use crate::movegen::{
     attackers_of, checking_moves, evasion_moves, in_check, is_mated, legal_moves,
 };
-use crate::mudaai::{filter_pv, is_interposition, verify_line_modulo};
+use crate::mudaai::{filter_pv, is_interposition, is_mate_modulo, verify_line_modulo};
 use crate::piece::{Color, PieceKind};
 use crate::sakui::{verify_sakui_budgeted, AltBudgetPlan, SakuiOutcome};
 use crate::solver::{SolveResult, Solver};
@@ -337,16 +337,227 @@ pub struct DefenceDetail {
     pub equal_length: Option<usize>,
 }
 
+/// Leaf budget (composed-line evaluations) for the exact branch
+/// enumeration below, per branch, shared across the deepening
+/// rounds. Exhaustion aborts the exact attempt for that branch
+/// and the solver measurement is used.
+const EXACT_BRANCH_LEAF_BUDGET: u64 = 200_000;
+/// Node budget (attacker-node expansions) for the exact branch
+/// enumeration, per branch, shared across the deepening rounds.
+const EXACT_BRANCH_NODE_BUDGET: u64 = 2_000_000;
+/// The exact enumeration is attempted only when the composed
+/// (chosen) defence is at most this many nominal plies, where
+/// exhaustive enumeration of the branch tree stays tractable.
+const EXACT_BRANCH_MAX_CHOSEN_TOTAL: usize = 6;
+
+/// Exact composed-nominal value of one alternative defence, by
+/// min-max enumeration of the branch tree.
+///
+/// The cost of a completed path is the nominal (modulo-filtered)
+/// length of the composed line `[attacker move, alternative,
+/// path...]`, exactly the quantity [`measure_defence_branches`]
+/// records; the attacker minimises it and the defender maximises
+/// it. This matters because the solver-based measurement reads
+/// the total off one returned PV: when several PVs tie in the
+/// solver's own counting but differ after composition (a defence
+/// interposition whose capture pair collapses only for some
+/// mating moves), the recorded total depends on which PV the
+/// solver happened to return, and when the returned PV does not
+/// survive the composed filter check the branch is reported
+/// unmeasured even though it mates quickly.
+///
+/// Soundness of a round: at defender nodes every reply must
+/// resolve, so a resolved attacker move has an exact value; at
+/// attacker nodes a move that stays unresolved inside the raw
+/// cap is skipped, so the round's minimum is in general only an
+/// upper bound on the true value. A round is therefore accepted
+/// only when (a) no attacker move was skipped anywhere in the
+/// tree, or (b) its value equals the branch's floor (1 when the
+/// alternative is an interposition whose capture mates at once,
+/// so the pair collapses onto the mating move; otherwise 2),
+/// which no skipped move can beat. Rounds run with iterative
+/// deepening on the raw-ply cap; the function returns `None`
+/// when no round up to `raw_cap` is accepted (or a budget is
+/// exhausted), and the caller falls back to the solver
+/// measurement. On success it also returns a witness
+/// continuation (the moves after the alternative) attaining
+/// the value.
+fn measure_branch_exact(
+    attacker_pos: &Board,
+    atk_mv: Move,
+    alt: Move,
+    raw_cap: usize,
+) -> Option<(usize, Vec<Move>)> {
+    struct Search<'a> {
+        attacker_pos: &'a Board,
+        atk_mv: Move,
+        raw_cap: usize,
+        leaves: u64,
+        nodes: u64,
+        aborted: bool,
+        /// Set when an attacker move stayed unresolved inside the
+        /// cap while its node still produced a value.
+        subset_min: bool,
+    }
+    impl Search<'_> {
+        /// Value of a completed path (`[alt, ...]`) as the nominal
+        /// total from the attacker node, if the composed line
+        /// verifies as a modulo mate line.
+        fn leaf(&mut self, path: &[Move]) -> Option<(usize, Vec<Move>)> {
+            if self.leaves == 0 {
+                self.aborted = true;
+                return None;
+            }
+            self.leaves -= 1;
+            let mut full = Vec::with_capacity(path.len() + 1);
+            full.push(self.atk_mv);
+            full.extend_from_slice(path);
+            if !verify_line_modulo(self.attacker_pos, &full) {
+                return None;
+            }
+            let (filtered, _) = filter_pv(self.attacker_pos, &full);
+            Some((filtered.len() - 1, path[1..].to_vec()))
+        }
+
+        /// Min-max at an attacker node; `path` holds `[alt, ...]`
+        /// and ends at an attacker-to-move position.
+        fn attacker(&mut self, pos: &Board, path: &mut Vec<Move>) -> Option<(usize, Vec<Move>)> {
+            if self.aborted || path.len() >= self.raw_cap {
+                return None;
+            }
+            if self.nodes == 0 {
+                self.aborted = true;
+                return None;
+            }
+            self.nodes -= 1;
+            let mut best: Option<(usize, Vec<Move>)> = None;
+            let mut skipped = false;
+            for c in checking_moves(pos) {
+                let next = pos.apply(c);
+                path.push(c);
+                let cand = if is_mated(&next) || is_mate_modulo(&next) {
+                    self.leaf(path)
+                } else if path.len() + 2 <= self.raw_cap {
+                    let (real, inters) = evasion_moves(&next);
+                    let replies: Vec<Move> = real.into_iter().chain(inters).collect();
+                    if replies.is_empty() {
+                        self.leaf(path)
+                    } else {
+                        let mut worst: Option<(usize, Vec<Move>)> = None;
+                        let mut all = true;
+                        for r in replies {
+                            let pos3 = next.apply(r);
+                            path.push(r);
+                            let sub = self.attacker(&pos3, path);
+                            path.pop();
+                            match sub {
+                                Some((v, w)) => {
+                                    if worst.as_ref().is_none_or(|(wv, _)| v > *wv) {
+                                        worst = Some((v, w));
+                                    }
+                                }
+                                None => {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                            if self.aborted {
+                                break;
+                            }
+                        }
+                        if all && !self.aborted {
+                            worst
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                path.pop();
+                if self.aborted {
+                    return None;
+                }
+                match cand {
+                    Some((v, w)) => {
+                        if best.as_ref().is_none_or(|(bv, _)| v < *bv) {
+                            best = Some((v, w));
+                        }
+                    }
+                    None => {
+                        skipped = true;
+                    }
+                }
+            }
+            if skipped && best.is_some() {
+                self.subset_min = true;
+            }
+            best
+        }
+    }
+
+    let def_pos = attacker_pos.apply(atk_mv);
+    let child = def_pos.apply(alt);
+    let mut search = Search {
+        attacker_pos,
+        atk_mv,
+        raw_cap: 0,
+        leaves: EXACT_BRANCH_LEAF_BUDGET,
+        nodes: EXACT_BRANCH_NODE_BUDGET,
+        aborted: false,
+        subset_min: false,
+    };
+    // The branch floor: 1 only when some checking move from the
+    // child makes the composed three-move line filter to a
+    // single nominal ply (the interposition pair collapsing
+    // onto the mating capture); otherwise 2.
+    let mut floor = 2;
+    for c in checking_moves(&child) {
+        let full = [atk_mv, alt, c];
+        if verify_line_modulo(attacker_pos, &full)
+            && filter_pv(attacker_pos, &full).0.len() - 1 == 1
+        {
+            floor = 1;
+            break;
+        }
+    }
+    // Iterative deepening on the raw-ply cap (path length from
+    // the defence ply, alternative included; mate paths have
+    // even length). Acceptance rules: see the doc comment.
+    let mut cap = 2;
+    loop {
+        search.raw_cap = cap;
+        search.subset_min = false;
+        let mut path = vec![alt];
+        let result = search.attacker(&child, &mut path);
+        if search.aborted {
+            return None;
+        }
+        if let Some((v, _)) = &result {
+            if !search.subset_min || *v == floor {
+                return result;
+            }
+        }
+        if cap >= raw_cap {
+            return None;
+        }
+        cap = (cap + 2).min(raw_cap);
+    }
+}
+
 /// Measure every alternative defence at a defender ply.
 /// `attacker_pos` is the position before the preceding attacker
 /// move and `suffix` the remainder of the line starting at that
 /// attacker move (`[attacker move, chosen defence, ...]`); the
 /// measurement is taken from the attacker node because
 /// `filter_pv` / `verify_line_modulo` read the roles off
-/// `board.turn`. A branch counts as measured only when the
-/// solver's PV replays (from the attacker node) to a modulo mate
-/// at the same nominal length (the variation lines stored in the
-/// record come from these verified PVs).
+/// `board.turn`. A branch counts as measured only when its line
+/// replays (from the attacker node) to a modulo mate at the
+/// measured nominal length: either an exact min-max enumeration
+/// of the branch tree (short composed defences only, see
+/// `measure_branch_exact`), or the solver's PV passing the same
+/// composed replay check (the variation lines stored in the
+/// record come from these verified lines).
 pub fn measure_defence_branches(
     attacker_pos: &Board,
     suffix: &[Move],
@@ -366,6 +577,26 @@ pub fn measure_defence_branches(
     for a in real.iter().chain(inters.iter()) {
         if *a == chosen {
             continue;
+        }
+        // For short composed defences, prefer the exact min-max
+        // enumeration: it measures branches whose solver PV does
+        // not survive the composed filter check, and it is immune
+        // to PV tie-breaking in the solver's own counting.
+        if chosen_total <= EXACT_BRANCH_MAX_CHOSEN_TOTAL {
+            if let Some((total, pv)) =
+                measure_branch_exact(attacker_pos, atk_mv, *a, chosen_total + slack)
+            {
+                if total == chosen_total {
+                    elv += 1;
+                    equal_pvs.push((*a, pv));
+                }
+                branches.push(BranchDetail {
+                    alternative: a.to_usi(),
+                    outcome: "mate".to_string(),
+                    total: Some(total),
+                });
+                continue;
+            }
         }
         let child = def_pos.apply(*a);
         let bound = chosen_total - 1 + slack;
