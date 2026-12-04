@@ -1,7 +1,9 @@
 use rust_tsume::board::{Board, Move};
 use rust_tsume::kif::sakui_line_from_kif;
 use rust_tsume::movegen::{checking_moves, is_mated, legal_moves};
-use rust_tsume::mudaai::{filter_pv, is_interposition, is_mate_modulo, is_mate_modulo_checked, verify_line_modulo};
+use rust_tsume::mudaai::{
+    filter_pv, is_interposition, is_mate_modulo, is_mate_modulo_checked, verify_line_modulo,
+};
 use rust_tsume::sakui::{verify_sakui, verify_sakui_with_budget, SakuiOutcome};
 use std::collections::HashMap;
 
@@ -90,7 +92,12 @@ fn z076_solves_as_composed() {
 mod modulo_oracle {
     use super::*;
 
-    pub fn d_mates(pos: &Board, r: usize, memo: &mut HashMap<((u64, u64), usize, bool), bool>, depth: usize) -> bool {
+    pub fn d_mates(
+        pos: &Board,
+        r: usize,
+        memo: &mut HashMap<((u64, u64), usize, bool), bool>,
+        depth: usize,
+    ) -> bool {
         if is_mated(pos) || is_mate_modulo(pos) {
             return true;
         }
@@ -112,7 +119,12 @@ mod modulo_oracle {
         all
     }
 
-    fn a_mates(pos: &Board, r: usize, memo: &mut HashMap<((u64, u64), usize, bool), bool>, depth: usize) -> bool {
+    fn a_mates(
+        pos: &Board,
+        r: usize,
+        memo: &mut HashMap<((u64, u64), usize, bool), bool>,
+        depth: usize,
+    ) -> bool {
         if r == 0 || depth > 64 {
             return false;
         }
@@ -131,11 +143,20 @@ mod modulo_oracle {
         any
     }
 
-    fn defence_ok(pos: &Board, d: Move, r: usize, memo: &mut HashMap<((u64, u64), usize, bool), bool>, depth: usize) -> bool {
+    fn defence_ok(
+        pos: &Board,
+        d: Move,
+        r: usize,
+        memo: &mut HashMap<((u64, u64), usize, bool), bool>,
+        depth: usize,
+    ) -> bool {
         let child = pos.apply(d);
         if is_interposition(pos, d) {
             for cap in checking_moves(&child) {
-                if cap.from.is_some() && cap.to == d.to && d_mates(&child.apply(cap), r, memo, depth + 1) {
+                if cap.from.is_some()
+                    && cap.to == d.to
+                    && d_mates(&child.apply(cap), r, memo, depth + 1)
+                {
                     return true;
                 }
             }
@@ -183,10 +204,16 @@ fn mudaai_pair_midline_defence_counted_as_escape_known_limitation() {
     assert!(verify_line_modulo(&board, &claimed));
     for sq in ["1c", "1d", "1e", "1f", "1g", "1h"] {
         let long = usi_line(&format!("2i1i P*{sq} 1i{sq} 1a2a 3d1b+"));
-        assert!(verify_line_modulo(&board, &long), "long line through P*{sq}");
+        assert!(
+            verify_line_modulo(&board, &long),
+            "long line through P*{sq}"
+        );
         let (filtered, removed) = filter_pv(&board, &long);
         assert_eq!(removed, 1, "P*{sq} pair must be futile");
-        assert_eq!(filtered, claimed, "P*{sq} line must filter to the claimed line");
+        assert_eq!(
+            filtered, claimed,
+            "P*{sq} line must filter to the claimed line"
+        );
     }
     // Semantic completeness by the independent game-value oracle.
     let pos1 = board.apply(claimed[0]);
@@ -249,10 +276,16 @@ fn mudaai_pair_midline_minimal_counterexample() {
     assert!(verify_line_modulo(&board, &claimed));
     for sq in ["1c", "1d", "1e", "1f", "1g", "1h"] {
         let long = usi_line(&format!("2i1i P*{sq} 1i{sq} 1a2a 3d1b+"));
-        assert!(verify_line_modulo(&board, &long), "long line through P*{sq}");
+        assert!(
+            verify_line_modulo(&board, &long),
+            "long line through P*{sq}"
+        );
         let (filtered, removed) = filter_pv(&board, &long);
         assert_eq!(removed, 1, "P*{sq} pair must be futile");
-        assert_eq!(filtered, claimed, "P*{sq} line must filter to the claimed line");
+        assert_eq!(
+            filtered, claimed,
+            "P*{sq} line must filter to the claimed line"
+        );
     }
     let pos1 = board.apply(claimed[0]);
     let mut memo = HashMap::new();
@@ -313,8 +346,8 @@ fn z010_midline_interposition_line_stays_complete() {
     // defender-node refutation at nominal depth 18 (measured at
     // 52.5M exclusion-search nodes), which is why this test is
     // ignored by default.
-    let b = Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
-        .unwrap();
+    let b =
+        Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1").unwrap();
     let line = usi_line("3h4g 4f4g 6i5h 4g4f 5g6e S*5g 6h5g 5f5g+ S*4g 5g4g 5h5e 4f5e 5i7g 7h7g R*5f 5e6e 8i7g 6e7e G*7f");
     let report = verify_sakui(&b, &line);
     assert!(report.line_valid, "{report:?}");

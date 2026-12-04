@@ -15,9 +15,13 @@ fn main() {
     let mut out = stdout.lock();
     for line in stdin.lock().lines() {
         let line = line.unwrap();
-        if line.trim().is_empty() { continue; }
+        if line.trim().is_empty() {
+            continue;
+        }
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 3 { continue; }
+        if parts.len() < 3 {
+            continue;
+        }
         let (id, nominal, sfen) = (parts[0], parts[1], parts[2]);
         let board = Board::from_sfen(sfen).unwrap();
         let start = Instant::now();
@@ -26,13 +30,20 @@ fn main() {
         let result = solver.solve(&board);
         let ms = start.elapsed().as_millis();
         match result {
-            DfpnResult::Mate { pv, visits, nodes, pv_minimal } => {
+            DfpnResult::Mate {
+                pv,
+                visits,
+                nodes,
+                pv_minimal,
+            } => {
                 // pv here is already nominal-refined or filtered by solve();
                 // report it directly, plus a fresh filter check on it.
                 let mut cur = board.clone();
                 let mut has_inter = false;
                 for (i, mv) in pv.iter().enumerate() {
-                    if i % 2 == 1 && is_interposition(&cur, *mv) { has_inter = true; }
+                    if i % 2 == 1 && is_interposition(&cur, *mv) {
+                        has_inter = true;
+                    }
                     cur = cur.apply(*mv);
                 }
                 let verified = verify_line_modulo(&board, &pv);
@@ -41,10 +52,18 @@ fn main() {
                     pv.len(), pv_minimal, has_inter as u8, verified as u8).unwrap();
             }
             DfpnResult::NoMate { visits, nodes } => {
-                writeln!(out, "{id}\t{nominal}\tnomate\t{visits}\t{nodes}\t{ms}\t-\t-\t-\t-").unwrap();
+                writeln!(
+                    out,
+                    "{id}\t{nominal}\tnomate\t{visits}\t{nodes}\t{ms}\t-\t-\t-\t-"
+                )
+                .unwrap();
             }
             DfpnResult::Unknown { visits, nodes } => {
-                writeln!(out, "{id}\t{nominal}\tunknown\t{visits}\t{nodes}\t{ms}\t-\t-\t-\t-").unwrap();
+                writeln!(
+                    out,
+                    "{id}\t{nominal}\tunknown\t{visits}\t{nodes}\t{ms}\t-\t-\t-\t-"
+                )
+                .unwrap();
             }
         }
         out.flush().unwrap();
