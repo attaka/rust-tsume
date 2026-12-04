@@ -104,7 +104,12 @@ fn z076_excl_mate_in_3_no_mudaai() {
     let mut solver = Solver::new(20_000_000);
     match solver.solve(&board, 9) {
         SolveResult::Mate { plies, pv, .. } => {
-            assert_eq!(plies, 3, "pv: {:?}", pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>());
+            assert_eq!(
+                plies,
+                3,
+                "pv: {:?}",
+                pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>()
+            );
             assert_eq!(pv[0].to_usi(), "7e7b+");
             assert!(verify_pv_excl(&board, &pv));
             assert_no_interposition_in_pv(&board, &pv);
@@ -142,7 +147,12 @@ fn z147_excl_mate_in_7_no_mudaai() {
     let mut solver = Solver::new(20_000_000);
     match solver.solve(&board, 7) {
         SolveResult::Mate { plies, pv, .. } => {
-            assert_eq!(plies, 7, "pv: {:?}", pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>());
+            assert_eq!(
+                plies,
+                7,
+                "pv: {:?}",
+                pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>()
+            );
             assert!(verify_pv_excl(&board, &pv));
             assert_no_interposition_in_pv(&board, &pv);
         }
