@@ -1,0 +1,568 @@
+//! Structured analysis records for REQ-008 (stage 0-3): the
+//! machine-readable form in which rt reports its structural
+//! analysis of a composed line.
+//!
+//! The record separates the **fact layer** (engine verdicts and
+//! deterministic position facts, classified with the R-A / R-D /
+//! R-S vocabulary of EXPLANATION_SPEC sec. 5) from the
+//! **interpretation layer** (technique names, each tied to the
+//! observation it rests on). Every causal claim must name its
+//! backing kind, and undecided places must be listed explicitly in
+//! [`AnalysisRecord::undecided`] -- a record that hides an undecided
+//! ply is invalid, and [`AnalysisRecord::validate`] rejects it.
+//!
+//! The full schema is documented in
+//! `docs/research/muse/REQ008_ANALYSIS_SCHEMA.md` (with the
+//! machine-readable JSON Schema beside it); this module is the
+//! Rust-side constructor and structural validator. Serialisation is
+//! hand-written JSON: the crate has no external dependencies.
+
+use crate::board::Move;
+use crate::sakui::{BudgetedSakuiReport, PlyAltRecord, SakuiOutcome};
+
+/// Version of the analysis-record schema implemented here.
+pub const ANALYSIS_SCHEMA_VERSION: u32 = 1;
+
+/// The commit of the tool build that produced an analysis record
+/// (REQ-008 stage 0-2). Stamped at build time by `build.rs` from
+/// the `RT_TOOL_COMMIT` environment variable or the checkout's git
+/// HEAD; the literal `unknown` when neither is available. Records
+/// must carry this value verbatim (see
+/// [`AnalysisRecord::tool_commit`]): the pilot found an old binary
+/// returning different verdicts, so an unstamped record cannot be
+/// trusted.
+pub fn tool_commit() -> &'static str {
+    env!("RT_TOOL_COMMIT")
+}
+
+/// Human-readable tool version: crate version plus [`tool_commit`].
+pub fn tool_version() -> String {
+    format!(
+        "rust-tsume {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        tool_commit()
+    )
+}
+
+/// How a causal claim is backed. Every causal claim in a record
+/// must carry exactly one kind; claims backed only by scan facts
+/// are recorded as [`BackingKind::ScanFact`] and are *not* counted
+/// as verified causal relations by the REQ-008 progress metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackingKind {
+    /// The decider-backed verification (`verify_sakui` family)
+    /// decided every alternative: outcome `Complete`.
+    DeciderComplete,
+    /// Exhaustive enumeration of legal moves (e.g. a defender ply
+    /// with exactly one legal defence).
+    FullEnumeration,
+    /// A shortest-mate certification (e.g. `pv_minimal` with its
+    /// proven bound).
+    ShortestCertified,
+    /// Position-scan facts only (captures, hand changes, checking
+    /// piece): a suggestion, not a verified causal relation.
+    ScanFact,
+    /// Certification metadata of the line itself (proven bound,
+    /// sakui-match classification).
+    CertificationInfo,
+}
+
+impl BackingKind {
+    /// The string used in the JSON record (see the schema doc).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BackingKind::DeciderComplete => "decider_complete",
+            BackingKind::FullEnumeration => "full_enumeration",
+            BackingKind::ShortestCertified => "shortest_certified",
+            BackingKind::ScanFact => "scan_fact",
+            BackingKind::CertificationInfo => "certification_info",
+        }
+    }
+}
+
+/// Summary of the alternative checks at one ply, as recorded in the
+/// fact layer. Mirrors [`PlyAltRecord`]; the budget/usage fields
+/// are `None` for records converted from runs that did not meter
+/// them (e.g. hand-converted pilot results).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AltSummary {
+    pub alternatives: usize,
+    pub mating_alternatives: usize,
+    pub unknown_alternatives: usize,
+    /// True when every alternative was decided.
+    pub decided: bool,
+    pub fast_budget: Option<u64>,
+    pub decider_pool: Option<u64>,
+    pub fast_nodes_used: Option<u64>,
+    pub decider_nodes_used: Option<u64>,
+}
+
+impl From<&PlyAltRecord> for AltSummary {
+    fn from(r: &PlyAltRecord) -> AltSummary {
+        AltSummary {
+            alternatives: r.alternatives,
+            mating_alternatives: r.mating_alternatives,
+            unknown_alternatives: r.unknown_alternatives,
+            decided: r.decided(),
+            fast_budget: Some(r.fast_budget),
+            decider_pool: Some(r.decider_pool),
+            fast_nodes_used: Some(r.fast_nodes_used),
+            decider_nodes_used: Some(r.decider_nodes_used),
+        }
+    }
+}
+
+/// Fact layer for one ply: engine verdicts and deterministic
+/// position facts only. No technique names live here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlyFacts {
+    /// 1-based ply number.
+    pub ply: usize,
+    /// The line move at this ply, in USI.
+    pub mv: String,
+    /// True for a defender ply, false for an attacker ply.
+    pub defender: bool,
+    /// R-A / R-D / R-S classification codes (EXPLANATION_SPEC
+    /// sec. 5). May be empty when no classification has been
+    /// assigned yet.
+    pub codes: Vec<String>,
+    /// Number of alternative defences that mate in the same number
+    /// of plies as the composed defence. **Required** when `codes`
+    /// contains `R-D1` (longest defence): the pilot found the
+    /// composed defence is not always the unique longest, so an
+    /// R-D1 claim without this count is invalid.
+    pub equal_length_variations: Option<usize>,
+    /// Alternative-check summary for this ply, when run.
+    pub alt: Option<AltSummary>,
+}
+
+/// One interpretation-layer entry: a technique name tied to the
+/// fact-layer observation it rests on. An entry without an
+/// observation is invalid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Interpretation {
+    /// Technique name (e.g. the Japanese tesuji name).
+    pub name: String,
+    /// The observation the name rests on, stated in fact-layer
+    /// terms.
+    pub observation: String,
+}
+
+/// Fact layer plus interpretation layer for one ply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlyAnalysis {
+    pub facts: PlyFacts,
+    pub interpretation: Vec<Interpretation>,
+}
+
+/// One causal claim about the work, with its backing kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CausalClaim {
+    /// The claim, in one sentence.
+    pub claim: String,
+    /// 1-based plies the claim is about. Non-empty.
+    pub plies: Vec<usize>,
+    /// How the claim is backed. Mandatory by construction.
+    pub backing: BackingKind,
+}
+
+/// One explicitly undecided place in the analysis. Listing these
+/// is mandatory: [`AnalysisRecord::undecided`] must be present
+/// (possibly empty) in every record, and must be non-empty
+/// whenever the outcome is not `Complete` or any ply has undecided
+/// alternatives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UndecidedItem {
+    /// 1-based ply the item is about, or `None` for a line-level
+    /// item.
+    pub ply: Option<usize>,
+    /// Short scope label (e.g. `alternative_checks`,
+    /// `move_necessity`).
+    pub scope: String,
+    /// What exactly is undecided, and why.
+    pub detail: String,
+}
+
+/// A structured analysis record for one work (schema v1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnalysisRecord {
+    pub schema_version: u32,
+    /// Work identifier (e.g. the corpus id).
+    pub work_id: String,
+    /// Tool build that produced the record; see [`tool_commit`].
+    pub tool_commit: String,
+    /// The analysed line, in USI, in ply order.
+    pub line: Vec<String>,
+    /// Three-valued summary of the alternative verification.
+    pub outcome: SakuiOutcome,
+    /// One entry per ply of the line, in ply order.
+    pub plies: Vec<PlyAnalysis>,
+    pub causal_claims: Vec<CausalClaim>,
+    /// Explicitly undecided places. Mandatory; see
+    /// [`UndecidedItem`].
+    pub undecided: Vec<UndecidedItem>,
+}
+
+impl AnalysisRecord {
+    /// Build the fact-layer skeleton of a record from a
+    /// [`BudgetedSakuiReport`]: per-ply alternative summaries and
+    /// the undecided list are filled from the run; classification
+    /// codes, interpretation and causal claims are left empty for
+    /// the analysis stages that produce them. `tool_commit` is
+    /// stamped from the current build.
+    pub fn from_budgeted(
+        work_id: &str,
+        line: &[Move],
+        report: &BudgetedSakuiReport,
+    ) -> AnalysisRecord {
+        let plies = report
+            .plies
+            .iter()
+            .map(|r| PlyAnalysis {
+                facts: PlyFacts {
+                    ply: r.ply,
+                    mv: line[r.ply - 1].to_usi(),
+                    defender: r.defender,
+                    codes: Vec::new(),
+                    equal_length_variations: None,
+                    alt: Some(AltSummary::from(r)),
+                },
+                interpretation: Vec::new(),
+            })
+            .collect();
+        let undecided = report
+            .undecided_plies
+            .iter()
+            .map(|&ply| UndecidedItem {
+                ply: Some(ply),
+                scope: "alternative_checks".to_string(),
+                detail: "alternative checks at this ply were not all decided within the \
+                         applied budget; no move-level necessity is claimed for this ply"
+                    .to_string(),
+            })
+            .collect();
+        AnalysisRecord {
+            schema_version: ANALYSIS_SCHEMA_VERSION,
+            work_id: work_id.to_string(),
+            tool_commit: tool_commit().to_string(),
+            line: line.iter().map(|m| m.to_usi()).collect(),
+            outcome: report.outcome,
+            plies,
+            causal_claims: Vec::new(),
+            undecided,
+        }
+    }
+
+    /// Structural validation against the schema's invariants.
+    /// Returns the first violation found. This checks the record's
+    /// internal consistency; it does not re-verify the analysis.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != ANALYSIS_SCHEMA_VERSION {
+            return Err(format!(
+                "schema_version {} != {}",
+                self.schema_version, ANALYSIS_SCHEMA_VERSION
+            ));
+        }
+        if self.work_id.is_empty() {
+            return Err("work_id must not be empty".to_string());
+        }
+        if self.tool_commit.is_empty() {
+            return Err("tool_commit must not be empty (stage 0-2 version stamp)".to_string());
+        }
+        if self.line.is_empty() {
+            return Err("line must not be empty".to_string());
+        }
+        if self.plies.len() != self.line.len() {
+            return Err(format!(
+                "plies ({}) must cover the whole line ({})",
+                self.plies.len(),
+                self.line.len()
+            ));
+        }
+        for (idx, p) in self.plies.iter().enumerate() {
+            let ply = idx + 1;
+            if p.facts.ply != ply {
+                return Err(format!("plies[{idx}] has ply {} != {ply}", p.facts.ply));
+            }
+            if p.facts.mv != self.line[idx] {
+                return Err(format!(
+                    "plies[{idx}] move {} != line move {}",
+                    p.facts.mv, self.line[idx]
+                ));
+            }
+            if p.facts.defender != (ply % 2 == 0) {
+                return Err(format!(
+                    "plies[{idx}] defender flag {} inconsistent with ply parity",
+                    p.facts.defender
+                ));
+            }
+            for code in &p.facts.codes {
+                if !is_known_code(code) {
+                    return Err(format!("plies[{idx}] has unknown code {code}"));
+                }
+            }
+            if p.facts.codes.iter().any(|c| c == "R-D1")
+                && p.facts.equal_length_variations.is_none()
+            {
+                return Err(format!(
+                    "plies[{idx}] claims R-D1 without equal_length_variations"
+                ));
+            }
+            if let Some(alt) = &p.facts.alt {
+                if alt.decided != (alt.unknown_alternatives == 0) {
+                    return Err(format!(
+                        "plies[{idx}] alt.decided inconsistent with unknown_alternatives"
+                    ));
+                }
+            }
+            for interp in &p.interpretation {
+                if interp.name.is_empty() || interp.observation.is_empty() {
+                    return Err(format!(
+                        "plies[{idx}] interpretation entry needs both name and observation"
+                    ));
+                }
+            }
+        }
+        for (idx, c) in self.causal_claims.iter().enumerate() {
+            if c.claim.is_empty() {
+                return Err(format!("causal_claims[{idx}] has an empty claim"));
+            }
+            if c.plies.is_empty() {
+                return Err(format!("causal_claims[{idx}] names no plies"));
+            }
+            for &ply in &c.plies {
+                if ply == 0 || ply > self.line.len() {
+                    return Err(format!(
+                        "causal_claims[{idx}] names ply {ply} outside the line"
+                    ));
+                }
+            }
+        }
+        for (idx, u) in self.undecided.iter().enumerate() {
+            if u.scope.is_empty() || u.detail.is_empty() {
+                return Err(format!("undecided[{idx}] needs both scope and detail"));
+            }
+            if let Some(ply) = u.ply {
+                if ply == 0 || ply > self.line.len() {
+                    return Err(format!("undecided[{idx}] names ply {ply} outside the line"));
+                }
+            }
+        }
+        // Outcome consistency: undecided work must be visible, and
+        // a Complete outcome must not hide any.
+        let any_alt_unknown = self.plies.iter().any(|p| {
+            p.facts
+                .alt
+                .as_ref()
+                .is_some_and(|a| a.unknown_alternatives > 0)
+        });
+        if any_alt_unknown && self.outcome == SakuiOutcome::Complete {
+            return Err("outcome is Complete but some ply has undecided alternatives".to_string());
+        }
+        if any_alt_unknown && self.undecided.is_empty() {
+            return Err("some ply has undecided alternatives but `undecided` is empty".to_string());
+        }
+        if self.outcome == SakuiOutcome::Complete && !self.undecided.is_empty() {
+            return Err("outcome is Complete but `undecided` is not empty".to_string());
+        }
+        Ok(())
+    }
+
+    /// Serialise to JSON in the schema v1 shape. Hand-written; the
+    /// crate has no external dependencies.
+    pub fn to_json(&self) -> String {
+        let mut s = String::new();
+        s.push_str("{\n");
+        let _ = std::fmt::Write::write_fmt(
+            &mut s,
+            format_args!(
+                "  \"schema_version\": {},\n  \"work_id\": {},\n  \"tool_commit\": {},\n",
+                self.schema_version,
+                json_str(&self.work_id),
+                json_str(&self.tool_commit)
+            ),
+        );
+        s.push_str("  \"line\": [");
+        s.push_str(
+            &self
+                .line
+                .iter()
+                .map(|m| json_str(m))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        s.push_str("],\n");
+        let outcome = match self.outcome {
+            SakuiOutcome::Complete => "complete",
+            SakuiOutcome::Incomplete => "incomplete",
+            SakuiOutcome::Unknown => "unknown",
+        };
+        let _ = std::fmt::Write::write_fmt(
+            &mut s,
+            format_args!("  \"outcome\": \"{outcome}\",\n  \"plies\": [\n"),
+        );
+        for (i, p) in self.plies.iter().enumerate() {
+            let f = &p.facts;
+            s.push_str("    {\n");
+            let _ = std::fmt::Write::write_fmt(
+                &mut s,
+                format_args!(
+                    "      \"ply\": {},\n      \"move\": {},\n      \"defender\": {},\n      \"codes\": [{}],\n",
+                    f.ply,
+                    json_str(&f.mv),
+                    f.defender,
+                    f.codes
+                        .iter()
+                        .map(|c| json_str(c))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+            match f.equal_length_variations {
+                Some(n) => {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut s,
+                        format_args!("      \"equal_length_variations\": {n},\n"),
+                    );
+                }
+                None => s.push_str("      \"equal_length_variations\": null,\n"),
+            }
+            match &f.alt {
+                Some(a) => {
+                    s.push_str("      \"alt\": {");
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut s,
+                        format_args!(
+                            "\"alternatives\": {}, \"mating_alternatives\": {}, \"unknown_alternatives\": {}, \"decided\": {}",
+                            a.alternatives, a.mating_alternatives, a.unknown_alternatives, a.decided
+                        ),
+                    );
+                    for (key, v) in [
+                        ("fast_budget", a.fast_budget),
+                        ("decider_pool", a.decider_pool),
+                        ("fast_nodes_used", a.fast_nodes_used),
+                        ("decider_nodes_used", a.decider_nodes_used),
+                    ] {
+                        match v {
+                            Some(n) => {
+                                let _ = std::fmt::Write::write_fmt(
+                                    &mut s,
+                                    format_args!(", \"{key}\": {n}"),
+                                );
+                            }
+                            None => {
+                                let _ = std::fmt::Write::write_fmt(
+                                    &mut s,
+                                    format_args!(", \"{key}\": null"),
+                                );
+                            }
+                        }
+                    }
+                    s.push_str("},\n");
+                }
+                None => s.push_str("      \"alt\": null,\n"),
+            }
+            s.push_str("      \"interpretation\": [");
+            s.push_str(
+                &p.interpretation
+                    .iter()
+                    .map(|it| {
+                        format!(
+                            "{{\"name\": {}, \"observation\": {}}}",
+                            json_str(&it.name),
+                            json_str(&it.observation)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            s.push_str("]\n    }");
+            if i + 1 < self.plies.len() {
+                s.push(',');
+            }
+            s.push('\n');
+        }
+        s.push_str("  ],\n  \"causal_claims\": [");
+        s.push_str(
+            &self
+                .causal_claims
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{{\"claim\": {}, \"plies\": [{}], \"backing\": \"{}\"}}",
+                        json_str(&c.claim),
+                        c.plies
+                            .iter()
+                            .map(|p| p.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        c.backing.as_str()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        s.push_str("],\n  \"undecided\": [");
+        s.push_str(
+            &self
+                .undecided
+                .iter()
+                .map(|u| {
+                    let ply = match u.ply {
+                        Some(p) => p.to_string(),
+                        None => "null".to_string(),
+                    };
+                    format!(
+                        "{{\"ply\": {ply}, \"scope\": {}, \"detail\": {}}}",
+                        json_str(&u.scope),
+                        json_str(&u.detail)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        s.push_str("]\n}\n");
+        s
+    }
+}
+
+/// The classification codes of the fact layer (EXPLANATION_SPEC
+/// sec. 5 vocabulary, as used by the REQ-008 method spec).
+fn is_known_code(code: &str) -> bool {
+    matches!(
+        code,
+        "R-A1"
+            | "R-A2"
+            | "R-A3"
+            | "R-A4"
+            | "R-D1"
+            | "R-D2"
+            | "R-D3"
+            | "R-D4"
+            | "R-D5"
+            | "R-S1"
+            | "R-S2"
+            | "R-S3"
+    )
+}
+
+/// JSON string literal with the escapes JSON requires.
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

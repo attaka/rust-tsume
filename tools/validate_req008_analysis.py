@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Validator for REQ-008 structured analysis records (schema v1).
+
+Checks a JSON record against the required fields, enumerations and
+consistency rules of docs/research/muse/REQ008_ANALYSIS_SCHEMA.md
+(the machine-readable form is req008_analysis_schema.json beside
+it). Standard library only; this is a focused checker for the
+documented rules, not a general JSON Schema engine.
+
+Usage: validate_req008_analysis.py <record.json> [<record.json> ...]
+Exit status: 0 when every file is valid, 1 otherwise.
+"""
+
+import json
+import sys
+
+CODES = {
+    "R-A1", "R-A2", "R-A3", "R-A4",
+    "R-D1", "R-D2", "R-D3", "R-D4", "R-D5",
+    "R-S1", "R-S2", "R-S3",
+}
+BACKINGS = {
+    "decider_complete", "full_enumeration", "shortest_certified",
+    "scan_fact", "certification_info",
+}
+OUTCOMES = {"complete", "incomplete", "unknown"}
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def check_record(rec):
+    errs = []
+    if not isinstance(rec, dict):
+        return ["record is not a JSON object"]
+    for key in ("schema_version", "work_id", "tool_commit", "line",
+                "outcome", "plies", "causal_claims", "undecided"):
+        if key not in rec:
+            errs.append(f"missing required field: {key}")
+    if errs:
+        return errs
+    if rec["schema_version"] != 1:
+        errs.append(f"schema_version must be 1, got {rec['schema_version']!r}")
+    if not isinstance(rec["work_id"], str) or not rec["work_id"]:
+        errs.append("work_id must be a non-empty string")
+    if not isinstance(rec["tool_commit"], str) or not rec["tool_commit"]:
+        errs.append("tool_commit must be a non-empty string (stage 0-2 stamp)")
+    line = rec["line"]
+    if not isinstance(line, list) or not line or \
+            not all(isinstance(m, str) and m for m in line):
+        errs.append("line must be a non-empty array of USI strings")
+        return errs
+    if rec["outcome"] not in OUTCOMES:
+        errs.append(f"outcome must be one of {sorted(OUTCOMES)}")
+    plies = rec["plies"]
+    if not isinstance(plies, list) or len(plies) != len(line):
+        errs.append("plies must be an array with the same length as line")
+        return errs
+
+    any_unknown = False
+    for idx, p in enumerate(plies):
+        ply = idx + 1
+        where = f"plies[{idx}]"
+        if not isinstance(p, dict):
+            errs.append(f"{where} is not an object")
+            continue
+        for key in ("ply", "move", "defender", "codes",
+                    "equal_length_variations", "alt", "interpretation"):
+            if key not in p:
+                errs.append(f"{where} missing required field: {key}")
+        if p.get("ply") != ply:
+            errs.append(f"{where}.ply must be {ply}, got {p.get('ply')!r}")
+        if p.get("move") != line[idx]:
+            errs.append(f"{where}.move {p.get('move')!r} != line move {line[idx]!r}")
+        if p.get("defender") != (ply % 2 == 0):
+            errs.append(f"{where}.defender inconsistent with ply parity")
+        codes = p.get("codes")
+        if not isinstance(codes, list) or any(c not in CODES for c in codes or []):
+            errs.append(f"{where}.codes must be an array of known R-A/R-D/R-S codes")
+            codes = []
+        if "R-D1" in codes and p.get("equal_length_variations") is None:
+            errs.append(f"{where} claims R-D1 without equal_length_variations")
+        elv = p.get("equal_length_variations")
+        if elv is not None and not (is_int(elv) and elv >= 0):
+            errs.append(f"{where}.equal_length_variations must be a non-negative integer or null")
+        alt = p.get("alt")
+        if alt is not None:
+            if not isinstance(alt, dict):
+                errs.append(f"{where}.alt is not an object")
+            else:
+                for key in ("alternatives", "mating_alternatives",
+                            "unknown_alternatives", "decided", "fast_budget",
+                            "decider_pool", "fast_nodes_used", "decider_nodes_used"):
+                    if key not in alt:
+                        errs.append(f"{where}.alt missing required field: {key}")
+                unk = alt.get("unknown_alternatives")
+                if is_int(unk):
+                    if unk > 0:
+                        any_unknown = True
+                    if alt.get("decided") != (unk == 0):
+                        errs.append(f"{where}.alt.decided inconsistent with unknown_alternatives")
+                for key in ("alternatives", "mating_alternatives", "unknown_alternatives"):
+                    if not (is_int(alt.get(key)) and alt[key] >= 0):
+                        errs.append(f"{where}.alt.{key} must be a non-negative integer")
+                for key in ("fast_budget", "decider_pool", "fast_nodes_used", "decider_nodes_used"):
+                    v = alt.get(key)
+                    if v is not None and not (is_int(v) and v >= 0):
+                        errs.append(f"{where}.alt.{key} must be a non-negative integer or null")
+        interp = p.get("interpretation")
+        if not isinstance(interp, list):
+            errs.append(f"{where}.interpretation must be an array")
+        else:
+            for j, it in enumerate(interp):
+                if not isinstance(it, dict) or not it.get("name") or not it.get("observation"):
+                    errs.append(
+                        f"{where}.interpretation[{j}] needs non-empty name and observation")
+
+    claims = rec["causal_claims"]
+    if not isinstance(claims, list):
+        errs.append("causal_claims must be an array")
+    else:
+        for j, c in enumerate(claims):
+            where = f"causal_claims[{j}]"
+            if not isinstance(c, dict):
+                errs.append(f"{where} is not an object")
+                continue
+            if not c.get("claim"):
+                errs.append(f"{where}.claim must be a non-empty string")
+            cp = c.get("plies")
+            if not isinstance(cp, list) or not cp:
+                errs.append(f"{where}.plies must be a non-empty array")
+            elif any(not is_int(x) or x < 1 or x > len(line) for x in cp):
+                errs.append(f"{where}.plies names a ply outside the line")
+            if c.get("backing") not in BACKINGS:
+                errs.append(f"{where}.backing must be one of {sorted(BACKINGS)}")
+
+    undecided = rec["undecided"]
+    if not isinstance(undecided, list):
+        errs.append("undecided must be an array (possibly empty)")
+        undecided = []
+    else:
+        for j, u in enumerate(undecided):
+            where = f"undecided[{j}]"
+            if not isinstance(u, dict):
+                errs.append(f"{where} is not an object")
+                continue
+            if "ply" not in u or not u.get("scope") or not u.get("detail"):
+                errs.append(f"{where} needs ply, scope and detail")
+            elif u["ply"] is not None and \
+                    (not is_int(u["ply"]) or u["ply"] < 1 or u["ply"] > len(line)):
+                errs.append(f"{where}.ply is outside the line")
+
+    if any_unknown and rec.get("outcome") == "complete":
+        errs.append("outcome is complete but some ply has undecided alternatives")
+    if any_unknown and isinstance(undecided, list) and not undecided:
+        errs.append("some ply has undecided alternatives but undecided is empty")
+    if rec.get("outcome") == "complete" and undecided:
+        errs.append("outcome is complete but undecided is not empty")
+    return errs
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__)
+        return 2
+    status = 0
+    for path in argv[1:]:
+        try:
+            with open(path, encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"{path}: INVALID (cannot read: {e})")
+            status = 1
+            continue
+        errs = check_record(rec)
+        if errs:
+            status = 1
+            print(f"{path}: INVALID")
+            for e in errs:
+                print(f"  - {e}")
+        else:
+            print(f"{path}: OK")
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

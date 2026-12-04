@@ -224,3 +224,43 @@ fn check_reports_side_solution_separately() {
         "stdout: {stdout}"
     );
 }
+
+#[test]
+fn alt_budget_zero_records_undecided_plies() {
+    // REQ-008 stage 0-1/0-2: the budgeted path prints the tool
+    // stamp and per-ply records; a zero budget leaves plies
+    // undecided (Unknown), never decided.
+    let out = run(&[
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+        "--sakui",
+        "7e7b+ 9d9g 7f7c",
+        "--alt-budget",
+        "0",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("tool_commit: "), "stdout: {stdout}");
+    assert!(stdout.contains("undecided plies: "), "stdout: {stdout}");
+    assert!(
+        stdout.contains("sakui outcome: Unknown"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("sakui holds: false"), "stdout: {stdout}");
+}
+
+#[test]
+fn alt_budget_ply_rejects_bad_format() {
+    let out = run(&[
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+        "--sakui",
+        "7e7b+ 9d9g 7f7c",
+        "--alt-budget-ply",
+        "2",
+    ]);
+    assert_exit_2(&out, "--alt-budget-ply without PLY:N");
+}

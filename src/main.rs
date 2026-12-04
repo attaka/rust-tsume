@@ -2,7 +2,7 @@ use rust_tsume::board::Board;
 use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
 
 const USAGE: &str = "\
-usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--sakui \"<USI moves>\"] [--max-plies N] [--node-limit N]
+usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--sakui \"<USI moves>\"] [--alt-budget N] [--alt-budget-ply PLY:N] [--max-plies N] [--node-limit N]
        rust-tsume --kif-to-usi <KIF file>
        rust-tsume [usi|--usi]";
 
@@ -88,6 +88,8 @@ fn main() {
     let mut analyze = false;
     let mut check = false;
     let mut sakui_line: Option<String> = None;
+    let mut alt_budget: Option<u64> = None;
+    let mut alt_budget_ply: Vec<(usize, u64)> = Vec::new();
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -120,6 +122,25 @@ fn main() {
             }
             "--sakui" => {
                 sakui_line = Some(take_value(&args, &mut i, "--sakui").to_string());
+            }
+            "--alt-budget" => {
+                alt_budget = Some(parse_value(&args, &mut i, "--alt-budget"));
+            }
+            "--alt-budget-ply" => {
+                let raw = take_value(&args, &mut i, "--alt-budget-ply").to_string();
+                let Some((ply, fast)) = raw.split_once(':') else {
+                    die(&format!("--alt-budget-ply expects PLY:N, got {raw}"));
+                };
+                let ply: usize = ply
+                    .parse()
+                    .unwrap_or_else(|_| die(&format!("invalid ply in --alt-budget-ply: {raw}")));
+                let fast: u64 = fast
+                    .parse()
+                    .unwrap_or_else(|_| die(&format!("invalid budget in --alt-budget-ply: {raw}")));
+                if ply == 0 {
+                    die("--alt-budget-ply ply is 1-based");
+                }
+                alt_budget_ply.push((ply, fast));
             }
             "--max-plies" => {
                 max_plies = parse_value(&args, &mut i, "--max-plies");
@@ -197,6 +218,59 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+        }
+        if alt_budget.is_some() || !alt_budget_ply.is_empty() {
+            // REQ-008 stage 0-1: per-ply budgeted alternative checks,
+            // with the budget / usage / decided record per ply and
+            // the tool version stamp (stage 0-2).
+            use rust_tsume::sakui::{verify_sakui_budgeted, AltBudgetPlan, PlyBudget};
+            let mut plan = AltBudgetPlan::uniform(alt_budget.unwrap_or(2_000_000));
+            for (ply, fast) in &alt_budget_ply {
+                plan.per_ply.push((
+                    *ply,
+                    PlyBudget {
+                        fast_nodes: *fast,
+                        decider_multiplier: plan.default.decider_multiplier,
+                    },
+                ));
+            }
+            let report = verify_sakui_budgeted(&board, &line, &plan);
+            println!("tool_commit: {}", rust_tsume::analysis::tool_commit());
+            println!("sakui line_valid_modulo: {}", report.line_valid);
+            for r in &report.plies {
+                println!(
+                    "  ply {} ({}): {} alternatives, {} mating, {} unknown (ok={}, decided={}, fast_budget={}, fast_used={}, decider_pool={}, decider_used={})",
+                    r.ply,
+                    if r.defender { "defender" } else { "attacker" },
+                    r.alternatives,
+                    r.mating_alternatives,
+                    r.unknown_alternatives,
+                    r.ok,
+                    r.decided(),
+                    r.fast_budget,
+                    r.fast_nodes_used,
+                    r.decider_pool,
+                    r.decider_nodes_used
+                );
+            }
+            if !report.undecided_plies.is_empty() {
+                println!("undecided plies: {:?}", report.undecided_plies);
+            }
+            if let Some(ce) = &report.counterexample {
+                println!(
+                    "counterexample: ply {} move {} (attacker_alternative={})",
+                    ce.ply,
+                    ce.mv.to_usi(),
+                    ce.attacker_alternative
+                );
+            }
+            println!("sakui outcome: {:?}", report.outcome);
+            println!("sakui holds: {}", report.holds());
+            if analyze {
+                let analysis = rust_tsume::sakui::analyze_line(&board, &line, 2_000_000);
+                print!("{}", rust_tsume::sakui::render_analysis(&analysis));
+            }
+            return;
         }
         let report = rust_tsume::sakui::verify_sakui(&board, &line);
         println!("sakui line_valid_modulo: {}", report.line_valid);
