@@ -315,3 +315,89 @@ pub fn filter_pv(board: &Board, pv: &[Move]) -> (Vec<Move>, usize) {
     let mut ctl = Control::unlimited();
     filter_pv_controlled(board, pv, &mut ctl).unwrap_or_else(|_| (pv.to_vec(), 0))
 }
+
+/// Truncate `pv` at the earliest prefix that already ends in mate
+/// modulo mudaai (tail truncation, 2026-12-04, at the user's
+/// direction): replay the line, and at every defender-to-move
+/// position whose next PV move is an interposition, test whether the
+/// prefix up to that point passes `verify_line_modulo_controlled`.
+/// The first passing prefix is returned; the tail after it -- futile
+/// interpositions played out to a strict mate -- is dropped whole.
+///
+/// Unlike [`filter_pv_controlled`], which *deletes* a pair in the
+/// middle of the line and splices the remainder onto a changed
+/// position, truncation never rewrites or splices a move: every kept
+/// move is played from exactly the position the original line played
+/// it from. It therefore also applies to movement-dependent futile
+/// interpositions, whose capture advances the capturing piece (the
+/// pair cannot be deleted, because the later moves depend on the
+/// advanced position), as long as they sit in the line's tail: once
+/// a position is mate modulo mudaai, no later move of the line is
+/// needed. Interpositions in the middle of the line (followed by a
+/// real defence) are out of scope here and remain the job of
+/// [`filter_pv_controlled`].
+///
+/// Returns (truncated_pv, cut_ply_count). A line containing an
+/// illegal move, or with no mate-modulo prefix, is returned
+/// unchanged with a cut of 0.
+pub fn truncate_pv_controlled(
+    board: &Board,
+    pv: &[Move],
+    ctl: &mut Control,
+) -> Result<(Vec<Move>, usize), StopReason> {
+    let attacker = board.turn;
+    let mut cur = board.clone();
+    for k in 1..pv.len() {
+        ctl.step()?;
+        if !legal_moves(&cur).contains(&pv[k - 1]) {
+            return Ok((pv.to_vec(), 0));
+        }
+        cur = cur.apply(pv[k - 1]);
+        if cur.turn == attacker {
+            continue; // truncation points are defender-to-move positions
+        }
+        // Mate modulo requires *every* defence to be an
+        // interposition; if the line's own next defence is a real
+        // one (king move / capture of the checking piece), this
+        // position cannot qualify, so skip the verification.
+        if !is_interposition(&cur, pv[k]) {
+            continue;
+        }
+        if verify_line_modulo_controlled(board, &pv[..k], attacker, ctl)? {
+            return Ok((pv[..k].to_vec(), pv.len() - k));
+        }
+    }
+    Ok((pv.to_vec(), 0))
+}
+
+/// Truncate `pv` at the earliest mate-modulo prefix (see
+/// [`truncate_pv_controlled`]). Returns (truncated_pv, cut_ply_count).
+pub fn truncate_pv(board: &Board, pv: &[Move]) -> (Vec<Move>, usize) {
+    let mut ctl = Control::unlimited();
+    truncate_pv_controlled(board, pv, &mut ctl).unwrap_or_else(|_| (pv.to_vec(), 0))
+}
+
+/// Full modulo cleanup of a line: tail truncation, then pair
+/// deletion, then tail truncation again (pair deletion can expose a
+/// new mate-modulo tail). Every step keeps a shortening only when
+/// the shortened line passes `verify_line_modulo_controlled`, so a
+/// successful result always verifies modulo mudaai whenever the
+/// input line did.
+/// Returns (cleaned_pv, removed_pair_count, cut_ply_count).
+pub fn filter_and_truncate_pv_controlled(
+    board: &Board,
+    pv: &[Move],
+    ctl: &mut Control,
+) -> Result<(Vec<Move>, usize, usize), StopReason> {
+    let (pv, cut1) = truncate_pv_controlled(board, pv, ctl)?;
+    let (pv, removed) = filter_pv_controlled(board, &pv, ctl)?;
+    let (pv, cut2) = truncate_pv_controlled(board, &pv, ctl)?;
+    Ok((pv, removed, cut1 + cut2))
+}
+
+/// Non-controlled form of [`filter_and_truncate_pv_controlled`].
+/// Returns (cleaned_pv, removed_pair_count, cut_ply_count).
+pub fn filter_and_truncate_pv(board: &Board, pv: &[Move]) -> (Vec<Move>, usize, usize) {
+    let mut ctl = Control::unlimited();
+    filter_and_truncate_pv_controlled(board, pv, &mut ctl).unwrap_or_else(|_| (pv.to_vec(), 0, 0))
+}

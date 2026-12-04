@@ -327,9 +327,9 @@ fn main() {
                 println!("PV\tlen_line={}\t{}", pv.len(), raw_usi.join(" "));
                 let tf = Instant::now();
                 let mut f_ctl = Control::unlimited();
-                let (filtered, removed) =
-                    rust_tsume::mudaai::filter_pv_controlled(&board, pv, &mut f_ctl)
-                        .unwrap_or_else(|_| (pv.clone(), 0));
+                let (filtered, removed, cut) =
+                    rust_tsume::mudaai::filter_and_truncate_pv_controlled(&board, pv, &mut f_ctl)
+                        .unwrap_or_else(|_| (pv.clone(), 0, 0));
                 let mut v_ctl = Control::unlimited();
                 let verified = rust_tsume::mudaai::verify_line_modulo_controlled(
                     &board, &filtered, board.turn, &mut v_ctl,
@@ -338,7 +338,7 @@ fn main() {
                 let filter_us = tf.elapsed().as_micros() as u64;
                 let filt_usi: Vec<String> = filtered.iter().map(|m| m.to_usi()).collect();
                 println!(
-                    "FILTERED_PV\tlen_modulo={}\tremoved={removed}\tverified={}\tfilter_ms={}\t{}",
+                    "FILTERED_PV\tlen_modulo={}\tremoved={removed}\tcut={cut}\tverified={}\tfilter_ms={}\t{}",
                     filtered.len(),
                     usize::from(verified),
                     fmt_ms(filter_us),

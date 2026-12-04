@@ -1929,29 +1929,30 @@ impl DfpnSolver {
         post_ctl: &mut Control,
     ) -> DfpnResult {
         let t_mudaai = Instant::now();
-        let final_line = match crate::mudaai::filter_pv_controlled(board, &line, post_ctl) {
-            Err(_) => {
-                self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-                line
-            }
-            Ok((filtered, removed)) => {
-                if removed > 0 {
-                    let verified = crate::mudaai::verify_line_modulo_controlled(
-                        board, &filtered, board.turn, post_ctl,
-                    );
-                    self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-                    match verified {
-                        Ok(true) => filtered,
-                        // Ok(false) and Err(_) both keep the original
-                        // verified line (see the contract above).
-                        _ => line,
-                    }
-                } else {
+        let final_line =
+            match crate::mudaai::filter_and_truncate_pv_controlled(board, &line, post_ctl) {
+                Err(_) => {
                     self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
                     line
                 }
-            }
-        };
+                Ok((filtered, removed, cut)) => {
+                    if removed > 0 || cut > 0 {
+                        let verified = crate::mudaai::verify_line_modulo_controlled(
+                            board, &filtered, board.turn, post_ctl,
+                        );
+                        self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+                        match verified {
+                            Ok(true) => filtered,
+                            // Ok(false) and Err(_) both keep the original
+                            // verified line (see the contract above).
+                            _ => line,
+                        }
+                    } else {
+                        self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+                        line
+                    }
+                }
+            };
         let final_line = self.clean_pv_post(board, final_line, post_ctl);
         DfpnResult::Mate {
             pv: final_line,

@@ -53,6 +53,104 @@ fn z076_allow_9_becomes_excl_3() {
 }
 
 #[test]
+fn z076_truncate_at_mate_modulo_prefix() {
+    // Kanju No.76: the allowing PV plays out three futile
+    // interposition pairs after the last real defence. The position
+    // after ply 3 is already mate modulo mudaai, so tail truncation
+    // ends the line there without deleting or splicing any move.
+    use rust_tsume::mudaai::truncate_pv;
+    let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let pv = parse_pv("7e7b+ 6d5d 7f5f P*8g 9h8g P*7f 8g7f L*6e 7f6e");
+    assert!(verify_line_modulo(&board, &pv));
+    let (truncated, cut) = truncate_pv(&board, &pv);
+    assert_eq!(
+        truncated.iter().map(|m| m.to_usi()).collect::<Vec<_>>(),
+        vec!["7e7b+", "6d5d", "7f5f"]
+    );
+    assert_eq!(cut, 6);
+    assert!(verify_line_modulo(&board, &truncated));
+}
+
+#[test]
+fn z147_filter_and_truncate_reaches_stated_7() {
+    // Kanju No.147: pair deletion alone reaches the stated 7; the
+    // combined cleanup (truncate -> filter -> truncate) must reach
+    // the same 7 and never cut below a verified modulo line.
+    use rust_tsume::mudaai::filter_and_truncate_pv;
+    let board = Board::from_sfen("9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1").unwrap();
+    let pv = parse_pv("3d6g 8d8e 7f1f 5e6g+ 2d2e P*3e 2e3e P*4e 3e4e P*5e 4e5e P*6e 5e6e P*7e 6e7e 8e8d 1f1d P*2d 1d2d P*3d 2d3d P*4d 3d4d P*5d 4d5d P*6d 5d6d P*7d 6d7d");
+    assert!(verify_line_modulo(&board, &pv));
+    let (cleaned, _removed, _cut) = filter_and_truncate_pv(&board, &pv);
+    assert_eq!(cleaned.len(), 7, "cleaned: {cleaned:?}");
+    assert!(verify_line_modulo(&board, &cleaned));
+}
+
+#[test]
+fn z063_rt_pv_has_no_mate_modulo_prefix() {
+    // Kanju No.63 (stated 15): rt's own strict 31-ply PV cannot be
+    // shortened by either operation -- pair deletion removes 0 pairs
+    // (every pawn-interposition capture advances the capturing
+    // piece) and tail truncation cuts 0 plies, because at every
+    // defender node of *this* line a real defence (a king move or a
+    // capture) still exists; the line never passes through a
+    // mate-modulo position before the strict mate. The composer's
+    // 15-ply line does end in such a position, but reaching it is a
+    // PV-selection problem, not a post-processing one. This test
+    // pins the current, measured behaviour.
+    use rust_tsume::mudaai::{filter_and_truncate_pv, truncate_pv};
+    let board =
+        Board::from_sfen("9/9/9/6+P2/1R5+bn/6P2/4g1B2/6k2/4PL1Ls b R2Gg3s3n2l15p 1").unwrap();
+    let pv = parse_pv("G*4h 5g4h G*3i 4h3i R*9h P*8h 9h8h P*7h 8h7h P*6h 7h6h P*5h 6h5h P*4h 5h4h 3h3g 8e8g P*7g 8g7g P*6g 7g6g P*5g 6g5g P*4g 5g4g 3g3f 4h3h 3i3h P*3g 3h3g 4g4f");
+    assert!(verify_line_modulo(&board, &pv));
+    let (truncated, cut) = truncate_pv(&board, &pv);
+    assert_eq!(cut, 0);
+    assert_eq!(truncated.len(), 31);
+    let (cleaned, removed, cut2) = filter_and_truncate_pv(&board, &pv);
+    assert_eq!((removed, cut2), (0, 0));
+    assert_eq!(cleaned.len(), 31);
+}
+
+#[test]
+fn z063_sakui_line_extended_with_futile_tail_truncates_to_15() {
+    // Kanju No.63, the composer's line: 15 plies ending in mate
+    // modulo mudaai (every remaining defence is an interposition on
+    // the f-rank). Playing the futile tail out to a strict mate
+    // (pawn interpositions, each captured by the rook advancing one
+    // square) gives a 23-ply strict line; tail truncation ends it
+    // back at the mate-modulo position, ply 15, without rewriting
+    // any move.
+    use rust_tsume::mudaai::truncate_pv;
+    use rust_tsume::solver::verify_pv;
+    let board =
+        Board::from_sfen("9/9/9/6+P2/1R5+bn/6P2/4g1B2/6k2/4PL1Ls b R2Gg3s3n2l15p 1").unwrap();
+    let pv = parse_pv("G*4h 5g4h G*3i 4h3i R*9h P*8h 9h8h 3h3g 8e8g 3g3f 8h3h 3i3h P*3g 3h3g 8g8f P*7f 8f7f P*6f 7f6f P*5f 6f5f P*4f 5f4f");
+    assert!(
+        verify_pv(&board, &pv),
+        "extended line must be a strict mate line"
+    );
+    let (truncated, cut) = truncate_pv(&board, &pv);
+    assert_eq!(truncated.len(), 15);
+    assert_eq!(cut, 8);
+    assert!(verify_line_modulo(&board, &truncated));
+}
+
+#[test]
+fn truncate_controlled_respects_cancellation() {
+    use rust_tsume::control::{Control, StopReason};
+    use rust_tsume::mudaai::truncate_pv_controlled;
+    use std::sync::atomic::AtomicBool;
+
+    let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let pv = parse_pv("7e7b+ 6d5d 7f5f P*8g 9h8g P*7f 8g7f L*6e 7f6e");
+    let stop = AtomicBool::new(true);
+    let mut ctl = Control::new(Some(&stop), None, None);
+    assert_eq!(
+        truncate_pv_controlled(&board, &pv, &mut ctl),
+        Err(StopReason::Cancelled)
+    );
+}
+
+#[test]
 fn z027_no_interpositions_unchanged() {
     // Kanju No.27: KHO PV already matches the stated 11 moves.
     let sfen = "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1";
