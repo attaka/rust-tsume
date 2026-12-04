@@ -1,18 +1,21 @@
-//! P3 stage 1 regression: with the D1 large-capacity opt-in
-//! (`RT_MIN_TT_LARGE=1`) and the D3 max+count aggregation opt-in
-//! (`RT_MIN_AGG_MAXCOUNT=1`) enabled, minimization reaches strictly
-//! further under the same deterministic node budget, while every
-//! verdict, certified bound and minimality result is unchanged.
+//! P3 stage 1 regression: the opt-out path. With the D1 large
+//! capacity and the D3 max+count aggregation explicitly disabled
+//! (`RT_MIN_TT_LARGE=0`, `RT_MIN_AGG_MAXCOUNT=0`), minimization is
+//! byte-identical to the historical pre-adoption search (sum
+//! aggregation at the `1 << 15` capacity), while every verdict,
+//! certified bound and minimality result is unchanged — the adopted
+//! defaults change convergence speed only.
 //!
 //! Companion to `p3_probe_default_regression.rs`, which pins the
-//! flag-off behavior on the same positions and budget:
-//! - z010 at a 20,000-step budget: Incomplete by default,
-//!   ExactMinimal (19 plies) with the opt-ins. The probe's visit
-//!   count drops from 26,921 (sum, default capacity) to 13,859
-//!   (max+count, large capacity), measured on main `9f071cb8` + this
-//!   change.
+//! default (opted-in) behavior on the same positions and budget:
+//! - z010 at a 20,000-step budget: Incomplete with the opt-outs,
+//!   ExactMinimal (19 plies) by default. The probe's visit count
+//!   rises from 13,859 (max+count, large capacity) back to 26,921
+//!   (sum, historical capacity), measured on main `9f071cb8` +
+//!   PR #146.
 //! - z076 under a generous budget: ExactMinimal (9 plies) in both
-//!   configurations — the opt-ins change convergence speed only.
+//!   configurations — the opt-outs change convergence speed only
+//!   (1,066 -> 1,163 visits via the aggregation side).
 //!
 //! This lives in its own integration-test binary (one test, one
 //! process) so the `OnceLock`-cached env reads in the minimization
@@ -30,8 +33,8 @@ use std::sync::Arc;
 const Z076_SFEN: &str = "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1";
 const Z010_SFEN: &str = "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1";
 
-/// Same budget as the default-path anchor: out of reach there,
-/// reachable here.
+/// Same budget as the default-path anchor: out of reach here,
+/// reachable there.
 const REACH_BUDGET: u64 = 20_000;
 
 fn prove_exact_dag(board: &Board, budget: u64) -> (Arc<ProofDag>, usize) {
@@ -62,19 +65,19 @@ fn minimize(board: &Board, ub: usize, dag: &Arc<ProofDag>, budget: u64) -> Short
 }
 
 #[test]
-fn p3_opt_ins_on_extend_reach_without_changing_results() {
+fn p3_opt_outs_restore_historical_minimization_behavior() {
     // Must run before any minimization in this process (the env
     // reads are OnceLock-cached).
-    std::env::set_var("RT_MIN_TT_LARGE", "1");
-    std::env::set_var("RT_MIN_AGG_MAXCOUNT", "1");
+    std::env::set_var("RT_MIN_TT_LARGE", "0");
+    std::env::set_var("RT_MIN_AGG_MAXCOUNT", "0");
 
     let z010 = Board::from_sfen(Z010_SFEN).unwrap();
     let (dag, ub) = prove_exact_dag(&z010, 2_000_000);
     assert_eq!(ub, 21);
 
-    // The budget the default configuration cannot meet now suffices,
-    // with the same certified result.
-    match minimize(&z010, ub, &dag, REACH_BUDGET) {
+    // Generous budget: identical outcome, with the historical
+    // visit count.
+    match minimize(&z010, ub, &dag, 2_000_000) {
         ShortestOutcome::ExactMinimal {
             strict_plies,
             stats,
@@ -82,24 +85,23 @@ fn p3_opt_ins_on_extend_reach_without_changing_results() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 13_859,
-                "flag-on probe visits drifted from the recorded \
-                 max+count measurement; update deliberately if the \
-                 guidance change is intended"
+                stats.bounded_visits, 26_921,
+                "opt-out probe visits drifted from the recorded \
+                 historical measurement; update deliberately if the \
+                 change is intended"
             );
         }
         other => panic!("expected ExactMinimal for z010, got {other:?}"),
     }
 
-    // Generous budget: identical outcome, and z076's small probe is
-    // unaffected in result (its visit count only drops slightly,
-    // 1,163 -> 1,066, via the aggregation side).
-    match minimize(&z010, ub, &dag, 2_000_000) {
-        ShortestOutcome::ExactMinimal { strict_plies, .. } => {
-            assert_eq!(strict_plies, 19);
-        }
-        other => panic!("expected ExactMinimal for z010, got {other:?}"),
-    }
+    // The budget the default configuration meets does not suffice
+    // here, with no change to the certified result when it does
+    // finish (above).
+    assert!(matches!(
+        minimize(&z010, ub, &dag, REACH_BUDGET),
+        ShortestOutcome::Incomplete { .. }
+    ));
+
     let z076 = Board::from_sfen(Z076_SFEN).unwrap();
     let (dag76, ub76) = prove_exact_dag(&z076, 2_000_000);
     assert_eq!(ub76, 9);
@@ -110,7 +112,7 @@ fn p3_opt_ins_on_extend_reach_without_changing_results() {
             ..
         } => {
             assert_eq!(strict_plies, 9);
-            assert_eq!(stats.bounded_visits, 1_066);
+            assert_eq!(stats.bounded_visits, 1_163);
         }
         other => panic!("expected ExactMinimal for z076, got {other:?}"),
     }
