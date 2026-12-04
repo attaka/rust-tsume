@@ -1,0 +1,275 @@
+//! History-aware certificate verification for [`ProofDag`] (REQ-002;
+//! implementation approved by the research director on 2026-12-04).
+//!
+//! The existing DAG checker ([`check_proof_dag_for`]) certifies a
+//! *positional* claim: in the position game (SEMANTICS.md section 3),
+//! the attacker forces mate within the DAG's longest path. It never
+//! looks at the path by which a position was reached, so a
+//! certificate whose lines return to a position already visited on
+//! the same line is accepted, and the certified upper bound grows by
+//! the length of the detour. This was confirmed experimentally: a
+//! 4-ply round trip spliced on top of a genuine 5-ply proof is
+//! accepted by the positional checker and the covering verifier
+//! reports upper bound 9 instead of 5 (REQ-002 connection
+//! experiments, experiment 3).
+//!
+//! This module is an independent, additional checker for the
+//! *history* claim. Under the first-repetition-failure semantics, a
+//! line that reaches a position already recorded on that line is a
+//! failure for the attacker, so a certificate containing such a line
+//! does not prove mate under the history semantics. The existing
+//! checker is unchanged and remains the verifier of the positional
+//! claim; this checker is not wired into the default solve path.
+//!
+//! # Contracts
+//!
+//! The checker is parameterised by the initial recorded set,
+//! matching the two history contracts of the REQ-002 P0
+//! specification (initial visited set of the history game):
+//!
+//! * [`HistoryContract::ContractA`] — the initial recorded set is
+//!   empty. The root's occurrence at ply 0 is not recorded;
+//!   positions reached at ply >= 1 are recorded.
+//! * [`HistoryContract::ContractB`] — the initial recorded set is
+//!   `{root}`.
+//!
+//! The two contracts are distinct queries; neither is a substitute
+//! for the other. Contract B records a superset of what contract A
+//! records on every line, so acceptance under B implies acceptance
+//! under A. The converse does not hold: a line whose only repeat is
+//! a first return to the root may pass A and fail B.
+//!
+//! Position identity is exact board data (squares, hands, side to
+//! move) via [`ExactBoardKey`] — never a hash-only comparison, in
+//! line with the certificate invariants of `AGENTS.md`.
+
+use crate::board::{Board, Move};
+use crate::control::{Control, StopReason};
+use crate::piece::Color;
+use crate::proof::{
+    check_proof_dag_for_controlled, ExactBoardKey, ProofDag, ProofDagNode, ProofId,
+};
+use std::collections::{HashMap, HashSet};
+
+/// Which history contract a [`ProofDag`] certificate is checked
+/// against: the initial recorded (visited) set of the history game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HistoryContract {
+    /// Initial recorded set is empty: the root's occurrence at
+    /// ply 0 is not recorded; positions reached at ply >= 1 are.
+    ContractA,
+    /// Initial recorded set is `{root}`.
+    ContractB,
+}
+
+/// Outcome of a history-aware certificate check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryVerdict {
+    /// The certificate is positionally valid and every root-to-leaf
+    /// path is free of recorded-position revisits under the
+    /// contract, so it also proves mate under the history
+    /// semantics. `upper_bound` is the longest root-to-leaf path in
+    /// plies — the forced-mate upper bound under the history
+    /// semantics (equal to the positional covering bound whenever
+    /// this verdict is returned).
+    Accepted { upper_bound: usize },
+    /// The certificate is not a valid positional proof in the first
+    /// place ([`check_proof_dag_for_controlled`] rejects it), so no
+    /// history claim is made about it.
+    PositionallyInvalid,
+    /// Some root-to-leaf path reaches a position already recorded
+    /// on that path. Under the history semantics the defender can
+    /// force that line and the attacker fails by first repetition,
+    /// so the certificate does not prove mate under `contract`.
+    Revisit {
+        contract: HistoryContract,
+        /// Moves from the root to the repeated position, inclusive.
+        /// Replaying them from the root board reaches the repeated
+        /// position at `repeated_ply`.
+        path: Vec<Move>,
+        /// Ply at which the repeated position is reached again
+        /// (always `path.len()`).
+        repeated_ply: usize,
+    },
+}
+
+/// Internal flow of the path-sensitive traversal.
+enum Flow {
+    /// Subtree certified; the value is the longest path in plies
+    /// from this node down to a `Mated` leaf.
+    Ok(usize),
+    /// A revisit was found below this node; the moves from this
+    /// node to the repeated position, inclusive.
+    Revisit(Vec<Move>),
+    /// Structural defect (out-of-bounds id or an id cycle on the
+    /// current path). Unreachable for certificates that passed the
+    /// positional pre-check; mapped to
+    /// [`HistoryVerdict::PositionallyInvalid`] defensively.
+    Structural,
+}
+
+/// One successful subtree result: the recorded set at entry and
+/// the longest path in plies below the entry node.
+type MemoEntry = (HashSet<ExactBoardKey>, usize);
+
+struct HistoryChecker<'a> {
+    dag: &'a ProofDag,
+    /// Successful subtree results. For each `(node, board)` a list
+    /// of `(recorded set at entry, longest path)` pairs. A stored
+    /// entry whose recorded set is a superset of the current one
+    /// settles the current query: the subtree was already certified
+    /// against every recorded position in the stored set, hence
+    /// against the smaller current set as well. (Success is monotone
+    /// in the recorded set; failure needs no memo because the first
+    /// revisit aborts the whole check.)
+    ok_memo: HashMap<(ProofId, ExactBoardKey), Vec<MemoEntry>>,
+}
+
+impl<'a> HistoryChecker<'a> {
+    /// Path-sensitive DFS. On entry, `board` is the position of
+    /// node `id` and `recorded` holds the positions recorded along
+    /// the current path *including* `board` itself — except for the
+    /// root under contract A, whose ply-0 occurrence is not
+    /// recorded.
+    fn dfs(
+        &mut self,
+        board: &Board,
+        id: ProofId,
+        recorded: &mut HashSet<ExactBoardKey>,
+        on_path: &mut HashSet<ProofId>,
+        ctl: &mut Control,
+    ) -> Result<Flow, StopReason> {
+        ctl.step()?;
+        let idx = id.0 as usize;
+        if idx >= self.dag.nodes.len() || !on_path.insert(id) {
+            return Ok(Flow::Structural);
+        }
+        let memo_key = (id, ExactBoardKey::from_board(board));
+        if let Some(entries) = self.ok_memo.get(&memo_key) {
+            for (stored_set, bound) in entries {
+                if recorded.iter().all(|k| stored_set.contains(k)) {
+                    let bound = *bound;
+                    on_path.remove(&id);
+                    return Ok(Flow::Ok(bound));
+                }
+            }
+        }
+        let flow = match &self.dag.nodes[idx] {
+            ProofDagNode::Mated => Flow::Ok(0),
+            ProofDagNode::Attack { mv, child } => {
+                self.arrive(board, *mv, *child, recorded, on_path, ctl)?
+            }
+            ProofDagNode::Defend { replies } => {
+                let mut flow = Flow::Ok(0);
+                for (mv, sub) in replies {
+                    match self.arrive(board, *mv, *sub, recorded, on_path, ctl)? {
+                        Flow::Ok(b) => {
+                            if let Flow::Ok(cur) = flow {
+                                flow = Flow::Ok(cur.max(b));
+                            }
+                        }
+                        other => {
+                            flow = other;
+                            break;
+                        }
+                    }
+                }
+                flow
+            }
+        };
+        on_path.remove(&id);
+        if let Flow::Ok(bound) = flow {
+            let entries = self.ok_memo.entry(memo_key).or_default();
+            // Drop stored entries dominated by the new one (their
+            // recorded set is a subset, so the new entry settles a
+            // superset of queries).
+            entries.retain(|(stored_set, _)| !stored_set.iter().all(|k| recorded.contains(k)));
+            entries.push((recorded.clone(), bound));
+        }
+        Ok(flow)
+    }
+
+    /// Move from `board` along `mv` into child node `child`,
+    /// applying the history rule to the arrival position: reaching a
+    /// position already recorded on the current path is a
+    /// first-repetition failure.
+    fn arrive(
+        &mut self,
+        board: &Board,
+        mv: Move,
+        child: ProofId,
+        recorded: &mut HashSet<ExactBoardKey>,
+        on_path: &mut HashSet<ProofId>,
+        ctl: &mut Control,
+    ) -> Result<Flow, StopReason> {
+        let next = board.apply(mv);
+        let key = ExactBoardKey::from_board(&next);
+        if recorded.contains(&key) {
+            return Ok(Flow::Revisit(vec![mv]));
+        }
+        recorded.insert(key);
+        let flow = self.dfs(&next, child, recorded, on_path, ctl)?;
+        recorded.remove(&key);
+        Ok(match flow {
+            Flow::Ok(b) => Flow::Ok(b + 1),
+            Flow::Revisit(mut path) => {
+                path.insert(0, mv);
+                Flow::Revisit(path)
+            }
+            Flow::Structural => Flow::Structural,
+        })
+    }
+}
+
+/// History-aware certificate verification for [`ProofDag`] under an
+/// explicit [`Control`] context.
+///
+/// The certificate must first pass the positional checker
+/// ([`check_proof_dag_for_controlled`]); a certificate rejected
+/// there yields [`HistoryVerdict::PositionallyInvalid`]. Only then
+/// is the history condition checked, path by path, under
+/// `contract`. Returns `Err(reason)` if budget / deadline /
+/// cancellation interrupted the check before completion.
+pub fn check_proof_dag_history_for_controlled(
+    board: &Board,
+    dag: &ProofDag,
+    attacker: Color,
+    contract: HistoryContract,
+    ctl: &mut Control,
+) -> Result<HistoryVerdict, StopReason> {
+    if !check_proof_dag_for_controlled(board, dag, attacker, ctl)? {
+        return Ok(HistoryVerdict::PositionallyInvalid);
+    }
+    let mut recorded = HashSet::new();
+    if contract == HistoryContract::ContractB {
+        recorded.insert(ExactBoardKey::from_board(board));
+    }
+    let mut checker = HistoryChecker {
+        dag,
+        ok_memo: HashMap::new(),
+    };
+    let mut on_path = HashSet::new();
+    match checker.dfs(board, dag.root, &mut recorded, &mut on_path, ctl)? {
+        Flow::Ok(upper_bound) => Ok(HistoryVerdict::Accepted { upper_bound }),
+        Flow::Revisit(path) => Ok(HistoryVerdict::Revisit {
+            contract,
+            repeated_ply: path.len(),
+            path,
+        }),
+        Flow::Structural => Ok(HistoryVerdict::PositionallyInvalid),
+    }
+}
+
+/// History-aware certificate verification for [`ProofDag`] with an
+/// unlimited control context. See
+/// [`check_proof_dag_history_for_controlled`].
+pub fn check_proof_dag_history_for(
+    board: &Board,
+    dag: &ProofDag,
+    attacker: Color,
+    contract: HistoryContract,
+) -> HistoryVerdict {
+    let mut ctl = Control::unlimited();
+    check_proof_dag_history_for_controlled(board, dag, attacker, contract, &mut ctl)
+        .unwrap_or(HistoryVerdict::PositionallyInvalid)
+}
