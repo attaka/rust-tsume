@@ -107,6 +107,34 @@ def check_record(rec):
                     v = alt.get(key)
                     if v is not None and not (is_int(v) and v >= 0):
                         errs.append(f"{where}.alt.{key} must be a non-negative integer or null")
+        variations = p.get("variations")
+        if variations is not None:
+            if not isinstance(variations, list):
+                errs.append(f"{where}.variations must be an array when present")
+            else:
+                for j, v in enumerate(variations):
+                    vwhere = f"{where}.variations[{j}]"
+                    if not isinstance(v, dict):
+                        errs.append(f"{vwhere} is not an object")
+                        continue
+                    for key in ("alternative", "line", "nominal_plies"):
+                        if key not in v:
+                            errs.append(f"{vwhere} missing required field: {key}")
+                    alt_mv = v.get("alternative")
+                    vline = v.get("line")
+                    if not isinstance(alt_mv, str) or not alt_mv:
+                        errs.append(f"{vwhere}.alternative must be a non-empty string")
+                    if not isinstance(vline, list) or not vline or \
+                            not all(isinstance(m, str) and m for m in vline):
+                        errs.append(f"{vwhere}.line must be a non-empty array of USI strings")
+                    elif alt_mv and vline[0] != alt_mv:
+                        errs.append(f"{vwhere}.line must start with its alternative")
+                    if isinstance(vline, list) and alt_mv and alt_mv == p.get("move"):
+                        errs.append(f"{vwhere}.alternative is the line move itself")
+                    np_ = v.get("nominal_plies")
+                    if not is_int(np_) or np_ < 1 or \
+                            (isinstance(vline, list) and vline and np_ > len(vline)):
+                        errs.append(f"{vwhere}.nominal_plies must be an integer in 1..len(line)")
         interp = p.get("interpretation")
         if not isinstance(interp, list):
             errs.append(f"{where}.interpretation must be an array")
@@ -155,6 +183,9 @@ def check_record(rec):
         errs.append("outcome is complete but some ply has undecided alternatives")
     if any_unknown and isinstance(undecided, list) and not undecided:
         errs.append("some ply has undecided alternatives but undecided is empty")
+    if rec.get("outcome") == "unknown" and isinstance(undecided, list) and not undecided:
+        errs.append("outcome is unknown but undecided is empty: an undecided "
+                    "line-level result must name what is undecided")
     if rec.get("outcome") == "complete" and undecided:
         errs.append("outcome is complete but undecided is not empty")
     return errs
