@@ -28,6 +28,28 @@ fn move_pack(m: &Move) -> u32 {
     (from << 16) | ((m.to as u32) << 8) | (drop << 1) | (m.promote as u32)
 }
 
+/// One futility-cache entry: the smallest mate length the
+/// interposition was proven not to exceed, together with the
+/// ambient path (position keys from the root to the defender node,
+/// sorted) under which that bound was proven.
+///
+/// Sennichite guard (Issue #23 S5): a bound proven under a path is
+/// only valid under paths that are subsets of the proving path.
+/// Under a smaller path the defender has fewer repetition escapes
+/// and the attacker's proof strategy stays executable, so the bound
+/// carries over (path monotonicity); under any other path it may
+/// not, and the entry must not be reused. The guard in
+/// `eval_interposition` enforces exactly this condition and falls
+/// back to re-search whenever it does not hold. In particular the
+/// guard does not rest on whether a repetition happened to be
+/// observed during the proving search: an escape square that only
+/// becomes an ancestor on the *current* path is invisible to such
+/// an observation-based rule.
+struct FutileEntry {
+    bound: usize,
+    path: Vec<u64>,
+}
+
 /// Outcome of judging one interposition at a defender node.
 enum Inter {
     /// 無駄合: does not extend the mate; excluded from the PV.
@@ -57,9 +79,21 @@ pub struct Solver {
     exclude_mudaai: bool,
     /// v2 futility cache: (defender node key, packed interposition)
     /// -> the smallest mate length the interposition was proven not
-    /// to exceed. Reusable whenever a later query's yardstick `l0`
-    /// is at least that value.
-    futile_cache: std::collections::HashMap<(u64, u32), usize>,
+    /// to exceed, with the ambient path it was proven under.
+    /// Reusable whenever a later query's yardstick `l0` is at least
+    /// that value *and* the sennichite guard's path condition holds
+    /// (see `FutileEntry`).
+    futile_cache: std::collections::HashMap<(u64, u32), FutileEntry>,
+    /// Sennichite guard for `futile_cache` (Issue #23 S5): when on
+    /// (the default), a cached bound is reused only if the current
+    /// ambient path is a subset of the path the bound was proven
+    /// under; otherwise the interposition is re-judged by search.
+    /// Turning it off restores the pre-guard behaviour and is meant
+    /// for measurement and bisection only.
+    futile_guard: bool,
+    /// Master switch for `futile_cache` (measurement ablation: the
+    /// cache-disabled configuration). On by default.
+    use_futile_cache: bool,
     /// Transposition table for the AND/OR search (added with the
     /// 2026-12-01 optimisation round): proven-mate entries map a
     /// position key to (PV length, first PV move), enough to rebuild
@@ -87,6 +121,8 @@ impl Solver {
             deadline: None,
             exclude_mudaai: true,
             futile_cache: std::collections::HashMap::new(),
+            futile_guard: true,
+            use_futile_cache: true,
             mate_memo: std::collections::HashMap::new(),
             fail_memo: std::collections::HashMap::new(),
             rep_events: 0,
@@ -102,6 +138,21 @@ impl Solver {
     /// benchmarks; the table is on by default).
     pub fn set_use_tt(&mut self, use_tt: bool) {
         self.use_tt = use_tt;
+    }
+
+    /// Enable/disable the sennichite guard on the futility cache
+    /// (Issue #23 S5; the guard is on by default). Disabling it
+    /// restores the pre-guard cross-path reuse and is meant for
+    /// measurement and bisection only.
+    pub fn set_futile_guard(&mut self, futile_guard: bool) {
+        self.futile_guard = futile_guard;
+    }
+
+    /// Enable/disable the futility cache itself (on by default).
+    /// Disabling it is the cache-off ablation configuration for
+    /// measurements; every interposition is then judged by search.
+    pub fn set_use_futile_cache(&mut self, use_futile_cache: bool) {
+        self.use_futile_cache = use_futile_cache;
     }
 
     pub fn exclude_mudaai(&self) -> bool {
@@ -556,6 +607,23 @@ impl Solver {
         Some(pv)
     }
 
+    /// Record a proven futility bound for interposition `d` at the
+    /// defender node `node_key`, tagged with the ambient path the
+    /// proof ran under (`path_snapshot`, taken at the entry of
+    /// `eval_interposition`). No-op when the cache is disabled.
+    fn record_futile(&mut self, node_key: u64, d: &Move, bound: usize, path_snapshot: &[u64]) {
+        if !self.use_futile_cache {
+            return;
+        }
+        self.futile_cache.insert(
+            (node_key, move_pack(d)),
+            FutileEntry {
+                bound,
+                path: path_snapshot.to_vec(),
+            },
+        );
+    }
+
     /// Judge one interposition `d` at a defender node whose real
     /// defences force a mate of length `l0` (0 when there are none).
     ///
@@ -573,9 +641,29 @@ impl Solver {
         l0: usize,
         path: &mut HashSet<u64>,
     ) -> Inter {
-        if let Some(&v) = self.futile_cache.get(&(node_key, move_pack(&d))) {
-            if v <= l0 {
-                return Inter::Futile;
+        // Ambient path at this node (root..=node), snapshotted once:
+        // the guard's subset check and any entry recorded below are
+        // both stated against it. The branch keys inserted during
+        // the sub-searches are functions of (node, interposition,
+        // response), so they are not part of the stored path.
+        let path_snapshot: Vec<u64> = if self.use_futile_cache && self.futile_guard {
+            let mut v: Vec<u64> = path.iter().copied().collect();
+            v.sort_unstable();
+            v
+        } else {
+            Vec::new()
+        };
+        if self.use_futile_cache {
+            if let Some(e) = self.futile_cache.get(&(node_key, move_pack(&d))) {
+                // Sennichite guard (Issue #23 S5): reuse the bound
+                // only when it covers the yardstick *and* the
+                // current path is a subset of the proving path.
+                // Otherwise fall through and re-judge by search.
+                if e.bound <= l0
+                    && (!self.futile_guard || path.iter().all(|k| e.path.binary_search(k).is_ok()))
+                {
+                    return Inter::Futile;
+                }
             }
         }
         let after = board.apply(d);
@@ -607,8 +695,7 @@ impl Solver {
                 return Inter::Aborted;
             }
             if let Some(pv) = sub {
-                self.futile_cache
-                    .insert((node_key, move_pack(&d)), pv.len());
+                self.record_futile(node_key, &d, pv.len(), &path_snapshot);
                 path.remove(&akey);
                 return Inter::Futile;
             }
@@ -632,8 +719,7 @@ impl Solver {
                     return Inter::Aborted;
                 }
                 if let Some(pv) = sub {
-                    self.futile_cache
-                        .insert((node_key, move_pack(&d)), pv.len() + 2);
+                    self.record_futile(node_key, &d, pv.len() + 2, &path_snapshot);
                     path.remove(&akey);
                     return Inter::Futile;
                 }
@@ -675,8 +761,7 @@ impl Solver {
         path.remove(&akey);
         match best_full {
             Some(pv) if pv.len() <= l0 => {
-                self.futile_cache
-                    .insert((node_key, move_pack(&d)), pv.len());
+                self.record_futile(node_key, &d, pv.len(), &path_snapshot);
                 Inter::Futile
             }
             Some(pv) => Inter::Meaningful(pv),
