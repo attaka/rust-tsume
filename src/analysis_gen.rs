@@ -20,7 +20,11 @@
 //!   assigned when every alternative defence was decided by the
 //!   decider *and* every branch length was measured; the count of
 //!   equal-length variations and the verified variation lines are
-//!   recorded with it.
+//!   recorded with it. Where the verification's fast-prover stage
+//!   disagreed with the decider, the decider's verdict is adopted
+//!   and the disagreement is recorded in the record (stage 2-1);
+//!   each branch measurement also records whether it is an exact
+//!   enumeration or a solver witness.
 //! - The **interposition classification** (`R-D3` futile / `R-D4`
 //!   meaningful) is line-relative: the value-preservation
 //!   criterion of REQ-002, operationalised by `mudaai::filter_pv`
@@ -53,7 +57,7 @@ use crate::movegen::{
 };
 use crate::mudaai::{filter_pv, is_interposition, is_mate_modulo, verify_line_modulo};
 use crate::piece::{Color, PieceKind};
-use crate::sakui::{verify_sakui_budgeted, AltBudgetPlan, SakuiOutcome};
+use crate::sakui::{verify_sakui_budgeted, AltBudgetPlan, AltDiscrepancy, SakuiOutcome};
 use crate::solver::{SolveResult, Solver};
 
 /// Budgets and slack for the generation-side measurements. Node
@@ -321,6 +325,14 @@ pub struct BranchDetail {
     /// Total nominal plies from the defender ply when the branch
     /// mates (the alternative plus its continuation).
     pub total: Option<usize>,
+    /// How the branch was measured (stage 2-1): `"exact"` for
+    /// the exact min-max enumeration (the recorded total is the
+    /// branch's exact nominal value), `"solver"` for the
+    /// exclusion-solver measurement (the recorded total is a
+    /// replay-verified witness: a mating line of exactly that
+    /// nominal length exists, so the branch's value is at most
+    /// the recorded total).
+    pub method: String,
 }
 
 /// Branch measurements at one defender ply.
@@ -594,6 +606,7 @@ pub fn measure_defence_branches(
                     alternative: a.to_usi(),
                     outcome: "mate".to_string(),
                     total: Some(total),
+                    method: "exact".to_string(),
                 });
                 continue;
             }
@@ -616,6 +629,7 @@ pub fn measure_defence_branches(
                         alternative: a.to_usi(),
                         outcome: "mate".to_string(),
                         total: Some(total),
+                        method: "solver".to_string(),
                     });
                 } else {
                     all_mate = false;
@@ -623,6 +637,7 @@ pub fn measure_defence_branches(
                         alternative: a.to_usi(),
                         outcome: "unknown".to_string(),
                         total: None,
+                        method: "solver".to_string(),
                     });
                 }
             }
@@ -632,6 +647,7 @@ pub fn measure_defence_branches(
                     alternative: a.to_usi(),
                     outcome: "longer_or_escape".to_string(),
                     total: None,
+                    method: "solver".to_string(),
                 });
             }
             SolveResult::Unknown { .. } => {
@@ -640,6 +656,7 @@ pub fn measure_defence_branches(
                     alternative: a.to_usi(),
                     outcome: "unknown".to_string(),
                     total: None,
+                    method: "solver".to_string(),
                 });
             }
         }
@@ -669,6 +686,11 @@ pub struct GenDetails {
     /// (ply, class) for every interposition in the line.
     pub interpositions: Vec<(usize, InterpositionClass)>,
     pub defences: Vec<DefenceDetail>,
+    /// Fast-prover / decider disagreements recorded during the
+    /// alternative verification, as (ply, discrepancy) pairs
+    /// (stage 2-1). The same entries are carried in the record
+    /// itself, inside each ply's alternative summary.
+    pub discrepancies: Vec<(usize, AltDiscrepancy)>,
     /// Causal claims with a verified backing kind
     /// (decider_complete / full_enumeration / shortest_certified).
     pub verified_claims: usize,
@@ -794,6 +816,12 @@ pub fn generate_record(
 ) -> (AnalysisRecord, GenDetails) {
     let report = verify_sakui_budgeted(board, line, plan);
     let mut record = AnalysisRecord::from_budgeted(work_id, line, &report);
+    let mut discrepancies: Vec<(usize, AltDiscrepancy)> = Vec::new();
+    for r in &report.plies {
+        for d in &r.discrepancies {
+            discrepancies.push((r.ply, *d));
+        }
+    }
     let positions = line_positions(board, line);
     let scans = scan_line(board, line);
     let attacker = board.turn;
@@ -1344,6 +1372,7 @@ pub fn generate_record(
         scans,
         interpositions,
         defences,
+        discrepancies,
         verified_claims,
         candidate_claims,
     };

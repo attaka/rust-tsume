@@ -3,6 +3,7 @@ pub mod analysis_gen;
 pub mod board;
 pub mod check;
 pub mod control;
+pub mod counterfactual;
 pub mod derive;
 pub mod dfpn;
 pub mod explain;
