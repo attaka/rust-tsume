@@ -4,10 +4,12 @@
 
 use rust_tsume::analysis::{
     tool_commit, AnalysisRecord, BackingKind, CausalClaim, Interpretation, UndecidedItem,
+    VariationLine,
 };
 use rust_tsume::board::{Board, Move};
 use rust_tsume::sakui::{
-    verify_sakui, verify_sakui_budgeted, AltBudgetPlan, PlyBudget, SakuiOutcome,
+    verify_sakui, verify_sakui_budgeted, AltBudgetPlan, BudgetedSakuiReport, PlyAltRecord,
+    PlyBudget, SakuiOutcome,
 };
 
 fn usi_line(s: &str) -> Vec<Move> {
@@ -193,4 +195,113 @@ fn record_validation_rejects_schema_violations() {
         detail: "not decided".to_string(),
     }];
     assert!(r.validate().is_err());
+}
+
+// ---- Stage 1: early-termination record form (stage-0 review
+// carry-over) and the variations extension ----
+
+#[test]
+fn record_from_early_terminated_report_validates() {
+    // The line verification itself ended before any per-ply check
+    // ran (refuted -> Incomplete, budget -> Unknown): the report
+    // carries no per-ply records, and the skeleton must still
+    // cover the whole line and validate, with the early
+    // termination stated once at line level.
+    let (_b, line) = z076();
+    for outcome in [SakuiOutcome::Unknown, SakuiOutcome::Incomplete] {
+        let report = BudgetedSakuiReport {
+            line_valid: false,
+            outcome,
+            counterexample: None,
+            plies: Vec::new(),
+            undecided_plies: Vec::new(),
+        };
+        let record = AnalysisRecord::from_budgeted("z076", &line, &report);
+        assert_eq!(record.plies.len(), line.len());
+        assert!(record.plies.iter().all(|p| p.facts.alt.is_none()));
+        assert!(record.plies.iter().all(|p| p.facts.codes.is_empty()));
+        record
+            .validate()
+            .expect("early-terminated record must validate");
+        assert_eq!(record.undecided.len(), 1);
+        assert_eq!(record.undecided[0].ply, None);
+        assert_eq!(record.undecided[0].scope, "line_verification");
+        let json = record.to_json();
+        assert!(json.contains("\"scope\": \"line_verification\""), "{json}");
+    }
+}
+
+#[test]
+fn record_from_partial_report_validates() {
+    // Defensive form: a report whose per-ply records cover only
+    // part of the line still yields a full, valid skeleton; the
+    // missing plies are listed as undecided individually.
+    let (_b, line) = z076();
+    let rec1 = PlyAltRecord {
+        ply: 1,
+        defender: false,
+        alternatives: 3,
+        mating_alternatives: 0,
+        unknown_alternatives: 0,
+        ok: true,
+        fast_budget: 10,
+        decider_pool: 640,
+        fast_nodes_used: 5,
+        decider_nodes_used: 7,
+    };
+    let report = BudgetedSakuiReport {
+        line_valid: true,
+        outcome: SakuiOutcome::Unknown,
+        counterexample: None,
+        plies: vec![rec1],
+        undecided_plies: Vec::new(),
+    };
+    let record = AnalysisRecord::from_budgeted("z076", &line, &report);
+    record.validate().expect("partial record must validate");
+    assert!(record.plies[0].facts.alt.is_some());
+    assert!(record.plies[1].facts.alt.is_none());
+    assert!(record.undecided.iter().any(|u| u.ply == Some(2)));
+    assert!(record.undecided.iter().any(|u| u.ply == Some(3)));
+}
+
+#[test]
+fn record_validation_rejects_unknown_without_undecided() {
+    // Stage-1 rule (schema sec. 4.7): an Unknown outcome must
+    // name what is undecided.
+    let (b, line) = z076();
+    let report = verify_sakui_budgeted(&b, &line, &AltBudgetPlan::uniform(2_000_000));
+    let mut r = AnalysisRecord::from_budgeted("z076", &line, &report);
+    r.outcome = SakuiOutcome::Unknown;
+    assert!(r.undecided.is_empty());
+    assert!(r.validate().is_err());
+}
+
+#[test]
+fn record_variations_validate_and_serialize() {
+    let (b, line) = z076();
+    let report = verify_sakui_budgeted(&b, &line, &AltBudgetPlan::uniform(2_000_000));
+    let mut r = AnalysisRecord::from_budgeted("z076", &line, &report);
+    // The key is omitted while no variation is stored (records
+    // without the stage-1 extension stay byte-identical in shape).
+    assert!(!r.to_json().contains("\"variations\""));
+    r.plies[1].facts.variations = vec![VariationLine {
+        alternative: "9d8g".to_string(),
+        line: vec!["9d8g".to_string(), "7f7c".to_string()],
+        nominal_plies: 2,
+    }];
+    r.validate().unwrap();
+    assert!(r.to_json().contains("\"variations\""));
+    // The stored line must start with its alternative.
+    let mut bad = r.clone();
+    bad.plies[1].facts.variations[0].line[0] = "9d9g".to_string();
+    assert!(bad.validate().is_err());
+    // The alternative must not be the line move itself.
+    let mut bad = r.clone();
+    bad.plies[1].facts.variations[0].alternative = "9d9g".to_string();
+    bad.plies[1].facts.variations[0].line[0] = "9d9g".to_string();
+    assert!(bad.validate().is_err());
+    // nominal_plies must lie within the stored line.
+    let mut bad = r.clone();
+    bad.plies[1].facts.variations[0].nominal_plies = 3;
+    assert!(bad.validate().is_err());
 }

@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod analysis_gen;
 pub mod board;
 pub mod check;
 pub mod control;

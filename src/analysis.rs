@@ -112,6 +112,31 @@ impl From<&PlyAltRecord> for AltSummary {
     }
 }
 
+/// One concrete variation line stored at a ply (schema v1,
+/// stage-1 extension): an alternative move at this ply and the
+/// continuation line that follows it, both in USI, with the
+/// nominal length of the whole variation (the alternative move
+/// itself plus its continuation). Only variations whose nominal
+/// length was verified (the continuation replays and mates modulo
+/// the futile-interposition rule at exactly the recorded length)
+/// may be stored; a variation that was counted but not stored is
+/// still reflected in `equal_length_variations`. The field is
+/// optional in the schema: records without any `variations` entry
+/// remain valid (backward compatible), and serialisation omits the
+/// key when the list is empty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariationLine {
+    /// The alternative move at this ply, in USI.
+    pub alternative: String,
+    /// The full variation: the alternative move followed by its
+    /// continuation, in USI.
+    pub line: Vec<String>,
+    /// Nominal plies of the variation (`line.len()` after the
+    /// futile-interposition collapse; equal to `line.len()` when
+    /// no pair collapses).
+    pub nominal_plies: usize,
+}
+
 /// Fact layer for one ply: engine verdicts and deterministic
 /// position facts only. No technique names live here.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +159,10 @@ pub struct PlyFacts {
     pub equal_length_variations: Option<usize>,
     /// Alternative-check summary for this ply, when run.
     pub alt: Option<AltSummary>,
+    /// Verified concrete variation lines at this ply (stage-1
+    /// extension; see [`VariationLine`]). Empty when none are
+    /// stored.
+    pub variations: Vec<VariationLine>,
 }
 
 /// One interpretation-layer entry: a technique name tied to the
@@ -210,37 +239,83 @@ impl AnalysisRecord {
     /// codes, interpretation and causal claims are left empty for
     /// the analysis stages that produce them. `tool_commit` is
     /// stamped from the current build.
+    ///
+    /// The skeleton always covers the whole line. When the
+    /// underlying verification ended before the per-ply alternative
+    /// checks ran (the composed line itself was refuted, or its
+    /// verification exhausted the budget), the report carries no
+    /// per-ply records at all; the missing plies are then filled
+    /// with empty fact entries and the early termination is stated
+    /// once at line level in `undecided`, so the record still
+    /// satisfies [`AnalysisRecord::validate`] (stage-1 resolution
+    /// of the stage-0 review carry-over).
     pub fn from_budgeted(
         work_id: &str,
         line: &[Move],
         report: &BudgetedSakuiReport,
     ) -> AnalysisRecord {
-        let plies = report
-            .plies
-            .iter()
-            .map(|r| PlyAnalysis {
+        let mut plies = Vec::with_capacity(line.len());
+        let mut undecided: Vec<UndecidedItem> = Vec::new();
+        for (idx, mv) in line.iter().enumerate() {
+            let ply = idx + 1;
+            let rec = report.plies.iter().find(|r| r.ply == ply);
+            let alt = rec.map(AltSummary::from);
+            if rec.is_none() && !report.plies.is_empty() {
+                undecided.push(UndecidedItem {
+                    ply: Some(ply),
+                    scope: "alternative_checks".to_string(),
+                    detail: "no alternative-check record was produced for this ply; \
+                             no move-level necessity is claimed for this ply"
+                        .to_string(),
+                });
+            }
+            plies.push(PlyAnalysis {
                 facts: PlyFacts {
-                    ply: r.ply,
-                    mv: line[r.ply - 1].to_usi(),
-                    defender: r.defender,
+                    ply,
+                    mv: mv.to_usi(),
+                    defender: ply % 2 == 0,
                     codes: Vec::new(),
                     equal_length_variations: None,
-                    alt: Some(AltSummary::from(r)),
+                    alt,
+                    variations: Vec::new(),
                 },
                 interpretation: Vec::new(),
-            })
-            .collect();
-        let undecided = report
-            .undecided_plies
-            .iter()
-            .map(|&ply| UndecidedItem {
+            });
+        }
+        if report.plies.is_empty() {
+            // The line-level verification ended before any per-ply
+            // check ran: say so once, at line level, instead of
+            // inventing per-ply records.
+            let detail = match report.outcome {
+                SakuiOutcome::Unknown => {
+                    "the verification of the line itself was not decided within the \
+                     applied budget, so no per-ply alternative checks were run; \
+                     nothing about the line's alternatives is claimed"
+                }
+                SakuiOutcome::Incomplete => {
+                    "the line itself was refuted, so no per-ply alternative checks \
+                     were run; no per-ply claims are made"
+                }
+                SakuiOutcome::Complete => {
+                    "no per-ply alternative-check records were produced; \
+                     no per-ply claims are made"
+                }
+            };
+            undecided.push(UndecidedItem {
+                ply: None,
+                scope: "line_verification".to_string(),
+                detail: detail.to_string(),
+            });
+        }
+        undecided.extend(report.undecided_plies.iter().map(|&ply| {
+            UndecidedItem {
                 ply: Some(ply),
                 scope: "alternative_checks".to_string(),
                 detail: "alternative checks at this ply were not all decided within the \
-                         applied budget; no move-level necessity is claimed for this ply"
+                     applied budget; no move-level necessity is claimed for this ply"
                     .to_string(),
-            })
-            .collect();
+            }
+        }));
         AnalysisRecord {
             schema_version: ANALYSIS_SCHEMA_VERSION,
             work_id: work_id.to_string(),
@@ -315,6 +390,30 @@ impl AnalysisRecord {
                     ));
                 }
             }
+            for (vidx, v) in p.facts.variations.iter().enumerate() {
+                if v.alternative.is_empty() {
+                    return Err(format!(
+                        "plies[{idx}] variations[{vidx}] has an empty alternative"
+                    ));
+                }
+                if v.line.is_empty() || v.line[0] != v.alternative {
+                    return Err(format!(
+                        "plies[{idx}] variations[{vidx}] line must start with its alternative"
+                    ));
+                }
+                if v.nominal_plies == 0 || v.nominal_plies > v.line.len() {
+                    return Err(format!(
+                        "plies[{idx}] variations[{vidx}] nominal_plies {} outside 1..={}",
+                        v.nominal_plies,
+                        v.line.len()
+                    ));
+                }
+                if v.alternative == p.facts.mv {
+                    return Err(format!(
+                        "plies[{idx}] variations[{vidx}] alternative is the line move itself"
+                    ));
+                }
+            }
             for interp in &p.interpretation {
                 if interp.name.is_empty() || interp.observation.is_empty() {
                     return Err(format!(
@@ -361,6 +460,13 @@ impl AnalysisRecord {
         }
         if any_alt_unknown && self.undecided.is_empty() {
             return Err("some ply has undecided alternatives but `undecided` is empty".to_string());
+        }
+        if self.outcome == SakuiOutcome::Unknown && self.undecided.is_empty() {
+            return Err(
+                "outcome is Unknown but `undecided` is empty: an undecided line-level \
+                 result must name what is undecided"
+                    .to_string(),
+            );
         }
         if self.outcome == SakuiOutcome::Complete && !self.undecided.is_empty() {
             return Err("outcome is Complete but `undecided` is not empty".to_string());
@@ -461,6 +567,28 @@ impl AnalysisRecord {
                     s.push_str("},\n");
                 }
                 None => s.push_str("      \"alt\": null,\n"),
+            }
+            if !f.variations.is_empty() {
+                s.push_str("      \"variations\": [");
+                s.push_str(
+                    &f.variations
+                        .iter()
+                        .map(|v| {
+                            format!(
+                                "{{\"alternative\": {}, \"line\": [{}], \"nominal_plies\": {}}}",
+                                json_str(&v.alternative),
+                                v.line
+                                    .iter()
+                                    .map(|m| json_str(m))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                v.nominal_plies
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+                s.push_str("],\n");
             }
             s.push_str("      \"interpretation\": [");
             s.push_str(
