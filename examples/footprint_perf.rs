@@ -12,7 +12,7 @@
 //! - L1 measured "similar-position re-proof" as exact-duplicate nodes
 //!   only. This harness classifies query positions into
 //!   (i) exact: present in the source proof DAG's OR-position set
-//!       (already covered by graph sharing / ProofPieces),
+//!   (already covered by graph sharing / ProofPieces),
 //!   (ii) footprint-only: not exact, but some extracted lemma matches,
 //!   (iii) none.
 //! - Query sets: Q_A = OR positions of an independent Full-mode proof
@@ -89,13 +89,7 @@ struct OrCollector {
 
 #[cfg(feature = "research-footprint")]
 fn collect_or_nodes(board: &Board, dag: &ProofDag, attacker: Color) -> OrCollector {
-    fn rec(
-        board: &Board,
-        dag: &ProofDag,
-        id: ProofId,
-        attacker: Color,
-        out: &mut OrCollector,
-    ) {
+    fn rec(board: &Board, dag: &ProofDag, id: ProofId, attacker: Color, out: &mut OrCollector) {
         if out.visit_budget == 0 || out.nodes.len() >= out.or_cap {
             out.capped = true;
             return;
@@ -324,11 +318,7 @@ fn classify(
     let t = Instant::now();
     let mut scan_hits = 0usize;
     for q in queries {
-        if src
-            .lemmas
-            .iter()
-            .any(|(_, _, l)| l.matches(q, attacker))
-        {
+        if src.lemmas.iter().any(|(_, _, l)| l.matches(q, attacker)) {
             scan_hits += 1;
         }
     }
@@ -548,8 +538,7 @@ fn main() {
                         "legacy-engine DAG must pass independent verification"
                     );
                     let collected2 = collect_or_nodes(board, &dag2, attacker);
-                    let qa2: Vec<Board> =
-                        collected2.nodes.iter().map(|(b, _)| b.clone()).collect();
+                    let qa2: Vec<Board> = collected2.nodes.iter().map(|(b, _)| b.clone()).collect();
                     let (counts2, _, _, _) = classify(src, &qa2, attacker);
                     println!(
                         "QUERY {name} QA2 n={} exact={} fp_only={} none={} legacy_visits={visits} legacy_ms={ms2:.1} legacy_dag_nodes={}",
@@ -561,9 +550,7 @@ fn main() {
                     );
                 }
                 other => {
-                    println!(
-                        "QUERY {name} QA2 unavailable result={other:?} legacy_ms={ms2:.1}"
-                    );
+                    println!("QUERY {name} QA2 unavailable result={other:?} legacy_ms={ms2:.1}");
                 }
             }
             flush();
