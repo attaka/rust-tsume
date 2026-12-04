@@ -407,6 +407,13 @@ pub struct DfpnSolver {
     /// Optional override of [`TT_DISPROOF_TRANSFER_CAP`]
     /// (`None` = compiled default).
     tt_disproof_transfer_cap: Option<usize>,
+    /// Whether the PV presentation cleaning (`crate::pv_clean`) runs
+    /// at the end of `finish_with_mudaai`: replacing a verified mate
+    /// PV that leaves surplus pieces in the attacker's hand
+    /// (駒余り) with a same-length line that ends with an empty hand,
+    /// when one is found. Presentation only -- verdicts, proven
+    /// bounds, and `pv_minimal` are never affected.
+    pv_clean: bool,
 }
 
 /// Independent resource cap for root fallback `build_proof_for_with_control`
@@ -460,6 +467,7 @@ pub struct SolveTimings {
     pub pv_extract_us: u64,
     pub refine_andor_us: u64,
     pub mudaai_filter_us: u64,
+    pub pv_clean_us: u64,
     pub total_us: u64,
     pub tt_hits: u64,
     pub tt_misses: u64,
@@ -1059,6 +1067,12 @@ impl DfpnSolver {
             tt_disproof_facts: Vec::new(),
             tt_disproof_facts_root: 0,
             tt_disproof_transfer_cap: None,
+            // PV presentation cleaning is on by default (komagomari
+            // audit, Issue #25); opt out with `RT_PV_CLEAN=0` (or
+            // `false`) or `set_pv_clean(false)`.
+            pv_clean: std::env::var("RT_PV_CLEAN")
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true),
         }
     }
 
@@ -1342,6 +1356,17 @@ impl DfpnSolver {
     /// [`TT_DISPROOF_TRANSFER_CAP`].
     pub fn set_tt_disproof_transfer_cap(&mut self, cap: Option<usize>) {
         self.tt_disproof_transfer_cap = cap;
+    }
+
+    /// Enable/disable the PV presentation cleaning (駒余り removal)
+    /// applied at the end of `finish_with_mudaai`. On by default;
+    /// `RT_PV_CLEAN=0` at construction has the same effect.
+    pub fn set_pv_clean(&mut self, on: bool) {
+        self.pv_clean = on;
+    }
+
+    pub fn pv_clean(&self) -> bool {
+        self.pv_clean
     }
 
     /// Number of disproof facts currently retained for transfer
@@ -1888,6 +1913,12 @@ impl DfpnSolver {
     /// never discard a proven mate and degrade it to `Unknown`
     /// (Issue #117 acceptance criteria; the PR #135 behaviour of
     /// degrading to `Unknown` here was a defect).
+    ///
+    /// After filtering, the line passes through the 駒余り
+    /// presentation cleaning (`clean_pv_post`): a same-length line
+    /// ending with an empty attacker hand is substituted when one is
+    /// found and re-verified; the step is best-effort and never
+    /// changes the verdict, the proven bound, or `pv_minimal`.
     fn finish_with_mudaai(
         &mut self,
         board: &Board,
@@ -1898,49 +1929,84 @@ impl DfpnSolver {
         post_ctl: &mut Control,
     ) -> DfpnResult {
         let t_mudaai = Instant::now();
-        let Ok((filtered, removed)) = crate::mudaai::filter_pv_controlled(board, &line, post_ctl)
-        else {
-            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-            return DfpnResult::Mate {
-                pv: line,
-                visits,
-                nodes,
-                pv_minimal,
-            };
-        };
-        if removed > 0 {
-            let verified = crate::mudaai::verify_line_modulo_controlled(
-                board, &filtered, board.turn, post_ctl,
-            );
-            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-            match verified {
-                Ok(true) => {
-                    return DfpnResult::Mate {
-                        pv: filtered,
-                        visits,
-                        nodes,
-                        pv_minimal,
-                    };
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    return DfpnResult::Mate {
-                        pv: line,
-                        visits,
-                        nodes,
-                        pv_minimal,
+        let final_line = match crate::mudaai::filter_pv_controlled(board, &line, post_ctl) {
+            Err(_) => {
+                self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+                line
+            }
+            Ok((filtered, removed)) => {
+                if removed > 0 {
+                    let verified = crate::mudaai::verify_line_modulo_controlled(
+                        board, &filtered, board.turn, post_ctl,
+                    );
+                    self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+                    match verified {
+                        Ok(true) => filtered,
+                        // Ok(false) and Err(_) both keep the original
+                        // verified line (see the contract above).
+                        _ => line,
                     }
+                } else {
+                    self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
+                    line
                 }
             }
-        } else {
-            self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-        }
+        };
+        let final_line = self.clean_pv_post(board, final_line, post_ctl);
         DfpnResult::Mate {
-            pv: line,
+            pv: final_line,
             visits,
             nodes,
             pv_minimal,
         }
+    }
+
+    /// Presentation-layer post-processing of the final verified mate
+    /// line: if the line ends with surplus pieces in the attacker's
+    /// hand (駒余り), try to substitute a same-length line that ends
+    /// with an empty hand (`crate::pv_clean`). The substitution is
+    /// best-effort and fully gated by re-verification inside
+    /// `clean_pv`; any failure keeps the incoming line unchanged, so
+    /// this step can never degrade a proven mate. Verdicts, proven
+    /// bounds, and the `pv_minimal` flag are untouched.
+    fn clean_pv_post(
+        &mut self,
+        board: &Board,
+        line: Vec<Move>,
+        post_ctl: &mut Control,
+    ) -> Vec<Move> {
+        if !self.pv_clean || line.is_empty() {
+            return line;
+        }
+        // Fast path: nothing to fix when the line already ends with
+        // an empty attacker hand.
+        let mut fin = board.clone();
+        for mv in &line {
+            fin = fin.apply(*mv);
+        }
+        if fin.hand(board.turn).iter().all(|&n| n == 0) {
+            return line;
+        }
+        if post_ctl.check_now().is_err() {
+            return line;
+        }
+        let t_clean = Instant::now();
+        let dag = self
+            .last_proof_dag
+            .as_deref()
+            .or(self.last_covering_proof_dag.as_deref());
+        let cleaned = crate::pv_clean::clean_pv(
+            board,
+            &line,
+            dag,
+            self.last_proven_bound,
+            self.stop.clone(),
+            self.deadline,
+            post_ctl,
+            &crate::pv_clean::CleanConfig::default(),
+        );
+        self.last_timings.pv_clean_us = t_clean.elapsed().as_micros() as u64;
+        cleaned.unwrap_or(line)
     }
 
     fn refine_mate(

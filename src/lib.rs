@@ -16,6 +16,7 @@ pub mod oracle;
 pub mod piece;
 pub mod proof;
 pub mod proofpieces;
+pub mod pv_clean;
 pub mod sakui;
 pub mod shortest;
 pub mod solver;
