@@ -3,8 +3,8 @@
 //! record schema (0-3).
 
 use rust_tsume::analysis::{
-    tool_commit, AnalysisRecord, BackingKind, CausalClaim, Interpretation, UndecidedItem,
-    VariationLine,
+    tool_commit, AltDiscrepancySummary, AnalysisRecord, BackingKind, CausalClaim, Interpretation,
+    UndecidedItem, VariationLine,
 };
 use rust_tsume::board::{Board, Move};
 use rust_tsume::sakui::{
@@ -248,6 +248,7 @@ fn record_from_partial_report_validates() {
         decider_pool: 640,
         fast_nodes_used: 5,
         decider_nodes_used: 7,
+        discrepancies: Vec::new(),
     };
     let report = BudgetedSakuiReport {
         line_valid: true,
@@ -303,5 +304,40 @@ fn record_variations_validate_and_serialize() {
     // nominal_plies must lie within the stored line.
     let mut bad = r.clone();
     bad.plies[1].facts.variations[0].nominal_plies = 3;
+    assert!(bad.validate().is_err());
+}
+
+#[test]
+fn record_discrepancies_validate_and_serialize() {
+    let (b, line) = z076();
+    let report = verify_sakui_budgeted(&b, &line, &AltBudgetPlan::uniform(2_000_000));
+    let mut r = AnalysisRecord::from_budgeted("z076", &line, &report);
+    // z076 has no fast/decider disagreement: the key is omitted
+    // (records without the stage-2 extension keep their shape).
+    assert!(!r.to_json().contains("\"discrepancies\""));
+    let idx = r
+        .plies
+        .iter()
+        .position(|p| p.facts.alt.is_some())
+        .expect("z076 has alternative summaries");
+    let line_mv = r.plies[idx].facts.mv.clone();
+    r.plies[idx].facts.alt.as_mut().unwrap().discrepancies = vec![AltDiscrepancySummary {
+        alternative: "P*5e".to_string(),
+        fast: "no".to_string(),
+        decider: "yes".to_string(),
+    }];
+    r.validate().expect("a well-formed discrepancy validates");
+    assert!(r.to_json().contains("\"discrepancies\""));
+    // A "discrepancy" whose two verdicts agree is not one.
+    let mut bad = r.clone();
+    bad.plies[idx].facts.alt.as_mut().unwrap().discrepancies[0].decider = "no".to_string();
+    assert!(bad.validate().is_err());
+    // Verdicts come from the yes / no / unknown vocabulary.
+    let mut bad = r.clone();
+    bad.plies[idx].facts.alt.as_mut().unwrap().discrepancies[0].fast = "maybe".to_string();
+    assert!(bad.validate().is_err());
+    // The alternative must not be the line move itself.
+    let mut bad = r.clone();
+    bad.plies[idx].facts.alt.as_mut().unwrap().discrepancies[0].alternative = line_mv;
     assert!(bad.validate().is_err());
 }

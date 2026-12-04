@@ -94,8 +94,8 @@ fn main() {
                         .map(|t| t.to_string())
                         .unwrap_or_else(|| "null".to_string());
                     format!(
-                        "{{\"alternative\": \"{}\", \"outcome\": \"{}\", \"total\": {total}}}",
-                        b.alternative, b.outcome
+                        "{{\"alternative\": \"{}\", \"outcome\": \"{}\", \"total\": {total}, \"method\": \"{}\"}}",
+                        b.alternative, b.outcome, b.method
                     )
                 })
                 .collect::<Vec<_>>()
@@ -111,8 +111,21 @@ fn main() {
         })
         .collect::<Vec<_>>()
         .join(",\n    ");
+    let discrepancies = details
+        .discrepancies
+        .iter()
+        .map(|(ply, d)| {
+            format!(
+                "{{\"ply\": {ply}, \"alternative\": \"{}\", \"fast\": \"{}\", \"decider\": \"{}\"}}",
+                d.mv.to_usi(),
+                d.fast.as_str(),
+                d.decider.as_str()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let details_json = format!(
-        "{{\n  \"work_id\": \"{work_id}\",\n  \"validate\": {},\n  \"verified_claims\": {},\n  \"candidate_claims\": {},\n  \"interpositions\": [{inters}],\n  \"scans\": [\n    {scans}\n  ],\n  \"defences\": [\n    {defences}\n  ]\n}}\n",
+        "{{\n  \"work_id\": \"{work_id}\",\n  \"validate\": {},\n  \"verified_claims\": {},\n  \"candidate_claims\": {},\n  \"interpositions\": [{inters}],\n  \"discrepancies\": [{discrepancies}],\n  \"scans\": [\n    {scans}\n  ],\n  \"defences\": [\n    {defences}\n  ]\n}}\n",
         match &valid {
             Ok(()) => "\"ok\"".to_string(),
             Err(e) => format!("\"error: {e}\""),

@@ -80,6 +80,24 @@ impl BackingKind {
     }
 }
 
+/// One recorded disagreement between the fast prover and the
+/// decider at one alternative of a ply (schema v1, stage-2
+/// extension; see [`crate::sakui::AltDiscrepancy`]). The decider's
+/// verdict is the one the record's counts adopt; the entry exists
+/// so the disagreement itself stays visible. The field is
+/// optional in the schema: it is serialised inside `alt` only
+/// when non-empty, so records without any disagreement stay
+/// byte-identical in shape to earlier ones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AltDiscrepancySummary {
+    /// The alternative move, in USI.
+    pub alternative: String,
+    /// The fast prover's verdict: `yes` / `no` / `unknown`.
+    pub fast: String,
+    /// The decider's verdict, which the record adopts.
+    pub decider: String,
+}
+
 /// Summary of the alternative checks at one ply, as recorded in the
 /// fact layer. Mirrors [`PlyAltRecord`]; the budget/usage fields
 /// are `None` for records converted from runs that did not meter
@@ -95,6 +113,9 @@ pub struct AltSummary {
     pub decider_pool: Option<u64>,
     pub fast_nodes_used: Option<u64>,
     pub decider_nodes_used: Option<u64>,
+    /// Fast-prover / decider disagreements at this ply
+    /// (stage-2 extension; see [`AltDiscrepancySummary`]).
+    pub discrepancies: Vec<AltDiscrepancySummary>,
 }
 
 impl From<&PlyAltRecord> for AltSummary {
@@ -108,6 +129,15 @@ impl From<&PlyAltRecord> for AltSummary {
             decider_pool: Some(r.decider_pool),
             fast_nodes_used: Some(r.fast_nodes_used),
             decider_nodes_used: Some(r.decider_nodes_used),
+            discrepancies: r
+                .discrepancies
+                .iter()
+                .map(|d| AltDiscrepancySummary {
+                    alternative: d.mv.to_usi(),
+                    fast: d.fast.as_str().to_string(),
+                    decider: d.decider.as_str().to_string(),
+                })
+                .collect(),
         }
     }
 }
@@ -389,6 +419,28 @@ impl AnalysisRecord {
                         "plies[{idx}] alt.decided inconsistent with unknown_alternatives"
                     ));
                 }
+                for (didx, d) in alt.discrepancies.iter().enumerate() {
+                    if d.alternative.is_empty() {
+                        return Err(format!(
+                            "plies[{idx}] alt.discrepancies[{didx}] has an empty alternative"
+                        ));
+                    }
+                    if d.alternative == p.facts.mv {
+                        return Err(format!(
+                            "plies[{idx}] alt.discrepancies[{didx}] alternative is the line move itself"
+                        ));
+                    }
+                    if !is_verdict_str(&d.fast) || !is_verdict_str(&d.decider) {
+                        return Err(format!(
+                            "plies[{idx}] alt.discrepancies[{didx}] verdicts must be yes / no / unknown"
+                        ));
+                    }
+                    if d.fast == d.decider {
+                        return Err(format!(
+                            "plies[{idx}] alt.discrepancies[{didx}] is not a disagreement (fast == decider)"
+                        ));
+                    }
+                }
             }
             for (vidx, v) in p.facts.variations.iter().enumerate() {
                 if v.alternative.is_empty() {
@@ -564,6 +616,24 @@ impl AnalysisRecord {
                             }
                         }
                     }
+                    if !a.discrepancies.is_empty() {
+                        s.push_str(", \"discrepancies\": [");
+                        s.push_str(
+                            &a.discrepancies
+                                .iter()
+                                .map(|d| {
+                                    format!(
+                                        "{{\"alternative\": {}, \"fast\": {}, \"decider\": {}}}",
+                                        json_str(&d.alternative),
+                                        json_str(&d.fast),
+                                        json_str(&d.decider)
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                        s.push(']');
+                    }
                     s.push_str("},\n");
                 }
                 None => s.push_str("      \"alt\": null,\n"),
@@ -652,6 +722,12 @@ impl AnalysisRecord {
         s.push_str("]\n}\n");
         s
     }
+}
+
+/// The verdict vocabulary of the discrepancy entries
+/// ([`AltDiscrepancySummary`]).
+fn is_verdict_str(s: &str) -> bool {
+    matches!(s, "yes" | "no" | "unknown")
 }
 
 /// The classification codes of the fact layer (EXPLANATION_SPEC

@@ -58,6 +58,18 @@ pub enum Verdict {
     Unknown,
 }
 
+impl Verdict {
+    /// The string used for this verdict in structured records
+    /// (e.g. the REQ-008 analysis record's discrepancy entries).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Verdict::Yes => "yes",
+            Verdict::No => "no",
+            Verdict::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AltCheck {
     /// 1-based ply number of the line move being tested.
@@ -416,7 +428,10 @@ pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
 /// The alternative search must use the composed line's *nominal* length.
 /// Using the raw input length lets a futile interposition add plies and
 /// turns a longer non-unique line into a false tsumekawari (review P2).
-fn nominal_remaining(positions: &[Board], line: &[Move], i: usize) -> usize {
+/// Crate-visible so the counterfactual operations
+/// (`crate::counterfactual`) measure an order change against the
+/// same nominal remaining as the alternative checks here.
+pub(crate) fn nominal_remaining(positions: &[Board], line: &[Move], i: usize) -> usize {
     if i.is_multiple_of(2) {
         let (filtered, _) = crate::mudaai::filter_pv(&positions[i], &line[i..]);
         filtered.len().saturating_sub(1)
@@ -489,6 +504,29 @@ impl AltBudgetPlan {
     }
 }
 
+/// One recorded disagreement between the fast prover and the
+/// decider at one alternative (REQ-008 stage 2-1). The fast
+/// prover's `No` proves nothing about the nominal predicate (its
+/// strict search cannot see an interposition pair collapsing);
+/// when the decider overturns it, the decider's verdict is the
+/// one the record adopts, and the disagreement itself is kept
+/// here so downstream analysis can see where the fast prover
+/// alone would have misled. Only the `fast == No` /
+/// `decider == Yes` class is recorded: a fast `Unknown` is
+/// budget exhaustion, not a judgement, and a fast `Yes` is a
+/// proof, adopted without a decider query under the two-stage
+/// contract, so neither can disagree observably.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AltDiscrepancy {
+    /// The alternative move the two stages disagreed on.
+    pub mv: Move,
+    /// The fast prover's verdict (`No` for every recorded entry).
+    pub fast: Verdict,
+    /// The decider's verdict, which the record adopts (`Yes` for
+    /// every recorded entry).
+    pub decider: Verdict,
+}
+
 /// Recorded outcome of the alternative checks at one ply, with the
 /// budget that was applied and the nodes actually consumed. A ply
 /// with `unknown_alternatives > 0` is *undecided*: downstream
@@ -519,6 +557,11 @@ pub struct PlyAltRecord {
     /// Decider (exclusion-search) nodes consumed at this ply,
     /// summed over the alternatives.
     pub decider_nodes_used: u64,
+    /// Alternatives where the fast prover's judgement disagreed
+    /// with the decider's and the decider's was adopted
+    /// (REQ-008 stage 2-1; see [`AltDiscrepancy`]). Empty when
+    /// the two stages agreed on every decided alternative.
+    pub discrepancies: Vec<AltDiscrepancy>,
 }
 
 impl PlyAltRecord {
@@ -669,6 +712,7 @@ fn verify_sakui_impl(
             let mut unknown = 0;
             let mut fast_used = 0u64;
             let mut decider_used = 0u64;
+            let mut discrepancies: Vec<AltDiscrepancy> = Vec::new();
             for alt in &alts {
                 let child = pos.apply(*alt);
                 let mut ctx = Ctx::new(budget);
@@ -689,6 +733,18 @@ fn verify_sakui_impl(
                         let v =
                             decide_defence_alternative(pos, *alt, remaining_after + 1, &mut pool);
                         decider_used += ply_budget.decider_pool() - pool;
+                        // The pilot's discrepancy class: the fast
+                        // prover said this defence escapes, the
+                        // decider proved it still mates. The
+                        // decider's verdict is adopted; the
+                        // disagreement is recorded (stage 2-1).
+                        if fast_verdict == Verdict::No && v == Verdict::Yes {
+                            discrepancies.push(AltDiscrepancy {
+                                mv: *alt,
+                                fast: fast_verdict,
+                                decider: v,
+                            });
+                        }
                         v
                     }
                 };
@@ -727,6 +783,7 @@ fn verify_sakui_impl(
                 decider_pool: ply_budget.decider_pool(),
                 fast_nodes_used: fast_used,
                 decider_nodes_used: decider_used,
+                discrepancies,
             });
         } else {
             let alts: Vec<Move> = checking_moves(pos)
@@ -738,6 +795,7 @@ fn verify_sakui_impl(
             let mut unknown = 0;
             let mut fast_used = 0u64;
             let mut decider_used = 0u64;
+            let mut discrepancies: Vec<AltDiscrepancy> = Vec::new();
             for alt in &alts {
                 let child = pos.apply(*alt);
                 let mut ctx = Ctx::new(budget);
@@ -755,6 +813,18 @@ fn verify_sakui_impl(
                             &mut fast_used,
                         );
                         decider_used += ply_budget.decider_pool() - pool;
+                        // Same discrepancy class as at defender
+                        // plies: the fast prover said this check
+                        // does not mate in time, the decider proved
+                        // it does (a mating alternative the fast
+                        // prover alone would have missed).
+                        if fast_verdict == Verdict::No && v == Verdict::Yes {
+                            discrepancies.push(AltDiscrepancy {
+                                mv: *alt,
+                                fast: fast_verdict,
+                                decider: v,
+                            });
+                        }
                         v
                     }
                 };
@@ -795,6 +865,7 @@ fn verify_sakui_impl(
                 decider_pool: ply_budget.decider_pool(),
                 fast_nodes_used: fast_used,
                 decider_nodes_used: decider_used,
+                discrepancies,
             });
         }
     }
@@ -932,6 +1003,20 @@ pub struct LineAnalysis {
 /// length. `Yes` alternatives are mate/escape alternatives, so a `Yes` at an
 /// attacker ply is evidence of non-uniqueness (余詰); `No` is the reason the
 /// alternative is rejected. Unknown stays unknown.
+///
+/// **Fast prover only (REQ-008 stage 2-1 rule).** This analysis
+/// runs the fast prover (`attacker_mates` / `defender_fails`)
+/// without the decider stage, so its `No` is *not* an authoritative
+/// judgement about the nominal predicate: at a defender ply whose
+/// alternative is an interposition, the strict search cannot see
+/// the pair collapse and reports `No` for defences the decider
+/// proves still mate (the REQ-008 pilot found five such cases on
+/// one work). Treat this function's verdicts as candidate
+/// suggestions; the authoritative alternative judgement is the
+/// decider's, in [`verify_sakui`] / [`verify_sakui_budgeted`],
+/// whose per-ply records also keep the disagreements
+/// ([`AltDiscrepancy`]). Structured analysis records (REQ-008)
+/// must never rest a claim on this function's `No`.
 fn min_mate_after_attacker(board: &Board, max_plies: usize, budget: u64) -> Option<usize> {
     for k in 0..=max_plies {
         let mut ctx = Ctx::new(budget);

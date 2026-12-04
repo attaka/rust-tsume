@@ -107,6 +107,29 @@ def check_record(rec):
                     v = alt.get(key)
                     if v is not None and not (is_int(v) and v >= 0):
                         errs.append(f"{where}.alt.{key} must be a non-negative integer or null")
+                disc = alt.get("discrepancies")
+                if disc is not None:
+                    if not isinstance(disc, list):
+                        errs.append(f"{where}.alt.discrepancies must be an array when present")
+                    else:
+                        for j, d in enumerate(disc):
+                            dwhere = f"{where}.alt.discrepancies[{j}]"
+                            if not isinstance(d, dict):
+                                errs.append(f"{dwhere} is not an object")
+                                continue
+                            for key in ("alternative", "fast", "decider"):
+                                if key not in d:
+                                    errs.append(f"{dwhere} missing required field: {key}")
+                            dmv = d.get("alternative")
+                            if not isinstance(dmv, str) or not dmv:
+                                errs.append(f"{dwhere}.alternative must be a non-empty string")
+                            elif dmv == p.get("move"):
+                                errs.append(f"{dwhere}.alternative is the line move itself")
+                            for key in ("fast", "decider"):
+                                if d.get(key) not in ("yes", "no", "unknown"):
+                                    errs.append(f"{dwhere}.{key} must be yes / no / unknown")
+                            if d.get("fast") is not None and d.get("fast") == d.get("decider"):
+                                errs.append(f"{dwhere} is not a disagreement (fast == decider)")
         variations = p.get("variations")
         if variations is not None:
             if not isinstance(variations, list):

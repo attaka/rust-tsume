@@ -481,6 +481,70 @@ fn z010_ply14_branch_totals_are_exact_composed_values() {
             "branch {} must resist exactly 2 nominal plies",
             branch.alternative
         );
+        // These branches are small enough for the exact
+        // enumeration (stage 2-1 method recording).
+        assert_eq!(branch.method, "exact", "branch {}", branch.alternative);
     }
     assert_eq!(detail.equal_length, Some(0));
+}
+
+#[test]
+fn generation_z123_records_pilot_discrepancies() {
+    // Stage 2-1 regression: the pilot's five fast-prover
+    // misreads on z123 (the interposition drops at ply 2 and the
+    // king capture 6g5h at ply 4, all read "no mate" by the fast
+    // prover alone and proved mate by the decider) must be
+    // recorded automatically, in the details and in the record.
+    let (b, line) = z123();
+    let (record, details) = generate_record(
+        &b,
+        &line,
+        "z123",
+        &AltBudgetPlan::uniform(2_000_000),
+        &GenConfig::default(),
+    );
+    record.validate().expect("generated record must validate");
+    let got: Vec<(usize, String, &'static str, &'static str)> = details
+        .discrepancies
+        .iter()
+        .map(|(ply, d)| (*ply, d.mv.to_usi(), d.fast.as_str(), d.decider.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (2, "P*8e".to_string(), "no", "yes"),
+            (2, "L*8e".to_string(), "no", "yes"),
+            (2, "N*8e".to_string(), "no", "yes"),
+            (2, "S*8e".to_string(), "no", "yes"),
+            (4, "6g5h".to_string(), "no", "yes"),
+        ]
+    );
+    // The record carries the same entries inside the ply
+    // alternative summaries.
+    let in_record: Vec<(usize, String)> = record
+        .plies
+        .iter()
+        .flat_map(|p| {
+            p.facts
+                .alt
+                .as_ref()
+                .map(|a| {
+                    a.discrepancies
+                        .iter()
+                        .map(|d| (p.facts.ply, d.alternative.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(
+        in_record,
+        vec![
+            (2, "P*8e".to_string()),
+            (2, "L*8e".to_string()),
+            (2, "N*8e".to_string()),
+            (2, "S*8e".to_string()),
+            (4, "6g5h".to_string()),
+        ]
+    );
 }
