@@ -33,6 +33,10 @@ use rust_tsume::solver::verify_pv;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+// `minimal` / `clean` / `limit_s` are only read by the release-gated
+// solving tests; in debug builds they (and the helpers below) would
+// otherwise trip dead-code lints.
+#[allow(dead_code)]
 struct Work {
     id: &'static str,
     /// PV length returned by the stock engine (audit, PR #146 bench).
@@ -270,6 +274,7 @@ fn sfen_map() -> HashMap<String, String> {
     map
 }
 
+#[allow(dead_code)] // used by the release-gated solving tests only
 fn solve(sfen: &str, limit_s: u64, clean: bool) -> (DfpnResult, DfpnSolver) {
     let board = Board::from_sfen(sfen).expect("corpus SFEN parses");
     let mut solver = DfpnSolver::new(100_000_000);
@@ -279,6 +284,7 @@ fn solve(sfen: &str, limit_s: u64, clean: bool) -> (DfpnResult, DfpnSolver) {
     (result, solver)
 }
 
+#[allow(dead_code)] // used by the release-gated solving tests only
 fn check_work(work: &Work, sfen: &str) -> Result<(), String> {
     let board = Board::from_sfen(sfen).map_err(|e| format!("{}: SFEN: {e}", work.id))?;
     let (result, solver) = solve(sfen, work.limit_s, true);
