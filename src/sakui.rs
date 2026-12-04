@@ -369,6 +369,7 @@ fn decide_defender_node(
     nominal_at_parent: usize,
     fast_budget: u64,
     pool: &mut u64,
+    fast_used: &mut u64,
 ) -> Verdict {
     if is_mated(board) {
         return Verdict::Yes;
@@ -387,7 +388,9 @@ fn decide_defender_node(
     for d in legal_moves(board) {
         let child = board.apply(d);
         let mut ctx = Ctx::new(fast_budget);
-        let decided = match attacker_mates(&child, nominal_at_parent - 1, &mut ctx) {
+        let fast_verdict = attacker_mates(&child, nominal_at_parent - 1, &mut ctx);
+        *fast_used += ctx.nodes;
+        let decided = match fast_verdict {
             Verdict::Yes => Verdict::Yes,
             _ => decide_defence_alternative(board, d, nominal_at_parent, pool),
         };
@@ -408,14 +411,6 @@ pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
     verify_sakui_with_budget(board, line, 2_000_000)
 }
 
-/// [`verify_sakui`] with an explicit per-alternative node budget
-/// for the fast prover (exposed so tests can exercise the
-/// `Unknown` path without a position that needs millions of
-/// nodes). The decider's budget is separate: each undecided
-/// alternative gets a fresh shared decider pool of
-/// `budget * DECIDER_BUDGET_MULTIPLIER` nodes for its exclusion
-/// searches, so one alternative's exhaustion never propagates to
-/// another alternative's verdict.
 /// Nominal (mudaai-filtered) plies remaining from ply `i`.
 ///
 /// The alternative search must use the composed line's *nominal* length.
@@ -433,7 +428,177 @@ fn nominal_remaining(positions: &[Board], line: &[Move], i: usize) -> usize {
     }
 }
 
+/// Budget for the alternative checks at one ply of a composed line
+/// (REQ-008 stage 0-1). Budgets are node counts: deterministic and
+/// reproducible across machines, unlike wall-clock limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlyBudget {
+    /// Fast-prover node budget, per alternative, at this ply.
+    pub fast_nodes: u64,
+    /// The decider pool per alternative is
+    /// `fast_nodes * decider_multiplier` (see
+    /// [`DECIDER_BUDGET_MULTIPLIER`] for the default's sizing).
+    pub decider_multiplier: u64,
+}
+
+impl PlyBudget {
+    /// Nodes available to the decider for one alternative at a ply
+    /// with this budget.
+    pub fn decider_pool(&self) -> u64 {
+        self.fast_nodes.saturating_mul(self.decider_multiplier)
+    }
+}
+
+/// Per-ply budget plan for [`verify_sakui_budgeted`]: a default
+/// budget plus optional overrides keyed by 1-based ply. This is the
+/// execution path REQ-008 structural analysis uses: long lines can
+/// give expensive plies a large budget and cheap plies a small one,
+/// instead of one uniform budget for the whole line (the pilot
+/// found the uniform, unbudgeted CLI path does not finish on
+/// 19-ply lines).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AltBudgetPlan {
+    pub default: PlyBudget,
+    /// Overrides for individual plies (1-based). Later entries win
+    /// if a ply appears twice.
+    pub per_ply: Vec<(usize, PlyBudget)>,
+}
+
+impl AltBudgetPlan {
+    /// The plan equivalent to [`verify_sakui_with_budget`]: the same
+    /// fast budget at every ply and the standard decider multiplier.
+    pub fn uniform(fast_nodes: u64) -> AltBudgetPlan {
+        AltBudgetPlan {
+            default: PlyBudget {
+                fast_nodes,
+                decider_multiplier: DECIDER_BUDGET_MULTIPLIER,
+            },
+            per_ply: Vec::new(),
+        }
+    }
+
+    /// The budget in force at 1-based ply `ply`.
+    pub fn budget_for(&self, ply: usize) -> PlyBudget {
+        let mut budget = self.default;
+        for &(p, b) in &self.per_ply {
+            if p == ply {
+                budget = b;
+            }
+        }
+        budget
+    }
+}
+
+/// Recorded outcome of the alternative checks at one ply, with the
+/// budget that was applied and the nodes actually consumed. A ply
+/// with `unknown_alternatives > 0` is *undecided*: downstream
+/// analysis (REQ-008) must record it as undecided and must not claim
+/// move-level necessity for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlyAltRecord {
+    /// 1-based ply number.
+    pub ply: usize,
+    /// True for a defender ply, false for an attacker ply.
+    pub defender: bool,
+    /// How many alternative moves exist at that node.
+    pub alternatives: usize,
+    /// Defender ply: alternatives proven to still mate in time.
+    /// Attacker ply: alternatives proven to also mate in time.
+    pub mating_alternatives: usize,
+    /// Alternatives whose status could not be proven either way.
+    pub unknown_alternatives: usize,
+    pub ok: bool,
+    /// Fast-prover node budget applied per alternative at this ply.
+    pub fast_budget: u64,
+    /// Decider pool applied per alternative at this ply.
+    pub decider_pool: u64,
+    /// Fast-prover nodes consumed at this ply, summed over the
+    /// alternatives (including the decider's internal fast probes
+    /// at defender nodes).
+    pub fast_nodes_used: u64,
+    /// Decider (exclusion-search) nodes consumed at this ply,
+    /// summed over the alternatives.
+    pub decider_nodes_used: u64,
+}
+
+impl PlyAltRecord {
+    /// True when every alternative at this ply was decided.
+    pub fn decided(&self) -> bool {
+        self.unknown_alternatives == 0
+    }
+}
+
+/// Result of [`verify_sakui_budgeted`]: the same three-valued
+/// summary as [`SakuiReport`], plus the per-ply budget records.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BudgetedSakuiReport {
+    pub line_valid: bool,
+    pub outcome: SakuiOutcome,
+    /// The first verified counterexample, when the outcome is
+    /// `Incomplete` because of an alternative.
+    pub counterexample: Option<SakuiCounterexample>,
+    /// One record per ply of the line, in ply order. Empty when the
+    /// line itself was refuted or could not be decided (then no
+    /// per-ply checks were run).
+    pub plies: Vec<PlyAltRecord>,
+    /// 1-based plies whose alternatives were not all decided.
+    /// Non-empty exactly when some ply record has
+    /// `unknown_alternatives > 0`.
+    pub undecided_plies: Vec<usize>,
+}
+
+impl BudgetedSakuiReport {
+    /// True only when the composed line's completeness was proven
+    /// (exactly `outcome == Complete`).
+    pub fn holds(&self) -> bool {
+        self.outcome == SakuiOutcome::Complete
+    }
+}
+
+/// [`verify_sakui`] with an explicit per-alternative node budget
+/// for the fast prover (exposed so tests can exercise the
+/// `Unknown` path without a position that needs millions of
+/// nodes). The decider's budget is separate: each undecided
+/// alternative gets a fresh shared decider pool of
+/// `budget * DECIDER_BUDGET_MULTIPLIER` nodes for its exclusion
+/// searches, so one alternative's exhaustion never propagates to
+/// another alternative's verdict.
 pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> SakuiReport {
+    verify_sakui_impl(board, line, &AltBudgetPlan::uniform(budget)).0
+}
+
+/// [`verify_sakui`] with a per-ply budget plan and per-ply records
+/// (REQ-008 stage 0-1). The verdicts are produced by the same
+/// two-stage contract as [`verify_sakui_with_budget`]; the plan
+/// only changes how the node budgets are distributed across plies,
+/// and the records only observe the run (budget applied, nodes
+/// consumed, decided / undecided per ply). A ply whose budget runs
+/// out is recorded as undecided, never as a verdict.
+pub fn verify_sakui_budgeted(
+    board: &Board,
+    line: &[Move],
+    plan: &AltBudgetPlan,
+) -> BudgetedSakuiReport {
+    let (report, plies) = verify_sakui_impl(board, line, plan);
+    let undecided_plies = plies
+        .iter()
+        .filter(|r| !r.decided())
+        .map(|r| r.ply)
+        .collect();
+    BudgetedSakuiReport {
+        line_valid: report.line_valid,
+        outcome: report.outcome,
+        counterexample: report.counterexample,
+        plies,
+        undecided_plies,
+    }
+}
+
+fn verify_sakui_impl(
+    board: &Board,
+    line: &[Move],
+    plan: &AltBudgetPlan,
+) -> (SakuiReport, Vec<PlyAltRecord>) {
     // The summary must distinguish a refuted line from a line whose
     // verification merely ran out of budget, so use the controlled
     // form of the line check: `Ok(false)` is a refutation, `Err` is
@@ -449,28 +614,34 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             // claimed. Building the position list anyway would
             // `apply` illegal moves and panic on input such as a
             // move from an empty square (review round 2, P1-2).
-            return SakuiReport {
-                line_valid: false,
-                defences: Vec::new(),
-                attackers: Vec::new(),
-                holds: false,
-                outcome: SakuiOutcome::Incomplete,
-                counterexample: None,
-            };
+            return (
+                SakuiReport {
+                    line_valid: false,
+                    defences: Vec::new(),
+                    attackers: Vec::new(),
+                    holds: false,
+                    outcome: SakuiOutcome::Incomplete,
+                    counterexample: None,
+                },
+                Vec::new(),
+            );
         }
         Err(_) => {
             // Verification exhausted its budget before deciding the
             // line either way: nothing is proven in either
             // direction, and the line's legality is not fully
             // established, so do not build positions from it.
-            return SakuiReport {
-                line_valid: false,
-                defences: Vec::new(),
-                attackers: Vec::new(),
-                holds: false,
-                outcome: SakuiOutcome::Unknown,
-                counterexample: None,
-            };
+            return (
+                SakuiReport {
+                    line_valid: false,
+                    defences: Vec::new(),
+                    attackers: Vec::new(),
+                    holds: false,
+                    outcome: SakuiOutcome::Unknown,
+                    counterexample: None,
+                },
+                Vec::new(),
+            );
         }
     }
     let line_valid = true;
@@ -481,10 +652,13 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
     }
     let mut defences = Vec::new();
     let mut attackers = Vec::new();
+    let mut records: Vec<PlyAltRecord> = Vec::new();
     let mut counterexample: Option<SakuiCounterexample> = None;
     for i in 0..line.len() {
         let pos = &positions[i];
         let remaining_after = nominal_remaining(&positions, line, i);
+        let ply_budget = plan.budget_for(i + 1);
+        let budget = ply_budget.fast_nodes;
         if i % 2 == 1 {
             let alts: Vec<Move> = legal_moves(pos)
                 .into_iter()
@@ -493,6 +667,8 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             let total = alts.len();
             let mut mating = 0;
             let mut unknown = 0;
+            let mut fast_used = 0u64;
+            let mut decider_used = 0u64;
             for alt in &alts {
                 let child = pos.apply(*alt);
                 let mut ctx = Ctx::new(budget);
@@ -504,11 +680,16 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
                 // (remaining_after + 1): for an interposition
                 // alternative the pair collapse is a property of
                 // the edge from here, invisible from the child.
-                let decided = match attacker_mates(&child, remaining_after, &mut ctx) {
+                let fast_verdict = attacker_mates(&child, remaining_after, &mut ctx);
+                fast_used += ctx.nodes;
+                let decided = match fast_verdict {
                     Verdict::Yes => Verdict::Yes,
                     _ => {
-                        let mut pool = budget.saturating_mul(DECIDER_BUDGET_MULTIPLIER);
-                        decide_defence_alternative(pos, *alt, remaining_after + 1, &mut pool)
+                        let mut pool = ply_budget.decider_pool();
+                        let v =
+                            decide_defence_alternative(pos, *alt, remaining_after + 1, &mut pool);
+                        decider_used += ply_budget.decider_pool() - pool;
+                        v
                     }
                 };
                 match decided {
@@ -527,12 +708,25 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
                     Verdict::Unknown => unknown += 1,
                 }
             }
+            let ok = unknown == 0 && mating == total;
             defences.push(AltCheck {
                 ply: i + 1,
                 alternatives: total,
                 mating_alternatives: mating,
                 unknown_alternatives: unknown,
-                ok: unknown == 0 && mating == total,
+                ok,
+            });
+            records.push(PlyAltRecord {
+                ply: i + 1,
+                defender: true,
+                alternatives: total,
+                mating_alternatives: mating,
+                unknown_alternatives: unknown,
+                ok,
+                fast_budget: budget,
+                decider_pool: ply_budget.decider_pool(),
+                fast_nodes_used: fast_used,
+                decider_nodes_used: decider_used,
             });
         } else {
             let alts: Vec<Move> = checking_moves(pos)
@@ -542,14 +736,26 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
             let total = alts.len();
             let mut mating = 0;
             let mut unknown = 0;
+            let mut fast_used = 0u64;
+            let mut decider_used = 0u64;
             for alt in &alts {
                 let child = pos.apply(*alt);
                 let mut ctx = Ctx::new(budget);
-                let decided = match defender_fails(&child, remaining_after, &mut ctx) {
+                let fast_verdict = defender_fails(&child, remaining_after, &mut ctx);
+                fast_used += ctx.nodes;
+                let decided = match fast_verdict {
                     Verdict::Yes => Verdict::Yes,
                     _ => {
-                        let mut pool = budget.saturating_mul(DECIDER_BUDGET_MULTIPLIER);
-                        decide_defender_node(&child, remaining_after, budget, &mut pool)
+                        let mut pool = ply_budget.decider_pool();
+                        let v = decide_defender_node(
+                            &child,
+                            remaining_after,
+                            budget,
+                            &mut pool,
+                            &mut fast_used,
+                        );
+                        decider_used += ply_budget.decider_pool() - pool;
+                        v
                     }
                 };
                 match decided {
@@ -570,12 +776,25 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
                     Verdict::Unknown => unknown += 1,
                 }
             }
+            let ok = unknown == 0 && mating == 0;
             attackers.push(AltCheck {
                 ply: i + 1,
                 alternatives: total,
                 mating_alternatives: mating,
                 unknown_alternatives: unknown,
-                ok: unknown == 0 && mating == 0,
+                ok,
+            });
+            records.push(PlyAltRecord {
+                ply: i + 1,
+                defender: false,
+                alternatives: total,
+                mating_alternatives: mating,
+                unknown_alternatives: unknown,
+                ok,
+                fast_budget: budget,
+                decider_pool: ply_budget.decider_pool(),
+                fast_nodes_used: fast_used,
+                decider_nodes_used: decider_used,
             });
         }
     }
@@ -599,14 +818,17 @@ pub fn verify_sakui_with_budget(board: &Board, line: &[Move], budget: u64) -> Sa
         SakuiOutcome::Unknown
     };
     let holds = outcome == SakuiOutcome::Complete;
-    SakuiReport {
-        line_valid,
-        defences,
-        attackers,
-        holds,
-        outcome,
-        counterexample,
-    }
+    (
+        SakuiReport {
+            line_valid,
+            defences,
+            attackers,
+            holds,
+            outcome,
+            counterexample,
+        },
+        records,
+    )
 }
 
 /// One root attacker move and the bounded verdict for the position after it.

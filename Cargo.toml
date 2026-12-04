@@ -12,6 +12,7 @@ categories = ["games", "algorithms"]
 # Keep third-party benchmark/position data out of the crates.io package.
 # See THIRD_PARTY_NOTICES.md.
 include = [
+    "/build.rs",
     "src/**",
     "/README.md",
     "/LICENSE-MIT",
