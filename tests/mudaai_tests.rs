@@ -16,10 +16,7 @@ fn filter(sfen: &str, pv_str: &str) -> (Vec<String>, usize) {
     );
     let (filtered, removed) = filter_pv(&board, &pv);
     assert!(verify_line_modulo(&board, &filtered));
-    (
-        filtered.iter().map(|m| m.to_usi()).collect(),
-        removed,
-    )
+    (filtered.iter().map(|m| m.to_usi()).collect(), removed)
 }
 
 #[test]
@@ -68,8 +65,8 @@ fn z027_no_interpositions_unchanged() {
 #[test]
 fn verify_line_modulo_rejects_attacker_mated_by_reverse_check() {
     use rust_tsume::movegen::{checking_moves, is_mated, legal_moves};
-    use rust_tsume::piece::Color;
     use rust_tsume::mudaai::verify_line_modulo_for;
+    use rust_tsume::piece::Color;
     use rust_tsume::sakui::verify_sakui;
     use rust_tsume::solver::{verify_pv, verify_pv_excl, verify_pv_for};
 
