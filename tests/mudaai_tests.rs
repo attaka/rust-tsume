@@ -175,3 +175,29 @@ fn mudaai_controlled_respects_cancellation_and_deadline() {
         Err(StopReason::Deadline)
     );
 }
+
+#[test]
+fn mate_modulo_budget_exhaustion_is_err_not_a_verdict() {
+    use rust_tsume::control::Control;
+    use rust_tsume::mudaai::{is_mate_modulo_checked, is_mate_modulo_controlled};
+
+    // Constructed position: the defender king is boxed in the corner
+    // by its own immobile pieces, a bishop checks along the long
+    // diagonal, and the defender's rich hand makes every defence an
+    // interposition on the diagonal. The position IS mate modulo
+    // mudaai, but the interposition tree is wide enough that
+    // verifying it takes well over a hundred nodes.
+    //
+    // The contract `Solver` relies on: with an artificially tiny
+    // budget the controlled form must report the stop (Err) instead
+    // of collapsing into a verdict, and the checked form under the
+    // production budget must answer Some(true). An exhausted check
+    // is undecided -- never a definite "not mate modulo".
+    let board = Board::from_sfen("8B/9/9/9/9/9/9/8R/kl7 w 4p2l2n2s2g1b1r 1").unwrap();
+    let mut ctl = Control::new(None, None, Some(100));
+    assert!(
+        is_mate_modulo_controlled(&board, &mut ctl).is_err(),
+        "a 100-node budget must stop before the verdict"
+    );
+    assert_eq!(is_mate_modulo_checked(&board), Some(true));
+}

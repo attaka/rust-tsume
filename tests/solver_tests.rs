@@ -199,6 +199,27 @@ fn z010_excl_mate_in_19_with_chugai() {
 /// not verify. Position: White king 9a, White rook 2a, Black
 /// bishop 3g, White gold 3h, Black king 1i. The line B-2h+ (check
 /// along the diagonal to 9a), Gx2h leaves the *Black* king mated
+#[test]
+fn mate_modulo_terminal_node_ends_excl_pv_at_zero_plies() {
+    // Constructed defender node (boxed corner king, bishop check
+    // along the long diagonal, rich defender hand): every defence
+    // is an interposition and the position is mate modulo mudaai,
+    // so the exclusion search must end the PV here at 0 plies.
+    // Regression guard for the checked-verdict refactor in
+    // `search_excl_defender`: the decidable `Some(true)` path must
+    // keep producing the mate, and the node must not be reported
+    // as a definite fail.
+    let board = Board::from_sfen("8B/9/9/9/9/9/9/8R/kl7 w 4p2l2n2s2g1b1r 1").unwrap();
+    let mut solver = Solver::new(2_000_000);
+    match solver.solve_defender(&board, 5) {
+        SolveResult::Mate { plies, pv, .. } => {
+            assert_eq!(plies, 0);
+            assert!(pv.is_empty());
+        }
+        other => panic!("expected mate modulo at 0 plies, got {other:?}"),
+    }
+}
+
 /// (gold covers 1i/1h/2i, rook defends 2h down the file). The old
 /// terminal test `is_mated(cur)` accepted this because it never
 /// asked whose king was mated.
