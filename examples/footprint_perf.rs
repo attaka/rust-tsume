@@ -12,7 +12,7 @@
 //! - L1 measured "similar-position re-proof" as exact-duplicate nodes
 //!   only. This harness classifies query positions into
 //!   (i) exact: present in the source proof DAG's OR-position set
-//!       (already covered by graph sharing / ProofPieces),
+//!   (already covered by graph sharing / ProofPieces),
 //!   (ii) footprint-only: not exact, but some extracted lemma matches,
 //!   (iii) none.
 //! - Query sets: Q_A = OR positions of an independent Full-mode proof
