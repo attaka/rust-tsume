@@ -18,7 +18,7 @@ df-pn の末端推定（初期証明数推定）の設定を、再現可能な�
 | `results/` | 実行結果（CSV）と環境記録（`<結果名>.env.json`） |
 | `est_matrix.csv` | 旧計測の参考値（下記の注意を参照） |
 
-作品リストは TSV（`id <TAB> 公称手数 <TAB> SFEN`）。看寿賞の作品は
+作品リストは TSV（`id <TAB> 作意手数 <TAB> SFEN`）。看寿賞の作品は
 `~/workspace/kanju-database/works.json` から生成できる。
 
 ## 使い方
@@ -94,7 +94,7 @@ python3 bench/run_matrix.py \
 
 - `git_sha` / `sfen_hash` / `rep`：実行時点の HEAD、SFEN 先頭 SHA-256（12桁）、独立反復番号。`run_id`：実行バッチ（UTC）。
 - `est_depth` / `est_budget` / `est_lazy` / `proof_only` / `dominance` / `visit_budget`：設定値そのもの。
-- `verdict` / `pvlen_line` / `proven_bound_strict` / `nominal_certified` / `pv_minimal`：判定結果、出力 PV の手順長（Full モードでは無駄合フィルタ後の modulo 計数、ProofOnly 系では厳密計数の witness 手順長。いずれも1手順の長さであり認証されたゲーム値ではない）、厳密手数の認証済み上限である `DfpnSolver::last_proven_upper_bound()`（未知時は `-1`。`pv_minimal=1` のとき厳密値そのもの）、公称値の両側認証の結果（認証を実施していない計測では常に `uncertified`＝未認証。手順長を公称値として記録しない）、厳密最短・無駄合除外確認済みフラグ。
+- `verdict` / `pvlen_line` / `proven_bound_strict` / `nominal_certified` / `pv_minimal`：判定結果、出力 PV の手順長（Full モードでは無駄合フィルタ後の modulo 計数、ProofOnly 系では厳密計数の witness 手順長。いずれも1手順の長さであり認証されたゲーム値ではない）、冗長手数の認証済み上限である `DfpnSolver::last_proven_upper_bound()`（未知時は `-1`。`pv_minimal=1` のとき全合法手基準のゲーム値そのもの）、作品評価値の両側認証の結果（認証を実施していない計測では常に `uncertified`＝未認証。手順長を作品評価値として記録しない）、厳密最短・無駄合除外確認済みフラグ。
 - `proof_ms`：ソルバー内部の証明フェーズ時間（`DfpnSolver::last_proof_ms`）。
 - `total_ms` / `post_ms`：`solve()` 呼び出し全体の壁時計と `total_ms − proof_ms`。
 - Phase B 内訳列（ms、`DfpnSolver::last_timings()` 由来）：
@@ -218,8 +218,8 @@ KomoringHeights v1.1.0+ 型の手数制限付き df-pn+（`rem = best_plies - 2`
 | z206 | frontier-witness | `kh` | cold | `mate` (43 / 49, min=1) | 105,934 | 29,927 | 75,900.10 | 2 | 175,083 | 79 | 6,418 | 158.1 |
 | z206 | **frontier-witness** | **`guided`** | cold | **`mate` (43 / 49, min=1)** | **80,638** | **29,798** | **50,731.31** | 2 | **120,126** | **177** | **4,279** | 155.1 |
 
-- **`z076` における性能退行の記録（PR #10 Item 5）**: 3手（厳密9手）の極小問題 `z076` では、`guided` は `legacy` 比で cold `281 -> 345 ms`（+64 ms）・warm `70 -> 131 ms`（+61 ms, `1.87x`）退行した。`Solver::solve` が 1 回の深さ9反復深化（`64.5 ms`）で終了するのに対し、`BoundedDfpn` の `rem = 7` 反復＋推定＋`ProofDag` インデックス構築の固定オーバーヘッド（約 +61 ms）が相対的に大きく出るためである。
-- **`z206`（43手・厳密49手）の従来壁を突破**: 従来の全再探索（`legacy`）は 90s / 300s でも最短化未完だったが、`guided` は default 有効化なしで `116.67s`〜`116.97s`（`disproof_seed=off` 時 `116.97s`）で完全最短化（`kh` は 118s で未完）、`--features research-frontier-witness` 併用時は **`80.64s`**（`off`: **`81.57s`**, `certified`: **`81.78s`**、`kh` の `105.93s` に対し最短化時間 `-33.2%`・探索訪数 `-31.4%`）で完全最短証明を達成した。
+- **`z076` における性能退行の記録（PR #10 Item 5）**: 3手（冗長9手）の極小問題 `z076` では、`guided` は `legacy` 比で cold `281 -> 345 ms`（+64 ms）・warm `70 -> 131 ms`（+61 ms, `1.87x`）退行した。`Solver::solve` が 1 回の深さ9反復深化（`64.5 ms`）で終了するのに対し、`BoundedDfpn` の `rem = 7` 反復＋推定＋`ProofDag` インデックス構築の固定オーバーヘッド（約 +61 ms）が相対的に大きく出るためである。
+- **`z206`（43手・冗長49手）の従来壁を突破**: 従来の全再探索（`legacy`）は 90s / 300s でも最短化未完だったが、`guided` は default 有効化なしで `116.67s`〜`116.97s`（`disproof_seed=off` 時 `116.97s`）で完全最短化（`kh` は 118s で未完）、`--features research-frontier-witness` 併用時は **`80.64s`**（`off`: **`81.57s`**, `certified`: **`81.78s`**、`kh` の `105.93s` に対し最短化時間 `-33.2%`・探索訪数 `-31.4%`）で完全最短証明を達成した。
 - **反証シード ON/OFF アブレーション（`bench/results/phase_s_seed_ablation.csv`, `9c47cba`, `git_dirty=0`, Config F, `guided`）**:
   - 初期 df-pn の `(!history_dependent && dn == 0)` / `self.dom` 無条件流用を廃止し、`disproof_seed=off`（既定）vs `certified`（無王手終端 LFP 認定のみ）を比較した結果、`z076` / `z010` / `z206` の全てで `seeded_disproofs = 0`、`z206` default `off` `116,966 ms`（`min_visits = 120,740`, `min_disproof_hits = 3,033`）、`frontier-witness` `off` `81,570 ms` / `certified` `81,779 ms` となり、C5 型汚染リスクなしに `off` でも <1% 差で最短化を完走することを確認した。
 - **作意照合（`z206` `FILTERED_PV` len=43, `verified=1`, `removed=0`）**: `tests/mudaai_tests.rs:40` の 43 手作意手順と比較し、42/43 手が完全一致（11手目のみ `9h9b` vs `9h9b+`、同手数で即座に `9a9b` と取られる成／不成の非一意性）。
