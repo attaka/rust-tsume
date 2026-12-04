@@ -6,14 +6,17 @@
 //! Usage:
 //!   req008_gen --sfen <SFEN> --line "B*9d G*8e ..." --work-id z123 \
 //!       --fast 2000000 [--ply-fast 6=250000 ...] \
+//!       [--branch-nodes 100000000] \
 //!       --out record.json --details details.json
 //!
 //! `--fast` is the default per-alternative fast-prover node
 //! budget of the budgeted alternative verification;
 //! `--ply-fast <ply>=<nodes>` overrides it at one 1-based ply
 //! (the decider pool is always 64x the fast budget, as in
-//! `AltBudgetPlan::uniform`). Node budgets only: deterministic
-//! and reproducible.
+//! `AltBudgetPlan::uniform`). `--branch-nodes` overrides the
+//! per-branch node limit of the defence-branch measurement
+//! (default: `GenConfig::default()`, 4M). Node budgets only:
+//! deterministic and reproducible.
 
 use rust_tsume::analysis_gen::{generate_record, scan_json, GenConfig};
 use rust_tsume::board::{Board, Move};
@@ -54,7 +57,10 @@ fn main() {
         }
     }
 
-    let cfg = GenConfig::default();
+    let mut cfg = GenConfig::default();
+    if let Some(v) = arg_value(&args, "--branch-nodes") {
+        cfg.branch_node_limit = v.parse().expect("--branch-nodes must be a number");
+    }
     let (record, details) = generate_record(&board, &line, &work_id, &plan, &cfg);
     let valid = record.validate().map_err(|e| e.to_string());
     std::fs::write(&out_path, record.to_json()).expect("write record");
