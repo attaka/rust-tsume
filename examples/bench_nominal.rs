@@ -3,6 +3,11 @@
 //! with a per-work deadline and node limit, and print one TSV line:
 //! id, nominal, status(mate/nomate_within/unknown/error), pv_len,
 //! nodes, millis, pv_has_interposition(0/1/-), pv_verified_nominal(0/1/-), pv
+//!
+//! Environment switches for the futility-cache ablation (Issue #23
+//! S5 measurements): `RT_FUTILE_GUARD=0` disables the sennichite
+//! guard (pre-guard behaviour), `RT_FUTILE_CACHE=0` disables the
+//! futility cache itself. Both default to on.
 use rust_tsume::board::Board;
 use rust_tsume::mudaai::is_interposition;
 use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
@@ -35,6 +40,12 @@ fn main() {
         let start = Instant::now();
         let mut solver = Solver::new(node_limit);
         if strict { solver.set_exclude_mudaai(false); }
+        if std::env::var("RT_FUTILE_GUARD").is_ok_and(|v| v == "0") {
+            solver.set_futile_guard(false);
+        }
+        if std::env::var("RT_FUTILE_CACHE").is_ok_and(|v| v == "0") {
+            solver.set_use_futile_cache(false);
+        }
         solver.set_cancellation(None, Some(start + Duration::from_millis(deadline_ms)));
         let result = solver.solve(&board, nominal);
         let ms = start.elapsed().as_millis();
