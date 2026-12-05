@@ -1072,6 +1072,7 @@ pub struct TtSolver {
     dom_disproof_hits: u64,
     aborted: bool,
     path: Vec<u64>,
+    child_arena: Vec<ChildState>,
     depth_visits: Vec<u64>,
     est_calls: u64,
     est_ns: u64,
@@ -1101,6 +1102,7 @@ impl TtSolver {
             dom_disproof_hits: 0,
             aborted: false,
             path: Vec::with_capacity(256),
+            child_arena: Vec::with_capacity(2048),
             depth_visits: vec![0; 256],
             est_calls: 0,
             est_ns: 0,
@@ -1170,6 +1172,7 @@ impl TtSolver {
         self.dom_disproof_hits = 0;
         self.aborted = false;
         self.path.clear();
+        self.child_arena.clear();
 
         let mut work = board.clone();
         let t0 = Instant::now();
@@ -1900,11 +1903,47 @@ impl TtSolver {
         }
 
         let initial_awake = defer_start.min(moves.len());
-        let mut children = Vec::with_capacity(moves.len());
+        let child_start = self.child_arena.len();
         for &mv in &moves[..initial_awake] {
-            children.push(self.init_child(board, mv, !is_or, reprove_avoid));
+            let cs = self.init_child(board, mv, !is_or, reprove_avoid);
+            self.child_arena.push(cs);
         }
+        let res = self.search_inner_loop(
+            board,
+            is_or,
+            thpn,
+            thdn,
+            reprove_avoid,
+            visits_at_entry,
+            cur_atk,
+            cur_def,
+            cur_atk_bits,
+            cur_def_bits,
+            hint_mv,
+            &moves,
+            child_start,
+        );
+        self.child_arena.truncate(child_start);
+        res
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn search_inner_loop(
+        &mut self,
+        board: &mut Board,
+        is_or: bool,
+        thpn: u32,
+        thdn: u32,
+        reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+        visits_at_entry: u64,
+        cur_atk: [u8; 7],
+        cur_def: [u8; 7],
+        cur_atk_bits: u32,
+        cur_def_bits: u32,
+        hint_mv: Option<Move>,
+        moves: &[Move],
+        child_start: usize,
+    ) -> SearchNodeOut {
         let mut loop_hd = false;
         let mut last_best_mv: Option<Move> = hint_mv;
 
@@ -1913,52 +1952,77 @@ impl TtSolver {
                 return (1, 1, false, None, None);
             }
 
-            let deferred_remaining = moves.len() - children.len();
-            let any_child_hd = children.iter().any(|c| c.hd);
+            let children_len = self.child_arena.len() - child_start;
+            let deferred_remaining = moves.len() - children_len;
+            let mut any_child_hd = false;
+            let mut all_clear_or = true;
 
-            // For the max+count aggregation experiment: `mc_k` is the
-            // number of unsettled children on the aggregated side (dn for
-            // OR, pn for AND) and `mc_defer_pen` the AND defer penalty;
-            // both are reused by the child-threshold computation below.
+            // Fused single pass over `self.child_arena[child_start..]`:
+            // computes `any_child_hd`, `(pn_n, dn_n, settled_idx)` (both
+            // classical sum and `agg_maxcount`), `best_i`, and the global
+            // two lowest keys `(min1_val, min1_idx, min2_val)` needed to
+            // reconstruct `second_val` identically to the multi-pass loop.
             let mut mc_k = 0u32;
             let mut mc_defer_pen = 0u32;
+            let mut best_i: Option<usize> = None;
+            let mut best_key = INF;
+            let mut min1_val = INF;
+            let mut min1_idx: Option<usize> = None;
+            let mut min2_val = INF;
+
             let (pn_n, dn_n, settled_idx) = if is_or {
                 let mut pn_min = INF;
                 let mut dn_sum = 0u32;
+                let mut dn_max = 0u32;
                 let mut winner = None;
-                for (i, c) in children.iter().enumerate() {
-                    if c.pn < pn_min {
-                        pn_min = c.pn;
-                        if c.pn == 0 {
+                for (i, c) in self.child_arena[child_start..].iter().enumerate() {
+                    any_child_hd |= c.hd;
+                    all_clear_or &= !c.hd && c.dh.is_some();
+                    let cpn = c.pn;
+                    let cdn = c.dn;
+                    if cpn < pn_min {
+                        pn_min = cpn;
+                        if cpn == 0 {
                             winner = Some(i);
                         }
                     }
-                    dn_sum = sat_add(dn_sum, c.dn);
-                }
-                if self.agg_maxcount {
-                    // shtsume `disproof_number`: dn = 0 iff EVERY child
-                    // is disproven (same terminal condition as the sum);
-                    // otherwise max dn over the live (dn != 0) children
-                    // + (#live - 1). Disproven children drop out of the
-                    // aggregate entirely instead of contributing.
-                    let mut dn_max = 0u32;
-                    for c in children.iter() {
-                        if c.dn != 0 {
+                    if self.agg_maxcount {
+                        if cdn != 0 {
                             mc_k += 1;
-                            if c.dn > dn_max {
-                                dn_max = c.dn;
+                            if cdn > dn_max {
+                                dn_max = cdn;
                             }
                         }
+                    } else {
+                        dn_sum = sat_add(dn_sum, cdn);
                     }
-                    let dn_agg = if mc_k == 0 {
+                    if cpn < min1_val {
+                        min2_val = min1_val;
+                        min1_val = cpn;
+                        min1_idx = Some(i);
+                    } else if cpn < min2_val {
+                        min2_val = cpn;
+                    }
+                    if cpn != 0
+                        && cdn != 0
+                        && !c.reprove_blocked
+                        && cpn < best_key
+                        && !self.path.contains(&c.hash)
+                    {
+                        best_key = cpn;
+                        best_i = Some(i);
+                    }
+                }
+                let dn_agg = if self.agg_maxcount {
+                    if mc_k == 0 {
                         0
                     } else {
                         sat_add(dn_max, mc_k - 1)
-                    };
-                    (pn_min, dn_agg, winner)
+                    }
                 } else {
-                    (pn_min, dn_sum, winner)
-                }
+                    dn_sum
+                };
+                (pn_min, dn_agg, winner)
             } else {
                 let defer_pen = if deferred_remaining > 0 {
                     (deferred_remaining as u32).div_ceil(8)
@@ -1968,13 +2032,17 @@ impl TtSolver {
                 mc_defer_pen = defer_pen;
                 let mut dn_min = INF;
                 let mut pn_sum = defer_pen;
+                let mut pn_max = 0u32;
                 let mut clear_refute = None;
                 let mut any_refute = None;
-                for (i, c) in children.iter().enumerate() {
-                    if c.dn < dn_min {
-                        dn_min = c.dn;
+                for (i, c) in self.child_arena[child_start..].iter().enumerate() {
+                    any_child_hd |= c.hd;
+                    let cpn = c.pn;
+                    let cdn = c.dn;
+                    if cdn < dn_min {
+                        dn_min = cdn;
                     }
-                    if c.dn == 0 {
+                    if cdn == 0 {
                         if any_refute.is_none() {
                             any_refute = Some(i);
                         }
@@ -1982,40 +2050,53 @@ impl TtSolver {
                             clear_refute = Some(i);
                         }
                     }
-                    pn_sum = sat_add(pn_sum, c.pn);
+                    if self.agg_maxcount {
+                        if cpn != 0 {
+                            mc_k += 1;
+                            if cpn > pn_max {
+                                pn_max = cpn;
+                            }
+                        }
+                    } else {
+                        pn_sum = sat_add(pn_sum, cpn);
+                    }
+                    if cdn < min1_val {
+                        min2_val = min1_val;
+                        min1_val = cdn;
+                        min1_idx = Some(i);
+                    } else if cdn < min2_val {
+                        min2_val = cdn;
+                    }
+                    if cpn != 0
+                        && cdn != 0
+                        && !c.reprove_blocked
+                        && cdn < best_key
+                        && !self.path.contains(&c.hash)
+                    {
+                        best_key = cdn;
+                        best_i = Some(i);
+                    }
                 }
                 if deferred_remaining > 0 && dn_min == INF {
                     dn_min = 1;
                 }
-                if self.agg_maxcount {
-                    // shtsume `proof_number`: pn = defer penalty + (max
-                    // child pn + (#unproven - 1)); 0 iff every awakened
-                    // child is proven (defer_pen keeps pn > 0 while
-                    // deferred moves remain).
-                    let mut pn_max = 0u32;
-                    for c in children.iter() {
-                        if c.pn != 0 {
-                            mc_k += 1;
-                            if c.pn > pn_max {
-                                pn_max = c.pn;
-                            }
-                        }
-                    }
+                let pn_agg = if self.agg_maxcount {
                     let agg = if mc_k == 0 {
                         0
                     } else {
                         sat_add(pn_max, mc_k - 1)
                     };
-                    (sat_add(defer_pen, agg), dn_min, clear_refute.or(any_refute))
+                    sat_add(defer_pen, agg)
                 } else {
-                    (pn_sum, dn_min, clear_refute.or(any_refute))
-                }
+                    pn_sum
+                };
+                (pn_agg, dn_min, clear_refute.or(any_refute))
             };
 
             if pn_n == 0 {
                 let (atk_need, def_cap, win_mv) = if is_or {
                     let wi = settled_idx.expect("OR pn==0 must have winning child");
-                    let c = &children[wi];
+                    let c = &self.child_arena[child_start + wi];
                     let (c_atk, c_def) = c.ph.unwrap_or((cur_atk, cur_def));
                     (
                         adjust_atk_hand_back_or(c.mv, c.captured, c_atk),
@@ -2023,10 +2104,10 @@ impl TtSolver {
                         Some(c.mv),
                     )
                 } else {
-                    debug_assert_eq!(children.len(), moves.len());
+                    debug_assert_eq!(self.child_arena.len() - child_start, moves.len());
                     let mut atk_need = [0u8; 7];
                     let mut def_cap = MAX_HAND;
-                    for c in &children {
+                    for c in &self.child_arena[child_start..] {
                         let (c_atk, c_def) = c.ph.unwrap_or((cur_atk, cur_def));
                         for (dst, src) in atk_need.iter_mut().zip(c_atk.iter()) {
                             if *src > *dst {
@@ -2083,11 +2164,10 @@ impl TtSolver {
 
             if dn_n == 0 {
                 if is_or {
-                    let all_clear = children.iter().all(|c| !c.hd && c.dh.is_some());
-                    if all_clear {
+                    if all_clear_or {
                         let mut def_need = [0u8; 7];
                         let mut atk_cap = MAX_HAND;
-                        for c in &children {
+                        for c in &self.child_arena[child_start..] {
                             let (c_cap, c_need) = c.dh.unwrap();
                             for (dst, src) in def_need.iter_mut().zip(c_need.iter()) {
                                 if *src > *dst {
@@ -2138,10 +2218,13 @@ impl TtSolver {
                     return (INF, 0, true, None, None);
                 } else {
                     let ri = settled_idx.expect("AND dn==0 must have refuting child");
-                    let c = &children[ri];
-                    if !c.hd {
-                        if let Some((c_cap, c_need)) = c.dh {
-                            let def_need = adjust_def_hand_back_and(c.mv, c.captured, c_need);
+                    let (c_hd, c_dh, c_mv, c_cap_piece) = {
+                        let c = &self.child_arena[child_start + ri];
+                        (c.hd, c.dh, c.mv, c.captured)
+                    };
+                    if !c_hd {
+                        if let Some((c_cap, c_need)) = c_dh {
+                            let def_need = adjust_def_hand_back_and(c_mv, c_cap_piece, c_need);
                             let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
                             if reprove_avoid.is_none() {
                                 let (ha, hd) = if self.use_dominance {
@@ -2158,7 +2241,7 @@ impl TtSolver {
                                     INF,
                                     0,
                                     amount,
-                                    Some(c.mv),
+                                    Some(c_mv),
                                     self.use_dominance,
                                     false,
                                 );
@@ -2188,41 +2271,27 @@ impl TtSolver {
                 return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
             }
 
-            let mut best_i: Option<usize> = None;
-            let mut best_key = INF;
-            for (i, c) in children.iter().enumerate() {
-                if c.pn == 0 || c.dn == 0 || c.reprove_blocked || self.path.contains(&c.hash) {
-                    continue;
-                }
-                let k = if is_or { c.pn } else { c.dn };
-                if k < best_key {
-                    best_key = k;
-                    best_i = Some(i);
-                }
-            }
-
-            if best_i.is_none() {
+            let Some(best_i) = best_i else {
                 if !is_or && deferred_remaining > 0 {
-                    let next_mv = moves[children.len()];
-                    children.push(self.init_child(board, next_mv, !is_or, reprove_avoid));
+                    let next_mv = moves[children_len];
+                    let cs = self.init_child(board, next_mv, !is_or, reprove_avoid);
+                    self.child_arena.push(cs);
                     continue;
                 }
                 return (pn_n, dn_n, true, None, None);
-            }
-            let best_i = best_i.unwrap();
+            };
 
-            let mut second_val = INF;
-            for (j, c) in children.iter().enumerate() {
-                if j == best_i {
-                    continue;
-                }
-                let k = if is_or { c.pn } else { c.dn };
-                if k < second_val {
-                    second_val = k;
-                }
-            }
+            let second_val = if min1_idx == Some(best_i) {
+                min2_val
+            } else {
+                min1_val
+            };
 
-            let (bpn, bdn) = (children[best_i].pn, children[best_i].dn);
+            let best_slot = child_start + best_i;
+            let (bpn, bdn, mv) = {
+                let b = &self.child_arena[best_slot];
+                (b.pn, b.dn, b.mv)
+            };
             // Child thresholds keep the classical slack-transfer shape
             // (th - node aggregate + child value) in both modes; the
             // max+count experiment changes only the aggregate values
@@ -2245,14 +2314,14 @@ impl TtSolver {
 
             if bpn >= thpn_c || bdn >= thdn_c {
                 if !is_or && deferred_remaining > 0 {
-                    let next_mv = moves[children.len()];
-                    children.push(self.init_child(board, next_mv, !is_or, reprove_avoid));
+                    let next_mv = moves[children_len];
+                    let cs = self.init_child(board, next_mv, !is_or, reprove_avoid);
+                    self.child_arena.push(cs);
                     continue;
                 }
                 return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
             }
 
-            let mv = children[best_i].mv;
             last_best_mv = Some(mv);
             let prev = (bpn, bdn);
             let undo = board.make_move(mv);
@@ -2264,36 +2333,51 @@ impl TtSolver {
                 return (1, 1, false, None, None);
             }
 
-            children[best_i].pn = cpn;
-            children[best_i].dn = cdn;
-            children[best_i].hd = chd;
-            children[best_i].ph = cph;
-            children[best_i].dh = cdh;
-            if cpn == prev.0 && cdn == prev.1 {
-                children[best_i].reprove_blocked = true;
-                loop_hd = true;
+            {
+                let b = &mut self.child_arena[best_slot];
+                b.pn = cpn;
+                b.dn = cdn;
+                b.hd = chd;
+                b.ph = cph;
+                b.dh = cdh;
+                if cpn == prev.0 && cdn == prev.1 {
+                    b.reprove_blocked = true;
+                    loop_hd = true;
+                }
             }
 
             if self.use_dominance && !is_or && cpn == 0 {
-                for (j, sib) in children.iter_mut().enumerate() {
-                    if j == best_i || sib.pn == 0 || sib.dn == 0 {
+                let end = self.child_arena.len();
+                for idx in child_start..end {
+                    if idx == best_slot {
+                        continue;
+                    }
+                    let (pn, dn, bh1, bh2, atk_bits, def_bits) = {
+                        let sib = &self.child_arena[idx];
+                        (
+                            sib.pn,
+                            sib.dn,
+                            sib.board_hash,
+                            sib.board_hash2,
+                            sib.atk_bits,
+                            sib.def_bits,
+                        )
+                    };
+                    if pn == 0 || dn == 0 {
                         continue;
                     }
                     if let LookupHit::Proven {
                         proof_hand,
                         via_dom,
                         ..
-                    } = self.tt.lookup_keys(
-                        sib.board_hash,
-                        sib.board_hash2,
-                        sib.atk_bits,
-                        sib.def_bits,
-                        true,
-                        true,
-                    ) {
+                    } = self
+                        .tt
+                        .lookup_keys(bh1, bh2, atk_bits, def_bits, true, true)
+                    {
                         if via_dom {
                             self.dom_proof_hits += 1;
                         }
+                        let sib = &mut self.child_arena[idx];
                         sib.pn = 0;
                         sib.dn = INF;
                         sib.hd = false;
@@ -2302,25 +2386,37 @@ impl TtSolver {
                     }
                 }
             } else if self.use_dominance && is_or && cdn == 0 && !chd {
-                for (j, sib) in children.iter_mut().enumerate() {
-                    if j == best_i || sib.pn == 0 || sib.dn == 0 {
+                let end = self.child_arena.len();
+                for idx in child_start..end {
+                    if idx == best_slot {
+                        continue;
+                    }
+                    let (pn, dn, bh1, bh2, atk_bits, def_bits) = {
+                        let sib = &self.child_arena[idx];
+                        (
+                            sib.pn,
+                            sib.dn,
+                            sib.board_hash,
+                            sib.board_hash2,
+                            sib.atk_bits,
+                            sib.def_bits,
+                        )
+                    };
+                    if pn == 0 || dn == 0 {
                         continue;
                     }
                     if let LookupHit::Disproven {
                         atk_cap,
                         def_need,
                         via_dom,
-                    } = self.tt.lookup_keys(
-                        sib.board_hash,
-                        sib.board_hash2,
-                        sib.atk_bits,
-                        sib.def_bits,
-                        false,
-                        true,
-                    ) {
+                    } = self
+                        .tt
+                        .lookup_keys(bh1, bh2, atk_bits, def_bits, false, true)
+                    {
                         if via_dom {
                             self.dom_disproof_hits += 1;
                         }
+                        let sib = &mut self.child_arena[idx];
                         sib.pn = INF;
                         sib.dn = 0;
                         sib.hd = false;
@@ -3020,5 +3116,84 @@ mod tests {
         terminal.sort();
         exported.sort();
         assert_eq!(exported, terminal);
+    }
+
+    #[test]
+    fn child_arena_always_truncates_to_empty_on_mate_nomate_and_abort() {
+        for (sfen, budget, expect_verdict) in [
+            ("4k4/9/4P4/9/9/9/9/9/9 b G 1", 100_000, TtRawVerdict::Mate),
+            ("4k4/9/9/9/9/9/9/9/9 b P 1", 200_000, TtRawVerdict::NoMate),
+            (
+                "9/9/9/9/4k4/9/9/9/4R4 b - 1",
+                200_000,
+                TtRawVerdict::Unknown,
+            ),
+            (
+                "4k4/9/9/9/9/9/9/9/9 b B4G2S9P2rb2s4n4l9p 1",
+                500,
+                TtRawVerdict::Unknown,
+            ),
+        ] {
+            let board = Board::from_sfen(sfen).unwrap();
+            let mut solver = TtSolver::with_clusters_for_test(64);
+            solver.configure(true, true, budget, None, None);
+            let stats = solver.solve(&board);
+            assert_eq!(stats.verdict, expect_verdict, "sfen={sfen}");
+            assert!(
+                solver.child_arena.is_empty(),
+                "child_arena leaked {} entries after solve on {sfen}",
+                solver.child_arena.len()
+            );
+        }
+    }
+
+    #[test]
+    fn fused_single_pass_second_val_matches_multipass_with_blocked_and_path_cycles() {
+        // Synthetic verification that tracking `(min1_val, min1_idx, min2_val)`
+        // over all children while selecting `best_i` over eligible children
+        // reproduces the exact `second_val` of the multi-pass loop even when
+        // the global minimum child is `reprove_blocked`, on `path`, or tied.
+        let cases: &[&[(u32, bool)]] = &[
+            &[(2, false)],
+            &[(2, false), (2, false)],
+            &[(2, true), (5, false), (7, false)],
+            &[(5, false), (2, true), (7, false)],
+            &[(2, true), (2, false), (9, false)],
+            &[(INF, false), (INF, false)],
+            &[(3, true), (3, true), (4, false), (4, false)],
+        ];
+        for &case in cases {
+            let mut best_i: Option<usize> = None;
+            let mut best_key = INF;
+            let mut min1_val = INF;
+            let mut min1_idx: Option<usize> = None;
+            let mut min2_val = INF;
+            for (i, &(k, blocked)) in case.iter().enumerate() {
+                if k < min1_val {
+                    min2_val = min1_val;
+                    min1_val = k;
+                    min1_idx = Some(i);
+                } else if k < min2_val {
+                    min2_val = k;
+                }
+                if !blocked && k < best_key {
+                    best_key = k;
+                    best_i = Some(i);
+                }
+            }
+            let Some(bi) = best_i else { continue };
+            let fused_second = if min1_idx == Some(bi) {
+                min2_val
+            } else {
+                min1_val
+            };
+            let mut ref_second = INF;
+            for (j, &(k, _)) in case.iter().enumerate() {
+                if j != bi && k < ref_second {
+                    ref_second = k;
+                }
+            }
+            assert_eq!(fused_second, ref_second, "case={case:?}, bi={bi}");
+        }
     }
 }
