@@ -319,43 +319,57 @@ fn is_dead_rank(color: Color, kind: PieceKind, rank: i32) -> bool {
     }
 }
 
-/// Promotion variants for a board move, mirroring the rules used by
-/// the original generator: both choices inside the promotion zone,
-/// promotion only when the piece would otherwise have no move.
-fn push_move_variants(out: &mut Vec<Move>, from: Square, to: Square, piece: Piece) {
+/// Stack-allocated promotion variants (at most 2 moves, zero heap allocation).
+#[inline]
+fn move_variants_stack(from: Square, to: Square, piece: Piece) -> ([Move; 2], usize) {
+    let dummy = Move {
+        from: Some(from),
+        to,
+        promote: false,
+        drop_kind: None,
+    };
     let mover = piece.color;
     let can_promote = piece.kind.promoted().is_some();
     let zone = in_promotion_zone(mover, rank_of(from)) || in_promotion_zone(mover, rank_of(to));
     if can_promote && zone {
         if is_dead_rank(mover, piece.kind, rank_of(to)) {
-            out.push(Move {
-                from: Some(from),
-                to,
-                promote: true,
-                drop_kind: None,
-            });
+            (
+                [
+                    Move {
+                        from: Some(from),
+                        to,
+                        promote: true,
+                        drop_kind: None,
+                    },
+                    dummy,
+                ],
+                1,
+            )
         } else {
-            out.push(Move {
-                from: Some(from),
-                to,
-                promote: false,
-                drop_kind: None,
-            });
-            out.push(Move {
-                from: Some(from),
-                to,
-                promote: true,
-                drop_kind: None,
-            });
+            (
+                [
+                    dummy,
+                    Move {
+                        from: Some(from),
+                        to,
+                        promote: true,
+                        drop_kind: None,
+                    },
+                ],
+                2,
+            )
         }
     } else {
-        out.push(Move {
-            from: Some(from),
-            to,
-            promote: false,
-            drop_kind: None,
-        });
+        ([dummy, dummy], 1)
     }
+}
+
+/// Promotion variants for a board move, mirroring the rules used by
+/// the original generator: both choices inside the promotion zone,
+/// promotion only when the piece would otherwise have no move.
+fn push_move_variants(out: &mut Vec<Move>, from: Square, to: Square, piece: Piece) {
+    let (mvs, len) = move_variants_stack(from, to, piece);
+    out.extend_from_slice(&mvs[..len]);
 }
 
 /// Basic drop legality on an empty square: dead rank and nifu
@@ -712,13 +726,17 @@ struct BbBoard {
 
 impl BbBoard {
     fn build(board: &Board) -> BbBoard {
+        let occ_b = board.occ(Color::Black);
+        let occ_w = board.occ(Color::White);
         let mut bb = BbBoard {
-            occ: [0; 2],
+            occ: [occ_b, occ_w],
             kind: [0; 14],
         };
-        for sq in 0..81u8 {
+        let mut all = occ_b | occ_w;
+        while all != 0 {
+            let sq = all.trailing_zeros() as u8;
+            all &= all - 1;
             if let Some(p) = board.squares[sq as usize] {
-                bb.occ[p.color as usize] |= bb_bit(sq);
                 bb.kind[p.kind as usize] |= bb_bit(sq);
             }
         }
@@ -1355,9 +1373,8 @@ pub fn checking_moves(board: &Board) -> Vec<Move> {
         return out;
     };
     let t = bb_tables();
-    // One pass: occupancy (checking_moves needs no per-kind sets)
-    // plus the mover's pieces, in ascending square order.
-    let mut occ_all: Bb = 0;
+    // Bitboard-driven piece scan: visits mover's pieces in strictly ascending square order.
+    let occ_all: Bb = board.occ(Color::Black) | board.occ(Color::White);
     let mut mover_pieces: [(Square, Piece); 40] = [(
         0,
         Piece {
@@ -1366,10 +1383,12 @@ pub fn checking_moves(board: &Board) -> Vec<Move> {
         },
     ); 40];
     let mut n_mover = 0usize;
-    for sq in 0..81u8 {
+    let mut mine = board.occ(mover);
+    while mine != 0 {
+        let sq = mine.trailing_zeros() as Square;
+        mine &= mine - 1;
         if let Some(piece) = board.squares[sq as usize] {
-            occ_all |= bb_bit(sq);
-            if piece.color == mover && n_mover < 40 {
+            if n_mover < 40 {
                 mover_pieces[n_mover] = (sq, piece);
                 n_mover += 1;
             }
@@ -1400,16 +1419,14 @@ pub fn checking_moves(board: &Board) -> Vec<Move> {
     } else {
         [0; 81]
     };
-    let mut cands: Vec<Move> = Vec::new();
     // Process one candidate destination of the piece on `sq`
     // (`is_blocker`, `b_between`, `b_slider`, `pin_bb` are the
     // per-piece values from the enclosing loop).
     macro_rules! visit_to {
         ($sq:expr, $piece:expr, $to:expr, $cand_keep:expr, $cand_prom:expr, $is_blocker:expr, $b_between:expr, $b_slider:expr, $pin_bb:expr) => {{
             let to = $to;
-            cands.clear();
-            push_move_variants(&mut cands, $sq, to, $piece);
-            for &mv in &cands {
+            let (cands, cands_len) = move_variants_stack($sq, to, $piece);
+            for &mv in &cands[..cands_len] {
                 if root_in_check {
                     let next = board.apply(mv);
                     if in_check(&next, mover) {
