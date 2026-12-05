@@ -1323,7 +1323,6 @@ pub fn specialize_proof_dag_for_controlled(
     }
 }
 
-type CoveringMemoVal = Option<(usize, Option<(Move, ProofId)>)>;
 type CoveringEntry = (StrictHandEnvelope, usize, Option<(Move, ProofId)>);
 
 #[inline(never)]
@@ -1617,6 +1616,61 @@ pub fn verify_proof_dag_covering(
     }))
 }
 
+type StrictVerifyEntry = (StrictHandEnvelope, usize, Option<(Move, ProofId)>);
+type StrictVerifyOkMap = HashMap<(ProofId, BoardCoreKey), Vec<StrictVerifyEntry>>;
+
+const MAX_DAG_HINTS: usize = 32_768;
+
+#[inline(never)]
+fn strict_verify_lookup(
+    board: &Board,
+    id: ProofId,
+    attacker: Color,
+    ok_memo: &StrictVerifyOkMap,
+    fail_memo: &HashSet<(ProofId, ExactBoardKey)>,
+) -> Option<Option<(StrictHandEnvelope, usize)>> {
+    if hands_within_standard_bounds(board) {
+        let core_key = (id, BoardCoreKey::from_board(board));
+        let cur_atk = pack_hand(board.hand(attacker));
+        let cur_def = pack_hand(board.hand(attacker.opp()));
+        if let Some(entries) = ok_memo.get(&core_key) {
+            for &(env, ub, _) in entries {
+                if env.covers(cur_atk, cur_def) {
+                    return Some(Some((env, ub)));
+                }
+            }
+        }
+    }
+    if !fail_memo.is_empty() && fail_memo.contains(&(id, ExactBoardKey::from_board(board))) {
+        return Some(None);
+    }
+    None
+}
+
+#[inline(never)]
+fn strict_verify_store_ok(
+    board: &Board,
+    id: ProofId,
+    entry: StrictVerifyEntry,
+    ok_memo: &mut StrictVerifyOkMap,
+    overflow_steps: &mut HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>>,
+) {
+    if !hands_within_standard_bounds(board) {
+        overflow_steps.insert((id, ExactBoardKey::from_board(board)), entry.2);
+        return;
+    }
+    let slot = ok_memo
+        .entry((id, BoardCoreKey::from_board(board)))
+        .or_default();
+    if slot.len() < 16 {
+        slot.push(entry);
+    } else {
+        // Audit P1: never lose PV reconstruction steps when >16 distinct
+        // envelopes collide on one `(ProofId, BoardCoreKey)`.
+        overflow_steps.insert((id, ExactBoardKey::from_board(board)), entry.2);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_dag_strict_rec(
     board: &mut Board,
@@ -1624,12 +1678,14 @@ fn verify_dag_strict_rec(
     dag: &ProofDag,
     attacker: Color,
     visiting: &mut [bool],
-    memo: &mut HashMap<(ProofId, ExactBoardKey), CoveringMemoVal>,
+    ok_memo: &mut StrictVerifyOkMap,
+    fail_memo: &mut HashSet<(ProofId, ExactBoardKey)>,
+    overflow_steps: &mut HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>>,
     mut hints: Option<&mut HashMap<ExactBoardKey, DagNodeHint>>,
     ctl: &mut Control,
     depth: usize,
     depth_capped: &mut bool,
-) -> Result<Option<usize>, StopReason> {
+) -> Result<Option<(StrictHandEnvelope, usize)>, StopReason> {
     if depth > MAX_VERIFY_DEPTH {
         *depth_capped = true;
         return Ok(None);
@@ -1639,17 +1695,20 @@ fn verify_dag_strict_rec(
     if idx >= dag.nodes.len() || visiting[idx] {
         return Ok(None);
     }
-    let bkey = ExactBoardKey::from_board(board);
-    let key = (id, bkey);
-    if let Some(cached) = memo.get(&key) {
-        return Ok(cached.map(|(ub, _)| ub));
+    if let Some(hit) = strict_verify_lookup(board, id, attacker, ok_memo, fail_memo) {
+        return Ok(hit);
     }
+    let bkey = ExactBoardKey::from_board(board);
     let cap_before = *depth_capped;
     visiting[idx] = true;
-    let computed: Result<CoveringMemoVal, StopReason> = match &dag.nodes[idx] {
+    let computed: Result<Option<StrictVerifyEntry>, StopReason> = match &dag.nodes[idx] {
         ProofDagNode::Mated => {
             if is_defend_mated(board, attacker) {
-                Ok(Some((0, None)))
+                Ok(Some((
+                    StrictHandEnvelope::for_mated(board, attacker),
+                    0,
+                    None,
+                )))
             } else {
                 Ok(None)
             }
@@ -1665,7 +1724,9 @@ fn verify_dag_strict_rec(
                     dag,
                     attacker,
                     visiting,
-                    memo,
+                    ok_memo,
+                    fail_memo,
+                    overflow_steps,
                     hints.as_deref_mut(),
                     ctl,
                     depth + 1,
@@ -1673,7 +1734,11 @@ fn verify_dag_strict_rec(
                 );
                 board.unmake_move(*mv, undo);
                 match sub {
-                    Ok(Some(sub_ub)) => Ok(Some((1 + sub_ub, Some((*mv, *child))))),
+                    Ok(Some((cenv, sub_ub))) => Ok(Some((
+                        StrictHandEnvelope::for_attack(board, attacker, *mv, cenv),
+                        1 + sub_ub,
+                        Some((*mv, *child)),
+                    ))),
                     Ok(None) => Ok(None),
                     Err(e) => Err(e),
                 }
@@ -1688,6 +1753,8 @@ fn verify_dag_strict_rec(
                     Ok(None)
                 } else {
                     let mut best: Option<(usize, Move, ProofId)> = None;
+                    let mut envs: Vec<(Move, Option<Piece>, StrictHandEnvelope)> =
+                        Vec::with_capacity(replies.len());
                     let mut failed = false;
                     let mut err: Option<StopReason> = None;
                     // Reject duplicate moves in `replies` up front (combined with
@@ -1706,6 +1773,11 @@ fn verify_dag_strict_rec(
                                 failed = true;
                                 break;
                             };
+                            let captured = if mv.from.is_some() {
+                                board.squares[mv.to as usize]
+                            } else {
+                                None
+                            };
                             let undo = board.make_move(mv);
                             let sub = verify_dag_strict_rec(
                                 board,
@@ -1713,14 +1785,16 @@ fn verify_dag_strict_rec(
                                 dag,
                                 attacker,
                                 visiting,
-                                memo,
+                                ok_memo,
+                                fail_memo,
+                                overflow_steps,
                                 hints.as_deref_mut(),
                                 ctl,
                                 depth + 1,
                                 depth_capped,
                             );
                             board.unmake_move(mv, undo);
-                            let sub_ub = match sub {
+                            let (cenv, sub_ub) = match sub {
                                 Ok(Some(v)) => v,
                                 Ok(None) => {
                                     failed = true;
@@ -1731,6 +1805,7 @@ fn verify_dag_strict_rec(
                                     break;
                                 }
                             };
+                            envs.push((mv, captured, cenv));
                             let cand_ub = 1 + sub_ub;
                             if best.as_ref().is_none_or(|(b_ub, _, _)| cand_ub > *b_ub) {
                                 best = Some((cand_ub, mv, sub_id));
@@ -1742,7 +1817,11 @@ fn verify_dag_strict_rec(
                     } else if failed {
                         Ok(None)
                     } else if let Some((b_ub, b_mv, b_id)) = best {
-                        Ok(Some((b_ub, Some((b_mv, b_id)))))
+                        Ok(Some((
+                            StrictHandEnvelope::for_defend(board, attacker, &envs),
+                            b_ub,
+                            Some((b_mv, b_id)),
+                        )))
                     } else {
                         Ok(None)
                     }
@@ -1752,33 +1831,44 @@ fn verify_dag_strict_rec(
     };
     visiting[idx] = false;
     let val = computed?;
-    if let (Some((ub, next_step)), Some(hmap)) = (val, hints) {
-        let attack_move = match &dag.nodes[idx] {
-            ProofDagNode::Attack { .. } => next_step.map(|(mv, _)| mv),
-            _ => None,
-        };
-        hmap.entry(bkey)
-            .and_modify(|cur| {
-                if ub < cur.exact_plies {
-                    *cur = DagNodeHint {
-                        exact_plies: ub,
-                        proof_id: id,
-                        attack_move,
-                    };
-                }
-            })
-            .or_insert(DagNodeHint {
-                exact_plies: ub,
-                proof_id: id,
-                attack_move,
-            });
+    if let (Some((_, ub, next_step)), Some(hmap)) = (val, hints) {
+        if hmap.len() < MAX_DAG_HINTS || hmap.contains_key(&bkey) {
+            let attack_move = match &dag.nodes[idx] {
+                ProofDagNode::Attack { .. } => next_step.map(|(mv, _)| mv),
+                _ => None,
+            };
+            hmap.entry(bkey)
+                .and_modify(|cur| {
+                    if ub < cur.exact_plies {
+                        *cur = DagNodeHint {
+                            exact_plies: ub,
+                            proof_id: id,
+                            attack_move,
+                        };
+                    }
+                })
+                .or_insert(DagNodeHint {
+                    exact_plies: ub,
+                    proof_id: id,
+                    attack_move,
+                });
+        }
     }
-    // Avoid caching a depth-cap failure as a permanent `None`, so shallower
+    // Avoid caching a depth-cap failure as a permanent failure, so shallower
     // visits to the same `(ProofId, ExactBoardKey)` are not poisoned.
-    if val.is_some() || *depth_capped == cap_before {
-        memo.insert(key, val);
+    match val {
+        Some(entry) => {
+            let (env, ub, _) = entry;
+            strict_verify_store_ok(board, id, entry, ok_memo, overflow_steps);
+            Ok(Some((env, ub)))
+        }
+        None => {
+            if *depth_capped == cap_before {
+                fail_memo.insert((id, bkey));
+            }
+            Ok(None)
+        }
     }
-    Ok(val.map(|(ub, _)| ub))
 }
 
 fn verify_dag_strict_impl(
@@ -1790,16 +1880,21 @@ fn verify_dag_strict_impl(
 ) -> Result<Option<VerifiedProof>, StopReason> {
     let start_nodes = ctl.nodes_used();
     let mut visiting = vec![false; dag.nodes.len()];
-    let mut memo: HashMap<(ProofId, ExactBoardKey), CoveringMemoVal> = HashMap::new();
+    let mut ok_memo: StrictVerifyOkMap = HashMap::new();
+    let mut fail_memo: HashSet<(ProofId, ExactBoardKey)> = HashSet::new();
+    let mut overflow_steps: HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>> =
+        HashMap::new();
     let mut work = board.clone();
     let mut depth_capped = false;
-    let Some(upper_bound) = verify_dag_strict_rec(
+    let Some((_, upper_bound)) = verify_dag_strict_rec(
         &mut work,
         dag.root,
         dag,
         attacker,
         &mut visiting,
-        &mut memo,
+        &mut ok_memo,
+        &mut fail_memo,
+        &mut overflow_steps,
         hints,
         ctl,
         0,
@@ -1812,17 +1907,41 @@ fn verify_dag_strict_impl(
     let mut cur_board = board.clone();
     let mut cur_id = dag.root;
     while pv.len() <= upper_bound {
-        let Some(Some((_, next_step))) = memo.get(&(cur_id, ExactBoardKey::from_board(&cur_board)))
-        else {
-            break;
+        let next_step = if hands_within_standard_bounds(&cur_board) {
+            let core_key = (cur_id, BoardCoreKey::from_board(&cur_board));
+            let cur_atk = pack_hand(cur_board.hand(attacker));
+            let cur_def = pack_hand(cur_board.hand(attacker.opp()));
+            ok_memo
+                .get(&core_key)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|&&(env, _, _)| env.covers(cur_atk, cur_def))
+                        .map(|&(_, _, step)| step)
+                })
+                .or_else(|| {
+                    overflow_steps
+                        .get(&(cur_id, ExactBoardKey::from_board(&cur_board)))
+                        .copied()
+                })
+                .flatten()
+        } else {
+            overflow_steps
+                .get(&(cur_id, ExactBoardKey::from_board(&cur_board)))
+                .copied()
+                .flatten()
         };
         let Some((mv, next_id)) = next_step else {
             break;
         };
-        pv.push(*mv);
-        cur_board.make_move(*mv);
-        cur_id = *next_id;
+        pv.push(mv);
+        cur_board.make_move(mv);
+        cur_id = next_id;
     }
+    debug_assert!(
+        pv.len() == upper_bound && is_defend_mated(&cur_board, attacker),
+        "verify_dag_strict PV must terminate in checkmate at upper_bound"
+    );
     Ok(Some(VerifiedProof {
         upper_bound,
         pv,
@@ -2584,5 +2703,101 @@ mod strict_hand_envelope_audit_tests {
             checked >= 32,
             "must verify at least 32 reachable DAG states"
         );
+    }
+
+    #[test]
+    fn audit_p1_strict_verify_over_max_hand_disables_envelope_sharing() {
+        // Artificial board with 3 rooks in defender hand (> MAX_HAND[Rook] == 2).
+        let mut board = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 w r 1").unwrap();
+        board.hand_white[HandKind::Rook as usize] = 3;
+        assert!(!hands_within_standard_bounds(&board));
+        let id = ProofId(1);
+        let mv = Move::from_usi("R*5e").unwrap();
+        let env = StrictHandEnvelope::exact(&board, Color::Black);
+        let mut ok_memo = HashMap::new();
+        let mut overflow = HashMap::new();
+        strict_verify_store_ok(
+            &board,
+            id,
+            (env, 1, Some((mv, ProofDag::MATED_ID))),
+            &mut ok_memo,
+            &mut overflow,
+        );
+        assert!(
+            ok_memo.is_empty(),
+            "over-MAX_HAND boards must not populate strict ok_memo"
+        );
+        // The step is preserved exactly in overflow_steps instead.
+        assert_eq!(
+            overflow.get(&(id, ExactBoardKey::from_board(&board))),
+            Some(&Some((mv, ProofDag::MATED_ID)))
+        );
+        let fail_memo = HashSet::new();
+        assert!(strict_verify_lookup(&board, id, Color::Black, &ok_memo, &fail_memo).is_none());
+    }
+
+    #[test]
+    fn audit_p1_strict_verify_overflow_preserves_steps_past_16_entries() {
+        let mut board = Board::from_sfen("8k/9/8P/9/9/9/9/9/4K2R1 b G 1").unwrap();
+        let id = ProofId(1);
+        let mv = Move::from_usi("G*1b").unwrap();
+        let mut ok_memo = HashMap::new();
+        let mut overflow = HashMap::new();
+        for p in 0..18u8 {
+            board.hand_white[HandKind::Pawn as usize] = p;
+            let env = StrictHandEnvelope::exact(&board, Color::Black);
+            strict_verify_store_ok(
+                &board,
+                id,
+                (env, 1, Some((mv, ProofDag::MATED_ID))),
+                &mut ok_memo,
+                &mut overflow,
+            );
+        }
+        assert_eq!(ok_memo.values().next().unwrap().len(), 16);
+        assert_eq!(overflow.len(), 2);
+        // The 18th hand (p = 17) must be retrievable via overflow_steps.
+        assert_eq!(
+            overflow.get(&(id, ExactBoardKey::from_board(&board))),
+            Some(&Some((mv, ProofDag::MATED_ID)))
+        );
+    }
+
+    #[test]
+    fn audit_p1_strict_verify_over_max_hand_end_to_end() {
+        // z076 solved by the sh-rust engine; inflating the attacker's gold
+        // hand past MAX_HAND (5 > 4) must not change the strict verdict,
+        // the upper bound, or PV completeness (steps now route through
+        // overflow_steps on out-of-bounds boards).
+        let board =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let res = crate::engine::solve_with_engine(
+            &board,
+            &crate::engine::EngineConfig {
+                kind: crate::engine::EngineKind::ShRust,
+                tt_mb: 32,
+                visit_budget: 2_000_000,
+                timeout_ms: Some(10_000),
+                verify_independently: true,
+                ..crate::engine::EngineConfig::default()
+            },
+        );
+        assert_eq!(res.verdict, crate::engine::EngineVerdict::Mate);
+        let dag = res.proof_dag.expect("z076 ProofDag");
+        let vp = verify_proof_dag_strict(&board, &dag, Color::Black, &mut Control::unlimited())
+            .unwrap()
+            .expect("z076 DAG must pass strict verifier");
+        assert_eq!(vp.pv.len(), vp.upper_bound);
+        assert!(crate::solver::verify_pv(&board, &vp.pv));
+
+        let mut over = board.clone();
+        over.hand_black[HandKind::Gold as usize] = 5;
+        assert!(!hands_within_standard_bounds(&over));
+        let vp_over = verify_proof_dag_strict(&over, &dag, Color::Black, &mut Control::unlimited())
+            .unwrap()
+            .expect("over-MAX_HAND board must still pass strict verifier");
+        assert_eq!(vp_over.upper_bound, vp.upper_bound);
+        assert_eq!(vp_over.pv.len(), vp_over.upper_bound);
+        assert!(crate::solver::verify_pv(&over, &vp_over.pv));
     }
 }
