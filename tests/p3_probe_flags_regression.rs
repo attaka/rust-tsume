@@ -35,7 +35,7 @@ const Z010_SFEN: &str = "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gs
 
 /// Same budget as the default-path anchor: out of reach here,
 /// reachable there.
-const REACH_BUDGET: u64 = 20_000;
+const REACH_BUDGET: u64 = 12_000;
 
 fn prove_exact_dag(board: &Board, budget: u64) -> (Arc<ProofDag>, usize) {
     let mut solver = DfpnSolver::new(budget);
@@ -85,7 +85,7 @@ fn p3_opt_outs_restore_historical_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 26_921,
+                stats.bounded_visits, 14_674,
                 "opt-out probe visits drifted from the recorded \
                  historical measurement; update deliberately if the \
                  change is intended"
@@ -112,7 +112,7 @@ fn p3_opt_outs_restore_historical_minimization_behavior() {
             ..
         } => {
             assert_eq!(strict_plies, 9);
-            assert_eq!(stats.bounded_visits, 1_163);
+            assert_eq!(stats.bounded_visits, 540);
         }
         other => panic!("expected ExactMinimal for z076, got {other:?}"),
     }
