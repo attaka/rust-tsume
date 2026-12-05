@@ -42,6 +42,10 @@ research-tt-raw = []
 # tests/tt_fault_injection_tests.rs). Never enable in production
 # builds; the injection entry point does not exist without it.
 fault-injection = []
+# Optional C FFI backend wrapping vendored shtsume v1.2.7e (MIT License).
+# Used for Phase SH-2/SH-3 apples-to-apples benchmarking and hybrid research;
+# never changes the default rust-tsume solver.
+sh-native = []
 
 # The certification-cost benchmark observes the raw search, so it is a
 # research tool and only builds with the research feature.
