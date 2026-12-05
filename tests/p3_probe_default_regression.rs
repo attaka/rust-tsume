@@ -34,10 +34,11 @@ use std::sync::Arc;
 const Z076_SFEN: &str = "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1";
 const Z010_SFEN: &str = "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1";
 
-/// Node budget at which the historical opt-out configuration leaves z010
-/// Incomplete while the default configuration (with mate-in-3 leaf solver)
-/// reaches ExactMinimal.
-const REACH_BUDGET: u64 = 12_000;
+/// Node budget at which the historical configuration leaves z010
+/// Incomplete but the default (D1+D3) configuration reaches
+/// ExactMinimal (measured on main `9f071cb8` + PR #146: historical
+/// needs ~27.8k steps total, D1+D3 ~14.7k).
+const REACH_BUDGET: u64 = 20_000;
 
 fn prove_exact_dag(board: &Board, budget: u64) -> (Arc<ProofDag>, usize) {
     let mut solver = DfpnSolver::new(budget);
@@ -87,7 +88,7 @@ fn p3_defaults_on_keep_adopted_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 9_099,
+                stats.bounded_visits, 13_860,
                 "default-path probe visits drifted; if this change is \
                  deliberate, update the anchor and the PR record"
             );
@@ -114,7 +115,7 @@ fn p3_defaults_on_keep_adopted_minimization_behavior() {
             ..
         } => {
             assert_eq!(strict_plies, 9);
-            assert_eq!(stats.bounded_visits, 537);
+            assert_eq!(stats.bounded_visits, 1_066);
         }
         other => panic!("expected ExactMinimal for z076, got {other:?}"),
     }
