@@ -1927,6 +1927,20 @@ pub fn minimize_strict_mate_with_bounds(
     // Main KH loop: first obtain a verified proof at `norm_ub` if none was
     // valid on entry, then repeatedly probe `best_plies - 2`.
     let mut need_initial_verify = best_proof.is_none();
+
+    // Stall-triggered adaptive bottom-up lower-bound warm-up for deep targets
+    // (`target_plies >= 13`). Fast problems that finish within the initial
+    // `250_000`-visit probe slice pay zero warm-up overhead; only when a deep
+    // probe stalls past `250_000` visits do we run cheap shallow probes
+    // `w = 5, 7, 9, ..., target_plies - 2` (capped at `250_000` visits each)
+    // to either certify a shorter mate immediately or populate `BoundedTt`
+    // with `UNBOUNDED`/`w`-bounded disproofs and `best_mv` refutation hints.
+    // Disable via `RT_MIN_BOTTOM_UP_WARMUP=0`.
+    let bottom_up_enabled = std::env::var("RT_MIN_BOTTOM_UP_WARMUP")
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(true);
+    let mut bottom_up_done = false;
+
     loop {
         if let Err(r) = ctl.check_now() {
             stats.disproof_entries = bounds.disproof_entries();
@@ -1962,6 +1976,137 @@ pub fn minimize_strict_mate_with_bounds(
         };
 
         let rem = MateLen::from_plies(target_plies);
+        if bottom_up_enabled && !bottom_up_done && !need_initial_verify && target_plies >= 13 {
+            const STALL_PROBE_BUDGET: u64 = 2_000_000;
+            const WARMUP_STEP_BUDGET: u64 = 250_000;
+            const MAX_WARMUP_PLIES: usize = 13;
+            if stats.iterations > 0 {
+                tt.next_generation();
+            }
+            let mut probe_ctl = ctl.sub_budget(STALL_PROBE_BUDGET);
+            let (probe_stop, probe_visits, probe_nodes, probe_ph, probe_dh) = {
+                let mut solver =
+                    shortest_tt::BoundedTtDfpn::new(&mut tt, bounds, use_guidance, &mut probe_ctl);
+                let res = solver.solve(board, true, rem);
+                (
+                    res.stop_reason,
+                    solver.visits,
+                    solver.stored_entries(),
+                    solver.proof_reuse_hits,
+                    solver.disproof_reuse_hits,
+                )
+            };
+            ctl.absorb_child(&probe_ctl);
+            stats.bounded_visits += probe_visits;
+            stats.bounded_nodes = stats.bounded_nodes.max(probe_nodes);
+            stats.proof_reuse_hits += probe_ph;
+            stats.disproof_reuse_hits += probe_dh;
+            if probe_stop == Some(StopReason::NodeBudget) && ctl.check_now().is_ok() {
+                bottom_up_done = true;
+                let mut last_clean_disproven: Option<usize> = None;
+                let mut w = 5usize;
+                while w <= MAX_WARMUP_PLIES && w + 2 < best_plies {
+                    if ctl.check_now().is_err() {
+                        break;
+                    }
+                    tt.next_generation();
+                    stats.iterations += 1;
+                    let w_rem = MateLen::from_plies(w);
+                    let mut sub_ctl = ctl.sub_budget(WARMUP_STEP_BUDGET);
+                    let (pn, dn, hd, stop_reason, visits, nodes_len, p_hits, d_hits, extracted_dag) = {
+                        let mut solver = shortest_tt::BoundedTtDfpn::new(
+                            &mut tt,
+                            bounds,
+                            use_guidance,
+                            &mut sub_ctl,
+                        );
+                        let res = solver.solve(board, true, w_rem);
+                        let dag = if res.pn == 0 && res.stop_reason.is_none() {
+                            solver.extract_proof_dag(board, w_rem).ok().flatten()
+                        } else {
+                            None
+                        };
+                        (
+                            res.pn,
+                            res.dn,
+                            res.hd,
+                            res.stop_reason,
+                            solver.visits,
+                            solver.stored_entries(),
+                            solver.proof_reuse_hits,
+                            solver.disproof_reuse_hits,
+                            dag,
+                        )
+                    };
+                    ctl.absorb_child(&sub_ctl);
+                    stats.bounded_visits += visits;
+                    stats.bounded_nodes = stats.bounded_nodes.max(nodes_len);
+                    stats.proof_reuse_hits += p_hits;
+                    stats.disproof_reuse_hits += d_hits;
+                    if pn == 0 && stop_reason.is_none() {
+                        if let Some(d) = extracted_dag {
+                            let dag = Arc::new(d);
+                            if let Ok(Some((vp, hints))) =
+                                verify_and_index_proof_dag_strict(board, &dag, attacker, ctl)
+                            {
+                                if vp.upper_bound <= w && vp.upper_bound >= 1 {
+                                    best_plies = if vp.upper_bound.is_multiple_of(2) {
+                                        vp.upper_bound - 1
+                                    } else {
+                                        vp.upper_bound
+                                    };
+                                    best_pv = Some(vp.pv);
+                                    best_proof = Some(Arc::clone(&dag));
+                                    let use_dom = bounds.use_dominance();
+                                    for (k, h) in hints {
+                                        bounds.record_proven(
+                                            k,
+                                            MateLen::from_plies(h.exact_plies),
+                                            Some((Arc::clone(&dag), h.proof_id, h.attack_move)),
+                                        );
+                                        if use_guidance {
+                                            tt.seed_proof_entry(
+                                                attacker,
+                                                use_dom,
+                                                &k,
+                                                h.exact_plies,
+                                                h.attack_move,
+                                            );
+                                        }
+                                    }
+                                    let certified_minimal = best_plies == 1
+                                        || last_clean_disproven
+                                            == Some(best_plies.saturating_sub(2));
+                                    if certified_minimal {
+                                        if let (Some(pv), Some(proof_dag)) =
+                                            (best_pv.clone(), best_proof.clone())
+                                        {
+                                            if verify_pv_for(board, &pv, attacker) {
+                                                stats.disproof_entries = bounds.disproof_entries();
+                                                stats.proof_entries = bounds.proof_entries();
+                                                return ShortestOutcome::ExactMinimal {
+                                                    strict_plies: best_plies,
+                                                    pv,
+                                                    proof_dag,
+                                                    stats,
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    } else if dn == 0 && !hd && stop_reason.is_none() {
+                        last_clean_disproven = Some(w);
+                        w += 2;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
         if stats.iterations > 0 {
             tt.next_generation();
         }
