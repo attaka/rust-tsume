@@ -90,7 +90,9 @@ fn extract_sh_native_dag_rec(
     dag: &mut ProofDag,
     memo: &mut HashMap<ExactBoardKey, ProofId>,
     on_stack: &mut HashSet<ExactBoardKey>,
-    fallback: &mut ShRustSolver,
+    fallback: &mut Option<ShRustSolver>,
+    attacker: crate::piece::Color,
+    deadline: Option<Instant>,
     ctl: &mut Control,
     depth: usize,
 ) -> Result<Option<ProofId>, StopReason> {
@@ -126,6 +128,8 @@ fn extract_sh_native_dag_rec(
                         memo,
                         on_stack,
                         fallback,
+                        attacker,
+                        deadline,
                         ctl,
                         depth + 1,
                     );
@@ -172,6 +176,8 @@ fn extract_sh_native_dag_rec(
                     memo,
                     on_stack,
                     fallback,
+                    attacker,
+                    deadline,
                     ctl,
                     depth + 1,
                 );
@@ -185,12 +191,13 @@ fn extract_sh_native_dag_rec(
 
         // 3. Fallback: if `g_tbase` missed this OR node (e.g., defender evasion
         //    omitted by `invalid_drops`, or TT GC eviction), prove and extract
-        //    this subtree on demand with `ShRustSolver` avoiding `on_stack`.
+        //    this subtree on demand with a lazily-allocated `ShRustSolver`.
         if found.is_none() && !checks.is_empty() {
-            // Temporarily remove `key` from `on_stack` so `prove_or_into_dag`
-            // can re-insert it cleanly under its own recursion guard.
+            let fb = fallback.get_or_insert_with(|| {
+                ShRustSolver::with_deadline(attacker, 4, 1_000_000, deadline)
+            });
             on_stack.remove(&key);
-            let sub = fallback.prove_or_into_dag(board, dag, memo, on_stack, ctl, depth);
+            let sub = fb.prove_or_into_dag(board, dag, memo, on_stack, ctl, depth);
             on_stack.insert(key);
             found = sub?;
         }
@@ -207,14 +214,14 @@ fn extract_sh_native_dag_rec(
 
 fn extract_sh_native_proof_dag(
     root: &Board,
-    tt_mb: usize,
+    _tt_mb: usize,
     deadline: Option<Instant>,
     ctl: &mut Control,
 ) -> Result<Option<ProofDag>, StopReason> {
     let mut dag = ProofDag::new();
     let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
     let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
-    let mut fallback = ShRustSolver::with_deadline(root.turn, tt_mb.min(32), 1_000_000, deadline);
+    let mut fallback: Option<ShRustSolver> = None;
     let mut work = root.clone();
     let Some(root_id) = extract_sh_native_dag_rec(
         &mut work,
@@ -223,6 +230,8 @@ fn extract_sh_native_proof_dag(
         &mut memo,
         &mut on_stack,
         &mut fallback,
+        root.turn,
+        deadline,
         ctl,
         0,
     )?
@@ -264,6 +273,7 @@ pub fn solve_sh_native(board: &Board, cfg: &EngineConfig) -> EngineResult {
             &mut raw as *mut ShFfiResult,
         );
     }
+    let search_us = t0.elapsed().as_micros() as u64;
 
     let raw_verdict = match raw.verdict {
         1 => EngineVerdict::Mate,
@@ -360,6 +370,7 @@ pub fn solve_sh_native(board: &Board, cfg: &EngineConfig) -> EngineResult {
         pv: final_pv,
         nodes: raw.nodes,
         tt_entries: raw.tt_entries,
+        search_us,
         elapsed_us,
         verified,
         proof_dag,
