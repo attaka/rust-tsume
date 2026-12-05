@@ -924,7 +924,10 @@ fn scc_conditioned_known_completeness_ceiling() {
     };
     let (v, visits) = GraphDfpn::with_mode(&g, cfg, GMode::SccConditioned).solve_root();
     assert_eq!(v, GVerdict::Unknown);
-    assert_eq!(visits, 146_557, "step-cap freeze point (F11)");
+    assert_eq!(
+        visits, 147_138,
+        "step-cap freeze point (F11, updated after fixing children[0] duplicate scan)"
+    );
 }
 
 // ---------------------------------------------------------------------------
