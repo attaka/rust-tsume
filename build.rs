@@ -61,7 +61,14 @@ fn build_sh_native() {
         let src = sh_src_dir.join(name);
         let obj = out_dir.join(format!("sh_{name}.o"));
         let status = Command::new(&cc)
-            .args(["-std=c11", "-O3", "-w", "-c"])
+            .args([
+                "-std=gnu11",
+                "-D_POSIX_C_SOURCE=200809L",
+                "-D_DEFAULT_SOURCE",
+                "-O3",
+                "-w",
+                "-c",
+            ])
             .arg(&src)
             .arg("-o")
             .arg(&obj)
@@ -73,7 +80,14 @@ fn build_sh_native() {
 
     let ffi_obj = out_dir.join("sh_ffi.o");
     let status = Command::new(&cc)
-        .args(["-std=c11", "-O3", "-w", "-I"])
+        .args([
+            "-std=gnu11",
+            "-D_POSIX_C_SOURCE=200809L",
+            "-D_DEFAULT_SOURCE",
+            "-O3",
+            "-w",
+            "-I",
+        ])
         .arg(manifest_dir.join("third_party"))
         .arg("-I")
         .arg(&sh_src_dir)
