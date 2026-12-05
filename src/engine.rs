@@ -257,4 +257,68 @@ mod tests {
         assert!(!res2.verified);
         assert!(res2.proof_dag.is_none());
     }
+
+    #[test]
+    fn strict_hand_envelope_rejects_tampered_z147_dag() {
+        let board = Board::from_sfen(Z147).unwrap();
+        let cfg = EngineConfig {
+            kind: EngineKind::ShRust,
+            tt_mb: 32,
+            visit_budget: 2_000_000,
+            timeout_ms: Some(10_000),
+            verify_independently: true,
+            ..EngineConfig::default()
+        };
+        let res = solve_with_engine(&board, &cfg);
+        assert_eq!(res.verdict, EngineVerdict::Mate);
+        let orig = res.proof_dag.expect("Z147 ProofDag");
+        assert_eq!(
+            check_proof_dag_for_controlled(&board, &orig, board.turn, &mut Control::unlimited()),
+            Ok(true)
+        );
+        // Tamper with a Defend node by dropping one legal evasion reply.
+        let mut tampered = (*orig).clone();
+        let mut mutated = false;
+        for node in &mut tampered.nodes {
+            if let crate::proof::ProofDagNode::Defend { replies } = node {
+                if replies.len() > 1 {
+                    replies.pop();
+                    mutated = true;
+                    break;
+                }
+            }
+        }
+        assert!(mutated, "must find a Defend node with >1 replies");
+        assert_eq!(
+            check_proof_dag_for_controlled(
+                &board,
+                &tampered,
+                board.turn,
+                &mut Control::unlimited()
+            ),
+            Ok(false),
+            "tampered ProofDag with missing evasion must be rejected"
+        );
+    }
+
+    #[test]
+    fn muso_030_reproduces_true_29p_minimal_bound() {
+        let board =
+            Board::from_sfen("3+P5/5s1k1/5p3/7b1/3L1B3/3L5/3L5/3R5/9 b G2Pr3g3s4nl14p 1").unwrap();
+        let sr = solve_with_engine(
+            &board,
+            &EngineConfig {
+                kind: EngineKind::ShRust,
+                tt_mb: 32,
+                visit_budget: 2_000_000,
+                timeout_ms: Some(5_000),
+                verify_independently: true,
+                ..EngineConfig::default()
+            },
+        );
+        assert_eq!(sr.verdict, EngineVerdict::Mate);
+        assert!(sr.verified);
+        assert_eq!(sr.proven_bound, Some(29));
+        assert_eq!(sr.pv.len(), 29);
+    }
 }
