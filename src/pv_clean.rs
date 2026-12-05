@@ -478,12 +478,17 @@ impl<'a> LineSearch<'a> {
     /// most of (shedding surplus), then other moves, captures last.
     fn ordered_checks(&self, board: &Board) -> Vec<Move> {
         let mut moves = checking_moves(board);
-        if let Some(&dag_mv) = self.pos_attack_move.get(&board.key()) {
+        let has_dag_first = if let Some(&dag_mv) = self.pos_attack_move.get(&board.key()) {
             if let Some(pos) = moves.iter().position(|&m| m == dag_mv) {
                 moves.remove(pos);
                 moves.insert(0, dag_mv);
+                true
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
         if moves.len() > 1 {
             let hand = *board.hand(self.attacker);
             let key = |mv: &Move| -> (usize, usize) {
@@ -505,11 +510,15 @@ impl<'a> LineSearch<'a> {
                     }
                 }
             };
-            let dag_first = moves[0];
-            let mut rest: Vec<Move> = moves.drain(1..).collect();
-            rest.sort_by_key(|mv| key(mv));
-            moves = vec![dag_first];
-            moves.extend(rest);
+            if has_dag_first {
+                let dag_first = moves[0];
+                let mut rest: Vec<Move> = moves.drain(1..).collect();
+                rest.sort_by_key(|mv| key(mv));
+                moves = vec![dag_first];
+                moves.extend(rest);
+            } else {
+                moves.sort_by_key(|mv| key(mv));
+            }
         }
         moves
     }
@@ -650,7 +659,10 @@ impl<'a> LineSearch<'a> {
                 // within the root proof's pace: the bound minus the
                 // plies consumed up to and including this move.
                 let depth = self.target_len - k as usize;
-                let fm_k = self.root_bound.saturating_sub(depth + 1) as u8;
+                let fm_k = self
+                    .root_bound
+                    .saturating_sub(depth + 1)
+                    .min(u8::MAX as usize) as u8;
                 if !self.fm(&next, fm_k) {
                     if self.aborted {
                         break;
@@ -831,5 +843,24 @@ mod tests {
             &CleanConfig::default()
         )
         .is_none());
+    }
+
+    #[test]
+    fn stage2_large_root_bound_does_not_wrap_u8() {
+        let board = Board::from_sfen(MATE1_SURPLUS).unwrap();
+        let pv = vec![Move::from_usi("2c1b").unwrap()];
+        let mut ctl = unlimited();
+        let cleaned = clean_pv(
+            &board,
+            &pv,
+            None,
+            Some(257),
+            None,
+            None,
+            &mut ctl,
+            &CleanConfig::default(),
+        )
+        .expect("root_bound=257 must saturate to u8::MAX rather than wrap to 0");
+        assert_eq!(cleaned, vec![Move::from_usi("G*1b").unwrap()]);
     }
 }
