@@ -40,6 +40,7 @@ use crate::tt_dfpn::{
     MAX_HAND,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,12 @@ const FLAG_GEN_MASK: u8 = 0x1F << FLAG_GEN_SHIFT;
 const CLUSTER_WAYS: usize = 8;
 
 static REUSABLE_SH_TT: Mutex<Option<(usize, ShFlatTt)>> = Mutex::new(None);
+
+/// Release the cached `ShFlatTt` buffer (e.g., before allocating Phase S `BoundedTt`).
+pub fn clear_reusable_sh_tt() {
+    let mut pool = REUSABLE_SH_TT.lock().unwrap_or_else(|e| e.into_inner());
+    *pool = None;
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ShTData {
@@ -542,6 +549,7 @@ pub(crate) struct ShRustSolver {
     nodes: u64,
     visit_budget: u64,
     deadline: Option<Instant>,
+    stop: Option<Arc<AtomicBool>>,
     aborted: bool,
     path: Vec<u64>,
     path_cnt: [u16; 256],
@@ -565,6 +573,7 @@ impl ShRustSolver {
             nodes: 0,
             visit_budget,
             deadline,
+            stop: None,
             aborted: false,
             path: Vec::with_capacity(256),
             path_cnt: [0; 256],
@@ -603,6 +612,12 @@ impl ShRustSolver {
             return true;
         }
         if (self.nodes & 255) == 0 {
+            if let Some(ref flag) = self.stop {
+                if flag.load(Ordering::Relaxed) {
+                    self.aborted = true;
+                    return true;
+                }
+            }
             if let Some(dl) = self.deadline {
                 if Instant::now() >= dl {
                     self.aborted = true;
@@ -1791,6 +1806,7 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
         nodes: 0,
         visit_budget: cfg.visit_budget,
         deadline,
+        stop: cfg.stop.clone(),
         aborted: false,
         path: Vec::with_capacity(256),
         path_cnt: [0; 256],
@@ -1834,15 +1850,16 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
     } else {
         match raw_verdict {
             EngineVerdict::Mate => {
-                let mut ext_ctl = Control::new(None, deadline, Some(4_000_000));
+                let stop_ref = cfg.stop.as_deref();
+                let mut ext_ctl = Control::new(stop_ref, deadline, Some(4_000_000));
                 let cert = match solver.extract_proof_dag(board, &mut ext_ctl) {
                     Ok(Some((dag, _))) => {
-                        let mut chk_ctl = Control::new(None, deadline, Some(4_000_000));
+                        let mut chk_ctl = Control::new(stop_ref, deadline, Some(4_000_000));
                         let strict_ok =
                             check_proof_dag_for_controlled(board, &dag, board.turn, &mut chk_ctl)
                                 .unwrap_or(false);
                         let cov = if strict_ok {
-                            let mut cov_ctl = Control::new(None, deadline, Some(4_000_000));
+                            let mut cov_ctl = Control::new(stop_ref, deadline, Some(4_000_000));
                             verify_proof_dag_covering(board, &dag, board.turn, &mut cov_ctl)
                                 .ok()
                                 .flatten()
@@ -1855,7 +1872,10 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
                 };
                 if let Some((dag, vp)) = cert {
                     let extracted_pv = solver.extract_pv(board);
-                    let base_pv = if !extracted_pv.is_empty() && verify_pv(board, &extracted_pv) {
+                    let base_pv = if !extracted_pv.is_empty()
+                        && verify_pv(board, &extracted_pv)
+                        && (vp.pv.is_empty() || extracted_pv.len() <= vp.pv.len())
+                    {
                         extracted_pv
                     } else {
                         vp.pv
@@ -1903,8 +1923,9 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
                 // `verify_disproof_certificate` replays real board transitions with zero TT
                 // reliance and admits only closed defender strategies covering 100% of
                 // legal attacker checks. Any failure degrades cleanly to `Unknown`.
+                let stop_ref = cfg.stop.as_deref();
                 let attacker = solver.attacker;
-                let mut ext_ctl = Control::new(None, deadline, Some(500_000));
+                let mut ext_ctl = Control::new(stop_ref, deadline, Some(500_000));
                 let cert_ok = match extract_disproof_certificate_guided(board, &mut ext_ctl, |b| {
                     let mk = pack_hand(b.hand(attacker));
                     let (etd, _, _, _) = solver.tt.lookup(b.board_hash, b.board_hash2, true, mk, 0);
@@ -1917,7 +1938,7 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
                     }
                 }) {
                     Ok(Some(cert)) => {
-                        let mut ver_ctl = Control::new(None, deadline, Some(2_000_000));
+                        let mut ver_ctl = Control::new(stop_ref, deadline, Some(2_000_000));
                         verify_disproof_certificate(board, &cert, &mut ver_ctl).unwrap_or(false)
                     }
                     _ => false,
@@ -1969,6 +1990,7 @@ mod tests {
             search_level: 0,
             proof_only: false,
             verify_independently: true,
+            stop: None,
         }
     }
 

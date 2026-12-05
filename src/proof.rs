@@ -1830,6 +1830,7 @@ fn verify_dag_strict_impl(
     }))
 }
 
+#[allow(dead_code)]
 pub(crate) type DagHintMap = HashMap<ExactBoardKey, DagNodeHint>;
 
 /// Integrated single-pass strict certificate verification, upper-bound
@@ -1847,6 +1848,7 @@ pub fn verify_proof_dag_strict(
 
 /// Integrated single-pass strict certificate verification, upper-bound /
 /// PV extraction, and interior node hint indexing on a [`ProofDag`].
+#[allow(dead_code)]
 pub(crate) fn verify_and_index_proof_dag_strict(
     board: &Board,
     dag: &ProofDag,
@@ -1869,27 +1871,41 @@ pub(crate) struct DagNodeHint {
 }
 
 /// Traverse a verified [`ProofDag`] once from `board` under [`Control`] and
-/// map every reachable [`ExactBoardKey`] to its forced-mate `exact_plies`,
+/// map reachable [`ExactBoardKey`]s to their forced-mate `exact_plies`,
 /// `ProofId`, and (at attacker nodes) `attack_move` hint.
-#[allow(dead_code)]
+///
+/// Bounded by `MAX_INDEX_HINTS` / `MAX_INDEX_VISITS` so compact
+/// `StrictHandEnvelope`-shared DAGs (such as `z147`) cannot explode guidance
+/// memory or latency by unfolding every hand combination; every returned hint
+/// is still backed by a completely verified sub-DAG.
 pub(crate) fn index_proof_dag_controlled(
     board: &Board,
     dag: &ProofDag,
     attacker: Color,
     ctl: &mut Control,
 ) -> Result<Option<HashMap<ExactBoardKey, DagNodeHint>>, StopReason> {
+    const MAX_INDEX_HINTS: usize = 8_192;
+    const MAX_INDEX_VISITS: usize = 16_384;
+
     #[allow(clippy::too_many_arguments)]
     fn rec(
-        board: &Board,
+        board: &mut Board,
         id: ProofId,
         dag: &ProofDag,
         attacker: Color,
         visiting: &mut [bool],
         memo: &mut HashMap<(ProofId, ExactBoardKey), Option<usize>>,
         hints: &mut HashMap<ExactBoardKey, DagNodeHint>,
+        visits: &mut usize,
+        limit_hit: &mut bool,
         ctl: &mut Control,
     ) -> Result<Option<usize>, StopReason> {
         ctl.step()?;
+        if *visits >= MAX_INDEX_VISITS || hints.len() >= MAX_INDEX_HINTS {
+            *limit_hit = true;
+            return Ok(None);
+        }
+        *visits += 1;
         let idx = id.0 as usize;
         if idx >= dag.nodes.len() || visiting[idx] {
             return Ok(None);
@@ -1914,19 +1930,17 @@ pub(crate) fn index_proof_dag_controlled(
             ProofDagNode::Attack { mv, child } => {
                 if board.turn != attacker || !checking_moves(board).contains(mv) {
                     Ok(None)
-                } else if let Some(sub) = rec(
-                    &board.apply(*mv),
-                    *child,
-                    dag,
-                    attacker,
-                    visiting,
-                    memo,
-                    hints,
-                    ctl,
-                )? {
-                    Ok(Some((1 + sub, Some(*mv))))
                 } else {
-                    Ok(None)
+                    let undo = board.make_move(*mv);
+                    let sub = rec(
+                        board, *child, dag, attacker, visiting, memo, hints, visits, limit_hit, ctl,
+                    );
+                    board.unmake_move(*mv, undo);
+                    if let Some(s) = sub? {
+                        Ok(Some((1 + s, Some(*mv))))
+                    } else {
+                        Ok(None)
+                    }
                 }
             }
             ProofDagNode::Defend { replies } => {
@@ -1946,28 +1960,24 @@ pub(crate) fn index_proof_dag_controlled(
                         let mut max_sub = 0usize;
                         let mut seen = Vec::with_capacity(replies.len());
                         let mut ok = true;
-                        for (mv, sub_id) in replies {
-                            if !legal.contains(mv) || seen.contains(mv) {
+                        for &(mv, sub_id) in replies {
+                            if !legal.contains(&mv) || seen.contains(&mv) {
                                 ok = false;
                                 break;
                             }
-                            seen.push(*mv);
-                            let Some(sub) = rec(
-                                &board.apply(*mv),
-                                *sub_id,
-                                dag,
-                                attacker,
-                                visiting,
-                                memo,
-                                hints,
-                                ctl,
-                            )?
-                            else {
+                            seen.push(mv);
+                            let undo = board.make_move(mv);
+                            let sub = rec(
+                                board, sub_id, dag, attacker, visiting, memo, hints, visits,
+                                limit_hit, ctl,
+                            );
+                            board.unmake_move(mv, undo);
+                            let Some(s) = sub? else {
                                 ok = false;
                                 break;
                             };
-                            if sub > max_sub {
-                                max_sub = sub;
+                            if s > max_sub {
+                                max_sub = s;
                             }
                         }
                         if ok {
@@ -2000,24 +2010,32 @@ pub(crate) fn index_proof_dag_controlled(
                 });
             p
         });
-        memo.insert(mkey, exact);
+        if !*limit_hit {
+            memo.insert(mkey, exact);
+        }
         Ok(exact)
     }
 
     let mut visiting = vec![false; dag.nodes.len()];
     let mut memo = HashMap::new();
     let mut hints = HashMap::new();
+    let mut visits = 0usize;
+    let mut limit_hit = false;
+    let mut work = board.clone();
     match rec(
-        board,
+        &mut work,
         dag.root,
         dag,
         attacker,
         &mut visiting,
         &mut memo,
         &mut hints,
+        &mut visits,
+        &mut limit_hit,
         ctl,
     )? {
         Some(_) => Ok(Some(hints)),
+        None if limit_hit => Ok(Some(hints)),
         None => Ok(None),
     }
 }

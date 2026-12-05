@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""Formal Phase SH-6 multi-engine benchmark harness with ledger connection.
+"""Unified Phase SH-7 multi-engine benchmark harness (7 targets x 3 tiers).
 
-Compares:
-  - sh-rust (proof_only, proof_dag_only, full)
-  - sh-native (proof_only, proof_dag_only)
-  - rt-native (proof_only, proof_dag_only, full)
-  - shtsume (standalone upstream v1.2.7e USI binary)
-  - kho (KomoringHeights USI binary when --kh-bin exists, plus corpus.csv kho_fork reference)
+Unified comparison targets:
+  - main        (plain main binary via --main-bin, runs rt-native)
+  - pr173       (PR #173 binary via --pr173-bin, runs rt-native)
+  - track_af    (Track A-F integrated binary via --track-af-bin, runs rt-native)
+  - sh-rust     (latest pure-Rust SH engine)
+  - rt-native   (latest rust-tsume TT df-pn+ engine)
+  - hybrid      (Phase SH-7 P7 adaptive sh-rust -> rt-native)
+  - cooperative (Phase SH-7 P8 concurrent sh-rust + rt-native)
+  - sh-native   (vendored C shtsume FFI reference)
+  - kho         (KomoringHeights USI binary via --kh-bin)
+  - shtsume     (upstream v1.2.7e USI binary via --shtsume-bin)
 
-Records all 10 required metrics:
-  1. Solve count & solve rate
-  2. Nominal ply match rate (作意手数一致率)
-  3. Sakui sequence match rate (作意手順一致率; when `sakui_usi` / KIF moves are available)
-  4. Shortest-mate certification count (最短性認証数)
-  5. False verdict count (誤判定数)
-  6. Pure search time (純粋探索時間)
-  7. Certified total time (認証込み総時間)
-  8. Peak RSS (KiB)
-  9. Timed-out works (タイムアウト作品)
- 10. Head-to-head win/loss counts against each rival engine
+Certification tiers & timeout scope (--timeout-ms, default 10000ms):
+  - proof_only     : search only (timeout applies to search only; no independent certification)
+  - proof_dag_only : search + ProofDag/DisproofCertificate extraction + independent verification
+                     (timeout applies end-to-end across search + certification)
+  - full           : search + independent proof certification + Phase S shortest-mate certification
+                     (timeout applies end-to-end across search + proof cert + minimization)
+
+Separates all-works total time from common-solved-works time per tier, distinguishes
+timeout (`unknown`) from `nomate`, and enforces `false_verdicts == 0`.
 """
 
 from __future__ import annotations
@@ -377,22 +380,25 @@ def is_false_verdict(expected_verdict: str, got_verdict: str) -> bool:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Formal Phase SH-6 multi-engine benchmark harness")
+    ap = argparse.ArgumentParser(description="Unified Phase SH-7 multi-engine benchmark harness")
     ap.add_argument("--ledger", type=Path, default=ROOT / "bench/corpus/corpus.csv")
     ap.add_argument("--local-ledger", type=Path, default=None, help="Private corpus CSV with full 50/241 SFENs & optional sakui_usi")
     ap.add_argument("--split", default="all")
     ap.add_argument(
         "--configs",
-        default="sh-rust:proof_only,sh-rust:proof_dag_only,sh-rust:full,sh-native:proof_only,sh-native:proof_dag_only,rt-native:proof_only,rt-native:proof_dag_only,rt-native:full,shtsume:proof_only",
-        help="Comma-separated engine:mode specs (add kho:proof_only,kho:full when --kh-bin exists)",
+        default="sh-rust:proof_only,sh-rust:proof_dag_only,sh-rust:full,rt-native:proof_only,rt-native:proof_dag_only,rt-native:full,hybrid:proof_dag_only,hybrid:full,cooperative:proof_dag_only,cooperative:full,shtsume:proof_only",
+        help="Comma-separated engine:mode specs (supports main,pr173,track_af,sh-rust,rt-native,hybrid,cooperative,sh-native,kho,shtsume)",
     )
     ap.add_argument("--tt-mb", type=int, default=64)
-    ap.add_argument("--timeout-ms", type=int, default=15000)
+    ap.add_argument("--timeout-ms", type=int, default=10000)
     ap.add_argument("--visit-budget", type=int, default=100_000_000)
     ap.add_argument("--engine-bin", type=Path, default=DEFAULT_ENGINE_BIN)
+    ap.add_argument("--main-bin", type=Path, default=None, help="bench_engine_one built from plain main")
+    ap.add_argument("--pr173-bin", type=Path, default=None, help="bench_engine_one built from PR #173")
+    ap.add_argument("--track-af-bin", type=Path, default=None, help="bench_engine_one built from Track A-F integrated branch")
     ap.add_argument("--shtsume-bin", type=Path, default=DEFAULT_SHTSUME_BIN)
     ap.add_argument("--kh-bin", type=Path, default=DEFAULT_KH_BIN)
-    ap.add_argument("--out-prefix", type=Path, default=ROOT / "bench/results/sh_phase6_corpus31")
+    ap.add_argument("--out-prefix", type=Path, default=ROOT / "bench/results/sh_phase7_corpus31")
     args = ap.parse_args()
 
     ledger_path = args.local_ledger or args.ledger
@@ -401,6 +407,11 @@ def main() -> int:
         print("No problems with SFENs found.", file=sys.stderr)
         return 1
 
+    ext_rust_bins: Dict[str, Optional[Path]] = {
+        "main": args.main_bin,
+        "pr173": args.pr173_bin,
+        "track_af": args.track_af_bin,
+    }
     specs: List[Tuple[str, str]] = []
     for tok in args.configs.split(","):
         tok = tok.strip()
@@ -413,6 +424,11 @@ def main() -> int:
         if eng == "shtsume" and not args.shtsume_bin.exists():
             print(f"[skip] {tok}: shtsume binary not found at {args.shtsume_bin}", file=sys.stderr)
             continue
+        if eng in ext_rust_bins:
+            bpath = ext_rust_bins[eng]
+            if bpath is None or not bpath.exists():
+                print(f"[skip] {tok}: external binary not provided/found ({bpath})", file=sys.stderr)
+                continue
         specs.append((eng, mode))
 
     csv_path = args.out_prefix.with_suffix(".csv")
@@ -466,6 +482,12 @@ def main() -> int:
                 elif eng == "kho":
                     post = "MinLength" if mode == "full" else "None"
                     r = run_kho(args.kh_bin, sfen, args.tt_mb, args.timeout_ms, post)
+                elif eng in ext_rust_bins:
+                    bpath = ext_rust_bins[eng]
+                    assert bpath is not None
+                    r = run_rust_engine(
+                        bpath, "rt-native", mode, sfen, args.tt_mb, args.timeout_ms, args.visit_budget
+                    )
                 else:
                     r = run_rust_engine(
                         args.engine_bin, eng, mode, sfen, args.tt_mb, args.timeout_ms, args.visit_budget
@@ -548,10 +570,46 @@ def main() -> int:
             "search_ms_sum": search_sum,
             "total_ms_sum": total_sum,
             "peak_rss_kb": peak_rss,
+            "timeout_count": len(timeouts),
             "timeouts": timeouts,
+            "solved_only_total_ms": round(sum(float(r["total_ms"]) for r in solved), 1),
         }
 
-    # Head-to-head win/loss matrix (comparing sh-rust:* vs rivals on solve + total_ms)
+    # Common-solved-works time per certification tier (intersection of works solved
+    # with false_verdict == 0 by every config in the same tier).
+    tiers: Dict[str, List[str]] = {}
+    for eng, mode in specs:
+        tiers.setdefault(mode, []).append(f"{eng}:{mode}")
+    common_by_tier: Dict[str, Dict[str, object]] = {}
+    for mode, keys in tiers.items():
+        common_ids: Optional[set[str]] = None
+        for k in keys:
+            s_ids = {
+                pid
+                for pid, r in results_by_cfg[k].items()
+                if r["verdict"] in ("mate", "nomate") and r["false_verdict"] == 0
+            }
+            common_ids = s_ids if common_ids is None else (common_ids & s_ids)
+        c_list = sorted(common_ids or set())
+        per_cfg: Dict[str, Dict[str, float]] = {}
+        for k in keys:
+            per_cfg[k] = {
+                "common_search_ms": round(
+                    sum(float(results_by_cfg[k][pid]["search_ms"]) for pid in c_list), 1
+                ),
+                "common_total_ms": round(
+                    sum(float(results_by_cfg[k][pid]["total_ms"]) for pid in c_list), 1
+                ),
+            }
+            summary[k]["common_tier_n"] = len(c_list)
+            summary[k]["common_tier_total_ms"] = per_cfg[k]["common_total_ms"]
+        common_by_tier[mode] = {
+            "common_count": len(c_list),
+            "common_ids": c_list,
+            "per_config": per_cfg,
+        }
+
+    # Head-to-head win/loss matrix (comparing every config vs rivals on solve + total_ms)
     h2h: Dict[str, Dict[str, Dict[str, int]]] = {}
     cfg_keys = [f"{e}:{m}" for e, m in specs]
     for a in cfg_keys:
@@ -588,6 +646,11 @@ def main() -> int:
             }
 
     git_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True).strip()
+    timeout_scope = {
+        "proof_only": f"{args.timeout_ms}ms search-only (no independent certification or minimization)",
+        "proof_dag_only": f"{args.timeout_ms}ms end-to-end total (search + ProofDag/DisproofCertificate extraction + independent verification)",
+        "full": f"{args.timeout_ms}ms end-to-end total (search + independent proof certification + Phase S shortest-mate certification)",
+    }
     meta = {
         "git_sha": git_sha,
         "platform": platform.platform(),
@@ -595,35 +658,51 @@ def main() -> int:
         "ledger": str(ledger_path),
         "tt_mb": args.tt_mb,
         "timeout_ms": args.timeout_ms,
+        "timeout_scope": timeout_scope,
         "total_problems": total_n,
         "summary": summary,
+        "common_by_tier": common_by_tier,
         "h2h": h2h,
     }
     json_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # Emit Markdown report
+    # Emit Markdown report grouped cleanly by tier with explicit timeout scope & common-solved time
     lines = [
-        f"# Phase SH-6 Formal Benchmark ({total_n} works, TT={args.tt_mb}MiB, Timeout={args.timeout_ms}ms, git={git_sha})",
+        f"# Phase SH-7 Unified Formal Benchmark ({total_n} works, TT={args.tt_mb}MiB, Timeout={args.timeout_ms}ms, git={git_sha})",
         "",
-        "| Config | Solved | Rate | Plies Match | Sakui Match | Min Cert | False | Search Sum (ms) | Total Sum (ms) | Peak RSS (MiB) | Timeouts |",
+        "## Timeout Scope & Certification Tiers",
+        f"- `proof_only`: {timeout_scope['proof_only']}",
+        f"- `proof_dag_only`: {timeout_scope['proof_dag_only']}",
+        f"- `full`: {timeout_scope['full']}",
+        "- `nomate` (certified disproof) is strictly separated from `timeout` (`unknown`).",
+        "",
+        "| Config | Solved (M / N / TO) | Rate | Plies Match | Min Cert | False | Search Sum (ms) | All-Works Total (ms) | Common-Solved Total (ms) | Peak RSS (MiB) | Timeouts |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for cfg_key in cfg_keys:
         st = summary[cfg_key]
-        sakui_str = "N/A (private KIF)" if st["sakui_match"] is None else f"{st['sakui_match']}/{st['sakui_denom']}"
         rss_mib = f"{int(st['peak_rss_kb']) / 1024.0:.1f}"
         to_str = ", ".join(st["timeouts"]) if st["timeouts"] else "-"
+        common_str = f"{st['common_tier_total_ms']:.1f} (n={st['common_tier_n']})"
         lines.append(
-            f"| `{cfg_key}` | {st['solved']}/{st['total']} (M:{st['mates']}, N:{st['nomates']}) | {st['solve_rate_pct']}% | "
-            f"{st['plies_match']}/{st['plies_denom']} ({st['plies_match_pct']}%) | {sakui_str} | "
-            f"{st['shortest_certified']} | {st['false_verdicts']} | {st['search_ms_sum']:.1f} | {st['total_ms_sum']:.1f} | {rss_mib} | {to_str} |"
+            f"| `{cfg_key}` | {st['solved']}/{st['total']} (M:{st['mates']}, N:{st['nomates']}, TO:{st['timeout_count']}) | {st['solve_rate_pct']}% | "
+            f"{st['plies_match']}/{st['plies_denom']} ({st['plies_match_pct']}%) | "
+            f"{st['shortest_certified']} | {st['false_verdicts']} | {st['search_ms_sum']:.1f} | {st['total_ms_sum']:.1f} | {common_str} | {rss_mib} | {to_str} |"
         )
     lines.append("")
-    lines.append("## Head-to-Head (`sh-rust:proof_dag_only` and `sh-rust:proof_only` vs rivals)")
+    lines.append("## Head-to-Head (`sh-rust`, `hybrid`, `cooperative` vs rivals)")
     lines.append("")
     lines.append("| Subject | Rival | Solve W-L | Speed W-L-T (both solved) |")
     lines.append("|---|---|---:|---:|")
-    for subj in ("sh-rust:proof_only", "sh-rust:proof_dag_only", "sh-rust:full"):
+    for subj in (
+        "sh-rust:proof_only",
+        "sh-rust:proof_dag_only",
+        "sh-rust:full",
+        "hybrid:proof_dag_only",
+        "hybrid:full",
+        "cooperative:proof_dag_only",
+        "cooperative:full",
+    ):
         if subj not in h2h:
             continue
         for rival, rec in h2h[subj].items():
