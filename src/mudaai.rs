@@ -187,8 +187,28 @@ pub fn verify_line_modulo_controlled(
 /// stop flag / deadline / node budget while capping internal
 /// `mate_modulo` work at [`MATE_MODULO_NODE_BUDGET`].
 pub fn is_mate_modulo_controlled(board: &Board, ctl: &mut Control) -> Result<bool, StopReason> {
+    is_mate_modulo_capped(board, ctl, MATE_MODULO_NODE_BUDGET)
+}
+
+/// Funded form of [`is_mate_modulo_controlled`]: the internal
+/// `mate_modulo` work is capped only by the caller's own remaining
+/// node budget (shared stop flag and deadline), not by the fixed
+/// [`MATE_MODULO_NODE_BUDGET`]. The exclusion search
+/// (`crate::solver::Solver`) uses this form: its verdicts at
+/// interposition-only defender nodes rest on this check, so a fixed
+/// internal cap made the whole search abort deterministically once
+/// a position's modulo tree exceeded the cap, no matter how much
+/// budget the search itself still had (z053: abort at exactly
+/// 2,084,675 nodes for outer budgets of 20M / 200M / 500M alike).
+/// Budget or deadline exhaustion still returns `Err`, which callers
+/// must treat as "undecided", never as "not mate".
+pub fn is_mate_modulo_funded(board: &Board, ctl: &mut Control) -> Result<bool, StopReason> {
+    is_mate_modulo_capped(board, ctl, u64::MAX)
+}
+
+fn is_mate_modulo_capped(board: &Board, ctl: &mut Control, cap: u64) -> Result<bool, StopReason> {
     ctl.check_now()?;
-    let mut sub_ctl = ctl.sub_budget(MATE_MODULO_NODE_BUDGET);
+    let mut sub_ctl = ctl.sub_budget(cap);
     let mut memo = HashMap::new();
     let res = mate_modulo_ctl(board, 0, &mut memo, &mut sub_ctl);
     ctl.absorb_child(&sub_ctl);

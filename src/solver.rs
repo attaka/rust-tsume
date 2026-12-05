@@ -1,4 +1,5 @@
 use crate::board::{Board, Move};
+use crate::control::Control;
 use crate::movegen::{checking_moves, evasion_moves, is_mated, legal_moves};
 use crate::piece::Color;
 use std::collections::HashSet;
@@ -108,6 +109,16 @@ pub struct Solver {
     mate_memo: std::collections::HashMap<u64, (usize, Option<Move>)>,
     fail_memo: std::collections::HashMap<u64, usize>,
     rep_events: u64,
+    /// Count of defender nodes in the current deepening pass whose
+    /// mate-modulo verdict stayed undecided (the funded check ran
+    /// out of budget / depth). Mirrors `rep_events`: a fail verdict
+    /// whose subtree contains such a node may rest on "not mate
+    /// modulo", which is exactly what could not be decided, so it
+    /// must neither be cached (`note_fail` checks the snapshot) nor
+    /// reported as a definite `NoMateWithinDepth` — the pass result
+    /// is downgraded to `Unknown` instead. Reset per deepening pass,
+    /// like `aborted`.
+    undecided_events: u64,
     use_tt: bool,
 }
 
@@ -126,6 +137,7 @@ impl Solver {
             mate_memo: std::collections::HashMap::new(),
             fail_memo: std::collections::HashMap::new(),
             rep_events: 0,
+            undecided_events: 0,
             use_tt: true,
         }
     }
@@ -185,12 +197,15 @@ impl Solver {
         self.use_tt && self.fail_memo.get(&key).is_some_and(|&d| d >= plies_left)
     }
 
-    fn note_fail(&mut self, key: u64, plies_left: usize, rep_snapshot: u64) {
+    fn note_fail(&mut self, key: u64, plies_left: usize, rep_snapshot: u64, und_snapshot: u64) {
         if !self.use_tt || self.aborted || plies_left == 0 {
             return;
         }
         if self.rep_events != rep_snapshot {
             return; // the fail may have been caused by the current path
+        }
+        if self.undecided_events != und_snapshot {
+            return; // the fail may rest on an undecided mate-modulo verdict
         }
         if let Some(e) = self.fail_memo.get_mut(&key) {
             if plies_left > *e {
@@ -199,6 +214,23 @@ impl Solver {
         } else if self.fail_memo.len() < 2_000_000 {
             self.fail_memo.insert(key, plies_left);
         }
+    }
+
+    /// Mate-modulo verdict for an interposition-only defender node,
+    /// funded by this search's own remaining node budget and sharing
+    /// its stop flag and deadline (`mudaai::is_mate_modulo_funded`).
+    /// The work the check performs is charged back to `self.nodes`,
+    /// so the search's node limit governs the total work including
+    /// checks. `None` means the check itself stayed undecided (the
+    /// shared budget or deadline ran out, or the modulo tree exceeded
+    /// the check's depth cap): callers must treat the node as
+    /// undecided, never as "not mate modulo".
+    fn mate_modulo_verdict(&mut self, board: &Board) -> Option<bool> {
+        let remaining = self.node_limit.saturating_sub(self.nodes);
+        let mut ctl = Control::new(self.stop.as_deref(), self.deadline, Some(remaining));
+        let verdict = crate::mudaai::is_mate_modulo_funded(board, &mut ctl).ok();
+        self.nodes = self.nodes.saturating_add(ctl.nodes_used());
+        verdict
     }
 
     fn note_mate(&mut self, key: u64, pv: &[Move]) {
@@ -285,6 +317,7 @@ impl Solver {
         self.fail_memo.clear();
         self.futile_cache.clear();
         self.rep_events = 0;
+        self.undecided_events = 0;
         // One node budget spans all iterative-deepening passes (review P2:
         // go nodes N used to reset the counter per depth).
         self.nodes = 0;
@@ -292,6 +325,7 @@ impl Solver {
         let mut last_nodes = 0;
         while depth <= max_plies {
             self.aborted = false;
+            self.undecided_events = 0;
             let mut path = HashSet::new();
             path.insert(board.key());
             let found = if self.exclude_mudaai {
@@ -311,6 +345,14 @@ impl Solver {
                 return SolveResult::Unknown { nodes: self.nodes };
             }
             depth += 2;
+        }
+        if self.undecided_events > 0 {
+            // The deepest pass contains a defender node whose
+            // mate-modulo verdict stayed undecided; a definite
+            // "no mate within depth" could rest on that node, so
+            // report Unknown instead (never confuse undecided with
+            // refuted).
+            return SolveResult::Unknown { nodes: self.nodes };
         }
         SolveResult::NoMateWithinDepth { nodes: last_nodes }
     }
@@ -374,6 +416,7 @@ impl Solver {
         self.fail_memo.clear();
         self.futile_cache.clear();
         self.rep_events = 0;
+        self.undecided_events = 0;
         self.nodes = 0;
         self.aborted = false;
         let mut path = HashSet::new();
@@ -389,7 +432,9 @@ impl Solver {
                 pv,
                 nodes: self.nodes,
             },
-            None if self.aborted => SolveResult::Unknown { nodes: self.nodes },
+            None if self.aborted || self.undecided_events > 0 => {
+                SolveResult::Unknown { nodes: self.nodes }
+            }
             None => SolveResult::NoMateWithinDepth { nodes: self.nodes },
         }
     }
@@ -423,6 +468,7 @@ impl Solver {
         }
         let key0 = board.key();
         let rep0 = self.rep_events;
+        let und0 = self.undecided_events;
         if self.tt_fail_hit(key0, plies_left) {
             return None;
         }
@@ -449,7 +495,7 @@ impl Solver {
                 return Some(out);
             }
         }
-        self.note_fail(key0, plies_left, rep0);
+        self.note_fail(key0, plies_left, rep0, und0);
         None
     }
 
@@ -489,6 +535,7 @@ impl Solver {
         }
         let key0 = board.key();
         let rep0 = self.rep_events;
+        let und0 = self.undecided_events;
         if is_mated(board) {
             self.note_mate(key0, &[]);
             return Some(Vec::new());
@@ -519,18 +566,22 @@ impl Solver {
         }
         // With no real defences, whether this node may end the PV
         // here (0 plies) is decided by the mate-modulo criterion, so
-        // ask for the checked verdict. `None` means the modulo check
-        // itself ran out of budget: the position may still be mate
-        // modulo mudaai, which the ply-counting judgements below
-        // cannot be trusted to refute. In that case keep looking
-        // for a concrete mating line, but any verdict that would
-        // rest on "not mate modulo" (the 0-ply fail just below, an
-        // escaping interposition in pass 2, the all-futile
-        // termination) must stay Unknown instead of becoming a
-        // definite (and possibly cached) fail.
+        // ask for the funded verdict (funded by this search's own
+        // remaining budget: `mate_modulo_verdict`). `None` means the
+        // modulo check itself stayed undecided: the position may
+        // still be mate modulo mudaai, which the ply-counting
+        // judgements below cannot be trusted to refute. In that case
+        // keep looking for a concrete mating line, but any verdict
+        // that would rest on "not mate modulo" (the 0-ply fail just
+        // below, an escaping interposition in pass 2, the all-futile
+        // termination) must stay undecided for this branch instead
+        // of becoming a definite (and possibly cached) fail: the
+        // node is marked via `undecided_events`, sibling branches
+        // keep being explored, and the pass result is downgraded to
+        // Unknown only if its verdict would rest on such a node.
         let mut modulo_undecided = false;
         if real.is_empty() {
-            match crate::mudaai::is_mate_modulo_checked(board) {
+            match self.mate_modulo_verdict(board) {
                 Some(true) => {
                     // Mate modulo mudaai costs 0 plies by definition, so it
                     // holds even with no plies left; check it before the
@@ -544,10 +595,10 @@ impl Solver {
         }
         if plies_left == 0 {
             if modulo_undecided {
-                self.aborted = true;
+                self.undecided_events += 1;
                 return None;
             }
-            self.note_fail(key0, plies_left, rep0);
+            self.note_fail(key0, plies_left, rep0, und0);
             return None;
         }
         // Pass 1: real defences. Every one must mate; the PV follows
@@ -570,7 +621,7 @@ impl Solver {
             }
             match sub {
                 None => {
-                    self.note_fail(key0, plies_left, rep0);
+                    self.note_fail(key0, plies_left, rep0, und0);
                     return None;
                 }
                 Some(mut pv) => {
@@ -599,11 +650,11 @@ impl Solver {
                         // The escape only proves "not mate within
                         // plies_left" if the position is not mate
                         // modulo, which is exactly what could not
-                        // be decided. Stay Unknown.
-                        self.aborted = true;
+                        // be decided. Keep this branch undecided.
+                        self.undecided_events += 1;
                         return None;
                     }
-                    self.note_fail(key0, plies_left, rep0);
+                    self.note_fail(key0, plies_left, rep0, und0);
                     return None;
                 }
                 Inter::Aborted => return None,
@@ -616,20 +667,20 @@ impl Solver {
             // No real defences and every interposition futile: the
             // PV may end here only if the position is mate modulo
             // mudaai under the capture-collapsible criterion. Use
-            // the checked verdict: if the modulo check ran out of
-            // budget, the node is undecided -- never record or
+            // the funded verdict: if the modulo check stayed
+            // undecided, the node is undecided -- never record or
             // return a definite fail for it.
-            return match crate::mudaai::is_mate_modulo_checked(board) {
+            return match self.mate_modulo_verdict(board) {
                 Some(true) => {
                     self.note_mate(key0, &[]);
                     Some(Vec::new())
                 }
                 Some(false) => {
-                    self.note_fail(key0, plies_left, rep0);
+                    self.note_fail(key0, plies_left, rep0, und0);
                     None
                 }
                 None => {
-                    self.aborted = true;
+                    self.undecided_events += 1;
                     None
                 }
             };
@@ -827,6 +878,7 @@ impl Solver {
         }
         let key0 = board.key();
         let rep0 = self.rep_events;
+        let und0 = self.undecided_events;
         if self.tt_fail_hit(key0, plies_left) {
             return None;
         }
@@ -864,7 +916,7 @@ impl Solver {
                     }
                 }
             }
-            self.note_fail(key0, plies_left, rep0);
+            self.note_fail(key0, plies_left, rep0, und0);
             None
         } else {
             // Defender node: board is in check by construction.
@@ -897,7 +949,7 @@ impl Solver {
                 }
                 match sub {
                     None => {
-                        self.note_fail(key0, plies_left, rep0);
+                        self.note_fail(key0, plies_left, rep0, und0);
                         return None; // this evasion escapes
                     }
                     Some(mut pv) => {
