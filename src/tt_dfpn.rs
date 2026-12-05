@@ -961,6 +961,10 @@ pub struct TtVerifiedStats {
     /// is **not** a verdict; `verdict` is the only determination in
     /// this struct.
     pub raw: TtSearchStats,
+    /// Single-pass strict verification witness (`upper_bound`, `pv`) produced
+    /// during `certify_raw` for `TtVerifiedVerdict::Mate`, avoiding redundant
+    /// re-traversal of the exact same `ProofDag` in `DfpnSolver::solve_inner_tt`.
+    pub(crate) verified_proof: Option<crate::proof::VerifiedProof>,
 }
 
 /// Independently verify a [`DisproofCertificate`] for `root` by replaying
@@ -1312,38 +1316,32 @@ impl TtSolver {
         raw: TtSearchStats,
         ctl: &mut Control,
     ) -> Result<TtVerifiedStats, StopReason> {
-        let verdict = match raw.verdict {
+        let (verdict, verified_proof) = match raw.verdict {
             TtRawVerdict::Mate => match self.extract_proof_dag(board, ctl)? {
-                Some((dag, _root_id)) => {
-                    let checked = crate::proof::check_proof_dag_for_controlled(
-                        board,
-                        &dag,
-                        self.attacker_color,
-                        ctl,
-                    )?;
-                    let covering = crate::proof::verify_proof_dag_covering(
-                        board,
-                        &dag,
-                        self.attacker_color,
-                        ctl,
-                    )?;
-                    if checked && covering.is_some() {
-                        TtVerifiedVerdict::Mate(Arc::new(dag))
-                    } else {
-                        TtVerifiedVerdict::Unknown
-                    }
-                }
-                None => TtVerifiedVerdict::Unknown,
+                Some((dag, _root_id)) => match crate::proof::verify_proof_dag_strict(
+                    board,
+                    &dag,
+                    self.attacker_color,
+                    ctl,
+                )? {
+                    Some(vp) => (TtVerifiedVerdict::Mate(Arc::new(dag)), Some(vp)),
+                    None => (TtVerifiedVerdict::Unknown, None),
+                },
+                None => (TtVerifiedVerdict::Unknown, None),
             },
             TtRawVerdict::NoMate => match self.extract_disproof_certificate(board, ctl)? {
                 Some(cert) if verify_disproof_certificate(board, &cert, ctl)? => {
-                    TtVerifiedVerdict::NoMate(cert)
+                    (TtVerifiedVerdict::NoMate(cert), None)
                 }
-                _ => TtVerifiedVerdict::Unknown,
+                _ => (TtVerifiedVerdict::Unknown, None),
             },
-            TtRawVerdict::Unknown => TtVerifiedVerdict::Unknown,
+            TtRawVerdict::Unknown => (TtVerifiedVerdict::Unknown, None),
         };
-        Ok(TtVerifiedStats { verdict, raw })
+        Ok(TtVerifiedStats {
+            verdict,
+            raw,
+            verified_proof,
+        })
     }
 
     /// Research-only access to the raw, unverified TT search
@@ -2449,31 +2447,30 @@ impl TtSolver {
             _ => None,
         };
 
-        let mut mated_cands = Vec::new();
         let mut tt_proven_cands = Vec::new();
         for mv in checks {
             let undo = board.make_move(mv);
             let mated = !any_evasion(board);
             debug_assert_eq!(mated, is_mated(board));
-            let proven = !mated
-                && matches!(
-                    self.tt
-                        .lookup(board, self.attacker_color, false, self.use_dominance),
-                    LookupHit::Proven { .. }
-                );
-            board.unmake_move(mv, undo);
             if mated {
-                mated_cands.push(mv);
-            } else if proven {
+                board.unmake_move(mv, undo);
+                return vec![mv];
+            }
+            let proven = matches!(
+                self.tt
+                    .lookup(board, self.attacker_color, false, self.use_dominance),
+                LookupHit::Proven { .. }
+            );
+            board.unmake_move(mv, undo);
+            if proven {
                 tt_proven_cands.push(mv);
             }
         }
 
-        // Immediate 1-ply mate checks first, then TT hint, then remaining proven checks.
-        let mut out = Vec::with_capacity(1 + mated_cands.len() + tt_proven_cands.len());
-        out.extend_from_slice(&mated_cands);
+        // TT hint first, then remaining proven checks.
+        let mut out = Vec::with_capacity(tt_proven_cands.len());
         if let Some(hmv) = hint_mv {
-            if tt_proven_cands.contains(&hmv) && !out.contains(&hmv) {
+            if tt_proven_cands.contains(&hmv) {
                 out.push(hmv);
             }
         }
