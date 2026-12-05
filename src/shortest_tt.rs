@@ -367,6 +367,52 @@ impl BoundedTt {
         self.stored_entries
     }
 
+    /// Advance the replacement generation between 2-ply shortening iterations
+    /// so undecided entries from earlier `rem` values age out naturally while
+    /// all terminal (`proven_len` / `disproven_len`) bounds and `best_mv` hints
+    /// remain reusable across iterations without reallocating the table.
+    #[inline]
+    pub(super) fn next_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Seed one newly indexed proof-DAG node into the persistent table.
+    #[inline]
+    pub(super) fn seed_proof_entry(
+        &mut self,
+        attacker: Color,
+        use_dom: bool,
+        k: &ExactBoardKey,
+        exact_plies: usize,
+        attack_move: Option<Move>,
+    ) {
+        let plen = MateLen::from_plies(exact_plies);
+        if plen.is_unbounded() {
+            return;
+        }
+        let (bh1, bh2) = k.board_hashes();
+        let (atk, def) = if attacker == Color::Black {
+            (k.hand_black(), k.hand_white())
+        } else {
+            (k.hand_white(), k.hand_black())
+        };
+        self.store(
+            bh1,
+            bh2,
+            k.turn() == attacker,
+            pack_hand(atk),
+            pack_hand(def),
+            0,
+            INF,
+            MateLen::MINUS_1,
+            plen,
+            MateLen::UNBOUNDED_PLUS_1,
+            1,
+            attack_move,
+            use_dom,
+        );
+    }
+
     /// Whether S2-A aggregation is active for this table. Kept as
     /// part of the table's inspection surface for tests and future
     /// diagnostics.
@@ -1658,7 +1704,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             let mut m1_idx = usize::MAX;
             let mut m2 = INF;
 
-            let (pn_n, dn_n, settled_idx) = if is_or {
+            let (pn_n, dn_n, settled_idx, agg_live_cnt, and_defer_pen) = if is_or {
                 let mut pn_min = INF;
                 let mut dn_sum = 0u32;
                 let mut dn_live_max = 0u32;
@@ -1708,7 +1754,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 } else {
                     dn_sum
                 };
-                (pn_min, dn_n, winner)
+                (pn_min, dn_n, winner, dn_live_cnt, 0u32)
             } else {
                 let defer_pen = if deferred_remaining > 0 {
                     (deferred_remaining as u32).div_ceil(8)
@@ -1772,7 +1818,13 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 } else {
                     pn_sum
                 };
-                (pn_n, dn_min, clear_refute.or(any_refute))
+                (
+                    pn_n,
+                    dn_min,
+                    clear_refute.or(any_refute),
+                    pn_live_cnt,
+                    defer_pen,
+                )
             };
 
             if pn_n == 0 {
@@ -2060,16 +2112,42 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             let second_val = if best_i == m1_idx { m2 } else { m1 };
 
             let (bpn, bdn) = (children[best_i].pn, children[best_i].dn);
-            let (thpn_c, thdn_c) = if is_or {
-                (
-                    thpn.min(sat_add(second_val, 1)),
-                    sat_add(thdn.saturating_sub(dn_n), bdn),
-                )
+            // 1 + ε trick (Pawlewicz & Lew, ε = 1/4): give the best child a
+            // proportional cushion above `second_val` so nearly-tied children
+            // do not thrash back and forth on every visit in a DAG.
+            let min_bound = if second_val >= INF {
+                INF
             } else {
-                (
-                    sat_add(thpn.saturating_sub(pn_n), bpn),
-                    thdn.min(sat_add(second_val, 1)),
-                )
+                sat_add(sat_add(second_val, second_val >> 2), 1)
+            };
+            // Under max+count aggregation (`agg = max(live) + (#live - 1)`),
+            // the exact threshold at which `best_i` pushes the parent aggregate
+            // to `th` is `th - defer_pen - (#live - 1)`, rather than the sum
+            // inversion `th - agg + child_val` which prematurely cuts off
+            // children whose value is smaller than the current max.
+            let (thpn_c, thdn_c) = if is_or {
+                let thdn_child = if self.agg_maxcount {
+                    if thdn >= INF {
+                        INF
+                    } else {
+                        thdn.saturating_sub(agg_live_cnt.saturating_sub(1))
+                    }
+                } else {
+                    sat_add(thdn.saturating_sub(dn_n), bdn)
+                };
+                (thpn.min(min_bound), thdn_child)
+            } else {
+                let thpn_child = if self.agg_maxcount {
+                    if thpn >= INF {
+                        INF
+                    } else {
+                        thpn.saturating_sub(and_defer_pen)
+                            .saturating_sub(agg_live_cnt.saturating_sub(1))
+                    }
+                } else {
+                    sat_add(thpn.saturating_sub(pn_n), bpn)
+                };
+                (thpn_child, thdn.min(min_bound))
             };
 
             if bpn >= thpn_c || bdn >= thdn_c {
