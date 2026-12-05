@@ -2053,7 +2053,10 @@ impl TtSolver {
                     }
                     (atk_need, def_cap, None)
                 };
-                let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                let amount = self
+                    .visits
+                    .saturating_sub(visits_at_entry)
+                    .clamp(1, u64::from(u32::MAX)) as u32;
                 let (ha, hd) = if self.use_dominance {
                     (pack_hand(&atk_need), pack_hand(&def_cap))
                 } else {
@@ -2112,7 +2115,10 @@ impl TtSolver {
                         } else {
                             atk_cap = cur_atk;
                         }
-                        let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                        let amount =
+                            self.visits
+                                .saturating_sub(visits_at_entry)
+                                .clamp(1, u64::from(u32::MAX)) as u32;
                         if reprove_avoid.is_none() {
                             let (ha, hd) = if self.use_dominance {
                                 (pack_hand(&atk_cap), pack_hand(&def_need))
@@ -2142,7 +2148,11 @@ impl TtSolver {
                     if !c.hd {
                         if let Some((c_cap, c_need)) = c.dh {
                             let def_need = adjust_def_hand_back_and(c.mv, c.captured, c_need);
-                            let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                            let amount = self
+                                .visits
+                                .saturating_sub(visits_at_entry)
+                                .clamp(1, u64::from(u32::MAX))
+                                as u32;
                             if reprove_avoid.is_none() {
                                 let (ha, hd) = if self.use_dominance {
                                     (pack_hand(&c_cap), pack_hand(&def_need))
@@ -2171,7 +2181,10 @@ impl TtSolver {
             }
 
             if pn_n >= thpn || dn_n >= thdn {
-                let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                let amount = self
+                    .visits
+                    .saturating_sub(visits_at_entry)
+                    .clamp(1, u64::from(u32::MAX)) as u32;
                 self.tt.store(
                     board.board_hash,
                     board.board_hash2,
@@ -2384,6 +2397,7 @@ impl TtSolver {
         root: &Board,
         ctl: &mut Control,
     ) -> Result<Option<(ProofDag, ProofId)>, StopReason> {
+        self.attacker_color = root.turn;
         let mut dag = ProofDag::new();
         let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
@@ -2489,9 +2503,14 @@ impl TtSolver {
 
                 let rem_budget = ctl.remaining_budget().unwrap_or(2_000_000).min(2_000_000);
                 self.visit_budget = rem_budget;
+                self.deadline = match (saved_deadline, ctl.deadline()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 self.visits = 0;
                 self.aborted = false;
                 let (pn, _, _, _, _) = self.search_node(board, true, INF, INF, Some(on_stack));
+                let reprove_visits = self.visits;
                 let reprove_aborted = self.aborted;
 
                 self.path = saved_path;
@@ -2500,8 +2519,9 @@ impl TtSolver {
                 self.deadline = saved_deadline;
                 self.aborted = saved_aborted;
                 self.visits = saved_visits;
+                ctl.charge_nodes(reprove_visits);
 
-                if reprove_aborted {
+                if reprove_aborted || ctl.stop_reason().is_some() {
                     if let Err(r) = ctl.check_now() {
                         on_stack.remove(&key);
                         return Err(r);
