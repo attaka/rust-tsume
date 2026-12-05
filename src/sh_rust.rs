@@ -1,6 +1,6 @@
-//! Phase SH-2 (Way B): Faithful Rust port of `shtsume`'s core df-pn+ search
-//! architecture (`bn_search_or` / `bn_search_and`), keeping all soundness
-//! invariants clean (no uncertified loop-nomate or heuristic drop pruning).
+//! Phase SH-2 (Way B) & SH-4: Faithful Rust port of `shtsume`'s core df-pn+ search
+//! architecture (`bn_search_or` / `bn_search_and`) with complete `ProofDag`
+//! extraction and independent certification.
 //!
 //! Ported core mechanisms from `shtsume` v1.2.7e (MIT License, Hkijin):
 //! 1. 3-tier hierarchical TT: board hash (`zkey_lo`, `zkey_hi`) -> attacker
@@ -12,19 +12,28 @@
 //! 4. King-distance initial `pn` prior (`max(pn, chebyshev_dist(king, dest))`).
 //! 5. Zero-clone `make_move` / `unmake_move` and fast TT-lookup-only pass
 //!    before descending into the best child.
+//! 6. Phase SH-4: Strictly acyclic `ProofDag` extraction covering 100% of legal
+//!    defender evasions, gated by independent `check_proof_dag_for_controlled`
+//!    + `verify_proof_dag_covering` + `verify_pv`.
 
 use crate::board::{file_of, rank_of, Board, Move};
+use crate::control::{Control, StopReason};
 use crate::engine::{EngineConfig, EngineResult, EngineVerdict};
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
 use crate::piece::Color;
+use crate::proof::{
+    check_proof_dag_for_controlled, verify_proof_dag_covering, ExactBoardKey, ProofDag, ProofId,
+};
 use crate::solver::verify_pv;
 use crate::tt_dfpn::{adjust_atk_hand_back_or, hand_geq, pack_hand, unpack_hand, MAX_HAND};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SH_INF: u16 = i16::MAX as u16; // 32767, matches shtsume INFINATE = SHRT_MAX
 const SH_PROOF_MAX: u16 = 256;
 const SH_MAX_DEPTH: u16 = 2000;
+const MAX_EXTRACT_DEPTH: usize = 2048;
 
 #[derive(Clone, Copy, Debug)]
 struct ShTData {
@@ -331,7 +340,7 @@ fn chebyshev_dist(a: u8, b: u8) -> u16 {
     df.max(dr)
 }
 
-struct ShRustSolver {
+pub(crate) struct ShRustSolver {
     tt: ShTt,
     attacker: Color,
     nodes: u64,
@@ -342,15 +351,17 @@ struct ShRustSolver {
 }
 
 impl ShRustSolver {
-    fn new(attacker: Color, cfg: &EngineConfig) -> Self {
-        let deadline = cfg
-            .timeout_ms
-            .map(|ms| Instant::now() + Duration::from_millis(ms));
+    pub(crate) fn with_deadline(
+        attacker: Color,
+        tt_mb: usize,
+        visit_budget: u64,
+        deadline: Option<Instant>,
+    ) -> Self {
         Self {
-            tt: ShTt::new(cfg.tt_mb),
+            tt: ShTt::new(tt_mb),
             attacker,
             nodes: 0,
-            visit_budget: cfg.visit_budget,
+            visit_budget,
             deadline,
             aborted: false,
             path: Vec::with_capacity(256),
@@ -377,7 +388,13 @@ impl ShRustSolver {
         false
     }
 
-    fn bn_search_or(&mut self, board: &mut Board, th: ShTData, depth: u16) -> (ShTData, u32, bool) {
+    fn bn_search_or(
+        &mut self,
+        board: &mut Board,
+        th: ShTData,
+        depth: u16,
+        reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+    ) -> (ShTData, u32, bool) {
         self.nodes += 1;
         if self.check_abort() || depth >= SH_MAX_DEPTH {
             return (ShTData::INIT, pack_hand(board.hand(self.attacker)), false);
@@ -387,15 +404,17 @@ impl ShRustSolver {
         let moves = checking_moves(board);
         if moves.is_empty() {
             let dp_mkey = pack_hand(&MAX_HAND);
-            self.tt.store(
-                board.board_hash,
-                board.board_hash2,
-                true,
-                cur_mkey,
-                ShTData::FUDUMI,
-                None,
-                depth as i16,
-            );
+            if reprove_avoid.is_none() {
+                self.tt.store(
+                    board.board_hash,
+                    board.board_hash2,
+                    true,
+                    cur_mkey,
+                    ShTData::FUDUMI,
+                    None,
+                    depth as i16,
+                );
+            }
             return (ShTData::FUDUMI, dp_mkey, false);
         }
 
@@ -410,7 +429,9 @@ impl ShRustSolver {
             let undo = board.make_move(mv);
             let child_hash = board.hash;
             let child_mkey = pack_hand(board.hand(self.attacker));
-            let (mut tdata, mkey, search, hd) = if self.path.contains(&child_hash) {
+            let avoid_hit = reprove_avoid
+                .is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(board)));
+            let (mut tdata, mkey, search, hd) = if self.path.contains(&child_hash) || avoid_hit {
                 (ShTData::FUDUMI, child_mkey, true, true)
             } else if is_mated(board) {
                 (ShTData::TSUMI, pack_hand(&[0u8; 7]), true, false)
@@ -484,21 +505,23 @@ impl ShRustSolver {
                         .store(bh1, bh2, true, pk, cur_td, Some(best.mv), depth as i16);
                     return (cur_td, pk, false);
                 } else if cur_td.dn == 0 {
-                    if !any_hd {
+                    if !any_hd && reprove_avoid.is_none() {
                         self.tt
                             .store(bh1, bh2, true, cur_mkey, cur_td, None, depth as i16);
                     }
                     return (cur_td, cur_mkey, any_hd);
                 } else {
-                    self.tt.store(
-                        bh1,
-                        bh2,
-                        true,
-                        cur_mkey,
-                        cur_td,
-                        Some(best.mv),
-                        depth as i16,
-                    );
+                    if reprove_avoid.is_none() {
+                        self.tt.store(
+                            bh1,
+                            bh2,
+                            true,
+                            cur_mkey,
+                            cur_td,
+                            Some(best.mv),
+                            depth as i16,
+                        );
+                    }
                     return (cur_td, cur_mkey, any_hd);
                 }
             }
@@ -536,7 +559,8 @@ impl ShRustSolver {
 
             let mv = children[0].mv;
             let undo = board.make_move(mv);
-            let (res_td, res_mk, res_hd) = self.bn_search_and(board, c_th, depth + 1);
+            let (res_td, res_mk, res_hd) =
+                self.bn_search_and(board, c_th, depth + 1, reprove_avoid);
             board.unmake_move(mv, undo);
 
             self.tt.clear_current(bh1, bh2, true, cur_mkey);
@@ -552,6 +576,7 @@ impl ShRustSolver {
         board: &mut Board,
         th: ShTData,
         depth: u16,
+        reprove_avoid: Option<&HashSet<ExactBoardKey>>,
     ) -> (ShTData, u32, bool) {
         self.nodes += 1;
         if self.check_abort() || depth >= SH_MAX_DEPTH {
@@ -585,7 +610,9 @@ impl ShRustSolver {
             let undo = board.make_move(mv);
             let child_hash = board.hash;
             let child_mkey = pack_hand(board.hand(self.attacker));
-            let (tdata, mkey, search, hd) = if self.path.contains(&child_hash) {
+            let avoid_hit = reprove_avoid
+                .is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(board)));
+            let (tdata, mkey, search, hd) = if self.path.contains(&child_hash) || avoid_hit {
                 (ShTData::FUDUMI, child_mkey, true, true)
             } else {
                 let (td, mk, s, _) = self.tt.lookup(
@@ -657,14 +684,16 @@ impl ShRustSolver {
                         .store(bh1, bh2, false, pk, cur_td, None, depth as i16);
                     return (cur_td, pk, false);
                 } else if cur_td.dn == 0 {
-                    if !best.hd {
+                    if !best.hd && reprove_avoid.is_none() {
                         self.tt
                             .store(bh1, bh2, false, cur_mkey, cur_td, None, depth as i16);
                     }
                     return (cur_td, cur_mkey, best.hd);
                 } else {
-                    self.tt
-                        .store(bh1, bh2, false, cur_mkey, cur_td, None, depth as i16);
+                    if reprove_avoid.is_none() {
+                        self.tt
+                            .store(bh1, bh2, false, cur_mkey, cur_td, None, depth as i16);
+                    }
                     return (cur_td, cur_mkey, any_hd);
                 }
             }
@@ -691,7 +720,7 @@ impl ShRustSolver {
 
             let mv = children[0].mv;
             let undo = board.make_move(mv);
-            let (res_td, res_mk, res_hd) = self.bn_search_or(board, c_th, depth + 1);
+            let (res_td, res_mk, res_hd) = self.bn_search_or(board, c_th, depth + 1, reprove_avoid);
             board.unmake_move(mv, undo);
 
             self.tt.clear_current(bh1, bh2, false, cur_mkey);
@@ -700,6 +729,212 @@ impl ShRustSolver {
             children[0].mkey = res_mk;
             children[0].hd = res_hd;
         }
+    }
+
+    fn ordered_or_proof_candidates(&self, board: &mut Board) -> Vec<Move> {
+        let checks = checking_moves(board);
+        let cur_mkey = pack_hand(board.hand(self.attacker));
+        let (_, _, _, hint_mv) =
+            self.tt
+                .lookup(board.board_hash, board.board_hash2, true, cur_mkey, 0);
+
+        let mut mated_cands = Vec::new();
+        let mut tt_proven: Vec<(u16, Move)> = Vec::new();
+        for mv in checks {
+            let undo = board.make_move(mv);
+            let mated = is_mated(board);
+            let proven_sh = if mated {
+                None
+            } else {
+                let child_mk = pack_hand(board.hand(self.attacker));
+                let (td, _, _, _) =
+                    self.tt
+                        .lookup(board.board_hash, board.board_hash2, false, child_mk, 0);
+                if td.pn == 0 {
+                    Some(td.sh)
+                } else {
+                    None
+                }
+            };
+            board.unmake_move(mv, undo);
+            if mated {
+                mated_cands.push(mv);
+            } else if let Some(sh) = proven_sh {
+                tt_proven.push((sh, mv));
+            }
+        }
+        tt_proven.sort_by_key(|&(sh, _)| sh);
+
+        let mut out = Vec::with_capacity(1 + mated_cands.len() + tt_proven.len());
+        out.extend_from_slice(&mated_cands);
+        if let Some(hmv) = hint_mv {
+            if tt_proven.iter().any(|&(_, m)| m == hmv) && !out.contains(&hmv) {
+                out.push(hmv);
+            }
+        }
+        for (_, mv) in tt_proven {
+            if !out.contains(&mv) {
+                out.push(mv);
+            }
+        }
+        out
+    }
+
+    /// Phase SH-4: Extract a strictly acyclic `ProofDag` rooted at `root`
+    /// covering 100% of legal defender evasions, re-proving any evicted or
+    /// cyclic OR subtrees on demand.
+    pub(crate) fn extract_proof_dag(
+        &mut self,
+        root: &Board,
+        ctl: &mut Control,
+    ) -> Result<Option<(ProofDag, ProofId)>, StopReason> {
+        let mut dag = ProofDag::new();
+        let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
+        let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+        let mut work = root.clone();
+        let Some(root_id) =
+            self.extract_rec(&mut work, true, &mut dag, &mut memo, &mut on_stack, ctl, 0)?
+        else {
+            return Ok(None);
+        };
+        dag.set_root(root_id);
+        Ok(Some((dag, root_id)))
+    }
+
+    /// Prove an attacker-to-move (OR) subtree on demand and splice its acyclic
+    /// `ProofDag` into `dag` (used by `sh_native` fallback for evasions omitted
+    /// by upstream `invalid_drops`).
+    #[cfg(feature = "sh-native")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prove_or_into_dag(
+        &mut self,
+        board: &mut Board,
+        dag: &mut ProofDag,
+        memo: &mut HashMap<ExactBoardKey, ProofId>,
+        on_stack: &mut HashSet<ExactBoardKey>,
+        ctl: &mut Control,
+        depth: usize,
+    ) -> Result<Option<ProofId>, StopReason> {
+        self.extract_rec(board, true, dag, memo, on_stack, ctl, depth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_rec(
+        &mut self,
+        board: &mut Board,
+        is_or: bool,
+        dag: &mut ProofDag,
+        memo: &mut HashMap<ExactBoardKey, ProofId>,
+        on_stack: &mut HashSet<ExactBoardKey>,
+        ctl: &mut Control,
+        depth: usize,
+    ) -> Result<Option<ProofId>, StopReason> {
+        if depth > MAX_EXTRACT_DEPTH {
+            return Ok(None);
+        }
+        ctl.step()?;
+        let key = ExactBoardKey::from_board(board);
+        if let Some(&pid) = memo.get(&key) {
+            return Ok(Some(pid));
+        }
+        if !on_stack.insert(key) {
+            return Ok(None);
+        }
+
+        let out = if !is_or {
+            if is_mated(board) {
+                Ok(Some(ProofDag::MATED_ID))
+            } else {
+                let (mut evs, inter) = evasion_moves(board);
+                evs.extend(inter);
+                if evs.is_empty() {
+                    Ok(Some(ProofDag::MATED_ID))
+                } else {
+                    let mut replies = Vec::with_capacity(evs.len());
+                    let mut all_ok = true;
+                    for mv in evs {
+                        let undo = board.make_move(mv);
+                        let sub =
+                            self.extract_rec(board, true, dag, memo, on_stack, ctl, depth + 1);
+                        board.unmake_move(mv, undo);
+                        match sub? {
+                            Some(cid) => replies.push((mv, cid)),
+                            None => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_ok {
+                        Ok(Some(dag.add_defend(replies)))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        } else {
+            let mut found = None;
+            let candidates = self.ordered_or_proof_candidates(board);
+            for mv in candidates {
+                let undo = board.make_move(mv);
+                let sub = self.extract_rec(board, false, dag, memo, on_stack, ctl, depth + 1);
+                board.unmake_move(mv, undo);
+                if let Some(cid) = sub? {
+                    found = Some(dag.add_attack(mv, cid));
+                    break;
+                }
+            }
+            if found.is_none() {
+                // Bounded on-demand re-prove avoiding `on_stack`.
+                let saved_budget = self.visit_budget;
+                let saved_aborted = self.aborted;
+                let saved_nodes = self.nodes;
+                let saved_path = std::mem::take(&mut self.path);
+
+                let rem_budget = ctl.remaining_budget().unwrap_or(500_000).min(500_000);
+                self.visit_budget = rem_budget;
+                self.nodes = 0;
+                self.aborted = false;
+                let th = ShTData {
+                    pn: SH_PROOF_MAX - 1,
+                    dn: SH_INF - 1,
+                    sh: SH_MAX_DEPTH,
+                };
+                let (td, _, _) = self.bn_search_or(board, th, 0, Some(on_stack));
+                let reprove_aborted = self.aborted;
+
+                self.path = saved_path;
+                self.visit_budget = saved_budget;
+                self.aborted = saved_aborted;
+                self.nodes = saved_nodes.saturating_add(self.nodes);
+
+                if reprove_aborted {
+                    if let Err(r) = ctl.check_now() {
+                        on_stack.remove(&key);
+                        return Err(r);
+                    }
+                }
+                if td.pn == 0 {
+                    for mv in self.ordered_or_proof_candidates(board) {
+                        let undo = board.make_move(mv);
+                        let sub =
+                            self.extract_rec(board, false, dag, memo, on_stack, ctl, depth + 1);
+                        board.unmake_move(mv, undo);
+                        if let Some(cid) = sub? {
+                            found = Some(dag.add_attack(mv, cid));
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        };
+
+        on_stack.remove(&key);
+        if let Ok(Some(pid)) = out {
+            memo.insert(key, pid);
+        }
+        out
     }
 
     fn extract_pv(&self, root: &Board) -> Vec<Move> {
@@ -776,15 +1011,17 @@ impl ShRustSolver {
 
 pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
     let t0 = Instant::now();
-    let mut solver = ShRustSolver::new(board.turn, cfg);
+    let deadline = cfg
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut solver = ShRustSolver::with_deadline(board.turn, cfg.tt_mb, cfg.visit_budget, deadline);
     let mut work = board.clone();
     let root_th = ShTData {
         pn: SH_PROOF_MAX - 1,
         dn: SH_INF - 1,
         sh: SH_MAX_DEPTH,
     };
-    let (td, _, hd) = solver.bn_search_or(&mut work, root_th, 0);
-    let elapsed_us = t0.elapsed().as_micros() as u64;
+    let (td, _, hd) = solver.bn_search_or(&mut work, root_th, 0, None);
 
     let raw_verdict = if solver.aborted {
         EngineVerdict::Unknown
@@ -796,39 +1033,72 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
         EngineVerdict::Unknown
     };
 
-    let pv = if raw_verdict == EngineVerdict::Mate {
-        solver.extract_pv(board)
-    } else {
-        Vec::new()
-    };
-
-    let (verdict, verified) = if !cfg.verify_independently {
-        (raw_verdict, false)
+    let (verdict, verified, final_pv, proof_dag, proven_bound) = if !cfg.verify_independently {
+        let pv = if raw_verdict == EngineVerdict::Mate {
+            solver.extract_pv(board)
+        } else {
+            Vec::new()
+        };
+        (raw_verdict, false, pv, None, None)
     } else {
         match raw_verdict {
             EngineVerdict::Mate => {
-                if !pv.is_empty() && verify_pv(board, &pv) {
-                    (EngineVerdict::Mate, true)
+                let mut ext_ctl = Control::new(None, deadline, Some(4_000_000));
+                let cert = match solver.extract_proof_dag(board, &mut ext_ctl) {
+                    Ok(Some((dag, _))) => {
+                        let mut chk_ctl = Control::new(None, deadline, Some(4_000_000));
+                        let strict_ok =
+                            check_proof_dag_for_controlled(board, &dag, board.turn, &mut chk_ctl)
+                                .unwrap_or(false);
+                        let cov = if strict_ok {
+                            let mut cov_ctl = Control::new(None, deadline, Some(4_000_000));
+                            verify_proof_dag_covering(board, &dag, board.turn, &mut cov_ctl)
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        };
+                        cov.map(|vp| (dag, vp))
+                    }
+                    _ => None,
+                };
+                if let Some((dag, vp)) = cert {
+                    let extracted_pv = solver.extract_pv(board);
+                    let chosen_pv = if !extracted_pv.is_empty() && verify_pv(board, &extracted_pv) {
+                        extracted_pv
+                    } else {
+                        vp.pv
+                    };
+                    if !chosen_pv.is_empty() && verify_pv(board, &chosen_pv) {
+                        (
+                            EngineVerdict::Mate,
+                            true,
+                            chosen_pv,
+                            Some(Arc::new(dag)),
+                            Some(vp.upper_bound),
+                        )
+                    } else {
+                        (EngineVerdict::Unknown, false, Vec::new(), None, None)
+                    }
                 } else {
-                    (EngineVerdict::Unknown, false)
+                    (EngineVerdict::Unknown, false, Vec::new(), None, None)
                 }
             }
-            EngineVerdict::NoMate => (EngineVerdict::Unknown, false),
-            EngineVerdict::Unknown => (EngineVerdict::Unknown, false),
+            EngineVerdict::NoMate => (EngineVerdict::Unknown, false, Vec::new(), None, None),
+            EngineVerdict::Unknown => (EngineVerdict::Unknown, false, Vec::new(), None, None),
         }
     };
 
+    let elapsed_us = t0.elapsed().as_micros() as u64;
     EngineResult {
         verdict,
         raw_verdict,
-        pv: if verdict == EngineVerdict::Mate {
-            pv
-        } else {
-            Vec::new()
-        },
+        pv: final_pv,
         nodes: solver.nodes,
         tt_entries: solver.tt.entries as u64,
         elapsed_us,
         verified,
+        proof_dag,
+        proven_bound,
     }
 }

@@ -1,6 +1,7 @@
 /*
  * C FFI bridge to shtsume v1.2.7e (MIT License, Copyright (c) 2022-2025 Hkijin).
- * Exposes an in-process, reusable-TT entry point for rust-tsume's `sh-native` backend.
+ * Exposes an in-process, reusable-TT entry point and read-only TT proof query
+ * helper for rust-tsume's `sh-native` backend (Phase SH-2/SH-4).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,4 +143,134 @@ void sh_ffi_solve(
 
     mlist_free_stack();
     mvlist_free_stack();
+}
+
+/* Read-only lookup into `tbase` for a proven mate (`pn == 0`) at `sdata` for attacker `tn`. */
+static bool sh_ffi_tbase_is_proven(
+    const sdata_t *sdata,
+    turn_t tn,
+    const tbase_t *tbase,
+    uint16_t *out_sh
+) {
+    if (!tbase) return false;
+    uint64_t address = HASH_FUNC(S_ZKEY(sdata), tbase);
+    zfolder_t *zf = *(tbase->table + address);
+    while (zf) {
+        if (zf->zkey == S_ZKEY(sdata)) break;
+        zf = zf->next;
+    }
+    if (!zf) return false;
+
+    mkey_t mkey;
+    tn ? MKEY_COPY(mkey, S_GMKEY(sdata)) : MKEY_COPY(mkey, S_SMKEY(sdata));
+    bool found = false;
+    uint16_t best_sh = 0xFFFF;
+    mcard_t *mc = zf->mcard;
+    while (mc) {
+        unsigned int cmp = MKEY_COMPARE(mkey, mc->mkey);
+        if ((cmp == MKEY_EQUAL || cmp == MKEY_SUPER) && mc->tlist && mc->tlist->tdata.pn == 0) {
+            if (!found || mc->tlist->tdata.sh < best_sh) {
+                found = true;
+                best_sh = mc->tlist->tdata.sh;
+            }
+        }
+        mc = mc->next;
+    }
+    if (found && out_sh) {
+        *out_sh = best_sh;
+    }
+    return found;
+}
+
+typedef struct {
+    move_t   mv;
+    uint16_t sh;
+} sh_cand_t;
+
+/*
+ * Phase SH-4 helper: query `g_tbase` (retained after `sh_ffi_solve`) at an
+ * attacker-to-move (OR) position given by `sfen`. Writes space-separated USI
+ * checking moves whose child position is proven (`pn == 0`) in `g_tbase`,
+ * ordered by shortest `sh` first, into `out_moves_buf`. Strictly read-only on
+ * `g_tbase`. Returns the number of moves written.
+ */
+int32_t sh_ffi_query_or_proof_moves(
+    const char *sfen,
+    char *out_moves_buf,
+    uint32_t out_buf_size
+) {
+    if (!g_tbase || !sfen || !out_moves_buf || out_buf_size == 0) {
+        return 0;
+    }
+    out_moves_buf[0] = '\0';
+
+    ssdata_t ssdata;
+    sdata_t  sdata;
+    memset(&ssdata, 0, sizeof(ssdata));
+    memset(&sdata, 0, sizeof(sdata));
+    sfen_to_ssdata((char *)sfen, &ssdata);
+    initialize_sdata(&sdata, &ssdata);
+    if (is_sdata_illegal(&sdata)) {
+        return 0;
+    }
+
+    turn_t tn = S_TURN(&sdata);
+    mvlist_t *list = generate_check(&sdata, g_tbase);
+    if (!list) {
+        return 0;
+    }
+
+    sh_cand_t cands[256];
+    int n_cands = 0;
+
+    sdata_t sbuf;
+    memcpy(&sbuf, &sdata, sizeof(sdata_t));
+    mvlist_t *tmp = list;
+    while (tmp) {
+        sdata_key_forward(&sbuf, tmp->mlist->move);
+        uint16_t sh = 0xFFFF;
+        if (sh_ffi_tbase_is_proven(&sbuf, tn, g_tbase, &sh) && n_cands < 256) {
+            cands[n_cands].mv = tmp->mlist->move;
+            cands[n_cands].sh = sh;
+            n_cands++;
+        }
+        tmp = tmp->next;
+        if (!tmp) break;
+        S_COUNT(&sbuf)--;
+        S_ZKEY(&sbuf) = S_ZKEY(&sdata);
+        S_TURN(&sbuf) = S_TURN(&sdata);
+        memcpy(&(sbuf.core.mkey), &(sdata.core.mkey), sizeof(mkey_t) * 2);
+    }
+    mvlist_free(list);
+
+    /* Insertion sort by `sh` ascending so shortest proofs are tried first. */
+    for (int i = 1; i < n_cands; i++) {
+        sh_cand_t key = cands[i];
+        int j = i - 1;
+        while (j >= 0 && cands[j].sh > key.sh) {
+            cands[j + 1] = cands[j];
+            j--;
+        }
+        cands[j + 1] = key;
+    }
+
+    size_t off = 0;
+    int32_t written = 0;
+    for (int i = 0; i < n_cands; i++) {
+        char mvstr[16];
+        memset(mvstr, 0, sizeof(mvstr));
+        move_to_sfen(mvstr, cands[i].mv);
+        size_t len = strlen(mvstr);
+        if (len == 0 || off + len + 2 >= (size_t)out_buf_size) {
+            break;
+        }
+        if (written > 0) {
+            out_moves_buf[off++] = ' ';
+        }
+        memcpy(out_moves_buf + off, mvstr, len);
+        off += len;
+        written++;
+    }
+    out_moves_buf[off] = '\0';
+    return written;
 }
