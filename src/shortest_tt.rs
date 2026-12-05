@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(test)]
 use crate::movegen::evasion_needed_hand;
-use crate::movegen::evasion_needed_hand_mut;
+use crate::movegen::{evasion_needed_hand_mut, KingEscapeInfo};
 
 use crate::dfpn::order_checking_moves;
 use crate::movegen::{any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind};
@@ -1081,6 +1081,7 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     use_tca: bool,
     seq_or_rem: MateLen,
     or_nodrop_first: bool,
+    use_m3_escape_filter: bool,
     pub(super) aborted: bool,
     pub(super) stop_reason: Option<StopReason>,
     path: Vec<u64>,
@@ -1125,6 +1126,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     .unwrap_or(7),
             ),
             or_nodrop_first: env_flag_default_on("RT_MIN_OR_NODROP"),
+            use_m3_escape_filter: env_flag_default_on("RT_M3_ESCAPE_FILTER"),
             aborted: false,
             stop_reason: None,
             path: Vec::with_capacity(256),
@@ -1285,9 +1287,30 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     break;
                 }
                 crate::movegen::checking_moves_into(board, &mut self.m3_ply1);
+                let escape_info = if self.use_m3_escape_filter && !self.m3_ply1.is_empty() {
+                    KingEscapeInfo::build(board)
+                } else {
+                    None
+                };
                 let mut ev_mated = false;
                 let mut p3_def_need = [0u8; 7];
                 for &cmv in &self.m3_ply1 {
+                    if let Some(ref info) = escape_info {
+                        if info.move_has_king_escape(board, cmv) {
+                            #[cfg(debug_assertions)]
+                            {
+                                let undo3 = board.make_move(cmv);
+                                let needed = evasion_needed_hand_mut(board);
+                                board.unmake_move(cmv, undo3);
+                                debug_assert_eq!(
+                                    needed,
+                                    Some(None),
+                                    "KingEscapeInfo false reject on real-evasion ply-3 move {cmv:?}"
+                                );
+                            }
+                            continue;
+                        }
+                    }
                     let undo3 = board.make_move(cmv);
                     let needed = evasion_needed_hand_mut(board);
                     board.unmake_move(cmv, undo3);
@@ -1339,9 +1362,30 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         break;
                     }
                     crate::movegen::checking_moves_into(board, &mut self.m3_ply1);
+                    let escape_info = if self.use_m3_escape_filter && !self.m3_ply1.is_empty() {
+                        KingEscapeInfo::build(board)
+                    } else {
+                        None
+                    };
                     let mut ev_mated = false;
                     let mut p3_def_need = [0u8; 7];
                     for &cmv in &self.m3_ply1 {
+                        if let Some(ref info) = escape_info {
+                            if info.move_has_king_escape(board, cmv) {
+                                #[cfg(debug_assertions)]
+                                {
+                                    let undo3 = board.make_move(cmv);
+                                    let needed = evasion_needed_hand_mut(board);
+                                    board.unmake_move(cmv, undo3);
+                                    debug_assert_eq!(
+                                        needed,
+                                        Some(None),
+                                        "KingEscapeInfo false reject on inter-evasion ply-3 move {cmv:?}"
+                                    );
+                                }
+                                continue;
+                            }
+                        }
                         let undo3 = board.make_move(cmv);
                         let needed = evasion_needed_hand_mut(board);
                         board.unmake_move(cmv, undo3);
@@ -3894,5 +3938,112 @@ mod s2a_tests {
         bounds.record_disproof(&root_b, MateLen::from_plies(5));
         let (dlen, _) = bounds.final_range(&root_b, Color::Black);
         assert_eq!(dlen, MateLen::from_plies(5));
+    }
+
+    #[test]
+    fn king_escape_info_soundness_edge_cases_and_corpus_parity() {
+        // Helper: verify that for EVERY legal checking move on `board`,
+        // `info.move_has_king_escape(board, cmv) => evasion_needed_hand_mut(after) == Some(None)`.
+        let check_all_checks = |label: &str, board: &mut Board| -> (usize, usize) {
+            let mut checks = Vec::new();
+            crate::movegen::checking_moves_into(board, &mut checks);
+            let info = KingEscapeInfo::build(board).expect("defender king required");
+            let mut skipped = 0usize;
+            for &cmv in &checks {
+                let skip = info.move_has_king_escape(board, cmv);
+                let u = board.make_move(cmv);
+                let needed = evasion_needed_hand_mut(board);
+                board.unmake_move(cmv, u);
+                if skip {
+                    assert_eq!(
+                        needed,
+                        Some(None),
+                        "{label}: KingEscapeInfo false reject on move {cmv:?} (needed={needed:?})"
+                    );
+                    skipped += 1;
+                }
+            }
+            (checks.len(), skipped)
+        };
+
+        // 1. X-ray through defender king (Rook on 5d, King on 5b -> 5a is attacked via X-ray).
+        // 2. Discovered attack through `from_sq` (Black Silver on 4c blocks Black Rook on 4e
+        //    from attacking 4a/4b; moving Silver to 5c gives check AND uncovers 4a/4b).
+        // 3. Undefended drop inside `safe_bb` vs defended head-gold 1-ply mate.
+        // 4. Interposition-only `Some(Some(hk))` (must NOT skip!).
+        // 5. `sq == from_sq` (undefended attacker piece adjacent to king moves away).
+        // 6. Promotion changing attack set (Pawn -> Tokin, Silver -> PromotedSilver).
+        // 7. Attacker king adjacent/moving next to defender king.
+        let edge_sfens: &[(&str, &str)] = &[
+            ("xray_rook_behind_king", "3l1l3/4k4/9/4R4/9/9/9/9/9 b G 1"),
+            ("discovered_rook_check", "3lkl3/9/3S5/9/3R5/9/9/9/9 b G 1"),
+            ("discovered_bishop_check", "3lkl3/9/3S5/2B6/9/9/9/9/9 b G 1"),
+            ("discovered_lance_check", "3lkl3/9/4S4/9/4L4/9/9/9/9 b G 1"),
+            (
+                "undefended_drop_vs_head_gold",
+                "3lkl3/9/4P4/9/9/9/9/9/9 b GSRBLNP 1",
+            ),
+            (
+                "interposition_only_def_need",
+                "3lkl3/3p1p3/9/9/9/9/9/9/9 b Rl 1",
+            ),
+            ("sq_eq_from_sq_undefended", "4k4/4S4/9/9/9/9/9/9/9 b - 1"),
+            ("promo_pawn_silver", "3lkl3/3P1S3/9/9/9/9/9/9/9 b - 1"),
+            ("attacker_king_nearby", "3lkl3/9/4K4/9/9/9/9/9/9 b G 1"),
+            ("white_attacker_lance", "9/9/9/9/4l4/9/4s4/9/3LKL3 w g 1"),
+        ];
+        for &(label, sfen) in edge_sfens {
+            let mut b = Board::from_sfen(sfen).unwrap();
+            check_all_checks(label, &mut b);
+        }
+
+        // Exhaustive 2-ply subtree parity over real corpus positions (z076, z027, z144, z038).
+        let corpus_sfens: &[(&str, &str)] = &[
+            (
+                "z076",
+                "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+            ),
+            (
+                "z027",
+                "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+            ),
+            (
+                "z144",
+                "9/9/3n5/2+bl+P1p2/1spk1S3/n4N3/2r2+r3/1+B7/P2N5 b 3G2S2Lgl14p 1",
+            ),
+            (
+                "z038",
+                "5n1n1/5+B1g1/4lS3/3S2P2/4+pkp1B/2R3+p2/7r1/5N3/9 b GSN2gs3l14p 1",
+            ),
+        ];
+        let mut total_checks = 0usize;
+        let mut total_skipped = 0usize;
+        let mut ply1 = Vec::new();
+        let mut ev_real = Vec::new();
+        let mut ev_inter = Vec::new();
+        for &(name, sfen) in corpus_sfens {
+            let mut b = Board::from_sfen(sfen).unwrap();
+            crate::movegen::checking_moves_into(&b, &mut ply1);
+            for &mv in &ply1.clone() {
+                let u1 = b.make_move(mv);
+                crate::movegen::evasion_moves_into(&b, &mut ev_real, &mut ev_inter);
+                for &ev in ev_real.iter().chain(ev_inter.iter()).take(4) {
+                    let u2 = b.make_move(ev);
+                    let (c, s) = check_all_checks(name, &mut b);
+                    total_checks += c;
+                    total_skipped += s;
+                    b.unmake_move(ev, u2);
+                }
+                b.unmake_move(mv, u1);
+            }
+        }
+        assert!(
+            total_checks > 1000,
+            "expected >1000 corpus ply-3 checks, got {total_checks}"
+        );
+        assert!(
+            total_skipped > 500,
+            "expected substantial skips, got {total_skipped}/{total_checks}"
+        );
     }
 }
