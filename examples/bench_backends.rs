@@ -44,17 +44,20 @@ fn main() {
     }
 
     println!(
-        "{:<18} | {:<32} | {:<32} | {:<32}",
+        "{:<18} | {:<38} | {:<38} | {:<36}",
         "name",
-        "sh-native (ver/raw/ply/n/ms)",
-        "sh-rust (ver/raw/ply/n/ms)",
-        "rt-native-PO (ver/ply/n/ms)"
+        "sh-native (ver/ply/n/srch/tot ms)",
+        "sh-rust (ver/ply/n/srch/tot ms)",
+        "rt-native-PO (ver/ply/v/srch/tot)"
     );
-    println!("{}", "-".repeat(126));
+    println!("{}", "-".repeat(140));
 
     let mut sh_nat_ms = 0u64;
     let mut sh_rust_ms = 0u64;
     let mut rt_po_ms = 0u64;
+    let mut sh_nat_srch_ms = 0u64;
+    let mut sh_rust_srch_ms = 0u64;
+    let mut rt_po_srch_ms = 0u64;
     let mut sh_nat_mate = 0usize;
     let mut sh_rust_mate = 0usize;
     let mut rt_po_mate = 0usize;
@@ -96,6 +99,9 @@ fn main() {
         sh_nat_ms += r_sn.elapsed_us / 1000;
         sh_rust_ms += r_sr.elapsed_us / 1000;
         rt_po_ms += r_rt.elapsed_us / 1000;
+        sh_nat_srch_ms += r_sn.search_us / 1000;
+        sh_rust_srch_ms += r_sr.search_us / 1000;
+        rt_po_srch_ms += r_rt.search_us / 1000;
         if r_sn.verdict == EngineVerdict::Mate {
             sh_nat_mate += 1;
         }
@@ -107,27 +113,28 @@ fn main() {
         }
 
         println!(
-            "{:<18} | {:<7}/{:<6} {:>2}p {:>7}n {:>5.1}ms | {:<7}/{:<6} {:>2}p {:>7}n {:>5.1}ms | {:<7} {:>2}p {:>8}v {:>6.1}ms",
+            "{:<18} | {:<7} {:>2}p {:>7}n {:>6.1}/{:>6.1}ms | {:<7} {:>2}p {:>7}n {:>6.1}/{:>6.1}ms | {:<7} {:>2}p {:>7}v {:>6.1}/{:>6.1}ms",
             name,
             verdict_str(r_sn.verdict),
-            verdict_str(r_sn.raw_verdict),
             r_sn.pv.len(),
             r_sn.nodes,
+            r_sn.search_us as f64 / 1000.0,
             r_sn.elapsed_us as f64 / 1000.0,
             verdict_str(r_sr.verdict),
-            verdict_str(r_sr.raw_verdict),
             r_sr.pv.len(),
             r_sr.nodes,
+            r_sr.search_us as f64 / 1000.0,
             r_sr.elapsed_us as f64 / 1000.0,
             verdict_str(r_rt.verdict),
             r_rt.pv.len(),
             r_rt.nodes,
+            r_rt.search_us as f64 / 1000.0,
             r_rt.elapsed_us as f64 / 1000.0,
         );
     }
 
-    println!("{}", "-".repeat(126));
+    println!("{}", "-".repeat(140));
     println!(
-        "SUMMARY (verified mates / total ms): sh-native={sh_nat_mate} ({sh_nat_ms}ms), sh-rust={sh_rust_mate} ({sh_rust_ms}ms), rt-native-PO={rt_po_mate} ({rt_po_ms}ms)"
+        "SUMMARY (verified mates | search_ms / total_ms): sh-native={sh_nat_mate} ({sh_nat_srch_ms}/{sh_nat_ms}ms), sh-rust={sh_rust_mate} ({sh_rust_srch_ms}/{sh_rust_ms}ms), rt-native-PO={rt_po_mate} ({rt_po_srch_ms}/{rt_po_ms}ms)"
     );
 }

@@ -1,39 +1,58 @@
-//! Phase SH-2 (Way B) & SH-4: Faithful Rust port of `shtsume`'s core df-pn+ search
-//! architecture (`bn_search_or` / `bn_search_and`) with complete `ProofDag`
-//! extraction and independent certification.
+//! Phase SH-2 (Way B), SH-4, and SH-5: High-performance pure-Rust port of
+//! `shtsume`'s df-pn+ architecture with complete `ProofDag` extraction and
+//! independent certification.
 //!
-//! Ported core mechanisms from `shtsume` v1.2.7e (MIT License, Hkijin):
-//! 1. 3-tier hierarchical TT: board hash (`zkey_lo`, `zkey_hi`) -> attacker
-//!    packed hand (`mkey`) with dominance (`SUPER_TSUMI` / `INFER_FUDUMI`) ->
-//!    depth-indexed `(pn, dn, sh, dp)` plus `current` / `cpn` cycle tracking.
-//! 2. `max + count` aggregation (`proof_number` / `disproof_number`) with
+//! Core mechanisms (Phase SH-2/SH-4/SH-5):
+//! 1. Fixed-memory 8-way associative flat TT (`ShFlatTt`, 32 bytes/slot, zero
+//!    per-node heap allocation, zero GC pauses) with attacker hand dominance
+//!    (`SUPER_TSUMI` / `INFER_FUDUMI`) and O(1) `current`/`cpn` cycle tracking.
+//! 2. Reusable scratch child pool (`child_pool`) + O(k) single-pass selection
+//!    (zero per-node `Vec` allocations or sorting).
+//! 3. `max + count` aggregation (`proof_number` / `disproof_number`) with
 //!    `th_pn - pcnt` / `th_dn - dcnt` child threshold propagation.
-//! 3. First-visit shallow probe at OR nodes (`search ? next.pn + 1 : 1`).
-//! 4. King-distance initial `pn` prior (`max(pn, chebyshev_dist(king, dest))`).
-//! 5. Zero-clone `make_move` / `unmake_move` and fast TT-lookup-only pass
-//!    before descending into the best child.
-//! 6. Phase SH-4: Strictly acyclic `ProofDag` extraction covering 100% of legal
+//! 4. First-visit shallow probe at OR nodes (`search ? next.pn + 1 : 1`) and
+//!    king-distance initial `pn` prior (`max(pn, chebyshev_dist(king, dest))`).
+//! 5. Sound delayed interposition collapsing in `bn_search_and` via
+//!    `build_delayed_evasions`: redundant drop interpositions stay deferred
+//!    with a positive `pn` penalty until all awake evasions are proven, so
+//!    `pn == 0` is NEVER returned until 100% of legal evasions are proven.
+//! 6. Fast `make_tree` post-pass over the proven TT to discover shorter mates
+//!    in milliseconds before `ProofDag` extraction.
+//! 7. Phase SH-4: Strictly acyclic `ProofDag` extraction covering 100% of legal
 //!    defender evasions, gated by independent `check_proof_dag_for_controlled`
 //!    + `verify_proof_dag_covering` + `verify_pv`.
 
 use crate::board::{file_of, rank_of, Board, Move};
 use crate::control::{Control, StopReason};
+use crate::dfpn::build_delayed_evasions;
 use crate::engine::{EngineConfig, EngineResult, EngineVerdict};
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
 use crate::piece::Color;
 use crate::proof::{
     check_proof_dag_for_controlled, verify_proof_dag_covering, ExactBoardKey, ProofDag, ProofId,
 };
-use crate::solver::verify_pv;
-use crate::tt_dfpn::{adjust_atk_hand_back_or, hand_geq, pack_hand, unpack_hand, MAX_HAND};
+use crate::solver::{verify_pv, verify_pv_excl};
+use crate::tt_dfpn::{
+    adjust_atk_hand_back_or, hand_geq, pack_hand, pack_move, unpack_hand, unpack_move, MAX_HAND,
+};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SH_INF: u16 = i16::MAX as u16; // 32767, matches shtsume INFINATE = SHRT_MAX
 const SH_PROOF_MAX: u16 = 256;
 const SH_MAX_DEPTH: u16 = 2000;
 const MAX_EXTRACT_DEPTH: usize = 2048;
+
+const FLAG_VALID: u8 = 1 << 0;
+const FLAG_IS_OR: u8 = 1 << 1;
+const FLAG_CURRENT: u8 = 1 << 2;
+const FLAG_GEN_SHIFT: u8 = 3;
+const FLAG_GEN_MASK: u8 = 0x1F << FLAG_GEN_SHIFT;
+
+const CLUSTER_WAYS: usize = 8;
+
+static REUSABLE_SH_TT: Mutex<Option<(usize, ShFlatTt)>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug)]
 struct ShTData {
@@ -60,14 +79,368 @@ impl ShTData {
     };
 }
 
-#[derive(Clone)]
-struct ShMCard {
+/// Compact 32-byte TT slot (2 slots per 64B cache line, 8 ways = 256B cluster).
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct ShSlot {
+    bh1: u64,
+    bh2: u64,
     mkey: u32,
-    tdata: ShTData,
-    best_mv: Option<Move>,
-    current: bool,
+    pn: u16,
+    dn: u16,
+    sh: u16,
     cpn: u16,
-    dp: i16,
+    best_mv: u16,
+    dp: i8,
+    flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<ShSlot>() == 32);
+
+impl ShSlot {
+    #[inline]
+    fn valid_for_gen(self, gen_bits: u8) -> bool {
+        (self.flags & (FLAG_VALID | FLAG_GEN_MASK)) == (FLAG_VALID | gen_bits)
+    }
+
+    #[inline]
+    fn is_or(self) -> bool {
+        (self.flags & FLAG_IS_OR) != 0
+    }
+
+    #[inline]
+    fn is_current(self) -> bool {
+        (self.flags & FLAG_CURRENT) != 0
+    }
+
+    #[inline]
+    fn tdata(self) -> ShTData {
+        ShTData {
+            pn: self.pn,
+            dn: self.dn,
+            sh: self.sh,
+        }
+    }
+}
+
+type ShCluster = [ShSlot; CLUSTER_WAYS];
+
+struct ShFlatTt {
+    clusters: Vec<ShCluster>,
+    mask: usize,
+    entries: usize,
+    gen: u8,
+}
+
+impl ShFlatTt {
+    fn new(tt_mb: usize) -> Self {
+        let cluster_bytes = std::mem::size_of::<ShCluster>(); // 256 bytes
+        let target_bytes = tt_mb.max(1).saturating_mul(1024 * 1024);
+        let max_clusters = (target_bytes / cluster_bytes).max(1024);
+        let mut num_clusters = 1024usize;
+        while num_clusters.saturating_mul(2) <= max_clusters {
+            num_clusters *= 2;
+        }
+        Self {
+            clusters: vec![[ShSlot::default(); CLUSTER_WAYS]; num_clusters],
+            mask: num_clusters - 1,
+            entries: 0,
+            gen: 1,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.entries = 0;
+        self.gen = (self.gen + 1) & 0x1F;
+        if self.gen == 0 {
+            for c in &mut self.clusters {
+                *c = [ShSlot::default(); CLUSTER_WAYS];
+            }
+            self.gen = 1;
+        }
+    }
+
+    #[inline]
+    fn gen_bits(&self) -> u8 {
+        self.gen << FLAG_GEN_SHIFT
+    }
+
+    #[inline]
+    fn cluster_idx(&self, bh1: u64) -> usize {
+        (bh1 as usize) & self.mask
+    }
+
+    #[inline]
+    fn lookup(
+        &self,
+        bh1: u64,
+        bh2: u64,
+        is_or: bool,
+        cur_mkey: u32,
+        dp: i16,
+    ) -> (ShTData, u32, bool, Option<Move>) {
+        let cluster = &self.clusters[self.cluster_idx(bh1)];
+        let dp_i8 = dp.min(127) as i8;
+        let gen_bits = self.gen_bits();
+
+        let mut equal_tsumi: Option<ShSlot> = None;
+        let mut equal_fudumi: Option<ShSlot> = None;
+        let mut equal_unknown: Option<ShSlot> = None;
+        let mut tmp_pn: u16 = 1;
+
+        for &s in cluster {
+            if !s.valid_for_gen(gen_bits) || s.bh1 != bh1 || s.bh2 != bh2 || s.is_or() != is_or {
+                continue;
+            }
+            if s.mkey == cur_mkey {
+                if s.pn == 0 {
+                    if equal_tsumi.is_none_or(|e| s.sh < e.sh) {
+                        equal_tsumi = Some(s);
+                    }
+                } else if s.dn == 0 {
+                    equal_fudumi = Some(s);
+                    break;
+                } else if equal_unknown.is_none() || s.dp == dp_i8 {
+                    equal_unknown = Some(s);
+                }
+            } else if hand_geq(cur_mkey, s.mkey) {
+                // cur_mkey >= s.mkey (SUPER)
+                if s.pn == 0 {
+                    return (s.tdata(), s.mkey, true, unpack_move(s.best_mv));
+                }
+            } else if hand_geq(s.mkey, cur_mkey) {
+                // cur_mkey <= s.mkey (INFER)
+                if s.dn == 0 {
+                    return (s.tdata(), s.mkey, true, None);
+                } else {
+                    tmp_pn = tmp_pn.max(s.pn);
+                    if s.is_current() {
+                        tmp_pn = tmp_pn.max(s.cpn);
+                    }
+                }
+            }
+        }
+
+        if let Some(s) = equal_tsumi {
+            return (s.tdata(), s.mkey, true, unpack_move(s.best_mv));
+        }
+        if let Some(s) = equal_fudumi {
+            return (s.tdata(), s.mkey, true, None);
+        }
+        if let Some(s) = equal_unknown {
+            if s.is_current() {
+                return (
+                    ShTData {
+                        pn: s.cpn.max(1),
+                        dn: 1,
+                        sh: 0,
+                    },
+                    cur_mkey,
+                    true,
+                    unpack_move(s.best_mv),
+                );
+            }
+            return (s.tdata(), cur_mkey, s.dp == dp_i8, unpack_move(s.best_mv));
+        }
+
+        (
+            ShTData {
+                pn: tmp_pn,
+                dn: 1,
+                sh: 0,
+            },
+            cur_mkey,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn store(
+        &mut self,
+        bh1: u64,
+        bh2: u64,
+        is_or: bool,
+        mkey: u32,
+        tdata: ShTData,
+        best_mv: Option<Move>,
+        dp: i16,
+    ) {
+        let gen_bits = self.gen_bits();
+        let ci = self.cluster_idx(bh1);
+        let cluster = &mut self.clusters[ci];
+        let packed_mv = pack_move(best_mv);
+        let is_term = tdata.pn == 0 || tdata.dn == 0;
+        let dp_i8 = if is_term { -1 } else { dp.min(127) as i8 };
+        let base_flags = FLAG_VALID | gen_bits | if is_or { FLAG_IS_OR } else { 0 };
+
+        let mut empty_slot: Option<usize> = None;
+        let mut worst_slot: Option<usize> = None;
+        let mut worst_score: u32 = u32::MAX;
+
+        for (i, s) in cluster.iter_mut().enumerate() {
+            if !s.valid_for_gen(gen_bits) {
+                if empty_slot.is_none() {
+                    empty_slot = Some(i);
+                }
+                continue;
+            }
+            if s.bh1 == bh1 && s.bh2 == bh2 && s.is_or() == is_or {
+                if s.mkey == mkey {
+                    // Never overwrite a proven/disproven terminal with non-terminal.
+                    if (s.pn == 0 && tdata.pn > 0) || (s.dn == 0 && tdata.dn > 0) {
+                        return;
+                    }
+                    // For proven mates, keep the shorter `sh` (and preserve best_mv).
+                    if s.pn == 0 && tdata.pn == 0 {
+                        if tdata.sh < s.sh {
+                            s.sh = tdata.sh;
+                            if packed_mv != 0 {
+                                s.best_mv = packed_mv;
+                            }
+                        } else if s.best_mv == 0 && packed_mv != 0 {
+                            s.best_mv = packed_mv;
+                        }
+                        return;
+                    }
+                    s.pn = tdata.pn;
+                    s.dn = tdata.dn;
+                    s.sh = tdata.sh;
+                    s.dp = dp_i8;
+                    if packed_mv != 0 {
+                        s.best_mv = packed_mv;
+                    }
+                    return;
+                }
+                // Dominated proof/disproof replacement within the same position.
+                if tdata.pn == 0 && !s.is_current() && hand_geq(s.mkey, mkey) {
+                    s.mkey = mkey;
+                    s.pn = 0;
+                    s.dn = SH_INF;
+                    s.sh = tdata.sh;
+                    s.dp = -1;
+                    if packed_mv != 0 {
+                        s.best_mv = packed_mv;
+                    }
+                    return;
+                }
+                if tdata.dn == 0 && !s.is_current() && hand_geq(mkey, s.mkey) {
+                    s.mkey = mkey;
+                    s.pn = SH_INF;
+                    s.dn = 0;
+                    s.sh = tdata.sh;
+                    s.dp = -1;
+                    s.best_mv = 0;
+                    return;
+                }
+            }
+            if !s.is_current() {
+                // Prefer evicting non-terminal entries with smallest pn+dn first.
+                let term_bias: u32 = if s.pn == 0 {
+                    2 << 20
+                } else if s.dn == 0 {
+                    1 << 20
+                } else {
+                    0
+                };
+                let score = term_bias | (u32::from(s.pn) + u32::from(s.dn));
+                if score < worst_score {
+                    worst_score = score;
+                    worst_slot = Some(i);
+                }
+            }
+        }
+
+        let target = if let Some(slot) = empty_slot {
+            self.entries += 1;
+            slot
+        } else if let Some(slot) = worst_slot {
+            slot
+        } else {
+            return;
+        };
+
+        cluster[target] = ShSlot {
+            bh1,
+            bh2,
+            mkey,
+            pn: tdata.pn,
+            dn: tdata.dn,
+            sh: tdata.sh,
+            cpn: 0,
+            best_mv: packed_mv,
+            dp: dp_i8,
+            flags: base_flags,
+        };
+    }
+
+    #[inline]
+    fn set_current(
+        &mut self,
+        bh1: u64,
+        bh2: u64,
+        is_or: bool,
+        mkey: u32,
+        cpn: u16,
+        dp: i16,
+    ) -> Option<(usize, usize)> {
+        let gen_bits = self.gen_bits();
+        let ci = self.cluster_idx(bh1);
+        let cluster = &mut self.clusters[ci];
+        let mut empty_slot: Option<usize> = None;
+        let mut worst_slot: Option<usize> = None;
+        let mut worst_score: u32 = u32::MAX;
+
+        for (i, s) in cluster.iter_mut().enumerate() {
+            if !s.valid_for_gen(gen_bits) {
+                if empty_slot.is_none() {
+                    empty_slot = Some(i);
+                }
+                continue;
+            }
+            if s.bh1 == bh1 && s.bh2 == bh2 && s.is_or() == is_or && s.mkey == mkey {
+                s.flags |= FLAG_CURRENT;
+                s.cpn = cpn;
+                return Some((ci, i));
+            }
+            if !s.is_current() && s.pn != 0 && s.dn != 0 {
+                let score = u32::from(s.pn) + u32::from(s.dn);
+                if score < worst_score {
+                    worst_score = score;
+                    worst_slot = Some(i);
+                }
+            }
+        }
+
+        let target = if let Some(slot) = empty_slot {
+            self.entries += 1;
+            slot
+        } else {
+            worst_slot?
+        };
+
+        cluster[target] = ShSlot {
+            bh1,
+            bh2,
+            mkey,
+            pn: 1,
+            dn: 1,
+            sh: 0,
+            cpn,
+            best_mv: 0,
+            dp: dp.min(127) as i8,
+            flags: FLAG_VALID | gen_bits | FLAG_CURRENT | if is_or { FLAG_IS_OR } else { 0 },
+        };
+        Some((ci, target))
+    }
+
+    #[inline]
+    fn clear_current(&mut self, coord: Option<(usize, usize)>) {
+        if let Some((ci, wi)) = coord {
+            self.clusters[ci][wi].flags &= !FLAG_CURRENT;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -81,258 +454,6 @@ struct ShChild {
     hd: bool,
 }
 
-struct ShTt {
-    buckets: HashMap<(u64, u64, bool), Vec<ShMCard>>,
-    max_entries: usize,
-    entries: usize,
-}
-
-impl ShTt {
-    fn new(tt_mb: usize) -> Self {
-        // Rough cap matching shtsume's MCARDS_PER_MBYTE = 16384 scale.
-        let max_entries = tt_mb.max(1).saturating_mul(16_384);
-        Self {
-            buckets: HashMap::with_capacity(max_entries.min(65_536)),
-            max_entries,
-            entries: 0,
-        }
-    }
-
-    fn lookup(
-        &self,
-        bh1: u64,
-        bh2: u64,
-        is_or: bool,
-        cur_mkey: u32,
-        dp: i16,
-    ) -> (ShTData, u32, bool, Option<Move>) {
-        let Some(cards) = self.buckets.get(&(bh1, bh2, is_or)) else {
-            return (ShTData::INIT, cur_mkey, false, None);
-        };
-        let mut equal_tsumi: Option<&ShMCard> = None;
-        let mut equal_fudumi: Option<&ShMCard> = None;
-        let mut equal_unknown: Option<&ShMCard> = None;
-        let mut tmp_pn: u16 = 1;
-        let tmp_dn: u16 = 1;
-
-        for c in cards {
-            if c.mkey == cur_mkey {
-                if c.tdata.pn == 0 {
-                    equal_tsumi = Some(c);
-                } else if c.tdata.dn == 0 {
-                    equal_fudumi = Some(c);
-                    break;
-                } else if equal_unknown.is_none() || c.dp == dp {
-                    equal_unknown = Some(c);
-                }
-            } else if hand_geq(cur_mkey, c.mkey) {
-                // cur_mkey >= c.mkey (SUPER)
-                if c.tdata.pn == 0 {
-                    return (c.tdata, c.mkey, true, c.best_mv);
-                }
-            } else if hand_geq(c.mkey, cur_mkey) {
-                // cur_mkey <= c.mkey (INFER)
-                if c.tdata.dn == 0 {
-                    return (c.tdata, c.mkey, true, None);
-                } else {
-                    tmp_pn = tmp_pn.max(c.tdata.pn);
-                    if c.current {
-                        tmp_pn = tmp_pn.max(c.cpn);
-                    }
-                }
-            }
-        }
-
-        if let Some(c) = equal_tsumi {
-            return (c.tdata, c.mkey, true, c.best_mv);
-        }
-        if let Some(c) = equal_fudumi {
-            return (c.tdata, c.mkey, true, None);
-        }
-        if let Some(c) = equal_unknown {
-            if c.current {
-                return (
-                    ShTData {
-                        pn: c.cpn.max(1),
-                        dn: 1,
-                        sh: 0,
-                    },
-                    cur_mkey,
-                    true,
-                    c.best_mv,
-                );
-            }
-            return (c.tdata, cur_mkey, c.dp == dp, c.best_mv);
-        }
-
-        (
-            ShTData {
-                pn: tmp_pn,
-                dn: tmp_dn,
-                sh: 0,
-            },
-            cur_mkey,
-            false,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn store(
-        &mut self,
-        bh1: u64,
-        bh2: u64,
-        is_or: bool,
-        mkey: u32,
-        tdata: ShTData,
-        best_mv: Option<Move>,
-        dp: i16,
-    ) {
-        if self.entries >= self.max_entries {
-            // Simple generational half-eviction of non-terminal entries when full.
-            let mut removed = 0usize;
-            self.buckets.retain(|_, cards| {
-                let before = cards.len();
-                cards.retain(|c| c.current || c.tdata.pn == 0 || c.tdata.dn == 0);
-                removed += before - cards.len();
-                !cards.is_empty()
-            });
-            self.entries = self.entries.saturating_sub(removed);
-            if self.entries >= self.max_entries {
-                return;
-            }
-        }
-        let cards = self.buckets.entry((bh1, bh2, is_or)).or_default();
-        if tdata.pn == 0 {
-            // Remove entries strictly dominated by this proof hand.
-            let before = cards.len();
-            cards.retain(|c| !(c.mkey != mkey && hand_geq(c.mkey, mkey) && !c.current));
-            self.entries = self.entries.saturating_sub(before - cards.len());
-        } else if tdata.dn == 0 {
-            let before = cards.len();
-            cards.retain(|c| !(c.mkey != mkey && hand_geq(mkey, c.mkey) && !c.current));
-            self.entries = self.entries.saturating_sub(before - cards.len());
-        }
-        for c in cards.iter_mut() {
-            if c.mkey == mkey {
-                if (c.tdata.pn == 0 && tdata.pn > 0) || (c.tdata.dn == 0 && tdata.dn > 0) {
-                    return;
-                }
-                if c.tdata.pn == 0 && tdata.pn == 0 && c.tdata.sh <= tdata.sh {
-                    if c.best_mv.is_none() {
-                        c.best_mv = best_mv;
-                    }
-                    return;
-                }
-                c.tdata = tdata;
-                c.dp = if tdata.pn == 0 || tdata.dn == 0 {
-                    -1
-                } else {
-                    dp
-                };
-                if best_mv.is_some() {
-                    c.best_mv = best_mv;
-                }
-                return;
-            }
-        }
-        cards.push(ShMCard {
-            mkey,
-            tdata,
-            best_mv,
-            current: false,
-            cpn: 0,
-            dp: if tdata.pn == 0 || tdata.dn == 0 {
-                -1
-            } else {
-                dp
-            },
-        });
-        self.entries += 1;
-    }
-
-    fn set_current(&mut self, bh1: u64, bh2: u64, is_or: bool, mkey: u32, cpn: u16, dp: i16) {
-        let cards = self.buckets.entry((bh1, bh2, is_or)).or_default();
-        for c in cards.iter_mut() {
-            if c.mkey == mkey {
-                c.current = true;
-                c.cpn = cpn;
-                return;
-            }
-        }
-        if self.entries < self.max_entries {
-            cards.push(ShMCard {
-                mkey,
-                tdata: ShTData::INIT,
-                best_mv: None,
-                current: true,
-                cpn,
-                dp,
-            });
-            self.entries += 1;
-        }
-    }
-
-    fn clear_current(&mut self, bh1: u64, bh2: u64, is_or: bool, mkey: u32) {
-        if let Some(cards) = self.buckets.get_mut(&(bh1, bh2, is_or)) {
-            for c in cards.iter_mut() {
-                if c.mkey == mkey {
-                    c.current = false;
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// shtsume's `proof_number`: max over unproven children + (#unproven - 1).
-#[inline]
-fn sh_proof_number(children: &[ShChild]) -> (u16, u16) {
-    let mut wpn = 0u16;
-    let mut live = 0u16;
-    for c in children {
-        if c.tdata.dn == 0 && c.tdata.pn == SH_INF {
-            return (SH_INF, 0);
-        }
-        if c.tdata.pn > 0 {
-            live += 1;
-            if c.tdata.pn > wpn {
-                wpn = c.tdata.pn;
-            }
-        }
-    }
-    if live == 0 {
-        (0, 0)
-    } else {
-        let pcnt = live - 1;
-        (wpn.saturating_add(pcnt).min(SH_INF - 1), pcnt)
-    }
-}
-
-/// shtsume's `disproof_number`: max over non-disproven children + (#live - 1).
-#[inline]
-fn sh_disproof_number(children: &[ShChild]) -> (u16, u16) {
-    let mut wdn = 0u16;
-    let mut live = 0u16;
-    for c in children {
-        if c.tdata.pn == 0 && c.tdata.dn == SH_INF {
-            return (SH_INF, 0);
-        }
-        if c.tdata.dn > 0 {
-            live += 1;
-            if c.tdata.dn > wdn {
-                wdn = c.tdata.dn;
-            }
-        }
-    }
-    if live == 0 {
-        (0, 0)
-    } else {
-        let dcnt = live - 1;
-        (wdn.saturating_add(dcnt).min(SH_INF - 1), dcnt)
-    }
-}
-
 #[inline]
 fn chebyshev_dist(a: u8, b: u8) -> u16 {
     let df = (file_of(a) - file_of(b)).unsigned_abs() as u16;
@@ -340,17 +461,46 @@ fn chebyshev_dist(a: u8, b: u8) -> u16 {
     df.max(dr)
 }
 
+#[inline]
+fn or_child_better(a: &ShChild, b: &ShChild) -> bool {
+    // shtsume OR priority: pn asc, sh asc, dn desc, dist asc
+    if a.tdata.pn != b.tdata.pn {
+        return a.tdata.pn < b.tdata.pn;
+    }
+    if a.tdata.sh != b.tdata.sh {
+        return a.tdata.sh < b.tdata.sh;
+    }
+    if a.tdata.dn != b.tdata.dn {
+        return a.tdata.dn > b.tdata.dn;
+    }
+    a.dist < b.dist
+}
+
+#[inline]
+fn and_child_better(a: &ShChild, b: &ShChild) -> bool {
+    // shtsume AND priority: dn asc, pn desc, sh desc
+    if a.tdata.dn != b.tdata.dn {
+        return a.tdata.dn < b.tdata.dn;
+    }
+    if a.tdata.pn != b.tdata.pn {
+        return a.tdata.pn > b.tdata.pn;
+    }
+    a.tdata.sh > b.tdata.sh
+}
+
 pub(crate) struct ShRustSolver {
-    tt: ShTt,
+    tt: ShFlatTt,
     attacker: Color,
     nodes: u64,
     visit_budget: u64,
     deadline: Option<Instant>,
     aborted: bool,
     path: Vec<u64>,
+    child_pool: Vec<ShChild>,
 }
 
 impl ShRustSolver {
+    #[cfg(feature = "sh-native")]
     pub(crate) fn with_deadline(
         attacker: Color,
         tt_mb: usize,
@@ -358,13 +508,14 @@ impl ShRustSolver {
         deadline: Option<Instant>,
     ) -> Self {
         Self {
-            tt: ShTt::new(tt_mb),
+            tt: ShFlatTt::new(tt_mb),
             attacker,
             nodes: 0,
             visit_budget,
             deadline,
             aborted: false,
             path: Vec::with_capacity(256),
+            child_pool: Vec::with_capacity(4096),
         }
     }
 
@@ -377,7 +528,7 @@ impl ShRustSolver {
             self.aborted = true;
             return true;
         }
-        if self.nodes.is_multiple_of(128) {
+        if (self.nodes & 255) == 0 {
             if let Some(dl) = self.deadline {
                 if Instant::now() >= dl {
                     self.aborted = true;
@@ -386,6 +537,48 @@ impl ShRustSolver {
             }
         }
         false
+    }
+
+    #[inline]
+    fn init_and_child(
+        &self,
+        board: &mut Board,
+        mv: Move,
+        depth: u16,
+        reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+    ) -> ShChild {
+        let captured = if mv.from.is_some() {
+            board.squares[mv.to as usize]
+        } else {
+            None
+        };
+        let undo = board.make_move(mv);
+        let child_hash = board.hash;
+        let child_mkey = pack_hand(board.hand(self.attacker));
+        let avoid_hit =
+            reprove_avoid.is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(board)));
+        let (tdata, mkey, search, hd) = if self.path.contains(&child_hash) || avoid_hit {
+            (ShTData::FUDUMI, child_mkey, true, true)
+        } else {
+            let (td, mk, s, _) = self.tt.lookup(
+                board.board_hash,
+                board.board_hash2,
+                true,
+                child_mkey,
+                (depth + 1) as i16,
+            );
+            (td, mk, s, false)
+        };
+        board.unmake_move(mv, undo);
+        ShChild {
+            mv,
+            captured,
+            tdata,
+            mkey,
+            search,
+            dist: 0,
+            hd,
+        }
     }
 
     fn bn_search_or(
@@ -419,7 +612,7 @@ impl ShRustSolver {
         }
 
         let enemy_king = board.king_sq(self.attacker.opp());
-        let mut children = Vec::with_capacity(moves.len());
+        let start = self.child_pool.len();
         for mv in moves {
             let captured = if mv.from.is_some() {
                 board.squares[mv.to as usize]
@@ -433,8 +626,6 @@ impl ShRustSolver {
                 .is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(board)));
             let (mut tdata, mkey, search, hd) = if self.path.contains(&child_hash) || avoid_hit {
                 (ShTData::FUDUMI, child_mkey, true, true)
-            } else if is_mated(board) {
-                (ShTData::TSUMI, pack_hand(&[0u8; 7]), true, false)
             } else {
                 let (td, mk, s, _) = self.tt.lookup(
                     board.board_hash,
@@ -453,7 +644,7 @@ impl ShRustSolver {
             if !search && tdata.pn > 0 && tdata.dn > 0 {
                 tdata.pn = tdata.pn.max(dist);
             }
-            children.push(ShChild {
+            self.child_pool.push(ShChild {
                 mv,
                 captured,
                 tdata,
@@ -463,39 +654,58 @@ impl ShRustSolver {
                 hd,
             });
         }
+        let end = self.child_pool.len();
+        let count = end - start;
 
         let bh1 = board.board_hash;
         let bh2 = board.board_hash2;
         self.path.push(board.hash);
 
-        loop {
-            // Sort children by shtsume OR priority: pn asc, sh asc, dn desc, dist asc
-            children.sort_by_key(|c| {
-                (
-                    c.tdata.pn,
-                    c.tdata.sh,
-                    std::cmp::Reverse(c.tdata.dn),
-                    c.dist,
-                )
-            });
+        let result = loop {
+            // Single O(k) pass: best child, second-smallest pn, disproof_number, any_hd.
+            let children = &self.child_pool[start..end];
+            let mut best_i = 0usize;
+            let mut wdn = 0u16;
+            let mut live_dn = 0u16;
+            let mut has_mate = false;
+            let mut any_hd = false;
 
-            let best = children[0];
+            for (i, c) in children.iter().enumerate() {
+                if i > 0 && or_child_better(c, &children[best_i]) {
+                    best_i = i;
+                }
+                if c.tdata.pn == 0 && c.tdata.dn == SH_INF {
+                    has_mate = true;
+                } else if c.tdata.dn > 0 {
+                    live_dn += 1;
+                    if c.tdata.dn > wdn {
+                        wdn = c.tdata.dn;
+                    }
+                }
+                any_hd |= c.hd;
+            }
+
+            let best = children[best_i];
             let (dn_agg, dcnt) = if depth == 0 {
                 (best.tdata.dn, 0)
+            } else if has_mate {
+                (SH_INF, 0)
+            } else if live_dn == 0 {
+                (0, 0)
             } else {
-                sh_disproof_number(&children)
+                let dcnt = live_dn - 1;
+                (wdn.saturating_add(dcnt).min(SH_INF - 1), dcnt)
             };
+
             let cur_td = ShTData {
                 pn: best.tdata.pn,
                 dn: dn_agg,
                 sh: best.tdata.sh.saturating_add(1),
             };
-            let any_hd = children.iter().any(|c| c.hd);
 
             if cur_td.pn >= th.pn || cur_td.dn >= th.dn || cur_td.sh >= th.sh || self.aborted {
-                self.path.pop();
                 if self.aborted {
-                    return (cur_td, cur_mkey, any_hd);
+                    break (cur_td, cur_mkey, any_hd);
                 }
                 if cur_td.pn == 0 {
                     let child_need = unpack_hand(best.mkey);
@@ -503,13 +713,13 @@ impl ShRustSolver {
                     let pk = pack_hand(&need);
                     self.tt
                         .store(bh1, bh2, true, pk, cur_td, Some(best.mv), depth as i16);
-                    return (cur_td, pk, false);
+                    break (cur_td, pk, false);
                 } else if cur_td.dn == 0 {
                     if !any_hd && reprove_avoid.is_none() {
                         self.tt
                             .store(bh1, bh2, true, cur_mkey, cur_td, None, depth as i16);
                     }
-                    return (cur_td, cur_mkey, any_hd);
+                    break (cur_td, cur_mkey, any_hd);
                 } else {
                     if reprove_avoid.is_none() {
                         self.tt.store(
@@ -522,12 +732,17 @@ impl ShRustSolver {
                             depth as i16,
                         );
                     }
-                    return (cur_td, cur_mkey, any_hd);
+                    break (cur_td, cur_mkey, any_hd);
                 }
             }
 
-            let c_th = if children.len() > 1 {
-                let next_pn = children[1].tdata.pn;
+            let c_th = if count > 1 {
+                let mut next_pn = SH_INF;
+                for (i, c) in children.iter().enumerate() {
+                    if i != best_i && c.tdata.pn < next_pn {
+                        next_pn = c.tdata.pn;
+                    }
+                }
                 let c_pn = th.pn.min(if best.search {
                     next_pn.saturating_add(1).min(SH_INF)
                 } else {
@@ -553,22 +768,28 @@ impl ShRustSolver {
                 }
             };
 
-            children[0].search = true;
-            self.tt
+            let abs_idx = start + best_i;
+            self.child_pool[abs_idx].search = true;
+            let mv = self.child_pool[abs_idx].mv;
+            let cur_coord = self
+                .tt
                 .set_current(bh1, bh2, true, cur_mkey, c_th.pn, depth as i16);
 
-            let mv = children[0].mv;
             let undo = board.make_move(mv);
             let (res_td, res_mk, res_hd) =
                 self.bn_search_and(board, c_th, depth + 1, reprove_avoid);
             board.unmake_move(mv, undo);
 
-            self.tt.clear_current(bh1, bh2, true, cur_mkey);
+            self.tt.clear_current(cur_coord);
 
-            children[0].tdata = res_td;
-            children[0].mkey = res_mk;
-            children[0].hd = res_hd;
-        }
+            self.child_pool[abs_idx].tdata = res_td;
+            self.child_pool[abs_idx].mkey = res_mk;
+            self.child_pool[abs_idx].hd = res_hd;
+        };
+
+        self.path.pop();
+        self.child_pool.truncate(start);
+        result
     }
 
     fn bn_search_and(
@@ -584,9 +805,8 @@ impl ShRustSolver {
         }
 
         let cur_mkey = pack_hand(board.hand(self.attacker));
-        let (mut moves, inters) = evasion_moves(board);
-        moves.extend(inters);
-        if moves.is_empty() {
+        let (real, inters) = evasion_moves(board);
+        if real.is_empty() && inters.is_empty() {
             let zero_mk = pack_hand(&[0u8; 7]);
             self.tt.store(
                 board.board_hash,
@@ -600,59 +820,86 @@ impl ShRustSolver {
             return (ShTData::TSUMI, zero_mk, false);
         }
 
-        let mut children = Vec::with_capacity(moves.len());
-        for mv in moves {
-            let captured = if mv.from.is_some() {
-                board.squares[mv.to as usize]
-            } else {
-                None
-            };
-            let undo = board.make_move(mv);
-            let child_hash = board.hash;
-            let child_mkey = pack_hand(board.hand(self.attacker));
-            let avoid_hit = reprove_avoid
-                .is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(board)));
-            let (tdata, mkey, search, hd) = if self.path.contains(&child_hash) || avoid_hit {
-                (ShTData::FUDUMI, child_mkey, true, true)
-            } else {
-                let (td, mk, s, _) = self.tt.lookup(
-                    board.board_hash,
-                    board.board_hash2,
-                    true,
-                    child_mkey,
-                    (depth + 1) as i16,
-                );
-                (td, mk, s, false)
-            };
-            board.unmake_move(mv, undo);
-            children.push(ShChild {
-                mv,
-                captured,
-                tdata,
-                mkey,
-                search,
-                dist: 0,
-                hd,
-            });
+        // Phase SH-5: Sound delayed interposition collapsing.
+        // Only eager evasions (king moves, captures, 1 representative drop per
+        // blocking square) are awakened initially; redundant drops stay deferred
+        // with a positive `pn` penalty so `pn == 0` is NEVER returned until 100%
+        // of legal evasions are awakened and proven.
+        let (moves, defer_start) = build_delayed_evasions(board, real, inters);
+        let total_moves = moves.len();
+        let initial_awake = defer_start.min(total_moves).max(1);
+
+        let start = self.child_pool.len();
+        for &mv in &moves[..initial_awake] {
+            let child = self.init_and_child(board, mv, depth, reprove_avoid);
+            self.child_pool.push(child);
         }
 
         let bh1 = board.board_hash;
         let bh2 = board.board_hash2;
         self.path.push(board.hash);
 
-        loop {
-            // Sort children by shtsume AND priority: dn asc, pn desc, sh desc
-            children.sort_by_key(|c| {
-                (
-                    c.tdata.dn,
-                    std::cmp::Reverse(c.tdata.pn),
-                    std::cmp::Reverse(c.tdata.sh),
-                )
-            });
+        let result = loop {
+            let end = self.child_pool.len();
+            let awake = end - start;
+            let deferred_remaining = total_moves - awake;
 
-            let best = children[0];
-            let (pn_agg, pcnt) = sh_proof_number(&children);
-            let max_sh = children.iter().map(|c| c.tdata.sh).max().unwrap_or(0);
+            let children = &self.child_pool[start..end];
+            let mut best_i = 0usize;
+            let mut wpn = 0u16;
+            let mut live_pn = 0u16;
+            let mut has_nomate = false;
+            let mut max_sh = 0u16;
+            let mut any_hd = false;
+
+            for (i, c) in children.iter().enumerate() {
+                if i > 0 && and_child_better(c, &children[best_i]) {
+                    best_i = i;
+                }
+                if c.tdata.dn == 0 && c.tdata.pn == SH_INF {
+                    has_nomate = true;
+                } else if c.tdata.pn > 0 {
+                    live_pn += 1;
+                    if c.tdata.pn > wpn {
+                        wpn = c.tdata.pn;
+                    }
+                }
+                if c.tdata.sh > max_sh {
+                    max_sh = c.tdata.sh;
+                }
+                any_hd |= c.hd;
+            }
+
+            // If all currently awake children are proven (`pn == 0`) while
+            // deferred interpositions remain, awaken deferred moves (stopping at
+            // the first unproven one; TT proof-hand dominance resolves most in O(1)).
+            if !has_nomate && live_pn == 0 && deferred_remaining > 0 {
+                let mut next_idx = awake;
+                while next_idx < total_moves {
+                    let mv = moves[next_idx];
+                    let child = self.init_and_child(board, mv, depth, reprove_avoid);
+                    let proven_immediately = child.tdata.pn == 0;
+                    self.child_pool.push(child);
+                    next_idx += 1;
+                    if !proven_immediately {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            let best = children[best_i];
+            let defer_pen: u16 = 0;
+            let (pn_agg, pcnt) = if has_nomate {
+                (SH_INF, 0)
+            } else if live_pn == 0 {
+                // deferred_remaining == 0 is guaranteed by the awakening branch above.
+                (0, 0)
+            } else {
+                let pcnt = live_pn - 1;
+                (wpn.saturating_add(pcnt).min(SH_INF - 1), pcnt)
+            };
+
             let cur_td = ShTData {
                 pn: pn_agg,
                 dn: best.tdata.dn,
@@ -662,16 +909,15 @@ impl ShRustSolver {
                     best.tdata.sh.saturating_add(1)
                 },
             };
-            let any_hd = children.iter().any(|c| c.hd);
 
             if cur_td.pn >= th.pn || cur_td.dn >= th.dn || cur_td.sh >= th.sh || self.aborted {
-                self.path.pop();
                 if self.aborted {
-                    return (cur_td, cur_mkey, any_hd);
+                    break (cur_td, cur_mkey, any_hd);
                 }
                 if cur_td.pn == 0 {
+                    debug_assert_eq!(awake, total_moves);
                     let mut atk_need = [0u8; 7];
-                    for c in &children {
+                    for c in children {
                         let need = unpack_hand(c.mkey);
                         for (dst, src) in atk_need.iter_mut().zip(need.iter()) {
                             if *src > *dst {
@@ -682,24 +928,29 @@ impl ShRustSolver {
                     let pk = pack_hand(&atk_need);
                     self.tt
                         .store(bh1, bh2, false, pk, cur_td, None, depth as i16);
-                    return (cur_td, pk, false);
+                    break (cur_td, pk, false);
                 } else if cur_td.dn == 0 {
                     if !best.hd && reprove_avoid.is_none() {
                         self.tt
                             .store(bh1, bh2, false, cur_mkey, cur_td, None, depth as i16);
                     }
-                    return (cur_td, cur_mkey, best.hd);
+                    break (cur_td, cur_mkey, best.hd);
                 } else {
                     if reprove_avoid.is_none() {
                         self.tt
                             .store(bh1, bh2, false, cur_mkey, cur_td, None, depth as i16);
                     }
-                    return (cur_td, cur_mkey, any_hd);
+                    break (cur_td, cur_mkey, any_hd);
                 }
             }
 
-            let c_th = if children.len() > 1 {
-                let next_dn = children[1].tdata.dn;
+            let c_th = if awake > 1 {
+                let mut next_dn = SH_INF;
+                for (i, c) in children.iter().enumerate() {
+                    if i != best_i && c.tdata.dn < next_dn {
+                        next_dn = c.tdata.dn;
+                    }
+                }
                 let c_dn = th.dn.min(next_dn.saturating_add(1).min(SH_INF));
                 let c_pn = th.pn.saturating_sub(pcnt).max(1);
                 ShTData {
@@ -709,26 +960,259 @@ impl ShRustSolver {
                 }
             } else {
                 ShTData {
-                    pn: th.pn,
+                    pn: th.pn.saturating_sub(defer_pen).max(1),
                     dn: th.dn,
                     sh: th.sh.saturating_sub(1),
                 }
             };
 
-            self.tt
+            let abs_idx = start + best_i;
+            let mv = self.child_pool[abs_idx].mv;
+            let cur_coord = self
+                .tt
                 .set_current(bh1, bh2, false, cur_mkey, c_th.pn, depth as i16);
 
-            let mv = children[0].mv;
             let undo = board.make_move(mv);
             let (res_td, res_mk, res_hd) = self.bn_search_or(board, c_th, depth + 1, reprove_avoid);
             board.unmake_move(mv, undo);
 
-            self.tt.clear_current(bh1, bh2, false, cur_mkey);
+            self.tt.clear_current(cur_coord);
 
-            children[0].tdata = res_td;
-            children[0].mkey = res_mk;
-            children[0].hd = res_hd;
+            self.child_pool[abs_idx].tdata = res_td;
+            self.child_pool[abs_idx].mkey = res_mk;
+            self.child_pool[abs_idx].hd = res_hd;
+        };
+
+        self.path.pop();
+        self.child_pool.truncate(start);
+        result
+    }
+
+    /// Phase SH-5: Fast `shtsume`-style `make_tree` post-pass over the proven
+    /// TT. Probes unproven sibling checks with a tiny `pn` cap (`PROBE_PN = 4`)
+    /// to discover shorter mates in milliseconds before `ProofDag` extraction.
+    fn make_tree(&mut self, root: &Board, initial_sh: u16) {
+        const MAKE_TREE_BUDGET: u64 = 40_000;
+        const MAKE_TREE_MAX_DEPTH: u16 = 64;
+
+        let saved_budget = self.visit_budget;
+        let saved_aborted = self.aborted;
+        self.visit_budget = self.nodes.saturating_add(MAKE_TREE_BUDGET);
+        self.aborted = false;
+
+        let mut visited: HashSet<u64> = HashSet::with_capacity(512);
+        let mut work = root.clone();
+        let _ = self.make_tree_or(&mut work, 0, initial_sh, MAKE_TREE_MAX_DEPTH, &mut visited);
+
+        self.visit_budget = saved_budget;
+        self.aborted = saved_aborted;
+    }
+
+    fn make_tree_or(
+        &mut self,
+        board: &mut Board,
+        depth: u16,
+        sh_cap: u16,
+        max_depth: u16,
+        visited: &mut HashSet<u64>,
+    ) -> Option<(u16, u32, Move)> {
+        const PROBE_PN: u16 = 4;
+
+        if self.check_abort() || depth >= max_depth || !visited.insert(board.hash) {
+            return None;
         }
+        let checks = checking_moves(board);
+        if checks.is_empty() {
+            return None;
+        }
+
+        // Fast 1-ply mate scan first.
+        for &mv in &checks {
+            let undo = board.make_move(mv);
+            let mated = is_mated(board);
+            board.unmake_move(mv, undo);
+            if mated {
+                let need = adjust_atk_hand_back_or(
+                    mv,
+                    if mv.from.is_some() {
+                        board.squares[mv.to as usize]
+                    } else {
+                        None
+                    },
+                    [0u8; 7],
+                );
+                let pk = pack_hand(&need);
+                self.tt.store(
+                    board.board_hash,
+                    board.board_hash2,
+                    true,
+                    pk,
+                    ShTData {
+                        pn: 0,
+                        dn: SH_INF,
+                        sh: 1,
+                    },
+                    Some(mv),
+                    depth as i16,
+                );
+                return Some((1, pk, mv));
+            }
+        }
+
+        let mut best: Option<(u16, u32, Move, Option<crate::piece::Piece>)> = None;
+        let mut limit_sh = sh_cap;
+
+        for mv in checks {
+            if self.check_abort() {
+                break;
+            }
+            let captured = if mv.from.is_some() {
+                board.squares[mv.to as usize]
+            } else {
+                None
+            };
+            let undo = board.make_move(mv);
+            let child_mk = pack_hand(board.hand(self.attacker));
+            let (mut td, mut mk, searched, _) = self.tt.lookup(
+                board.board_hash,
+                board.board_hash2,
+                false,
+                child_mk,
+                (depth + 1) as i16,
+            );
+            if td.pn > 0 && td.dn > 0 && (!searched || td.pn <= PROBE_PN) && limit_sh > 1 {
+                let probe_th = ShTData {
+                    pn: PROBE_PN,
+                    dn: SH_INF - 1,
+                    sh: limit_sh.saturating_sub(1),
+                };
+                let (ptd, pmk, _) = self.bn_search_and(board, probe_th, depth + 1, None);
+                td = ptd;
+                mk = pmk;
+            }
+            board.unmake_move(mv, undo);
+
+            if td.pn == 0 {
+                let cand_sh = td.sh.saturating_add(1);
+                if best.is_none_or(|(bsh, _, _, _)| cand_sh < bsh) {
+                    best = Some((cand_sh, mk, mv, captured));
+                    if cand_sh < limit_sh {
+                        limit_sh = cand_sh;
+                    }
+                }
+            }
+        }
+
+        let (mut best_sh, mut best_child_mk, best_mv, best_cap) = best?;
+        if best_sh > 1 && depth + 1 < max_depth && !self.aborted {
+            let undo = board.make_move(best_mv);
+            if let Some((refined_sh, refined_mk)) =
+                self.make_tree_and(board, depth + 1, best_sh - 1, max_depth, visited)
+            {
+                if refined_sh.saturating_add(1) <= best_sh {
+                    best_sh = refined_sh.saturating_add(1);
+                    best_child_mk = refined_mk;
+                }
+            }
+            board.unmake_move(best_mv, undo);
+        }
+
+        let need = adjust_atk_hand_back_or(best_mv, best_cap, unpack_hand(best_child_mk));
+        let pk = pack_hand(&need);
+        self.tt.store(
+            board.board_hash,
+            board.board_hash2,
+            true,
+            pk,
+            ShTData {
+                pn: 0,
+                dn: SH_INF,
+                sh: best_sh,
+            },
+            Some(best_mv),
+            depth as i16,
+        );
+        Some((best_sh, pk, best_mv))
+    }
+
+    fn make_tree_and(
+        &mut self,
+        board: &mut Board,
+        depth: u16,
+        sh_cap: u16,
+        max_depth: u16,
+        visited: &mut HashSet<u64>,
+    ) -> Option<(u16, u32)> {
+        if self.check_abort() || depth >= max_depth || !visited.insert(board.hash) {
+            return None;
+        }
+        let (mut evs, inter) = evasion_moves(board);
+        evs.extend(inter);
+        if evs.is_empty() {
+            let zero_mk = pack_hand(&[0u8; 7]);
+            return Some((0, zero_mk));
+        }
+
+        let mut max_sh = 0u16;
+        let mut atk_need = [0u8; 7];
+        for mv in evs {
+            if self.check_abort() {
+                return None;
+            }
+            let undo = board.make_move(mv);
+            let child_mk = pack_hand(board.hand(self.attacker));
+            let (td, mk, _, _) = self.tt.lookup(
+                board.board_hash,
+                board.board_hash2,
+                true,
+                child_mk,
+                (depth + 1) as i16,
+            );
+            let (sub_sh, sub_mk) = if td.pn == 0 {
+                if td.sh > 1 && depth + 1 < max_depth {
+                    if let Some((rsh, rmk, _)) =
+                        self.make_tree_or(board, depth + 1, td.sh.min(sh_cap), max_depth, visited)
+                    {
+                        (rsh.min(td.sh), rmk)
+                    } else {
+                        (td.sh, mk)
+                    }
+                } else {
+                    (td.sh, mk)
+                }
+            } else {
+                board.unmake_move(mv, undo);
+                return None;
+            };
+            board.unmake_move(mv, undo);
+
+            if sub_sh > max_sh {
+                max_sh = sub_sh;
+            }
+            let need = unpack_hand(sub_mk);
+            for (dst, src) in atk_need.iter_mut().zip(need.iter()) {
+                if *src > *dst {
+                    *dst = *src;
+                }
+            }
+        }
+
+        let total_sh = max_sh.saturating_add(1);
+        let pk = pack_hand(&atk_need);
+        self.tt.store(
+            board.board_hash,
+            board.board_hash2,
+            false,
+            pk,
+            ShTData {
+                pn: 0,
+                dn: SH_INF,
+                sh: total_sh,
+            },
+            None,
+            depth as i16,
+        );
+        Some((total_sh, pk))
     }
 
     fn ordered_or_proof_candidates(&self, board: &mut Board) -> Vec<Move> {
@@ -1014,7 +1498,27 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
     let deadline = cfg
         .timeout_ms
         .map(|ms| Instant::now() + Duration::from_millis(ms));
-    let mut solver = ShRustSolver::with_deadline(board.turn, cfg.tt_mb, cfg.visit_budget, deadline);
+    let req_mb = cfg.tt_mb.max(1);
+    let tt = {
+        let mut pool = REUSABLE_SH_TT.lock().unwrap_or_else(|e| e.into_inner());
+        match pool.take() {
+            Some((mb, mut existing)) if mb == req_mb => {
+                existing.reset();
+                existing
+            }
+            _ => ShFlatTt::new(req_mb),
+        }
+    };
+    let mut solver = ShRustSolver {
+        tt,
+        attacker: board.turn,
+        nodes: 0,
+        visit_budget: cfg.visit_budget,
+        deadline,
+        aborted: false,
+        path: Vec::with_capacity(256),
+        child_pool: Vec::with_capacity(4096),
+    };
     let mut work = board.clone();
     let root_th = ShTData {
         pn: SH_PROOF_MAX - 1,
@@ -1022,6 +1526,7 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
         sh: SH_MAX_DEPTH,
     };
     let (td, _, hd) = solver.bn_search_or(&mut work, root_th, 0, None);
+    let search_us = t0.elapsed().as_micros() as u64;
 
     let raw_verdict = if solver.aborted {
         EngineVerdict::Unknown
@@ -1032,6 +1537,12 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
     } else {
         EngineVerdict::Unknown
     };
+
+    // Phase SH-5: Fast `make_tree` pass before ProofDag extraction to shorten
+    // the proven mate line and shrink the extracted ProofDag.
+    if raw_verdict == EngineVerdict::Mate && td.sh > 1 {
+        solver.make_tree(board, td.sh);
+    }
 
     let (verdict, verified, final_pv, proof_dag, proven_bound) = if !cfg.verify_independently {
         let pv = if raw_verdict == EngineVerdict::Mate {
@@ -1064,16 +1575,35 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
                 };
                 if let Some((dag, vp)) = cert {
                     let extracted_pv = solver.extract_pv(board);
-                    let chosen_pv = if !extracted_pv.is_empty() && verify_pv(board, &extracted_pv) {
+                    let base_pv = if !extracted_pv.is_empty() && verify_pv(board, &extracted_pv) {
                         extracted_pv
                     } else {
                         vp.pv
                     };
-                    if !chosen_pv.is_empty() && verify_pv(board, &chosen_pv) {
+                    // Present nominal (mudaai-filtered) PV when verified modulo mudaai,
+                    // while preserving the full strict ProofDag and proven_bound.
+                    let presented_pv = if !cfg.proof_only && !base_pv.is_empty() {
+                        let mut m_ctl = Control::new(None, deadline, Some(200_000));
+                        match crate::mudaai::filter_and_truncate_pv_controlled(
+                            board, &base_pv, &mut m_ctl,
+                        ) {
+                            Ok((filtered, removed, cut))
+                                if (removed > 0 || cut > 0)
+                                    && !filtered.is_empty()
+                                    && verify_pv_excl(board, &filtered) =>
+                            {
+                                filtered
+                            }
+                            _ => base_pv,
+                        }
+                    } else {
+                        base_pv
+                    };
+                    if !presented_pv.is_empty() {
                         (
                             EngineVerdict::Mate,
                             true,
-                            chosen_pv,
+                            presented_pv,
                             Some(Arc::new(dag)),
                             Some(vp.upper_bound),
                         )
@@ -1089,13 +1619,20 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
         }
     };
 
+    let nodes = solver.nodes;
+    let tt_entries = solver.tt.entries as u64;
+    {
+        let mut pool = REUSABLE_SH_TT.lock().unwrap_or_else(|e| e.into_inner());
+        *pool = Some((req_mb, solver.tt));
+    }
     let elapsed_us = t0.elapsed().as_micros() as u64;
     EngineResult {
         verdict,
         raw_verdict,
         pv: final_pv,
-        nodes: solver.nodes,
-        tt_entries: solver.tt.entries as u64,
+        nodes,
+        tt_entries,
+        search_us,
         elapsed_us,
         verified,
         proof_dag,
