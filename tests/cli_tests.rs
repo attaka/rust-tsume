@@ -264,3 +264,42 @@ fn alt_budget_ply_rejects_bad_format() {
     ]);
     assert_exit_2(&out, "--alt-budget-ply without PLY:N");
 }
+
+#[test]
+fn analysis_json_and_cf_emit_valid_schema_v1_record() {
+    let out = run(&[
+        SFEN,
+        "--sakui",
+        "G*5b",
+        "--analysis-json",
+        "--work-id",
+        "cli-smoke",
+        "--cf",
+        "remove:5c",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"schema_version\": 1"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("\"work_id\": \"cli-smoke\""),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("\"structure\":"), "stdout: {stdout}");
+    assert!(stdout.contains("\"counterfactuals\":"), "stdout: {stdout}");
+    assert!(stdout.contains("\"remove_piece:5c\""), "stdout: {stdout}");
+}
+
+#[test]
+fn analysis_json_and_cf_require_sakui() {
+    assert_exit_2(&run(&[SFEN, "--analysis-json"]), "--analysis-json alone");
+    assert_exit_2(&run(&[SFEN, "--cf", "remove:5c"]), "--cf alone");
+    assert_exit_2(
+        &run(&[SFEN, "--sakui", "G*5b", "--cf", "bogus:1a"]),
+        "--cf invalid op",
+    );
+}

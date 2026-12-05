@@ -211,6 +211,92 @@ def check_record(rec):
                     "line-level result must name what is undecided")
     if rec.get("outcome") == "complete" and undecided:
         errs.append("outcome is complete but undecided is not empty")
+
+    structure = rec.get("structure")
+    if structure is not None:
+        if not isinstance(structure, dict):
+            errs.append("structure must be an object when present")
+        else:
+            for key in ("total_transform", "repetitions", "segments", "tesuji"):
+                if key not in structure:
+                    errs.append(f"structure missing required field: {key}")
+            tt = structure.get("total_transform")
+            if isinstance(tt, dict):
+                ps, pe = tt.get("ply_start"), tt.get("ply_end")
+                if not (is_int(ps) and is_int(pe) and 1 <= ps <= pe <= len(line)):
+                    errs.append("structure.total_transform has invalid ply span")
+            reps = structure.get("repetitions")
+            if isinstance(reps, list):
+                for j, r in enumerate(reps):
+                    if not isinstance(r, dict):
+                        errs.append(f"structure.repetitions[{j}] is not an object")
+                        continue
+                    ps, pe = r.get("ply_start"), r.get("ply_end")
+                    if not (is_int(ps) and is_int(pe) and 1 <= ps <= pe <= len(line)):
+                        errs.append(f"structure.repetitions[{j}] has invalid ply span")
+                    if not (is_int(r.get("period_plies")) and r["period_plies"] >= 1):
+                        errs.append(f"structure.repetitions[{j}].period_plies must be >= 1")
+                    if not (is_int(r.get("repetitions")) and r["repetitions"] >= 2):
+                        errs.append(f"structure.repetitions[{j}].repetitions must be >= 2")
+                    if not r.get("observation"):
+                        errs.append(f"structure.repetitions[{j}] needs non-empty observation")
+            segs = structure.get("segments")
+            if isinstance(segs, list):
+                for j, s in enumerate(segs):
+                    if not isinstance(s, dict):
+                        errs.append(f"structure.segments[{j}] is not an object")
+                        continue
+                    if s.get("kind") not in (
+                        "repetition_block",
+                        "capture_reuse_chain",
+                        "forced_skeleton",
+                        "mating_net",
+                    ):
+                        errs.append(f"structure.segments[{j}] has unknown kind")
+                    if s.get("backing") not in BACKINGS:
+                        errs.append(f"structure.segments[{j}].backing invalid")
+                    if not s.get("summary"):
+                        errs.append(f"structure.segments[{j}] needs non-empty summary")
+            tesuji = structure.get("tesuji")
+            if isinstance(tesuji, list):
+                for j, t in enumerate(tesuji):
+                    if not isinstance(t, dict):
+                        errs.append(f"structure.tesuji[{j}] is not an object")
+                        continue
+                    tp = t.get("ply")
+                    if not (is_int(tp) and 1 <= tp <= len(line)):
+                        errs.append(f"structure.tesuji[{j}].ply outside line")
+                    if t.get("kind") not in (
+                        "sacrifice",
+                        "non_promotion",
+                        "limited_drop",
+                        "clearance",
+                        "uchifuzume_avoidance",
+                    ):
+                        errs.append(f"structure.tesuji[{j}] has unknown kind")
+                    if not t.get("name") or not t.get("observation"):
+                        errs.append(f"structure.tesuji[{j}] needs name and observation")
+
+    cfs = rec.get("counterfactuals")
+    if cfs is not None:
+        if not isinstance(cfs, list):
+            errs.append("counterfactuals must be an array when present")
+        else:
+            for j, cf in enumerate(cfs):
+                if not isinstance(cf, dict):
+                    errs.append(f"counterfactuals[{j}] is not an object")
+                    continue
+                if not cf.get("op") or not cf.get("backing") or not cf.get("detail"):
+                    errs.append(f"counterfactuals[{j}] needs op, backing and detail")
+                legal = cf.get("legal")
+                verdict = cf.get("verdict")
+                if not isinstance(legal, bool):
+                    errs.append(f"counterfactuals[{j}].legal must be boolean")
+                elif legal and verdict not in ("holds", "fails", "undetermined"):
+                    errs.append(f"counterfactuals[{j}].verdict invalid for legal op")
+                elif not legal and verdict is not None:
+                    errs.append(f"counterfactuals[{j}].verdict must be null for illegal op")
+
     return errs
 
 
