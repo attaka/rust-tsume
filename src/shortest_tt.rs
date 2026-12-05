@@ -1,4 +1,5 @@
 use super::*;
+use crate::movegen::evasion_needed_hand;
 
 use crate::dfpn::order_checking_moves;
 use crate::movegen::{any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind};
@@ -1013,7 +1014,7 @@ struct NodeOut {
 
 enum ThreePlyOutcome {
     Proven(Move, usize),
-    Disproven,
+    Disproven([u8; 7]),
     PathTainted,
     Aborted,
 }
@@ -1166,16 +1167,19 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
     }
 
     #[inline]
-    fn check_one_ply_mate(&mut self, board: &mut Board, moves: &MoveList) -> Option<Move> {
+    fn check_one_ply_mate(&mut self, board: &mut Board, moves: &MoveList) -> Result<Move, [u8; 7]> {
+        let mut def_need = [0u8; 7];
         for &mv in moves.as_slice() {
             let undo = board.make_move(mv);
-            let mated = !any_evasion(board);
+            let needed = evasion_needed_hand(board);
             board.unmake_move(mv, undo);
-            if mated {
-                return Some(mv);
+            match needed {
+                None => return Ok(mv),
+                Some(Some(hk)) => def_need[hk as usize] = 1,
+                Some(None) => {}
             }
         }
-        None
+        Err(def_need)
     }
 
     #[inline(always)]
@@ -1204,6 +1208,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             }
         }
         let mut hit_path = false;
+        let mut total_def_need = [0u8; 7];
         for &mv in moves {
             if !self.step_budget() {
                 return ThreePlyOutcome::Aborted;
@@ -1219,8 +1224,14 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             let n_inter = self.m3_inter.len();
             debug_assert!(n_real + n_inter > 0);
             let mut all_mated = true;
+            let mut refute_def_need = [0u8; 7];
             for i in 0..n_real {
                 let ev = self.m3_real[i];
+                let ev_cap = if ev.from.is_some() {
+                    board.squares[ev.to as usize]
+                } else {
+                    None
+                };
                 let undo2 = board.make_move(ev);
                 if self.is_on_path(board.hash) {
                     board.unmake_move(ev, undo2);
@@ -1230,17 +1241,23 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 }
                 crate::movegen::checking_moves_into(board, &mut self.m3_ply1);
                 let mut ev_mated = false;
+                let mut p3_def_need = [0u8; 7];
                 for &cmv in &self.m3_ply1 {
                     let undo3 = board.make_move(cmv);
-                    let mated = !any_evasion(board);
+                    let needed = evasion_needed_hand(board);
                     board.unmake_move(cmv, undo3);
-                    if mated {
-                        ev_mated = true;
-                        break;
+                    match needed {
+                        None => {
+                            ev_mated = true;
+                            break;
+                        }
+                        Some(Some(hk)) => p3_def_need[hk as usize] = 1,
+                        Some(None) => {}
                     }
                 }
                 board.unmake_move(ev, undo2);
                 if !ev_mated {
+                    refute_def_need = adjust_def_hand_back_and(ev, ev_cap, p3_def_need);
                     all_mated = false;
                     break;
                 }
@@ -1248,6 +1265,11 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             if all_mated {
                 for i in 0..n_inter {
                     let ev = self.m3_inter[i];
+                    let ev_cap = if ev.from.is_some() {
+                        board.squares[ev.to as usize]
+                    } else {
+                        None
+                    };
                     let undo2 = board.make_move(ev);
                     if self.is_on_path(board.hash) {
                         board.unmake_move(ev, undo2);
@@ -1257,17 +1279,23 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     }
                     crate::movegen::checking_moves_into(board, &mut self.m3_ply1);
                     let mut ev_mated = false;
+                    let mut p3_def_need = [0u8; 7];
                     for &cmv in &self.m3_ply1 {
                         let undo3 = board.make_move(cmv);
-                        let mated = !any_evasion(board);
+                        let needed = evasion_needed_hand(board);
                         board.unmake_move(cmv, undo3);
-                        if mated {
-                            ev_mated = true;
-                            break;
+                        match needed {
+                            None => {
+                                ev_mated = true;
+                                break;
+                            }
+                            Some(Some(hk)) => p3_def_need[hk as usize] = 1,
+                            Some(None) => {}
                         }
                     }
                     board.unmake_move(ev, undo2);
                     if !ev_mated {
+                        refute_def_need = adjust_def_hand_back_and(ev, ev_cap, p3_def_need);
                         all_mated = false;
                         break;
                     }
@@ -1277,11 +1305,16 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             if all_mated {
                 return ThreePlyOutcome::Proven(mv, 3);
             }
+            for k in 0..7 {
+                if refute_def_need[k] > total_def_need[k] {
+                    total_def_need[k] = refute_def_need[k];
+                }
+            }
         }
         if hit_path {
             ThreePlyOutcome::PathTainted
         } else {
-            ThreePlyOutcome::Disproven
+            ThreePlyOutcome::Disproven(total_def_need)
         }
     }
 
@@ -1501,6 +1534,11 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
 
         if rem_c <= MateLen::ZERO {
             board.unmake_move(mv, undo);
+            let (ba, bd) = if self.use_dominance {
+                (pack_hand(&MAX_HAND), 0u32)
+            } else {
+                (atk_bits, def_bits)
+            };
             return BChildState {
                 hash: child_hash,
                 board_hash: bh1,
@@ -1510,8 +1548,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 def_bits,
                 pn: INF,
                 dn: 0,
-                bound_atk: atk_bits,
-                bound_def: def_bits,
+                bound_atk: ba,
+                bound_def: bd,
                 proven_len: MateLen::UNBOUNDED_PLUS_1,
                 disproven_len: MateLen::ZERO,
                 captured: parent_captured,
@@ -1523,6 +1561,22 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         }
 
         if !child_is_or && rem_c <= MateLen::from_plies(1) {
+            let (ba, bd) = if self.use_dominance {
+                match evasion_needed_hand(board) {
+                    Some(None) => (pack_hand(&MAX_HAND), 0u32),
+                    Some(Some(hk)) => {
+                        let mut dn_hand = [0u8; 7];
+                        dn_hand[hk as usize] = 1;
+                        (pack_hand(&MAX_HAND), pack_hand(&dn_hand))
+                    }
+                    None => {
+                        debug_assert!(false, "unmated AND leaf must have an evasion");
+                        (atk_bits, def_bits)
+                    }
+                }
+            } else {
+                (atk_bits, def_bits)
+            };
             board.unmake_move(mv, undo);
             return BChildState {
                 hash: child_hash,
@@ -1533,8 +1587,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 def_bits,
                 pn: INF,
                 dn: 0,
-                bound_atk: atk_bits,
-                bound_def: def_bits,
+                bound_atk: ba,
+                bound_def: bd,
                 proven_len: MateLen::UNBOUNDED_PLUS_1,
                 disproven_len: MateLen::from_plies(1),
                 captured: parent_captured,
@@ -1670,11 +1724,16 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         }
 
         if rem <= MateLen::ZERO {
+            let (ba, bd) = if self.use_dominance {
+                (pack_hand(&MAX_HAND), 0u32)
+            } else {
+                (cur_atk_bits, cur_def_bits)
+            };
             return NodeOut {
                 pn: INF,
                 dn: 0,
                 hd: false,
-                bound: Some((cur_atk_bits, cur_def_bits)),
+                bound: Some((ba, bd)),
                 proven_len: MateLen::UNBOUNDED_PLUS_1,
                 disproven_len: MateLen::ZERO,
             };
@@ -1734,11 +1793,27 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             if is_root {
                 self.bounds.record_disproof(board, MateLen::from_plies(1));
             }
+            let (ba, bd) = if self.use_dominance {
+                match evasion_needed_hand(board) {
+                    Some(None) => (pack_hand(&MAX_HAND), 0u32),
+                    Some(Some(hk)) => {
+                        let mut dn_hand = [0u8; 7];
+                        dn_hand[hk as usize] = 1;
+                        (pack_hand(&MAX_HAND), pack_hand(&dn_hand))
+                    }
+                    None => {
+                        debug_assert!(false, "unmated AND leaf must have an evasion");
+                        (cur_atk_bits, cur_def_bits)
+                    }
+                }
+            } else {
+                (cur_atk_bits, cur_def_bits)
+            };
             return NodeOut {
                 pn: INF,
                 dn: 0,
                 hd: false,
-                bound: Some((cur_atk_bits, cur_def_bits)),
+                bound: Some((ba, bd)),
                 proven_len: MateLen::UNBOUNDED_PLUS_1,
                 disproven_len: MateLen::from_plies(1),
             };
@@ -1792,60 +1867,77 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             }
             if rem == MateLen::from_plies(1) {
                 let mut mvs = std::mem::take(&mut self.scratch_moves);
-                let found_mate = self.check_one_ply_mate(board, &mvs);
+                let mate_res = self.check_one_ply_mate(board, &mvs);
                 mvs.clear();
                 self.scratch_moves = mvs;
-                if let Some(mv) = found_mate {
-                    self.tt.store(
-                        board.board_hash,
-                        board.board_hash2,
-                        true,
-                        cur_atk_bits,
-                        cur_def_bits,
-                        0,
-                        INF,
-                        MateLen::MINUS_1,
-                        MateLen::from_plies(1),
-                        rem,
-                        1,
-                        Some(mv),
-                        self.use_dominance,
-                    );
-                    return NodeOut {
-                        pn: 0,
-                        dn: INF,
-                        hd: false,
-                        bound: Some((cur_atk_bits, cur_def_bits)),
-                        proven_len: MateLen::from_plies(1),
-                        disproven_len: MateLen::MINUS_1,
-                    };
-                } else {
-                    self.tt.store(
-                        board.board_hash,
-                        board.board_hash2,
-                        true,
-                        cur_atk_bits,
-                        cur_def_bits,
-                        INF,
-                        0,
-                        MateLen::from_plies(1),
-                        MateLen::UNBOUNDED_PLUS_1,
-                        rem,
-                        1,
-                        None,
-                        self.use_dominance,
-                    );
-                    if is_root && reprove_avoid.is_none() {
-                        self.bounds.record_disproof(board, MateLen::from_plies(1));
+                match mate_res {
+                    Ok(mv) => {
+                        self.tt.store(
+                            board.board_hash,
+                            board.board_hash2,
+                            true,
+                            cur_atk_bits,
+                            cur_def_bits,
+                            0,
+                            INF,
+                            MateLen::MINUS_1,
+                            MateLen::from_plies(1),
+                            rem,
+                            1,
+                            Some(mv),
+                            self.use_dominance,
+                        );
+                        return NodeOut {
+                            pn: 0,
+                            dn: INF,
+                            hd: false,
+                            bound: Some((cur_atk_bits, cur_def_bits)),
+                            proven_len: MateLen::from_plies(1),
+                            disproven_len: MateLen::MINUS_1,
+                        };
                     }
-                    return NodeOut {
-                        pn: INF,
-                        dn: 0,
-                        hd: false,
-                        bound: Some((cur_atk_bits, cur_def_bits)),
-                        proven_len: MateLen::UNBOUNDED_PLUS_1,
-                        disproven_len: MateLen::from_plies(1),
-                    };
+                    Err(def_need) => {
+                        let (ha, hd) = if self.use_dominance {
+                            let mut atk_cap = [0u8; 7];
+                            for (k, &hk) in HandKind::ALL.iter().enumerate() {
+                                atk_cap[k] =
+                                    if cur_atk[k] >= 1 || !can_drop_check_of_kind(board, hk) {
+                                        MAX_HAND[k]
+                                    } else {
+                                        0
+                                    };
+                            }
+                            (pack_hand(&atk_cap), pack_hand(&def_need))
+                        } else {
+                            (cur_atk_bits, cur_def_bits)
+                        };
+                        self.tt.store(
+                            board.board_hash,
+                            board.board_hash2,
+                            true,
+                            ha,
+                            hd,
+                            INF,
+                            0,
+                            MateLen::from_plies(1),
+                            MateLen::UNBOUNDED_PLUS_1,
+                            rem,
+                            1,
+                            None,
+                            self.use_dominance,
+                        );
+                        if is_root && reprove_avoid.is_none() {
+                            self.bounds.record_disproof(board, MateLen::from_plies(1));
+                        }
+                        return NodeOut {
+                            pn: INF,
+                            dn: 0,
+                            hd: false,
+                            bound: Some((ha, hd)),
+                            proven_len: MateLen::UNBOUNDED_PLUS_1,
+                            disproven_len: MateLen::from_plies(1),
+                        };
+                    }
                 }
             }
             order_checking_moves(board, self.scratch_moves.as_mut_slice());
@@ -1896,13 +1988,24 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             disproven_len: MateLen::MINUS_1,
                         };
                     }
-                    ThreePlyOutcome::Disproven => {
+                    ThreePlyOutcome::Disproven(def_need) => {
+                        let (ha, hd) = if self.use_dominance {
+                            let mut atk_cap = cur_atk;
+                            for k in 0..7 {
+                                if cur_atk[k] >= 2 {
+                                    atk_cap[k] = MAX_HAND[k];
+                                }
+                            }
+                            (pack_hand(&atk_cap), pack_hand(&def_need))
+                        } else {
+                            (cur_atk_bits, cur_def_bits)
+                        };
                         self.tt.store(
                             board.board_hash,
                             board.board_hash2,
                             true,
-                            cur_atk_bits,
-                            cur_def_bits,
+                            ha,
+                            hd,
                             INF,
                             0,
                             MateLen::from_plies(3),
@@ -1919,7 +2022,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             pn: INF,
                             dn: 0,
                             hd: false,
-                            bound: Some((cur_atk_bits, cur_def_bits)),
+                            bound: Some((ha, hd)),
                             proven_len: MateLen::UNBOUNDED_PLUS_1,
                             disproven_len: MateLen::from_plies(3),
                         };
@@ -2381,8 +2484,10 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                                 None,
                                 self.use_dominance,
                             );
-                            if is_root || dlen.is_unbounded() || amount >= 32 {
+                            if is_root {
                                 self.bounds.record_disproof(board, dlen);
+                            } else if dlen.is_unbounded() || amount >= 32 {
+                                self.bounds.record_disproof_non_root(board, dlen);
                             }
                         }
                         return NodeOut {
@@ -2435,8 +2540,10 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                                     Some(c.mv),
                                     self.use_dominance,
                                 );
-                                if is_root || dlen.is_unbounded() || amount >= 32 {
+                                if is_root {
                                     self.bounds.record_disproof(board, dlen);
+                                } else if dlen.is_unbounded() || amount >= 32 {
+                                    self.bounds.record_disproof_non_root(board, dlen);
                                 }
                             }
                             return NodeOut {
@@ -3622,5 +3729,80 @@ mod s2a_tests {
             .filter(|e| e.valid())
             .count();
         assert_eq!(tt.stored_entries(), actual_valid);
+    }
+
+    #[test]
+    fn evasion_needed_hand_parity_and_hand_need_cases() {
+        // 1. Mated position (no evasions) -> None, matches is_mated == true.
+        let mated = Board::from_sfen("3lkl3/4G4/4P4/9/9/9/9/9/9 w - 1").unwrap();
+        assert!(is_mated(&mated));
+        assert_eq!(evasion_needed_hand(&mated), None);
+
+        // 2. King move evasion -> Some(None).
+        let king_esc = Board::from_sfen("4k4/9/4R4/9/9/9/9/9/9 w - 1").unwrap();
+        assert!(!is_mated(&king_esc));
+        assert_eq!(evasion_needed_hand(&king_esc), Some(None));
+
+        // 3. Drop-only interposition against sliding Rook check (king escapes blocked by own pieces).
+        // White king on 5a, own lances on 4a/6a, own pawns on 4b/6b blocking 4b/6b,
+        // black rook on 5d checking along file 5; white has only a Gold in hand -> must drop Gold.
+        let drop_only = Board::from_sfen("3lkl3/3p1p3/9/4R4/9/9/9/9/9 w g 1").unwrap();
+        assert!(!is_mated(&drop_only));
+        assert_eq!(evasion_needed_hand(&drop_only), Some(Some(HandKind::Gold)));
+
+        // 4. Same board with no defender hand -> mated (None).
+        let drop_only_mated = Board::from_sfen("3lkl3/3p1p3/9/4R4/9/9/9/9/9 w - 1").unwrap();
+        assert!(is_mated(&drop_only_mated));
+        assert_eq!(evasion_needed_hand(&drop_only_mated), None);
+
+        // 5. Double check (rook + bishop) with drop in hand: interposition cannot resolve double check.
+        let dbl_check_mated = Board::from_sfen("3lkl3/3pB4/4R4/9/9/9/9/9/9 w g 1").unwrap();
+        assert_eq!(
+            evasion_needed_hand(&dbl_check_mated).is_none(),
+            is_mated(&dbl_check_mated)
+        );
+    }
+
+    #[test]
+    fn disproof_leaf_dominance_generalization_soundness() {
+        // rem == 1 OR leaf: White king on 5a, own lances on 4a/6a, Black pawn on 5c defending 5b.
+        // With only Pawn in Black's hand, P*5b is uchifuzume (illegal -> disproven at rem=1).
+        // Generalized atk_cap MUST keep Gold = 0 (since G*5b mates in 1 ply!), while
+        // non-checking or already-held pieces can widen.
+        let b = Board::from_sfen("3lkl3/9/4P4/9/9/9/9/9/9 b P 1").unwrap();
+        let mut tt = BoundedTt::with_clusters_op(256, None);
+        let mut bounds = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(100_000));
+        let mut solver = BoundedTtDfpn::new(&mut tt, &mut bounds, false, &mut ctl);
+        let res = solver.solve(&b, true, MateLen::from_plies(1));
+        assert_eq!(res.dn, 0, "pawn-only cannot mate in 1 ply (uchifuzume)");
+        // Now query the SAME TT with Gold in Black's hand (G*5b IS 1-ply mate!):
+        // dominance MUST NOT falsely return Disproven!
+        let b_with_gold = Board::from_sfen("3lkl3/9/4P4/9/9/9/9/9/9 b G 1").unwrap();
+        let mut solver2 = BoundedTtDfpn::new(&mut tt, &mut bounds, false, &mut ctl);
+        let res2 = solver2.solve(&b_with_gold, true, MateLen::from_plies(1));
+        assert_eq!(
+            res2.pn, 0,
+            "Gold in hand must still prove 1-ply mate (no false disproof)"
+        );
+    }
+
+    #[test]
+    fn shared_bounds_non_root_cap_preserves_root() {
+        let mut bounds = SharedBounds::new(Color::Black, false);
+        // Fill non-root entries up to cap with distinct hand counts.
+        let base = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/9 b - 1").unwrap();
+        let mut b = base.clone();
+        let cap = SharedBounds::max_non_root_disproofs();
+        for i in 0..(cap.min(32) + 8) {
+            b.hand_black[0] = (i % 18) as u8;
+            b.hand_black[1] = ((i / 18) % 4) as u8;
+            bounds.record_disproof_non_root(&b, MateLen::from_plies(3));
+        }
+        // Root record_disproof always succeeds regardless of non-root cap.
+        let root_b = Board::from_sfen("3lkl3/9/4P4/9/9/9/9/9/9 b - 1").unwrap();
+        bounds.record_disproof(&root_b, MateLen::from_plies(5));
+        let (dlen, _) = bounds.final_range(&root_b, Color::Black);
+        assert_eq!(dlen, MateLen::from_plies(5));
     }
 }
