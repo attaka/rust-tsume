@@ -273,10 +273,24 @@ fn main() {
     if analysis_mode && (analyze || check || use_dfpn || proof_only || explain) {
         die("--analysis-json and --cf cannot be combined with --analyze, --check, --dfpn, --proof-only, or --explain");
     }
+    if (alt_budget.is_some() || !alt_budget_ply.is_empty()) && sakui_line.is_none() {
+        die("--alt-budget and --alt-budget-ply require --sakui");
+    }
+    if proof_only && explain {
+        die("--proof-only and --explain are mutually exclusive");
+    }
     if check {
         if sakui_line.is_some() {
             die("--check and --sakui are mutually exclusive");
         }
+        if use_dfpn || proof_only || explain {
+            die("--check cannot be combined with --dfpn, --proof-only, or --explain");
+        }
+    }
+    if sakui_line.is_some() && (use_dfpn || proof_only || explain) {
+        die("--sakui cannot be combined with --dfpn, --proof-only, or --explain");
+    }
+    if check {
         // REQ-001: report the solve result and the completeness assessment
         // separately. The solve result is the derived line and its proven
         // bound; the completeness assessment (Complete/CompleteWithNotes/
