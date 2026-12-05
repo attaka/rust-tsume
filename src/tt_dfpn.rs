@@ -11,8 +11,8 @@ use crate::dfpn::{
     build_delayed_evasions, count_attackers_on, gen_moves, order_checking_moves, sat_add, INF,
 };
 use crate::movegen::{
-    can_drop_check_of_kind, can_drop_interposition_of_kind, checking_moves, evasion_moves,
-    is_mated, piece_attacks_square,
+    any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind, checking_moves,
+    evasion_moves, is_mated, piece_attacks_square,
 };
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 use crate::proof::{ExactBoardKey, ProofDag, ProofId};
@@ -342,6 +342,22 @@ impl TtTable {
     #[inline]
     fn cluster_idx(&self, key_lo: u64) -> usize {
         (key_lo as usize) & self.mask
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, key_lo: u64) {
+        let idx = self.cluster_idx(key_lo);
+        let ptr = (&self.clusters[idx] as *const Cluster).cast::<u8>();
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            std::arch::asm!(
+                "prfm pldl1keep, [{p}]",
+                p = in(reg) ptr,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = ptr;
     }
 
     #[inline]
@@ -1075,7 +1091,9 @@ pub struct TtSolver {
     dom_proof_hits: u64,
     dom_disproof_hits: u64,
     aborted: bool,
+    profile_est: bool,
     path: Vec<u64>,
+    path_counts: [u16; 256],
     depth_visits: Vec<u64>,
     est_calls: u64,
     est_ns: u64,
@@ -1104,7 +1122,9 @@ impl TtSolver {
             dom_proof_hits: 0,
             dom_disproof_hits: 0,
             aborted: false,
+            profile_est: std::env::var_os("RT_DFPN_PROFILE").is_some(),
             path: Vec::with_capacity(256),
+            path_counts: [0u16; 256],
             depth_visits: vec![0; 256],
             est_calls: 0,
             est_ns: 0,
@@ -1174,6 +1194,7 @@ impl TtSolver {
         self.dom_disproof_hits = 0;
         self.aborted = false;
         self.path.clear();
+        self.path_counts.fill(0);
 
         let mut work = board.clone();
         let t0 = Instant::now();
@@ -1489,30 +1510,48 @@ impl TtSolver {
         Ok(ok)
     }
 
+    #[inline(always)]
+    fn is_on_path(&self, hash: u64) -> bool {
+        self.path_counts[(hash & 255) as usize] != 0 && self.path.contains(&hash)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn init_child(
         &mut self,
         board: &mut Board,
         mv: Move,
         child_is_or: bool,
+        parent_atk_bits: u32,
+        parent_def_bits: u32,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
     ) -> ChildState {
-        let was_king_move = mv.from == board.king_sq(board.turn);
-        let parent_captured = if mv.from.is_some() {
-            board.squares[mv.to as usize]
+        let (child_hash, bh1, bh2, parent_captured) = board.peek_move_hashes(mv);
+        let atk_bits = if !child_is_or {
+            adjust_packed_hand_forward(parent_atk_bits, mv, parent_captured)
         } else {
-            None
+            parent_atk_bits
         };
-        let undo = board.make_move(mv);
-        let child_hash = board.hash;
-        let bh1 = board.board_hash;
-        let bh2 = board.board_hash2;
-        let atk_bits = pack_hand(board.hand(self.attacker_color));
-        let def_bits = pack_hand(board.hand(self.attacker_color.opp()));
-        let reprove_blocked =
-            reprove_avoid.is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(board)));
+        let def_bits = if child_is_or {
+            adjust_packed_hand_forward(parent_def_bits, mv, parent_captured)
+        } else {
+            parent_def_bits
+        };
 
-        if self.path.contains(&child_hash) || reprove_blocked {
-            board.unmake_move(mv, undo);
+        let was_king_move = mv.from == board.king_sq(board.turn);
+        let mut undo_opt = None;
+        let reprove_blocked = if let Some(avoid) = reprove_avoid {
+            let undo = board.make_move(mv);
+            let blocked = avoid.contains(&ExactBoardKey::from_board(board));
+            undo_opt = Some(undo);
+            blocked
+        } else {
+            false
+        };
+
+        if self.is_on_path(child_hash) || reprove_blocked {
+            if let Some(undo) = undo_opt {
+                board.unmake_move(mv, undo);
+            }
             return ChildState {
                 mv,
                 captured: parent_captured,
@@ -1546,7 +1585,9 @@ impl TtSolver {
                 if via_dom {
                     self.dom_proof_hits += 1;
                 }
-                board.unmake_move(mv, undo);
+                if let Some(undo) = undo_opt {
+                    board.unmake_move(mv, undo);
+                }
                 return ChildState {
                     mv,
                     captured: parent_captured,
@@ -1571,7 +1612,9 @@ impl TtSolver {
                 if via_dom {
                     self.dom_disproof_hits += 1;
                 }
-                board.unmake_move(mv, undo);
+                if let Some(undo) = undo_opt {
+                    board.unmake_move(mv, undo);
+                }
                 return ChildState {
                     mv,
                     captured: parent_captured,
@@ -1589,7 +1632,9 @@ impl TtSolver {
                 };
             }
             LookupHit::Exact { pn, dn, hd, .. } => {
-                board.unmake_move(mv, undo);
+                if let Some(undo) = undo_opt {
+                    board.unmake_move(mv, undo);
+                }
                 return ChildState {
                     mv,
                     captured: parent_captured,
@@ -1612,7 +1657,20 @@ impl TtSolver {
             LookupHit::Miss => {}
         }
 
-        if !child_is_or && is_mated(board) {
+        let undo = match undo_opt {
+            Some(u) => u,
+            None => board.make_move(mv),
+        };
+        debug_assert_eq!(child_hash, board.hash);
+        debug_assert_eq!(bh1, board.board_hash);
+        debug_assert_eq!(bh2, board.board_hash2);
+        debug_assert_eq!(atk_bits, pack_hand(board.hand(self.attacker_color)));
+        debug_assert_eq!(def_bits, pack_hand(board.hand(self.attacker_color.opp())));
+
+        if !child_is_or {
+            debug_assert_eq!(!any_evasion(board), is_mated(board));
+        }
+        if !child_is_or && !any_evasion(board) {
             let cur_def = *board.hand(self.attacker_color.opp());
             let atk_need = [0u8; 7];
             let def_cap = if self.use_dominance {
@@ -1657,18 +1715,24 @@ impl TtSolver {
         }
 
         let def_color = self.attacker_color.opp();
-        let t_est = Instant::now();
+        let t_est = if self.profile_est {
+            Some(Instant::now())
+        } else {
+            None
+        };
         let (pn, dn) = if child_is_or {
             static_eval_or_post(board, mv, parent_captured, was_king_move, def_color)
         } else {
             static_eval_and_post(board, mv, parent_captured, def_color)
         };
-        self.est_calls += 1;
-        let est_elapsed = t_est.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-        self.est_ns += est_elapsed;
-        let est_depth = (self.path.len() + 1).min(255);
-        self.est_calls_by_depth[est_depth] += 1;
-        self.est_ns_by_depth[est_depth] += est_elapsed;
+        if let Some(t0) = t_est {
+            self.est_calls += 1;
+            let est_elapsed = t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            self.est_ns += est_elapsed;
+            let est_depth = (self.path.len() + 1).min(255);
+            self.est_calls_by_depth[est_depth] += 1;
+            self.est_ns_by_depth[est_depth] += est_elapsed;
+        }
         board.unmake_move(mv, undo);
         ChildState {
             mv,
@@ -1703,7 +1767,9 @@ impl TtSolver {
             return (1, 1, false, None, None);
         }
 
-        self.path.push(board.hash);
+        let bh = board.hash;
+        self.path.push(bh);
+        self.path_counts[(bh & 255) as usize] += 1;
         let depth = self.path.len().min(255);
         self.depth_visits[depth] += 1;
         if self.path.len() > self.max_depth {
@@ -1711,6 +1777,7 @@ impl TtSolver {
         }
         let res = self.search_inner(board, is_or, thpn, thdn, reprove_avoid);
         self.path.pop();
+        self.path_counts[(bh & 255) as usize] -= 1;
         res
     }
 
@@ -1898,9 +1965,21 @@ impl TtSolver {
         }
 
         let initial_awake = defer_start.min(moves.len());
+        if reprove_avoid.is_none() {
+            for &mv in &moves[..initial_awake.min(16)] {
+                self.tt.prefetch(board.peek_board_hash(mv));
+            }
+        }
         let mut children = Vec::with_capacity(moves.len());
         for &mv in &moves[..initial_awake] {
-            children.push(self.init_child(board, mv, !is_or, reprove_avoid));
+            children.push(self.init_child(
+                board,
+                mv,
+                !is_or,
+                cur_atk_bits,
+                cur_def_bits,
+                reprove_avoid,
+            ));
         }
 
         let mut loop_hd = false;
@@ -2189,7 +2268,7 @@ impl TtSolver {
             let mut best_i: Option<usize> = None;
             let mut best_key = INF;
             for (i, c) in children.iter().enumerate() {
-                if c.pn == 0 || c.dn == 0 || c.reprove_blocked || self.path.contains(&c.hash) {
+                if c.pn == 0 || c.dn == 0 || c.reprove_blocked || self.is_on_path(c.hash) {
                     continue;
                 }
                 let k = if is_or { c.pn } else { c.dn };
@@ -2202,7 +2281,14 @@ impl TtSolver {
             if best_i.is_none() {
                 if !is_or && deferred_remaining > 0 {
                     let next_mv = moves[children.len()];
-                    children.push(self.init_child(board, next_mv, !is_or, reprove_avoid));
+                    children.push(self.init_child(
+                        board,
+                        next_mv,
+                        !is_or,
+                        cur_atk_bits,
+                        cur_def_bits,
+                        reprove_avoid,
+                    ));
                     continue;
                 }
                 return (pn_n, dn_n, true, None, None);
@@ -2221,30 +2307,51 @@ impl TtSolver {
             }
 
             let (bpn, bdn) = (children[best_i].pn, children[best_i].dn);
-            // Child thresholds keep the classical slack-transfer shape
-            // (th - node aggregate + child value) in both modes; the
-            // max+count experiment changes only the aggregate values
-            // pn_n / dn_n, so the progress invariant (child threshold
-            // strictly exceeds the child's current value whenever the
-            // parent aggregate is below the parent threshold) is
-            // inherited unchanged.
-            let _ = (mc_k, mc_defer_pen);
+            // Under max+count aggregation (`agg = max(live) + (#live - 1)`),
+            // the exact threshold at which `best_i` pushes the parent aggregate
+            // to `th` is `th - defer_pen - (#live - 1)`, rather than the sum
+            // inversion `th - agg + child_val` which prematurely cuts off
+            // children whose value is smaller than the current max.
             let (thpn_c, thdn_c) = if is_or {
-                (
-                    thpn.min(sat_add(second_val, 1)),
-                    sat_add(thdn.saturating_sub(dn_n), bdn),
-                )
+                let thdn_child = if self.agg_maxcount {
+                    if thdn >= INF {
+                        INF
+                    } else {
+                        thdn.saturating_sub(mc_k.saturating_sub(1))
+                    }
+                } else {
+                    sat_add(thdn.saturating_sub(dn_n), bdn)
+                };
+                (thpn.min(sat_add(second_val, 1)), thdn_child)
             } else {
-                (
-                    sat_add(thpn.saturating_sub(pn_n), bpn),
-                    thdn.min(sat_add(second_val, 1)),
-                )
+                let thpn_child = if self.agg_maxcount {
+                    if thpn >= INF {
+                        INF
+                    } else {
+                        thpn.saturating_sub(mc_defer_pen)
+                            .saturating_sub(mc_k.saturating_sub(1))
+                    }
+                } else {
+                    sat_add(thpn.saturating_sub(pn_n), bpn)
+                };
+                (thpn_child, thdn.min(sat_add(second_val, 1)))
             };
+
+            if self.agg_maxcount {
+                debug_assert!(if is_or { bdn < thdn_c } else { bpn < thpn_c });
+            }
 
             if bpn >= thpn_c || bdn >= thdn_c {
                 if !is_or && deferred_remaining > 0 {
                     let next_mv = moves[children.len()];
-                    children.push(self.init_child(board, next_mv, !is_or, reprove_avoid));
+                    children.push(self.init_child(
+                        board,
+                        next_mv,
+                        !is_or,
+                        cur_atk_bits,
+                        cur_def_bits,
+                        reprove_avoid,
+                    ));
                     continue;
                 }
                 return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
@@ -2343,7 +2450,8 @@ impl TtSolver {
         let mut tt_proven_cands = Vec::new();
         for mv in checks {
             let undo = board.make_move(mv);
-            let mated = is_mated(board);
+            let mated = !any_evasion(board);
+            debug_assert_eq!(mated, is_mated(board));
             if mated {
                 board.unmake_move(mv, undo);
                 return vec![mv];
@@ -2483,6 +2591,7 @@ impl TtSolver {
                 let saved_aborted = self.aborted;
                 let saved_visits = self.visits;
                 let saved_path = std::mem::take(&mut self.path);
+                let saved_path_counts = std::mem::replace(&mut self.path_counts, [0u16; 256]);
 
                 let rem_budget = ctl.remaining_budget().unwrap_or(2_000_000).min(2_000_000);
                 self.visit_budget = rem_budget;
@@ -2492,6 +2601,7 @@ impl TtSolver {
                 let reprove_aborted = self.aborted;
 
                 self.path = saved_path;
+                self.path_counts = saved_path_counts;
                 self.visit_budget = saved_budget;
                 self.stop = saved_stop;
                 self.deadline = saved_deadline;
