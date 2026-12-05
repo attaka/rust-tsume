@@ -739,15 +739,25 @@ impl BbBoard {
 /// drops on irrelevant squares). When the side to move is not in
 /// check, falls back to `(legal_moves, [])`.
 pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
+    let mut real = Vec::new();
+    let mut inter = Vec::new();
+    evasion_moves_into(board, &mut real, &mut inter);
+    (real, inter)
+}
+
+/// Allocation-reusing variant of [`evasion_moves`]. Clears `real` and `inter`
+/// and fills them with the exact same move sets in the exact same order.
+pub fn evasion_moves_into(board: &Board, real: &mut Vec<Move>, inter: &mut Vec<Move>) {
+    real.clear();
+    inter.clear();
     let mover = board.turn;
-    let mut real: Vec<Move> = Vec::new();
-    let mut inter: Vec<Move> = Vec::new();
     let Some(ksq) = board.king_sq(mover) else {
-        return (real, inter);
+        return;
     };
     let checkers = attackers_of(board, ksq, mover.opp());
     if checkers.is_empty() {
-        return (legal_moves(board), inter);
+        real.extend(legal_moves(board));
+        return;
     }
     let mut work = board.clone();
     let has_opp_king = board.king_sq(mover.opp()).is_some();
@@ -889,7 +899,6 @@ pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
             }
         }
     }
-    (real, inter)
 }
 
 /// Legal captures by the side to move of the piece on `target`
@@ -1346,13 +1355,21 @@ fn pinned_lines(board: &Board, own_ksq: Square, mover: Color, t: &BbTables, occ:
 /// test verification; all other candidates are verified exactly, so
 /// the result is identical to the reference filter.
 pub fn checking_moves(board: &Board) -> Vec<Move> {
+    let mut out = Vec::new();
+    checking_moves_into(board, &mut out);
+    out
+}
+
+/// Allocation-reusing variant of [`checking_moves`]. Clears `out` and fills
+/// it with the exact same legal checking moves (with uchifuzume excluded).
+pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
+    out.clear();
     let mover = board.turn;
     let opp = mover.opp();
-    let mut out = Vec::new();
     let Some(ksq) = board.king_sq(opp) else {
         // With no opponent king, `in_check(_, opp)` is always false,
         // so the reference filter over all moves returns nothing.
-        return out;
+        return;
     };
     let t = bb_tables();
     // One pass: occupancy (checking_moves needs no per-kind sets)
@@ -1564,5 +1581,4 @@ pub fn checking_moves(board: &Board) -> Vec<Move> {
             }
         }
     }
-    out
 }

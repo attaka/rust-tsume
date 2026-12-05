@@ -8,14 +8,15 @@
 //!
 //! Companion to `p3_probe_default_regression.rs`, which pins the
 //! default (opted-in) behavior on the same positions and budget:
-//! - z010 at a 20,000-step budget: Incomplete with the opt-outs,
+//! - z010 at a 7,000-step budget: Incomplete with the opt-outs,
 //!   ExactMinimal (19 plies) by default. The probe's visit count
-//!   rises from 13,859 (max+count, large capacity) back to 26,921
-//!   (sum, historical capacity), measured on main `9f071cb8` +
-//!   PR #146.
+//!   rises from 6,095 (default configuration: persistent BoundedTt +
+//!   exact max+count threshold inversion + mate-in-3 leaf solver)
+//!   to 7,747 with the D1/D3 opt-outs applied, re-measured on the
+//!   integrated tree when PRs #183 and #186 were merged.
 //! - z076 under a generous budget: ExactMinimal (9 plies) in both
 //!   configurations — the opt-outs change convergence speed only
-//!   (1,066 -> 1,163 visits via the aggregation side).
+//!   (499 -> 521 visits).
 //!
 //! This lives in its own integration-test binary (one test, one
 //! process) so the `OnceLock`-cached env reads in the minimization
@@ -35,7 +36,7 @@ const Z010_SFEN: &str = "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gs
 
 /// Same budget as the default-path anchor: out of reach here,
 /// reachable there.
-const REACH_BUDGET: u64 = 11_000;
+const REACH_BUDGET: u64 = 7_000;
 
 fn prove_exact_dag(board: &Board, budget: u64) -> (Arc<ProofDag>, usize) {
     let mut solver = DfpnSolver::new(budget);
@@ -85,7 +86,7 @@ fn p3_opt_outs_restore_historical_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 11_257,
+                stats.bounded_visits, 7_747,
                 "opt-out probe visits drifted from the recorded \
                  historical measurement; update deliberately if the \
                  change is intended"
@@ -112,7 +113,7 @@ fn p3_opt_outs_restore_historical_minimization_behavior() {
             ..
         } => {
             assert_eq!(strict_plies, 9);
-            assert_eq!(stats.bounded_visits, 1_003);
+            assert_eq!(stats.bounded_visits, 521);
         }
         other => panic!("expected ExactMinimal for z076, got {other:?}"),
     }

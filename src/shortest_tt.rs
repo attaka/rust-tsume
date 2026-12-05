@@ -1,9 +1,7 @@
 use super::*;
 
 use crate::dfpn::order_checking_moves;
-use crate::movegen::{
-    any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind, evasion_moves,
-};
+use crate::movegen::{any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind};
 use crate::piece::HandKind;
 use crate::tt_dfpn::{
     adjust_atk_hand_back_or, adjust_def_hand_back_and, adjust_packed_hand_forward, hand_geq,
@@ -64,16 +62,11 @@ impl MoveList {
 }
 
 fn checking_moves_into(board: &Board, out: &mut MoveList) {
-    out.clear();
-    out.v.extend(checking_moves(board));
+    crate::movegen::checking_moves_into(board, &mut out.v);
 }
 
 fn evasion_moves_into(board: &Board, real: &mut MoveList, inter: &mut MoveList) {
-    let (r, i) = evasion_moves(board);
-    real.clear();
-    real.v.extend(r);
-    inter.clear();
-    inter.v.extend(i);
+    crate::movegen::evasion_moves_into(board, &mut real.v, &mut inter.v);
 }
 
 // ---------------------------------------------------------------------------
@@ -833,6 +826,13 @@ struct NodeOut {
     disproven_len: MateLen,
 }
 
+enum ThreePlyOutcome {
+    Proven(Move, usize),
+    Disproven,
+    PathTainted,
+    Aborted,
+}
+
 /// P3 stage 1 (D3): shtsume-style max+count aggregation for the bounded
 /// probe. Default **on** since the default-on adoption (formal
 /// regression: verdicts and certified bounds unchanged on all works,
@@ -900,6 +900,9 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     scratch_real: MoveList,
     scratch_inter: MoveList,
     scratch_deferred: MoveList,
+    m3_real: Vec<Move>,
+    m3_inter: Vec<Move>,
+    m3_ply1: Vec<Move>,
     _marker: std::marker::PhantomData<&'b ()>,
 }
 
@@ -933,6 +936,9 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             scratch_real: MoveList::new(),
             scratch_inter: MoveList::new(),
             scratch_deferred: MoveList::new(),
+            m3_real: Vec::with_capacity(32),
+            m3_inter: Vec::with_capacity(64),
+            m3_ply1: Vec::with_capacity(32),
             _marker: std::marker::PhantomData,
         }
     }
@@ -983,6 +989,113 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             }
         }
         None
+    }
+
+    #[inline(always)]
+    fn is_on_path(&self, hash: u64) -> bool {
+        self.path_counts[(hash & 255) as usize] != 0 && self.path.contains(&hash)
+    }
+
+    /// Allocation-reusing exact 3-ply leaf solver for `rem == 3` OR nodes.
+    ///
+    /// Soundness:
+    /// - `checking_moves_into` excludes illegal uchifuzume pawn drops.
+    /// - Every legal evasion (both `real` king/capture moves and `inter` drops)
+    ///   must be met by a legal 1-ply mate; checking `real` evasions first
+    ///   refutes non-mating checks quickly.
+    /// - Checks `self.is_on_path(board.hash)` at both Q1 and P2; any ancestor
+    ///   cycle marks `hit_path = true` and falls back via `PathTainted` to the
+    ///   standard GHI-safe bounded df-pn loop without storing `Disproven(3)`.
+    /// - `Disproven` certifies ONLY `dlen = 3`, never `UNBOUNDED`.
+    fn check_three_ply_mate(&mut self, board: &mut Board, moves: &[Move]) -> ThreePlyOutcome {
+        for &mv in moves {
+            let undo = board.make_move(mv);
+            let mated = !any_evasion(board);
+            board.unmake_move(mv, undo);
+            if mated {
+                return ThreePlyOutcome::Proven(mv, 1);
+            }
+        }
+        let mut hit_path = false;
+        for &mv in moves {
+            if !self.step_budget() {
+                return ThreePlyOutcome::Aborted;
+            }
+            let undo1 = board.make_move(mv);
+            if self.is_on_path(board.hash) {
+                board.unmake_move(mv, undo1);
+                hit_path = true;
+                continue;
+            }
+            crate::movegen::evasion_moves_into(board, &mut self.m3_real, &mut self.m3_inter);
+            let n_real = self.m3_real.len();
+            let n_inter = self.m3_inter.len();
+            debug_assert!(n_real + n_inter > 0);
+            let mut all_mated = true;
+            for i in 0..n_real {
+                let ev = self.m3_real[i];
+                let undo2 = board.make_move(ev);
+                if self.is_on_path(board.hash) {
+                    board.unmake_move(ev, undo2);
+                    hit_path = true;
+                    all_mated = false;
+                    break;
+                }
+                crate::movegen::checking_moves_into(board, &mut self.m3_ply1);
+                let mut ev_mated = false;
+                for &cmv in &self.m3_ply1 {
+                    let undo3 = board.make_move(cmv);
+                    let mated = !any_evasion(board);
+                    board.unmake_move(cmv, undo3);
+                    if mated {
+                        ev_mated = true;
+                        break;
+                    }
+                }
+                board.unmake_move(ev, undo2);
+                if !ev_mated {
+                    all_mated = false;
+                    break;
+                }
+            }
+            if all_mated {
+                for i in 0..n_inter {
+                    let ev = self.m3_inter[i];
+                    let undo2 = board.make_move(ev);
+                    if self.is_on_path(board.hash) {
+                        board.unmake_move(ev, undo2);
+                        hit_path = true;
+                        all_mated = false;
+                        break;
+                    }
+                    crate::movegen::checking_moves_into(board, &mut self.m3_ply1);
+                    let mut ev_mated = false;
+                    for &cmv in &self.m3_ply1 {
+                        let undo3 = board.make_move(cmv);
+                        let mated = !any_evasion(board);
+                        board.unmake_move(cmv, undo3);
+                        if mated {
+                            ev_mated = true;
+                            break;
+                        }
+                    }
+                    board.unmake_move(ev, undo2);
+                    if !ev_mated {
+                        all_mated = false;
+                        break;
+                    }
+                }
+            }
+            board.unmake_move(mv, undo1);
+            if all_mated {
+                return ThreePlyOutcome::Proven(mv, 3);
+            }
+        }
+        if hit_path {
+            ThreePlyOutcome::PathTainted
+        } else {
+            ThreePlyOutcome::Disproven
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1539,6 +1652,87 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 }
             }
             order_checking_moves(board, self.scratch_moves.as_mut_slice());
+            if rem == MateLen::from_plies(3) && reprove_avoid.is_none() {
+                if let Some(hmv) = hint_mv {
+                    let slice = self.scratch_moves.as_mut_slice();
+                    if let Some(pos) = slice.iter().position(|&m| m == hmv) {
+                        slice.swap(0, pos);
+                    }
+                }
+                let mvs = std::mem::take(&mut self.scratch_moves);
+                let outcome = self.check_three_ply_mate(board, mvs.as_slice());
+                self.scratch_moves = mvs;
+                match outcome {
+                    ThreePlyOutcome::Aborted => {
+                        return NodeOut {
+                            pn: 1,
+                            dn: 1,
+                            hd: false,
+                            bound: None,
+                            proven_len: MateLen::UNBOUNDED_PLUS_1,
+                            disproven_len: MateLen::MINUS_1,
+                        };
+                    }
+                    ThreePlyOutcome::Proven(mv, plies) => {
+                        let plen = MateLen::from_plies(plies);
+                        self.tt.store(
+                            board.board_hash,
+                            board.board_hash2,
+                            true,
+                            cur_atk_bits,
+                            cur_def_bits,
+                            0,
+                            INF,
+                            MateLen::MINUS_1,
+                            plen,
+                            rem,
+                            1,
+                            Some(mv),
+                            self.use_dominance,
+                        );
+                        return NodeOut {
+                            pn: 0,
+                            dn: INF,
+                            hd: false,
+                            bound: Some((cur_atk_bits, cur_def_bits)),
+                            proven_len: plen,
+                            disproven_len: MateLen::MINUS_1,
+                        };
+                    }
+                    ThreePlyOutcome::Disproven => {
+                        self.tt.store(
+                            board.board_hash,
+                            board.board_hash2,
+                            true,
+                            cur_atk_bits,
+                            cur_def_bits,
+                            INF,
+                            0,
+                            MateLen::from_plies(3),
+                            MateLen::UNBOUNDED_PLUS_1,
+                            rem,
+                            1,
+                            None,
+                            self.use_dominance,
+                        );
+                        if is_root {
+                            self.bounds.record_disproof(board, MateLen::from_plies(3));
+                        }
+                        return NodeOut {
+                            pn: INF,
+                            dn: 0,
+                            hd: false,
+                            bound: Some((cur_atk_bits, cur_def_bits)),
+                            proven_len: MateLen::UNBOUNDED_PLUS_1,
+                            disproven_len: MateLen::from_plies(3),
+                        };
+                    }
+                    ThreePlyOutcome::PathTainted => {
+                        // Fall through to the standard GHI-safe bounded df-pn
+                        // loop with `self.scratch_moves` intact.
+                    }
+                }
+            }
             self.scratch_moves.len()
         } else {
             evasion_moves_into(board, &mut self.scratch_real, &mut self.scratch_inter);
@@ -2643,6 +2837,156 @@ mod tests {
         // Saturates at INF like sat_add.
         assert_eq!(agg_maxcount_value(INF, 3), INF);
         assert_eq!(agg_maxcount_value(INF - 2, 5), INF);
+    }
+
+    #[test]
+    fn mate_in_3_leaf_parity_with_oracle_and_soundness_boundaries() {
+        use crate::oracle::{oracle_solve, OracleVerdict};
+        use crate::proof::{check_proof_dag_for, verify_proof_dag_covering};
+
+        // (name, sfen, expect_mate_in_3, expect_strict_plies_if_mate)
+        let cases: &[(&str, &str, bool, Option<usize>)] = &[
+            // 1-ply head-gold mate
+            ("mate_1ply", "3lkl3/9/4P4/9/9/9/9/9/9 b G 1", true, Some(1)),
+            // 3-ply mate (toybox_01)
+            (
+                "toybox_01_3ply",
+                "3sks3/9/4+P4/9/9/+B8/9/9/9 b S2rb4gs4n4l17p 1",
+                true,
+                Some(3),
+            ),
+            // 3-ply mate with defender interposition drop (from dfpn_tests)
+            (
+                "interposition_strict_3ply",
+                "3gkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1",
+                true,
+                Some(3),
+            ),
+            // Uchifuzume: only pawn in hand facing king with blocked escapes — illegal drop mate
+            (
+                "uchifuzume_illegal",
+                "3lkl3/9/4P4/9/9/9/9/9/9 b P 1",
+                false,
+                None,
+            ),
+            // 9-ply strict mate (z076): must disprove at rem=3 with FINITE dlen=3, NEVER UNBOUNDED
+            (
+                "z076_strict_9ply",
+                "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+                false,
+                None,
+            ),
+            // 11-ply strict mate (z027): must disprove at rem=3 with FINITE dlen=3, NEVER UNBOUNDED
+            (
+                "z027_strict_11ply",
+                "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+                false,
+                None,
+            ),
+        ];
+
+        for &(name, sfen, expect_mate_in_3, expected_plies) in cases {
+            let board = Board::from_sfen(sfen).unwrap();
+            let mut tt = BoundedTt::with_clusters(256);
+            let mut bounds = SharedBounds::new(Color::Black, true);
+            let mut ctl = Control::new(None, None, Some(200_000));
+            let mut solver = BoundedTtDfpn::new(&mut tt, &mut bounds, false, &mut ctl);
+            let res = solver.solve(&board, true, MateLen::from_plies(3));
+            assert!(
+                res.stop_reason.is_none(),
+                "{name}: unexpected stop {:?}",
+                res.stop_reason
+            );
+
+            // Differential parity against oracle_solve (independent LFP oracle)
+            let (oracle_v, _) = oracle_solve(&board, 20_000);
+            match oracle_v {
+                OracleVerdict::Mate(d) => {
+                    assert_eq!(
+                        d <= 3,
+                        res.pn == 0,
+                        "{name}: mate_in_3 leaf solver (pn={}) disagreed with oracle Mate({d})",
+                        res.pn
+                    );
+                }
+                OracleVerdict::NoMate => {
+                    assert_ne!(
+                        res.pn, 0,
+                        "{name}: mate_in_3 leaf solver proved mate on oracle NoMate"
+                    );
+                }
+                OracleVerdict::Unknown => {}
+            }
+            assert_eq!(
+                res.pn == 0,
+                expect_mate_in_3,
+                "{name}: unexpected mate_in_3 outcome (pn={}, dn={})",
+                res.pn,
+                res.dn
+            );
+
+            if expect_mate_in_3 {
+                assert_eq!(res.dn, INF, "{name}: proven mate must have dn == INF");
+                let dag = solver
+                    .extract_proof_dag(&board, MateLen::from_plies(3))
+                    .expect("extract must not abort")
+                    .expect("proven mate_in_3 must extract a ProofDag");
+                assert!(
+                    check_proof_dag_for(&board, &dag, Color::Black),
+                    "{name}: extracted ProofDag failed exact check_proof_dag_for"
+                );
+                let verified = verify_proof_dag_covering(
+                    &board,
+                    &dag,
+                    Color::Black,
+                    &mut Control::new(None, None, None),
+                )
+                .expect("verify_proof_dag_covering must not abort")
+                .expect("extracted ProofDag must pass covering verification");
+                assert!(
+                    verified.upper_bound <= 3,
+                    "{name}: verified bound {} > 3",
+                    verified.upper_bound
+                );
+                if let Some(ep) = expected_plies {
+                    assert_eq!(verified.upper_bound, ep, "{name}: strict plies mismatch");
+                }
+            } else {
+                assert_eq!(res.dn, 0, "{name}: disproven mate_in_3 must have dn == 0");
+                assert_eq!(
+                    res.pn, INF,
+                    "{name}: disproven mate_in_3 must have pn == INF"
+                );
+                if name.contains("9ply") || name.contains("11ply") {
+                    // Must NEVER widen a 3-ply leaf disproof to UNBOUNDED on a mating position!
+                    assert_eq!(
+                        res.disproven_len,
+                        MateLen::from_plies(3),
+                        "{name}: 3-ply leaf disproof must stay finite (dlen=3), got {:?}",
+                        res.disproven_len
+                    );
+                }
+            }
+        }
+
+        // Budget exhaustion inside check_three_ply_mate must return undecided, NEVER Disproven.
+        let z076 =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let mut tt = BoundedTt::with_clusters(256);
+        let mut bounds = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(2));
+        let mut solver = BoundedTtDfpn::new(&mut tt, &mut bounds, false, &mut ctl);
+        let res = solver.solve(&z076, true, MateLen::from_plies(3));
+        assert!(
+            res.stop_reason.is_some(),
+            "tight budget must report stop_reason"
+        );
+        assert!(
+            res.pn > 0 && res.dn > 0,
+            "aborted 3-ply leaf must be undecided, got pn={} dn={}",
+            res.pn,
+            res.dn
+        );
     }
 }
 
