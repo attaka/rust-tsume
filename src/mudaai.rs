@@ -422,15 +422,53 @@ pub fn filter_and_truncate_pv(board: &Board, pv: &[Move]) -> (Vec<Move>, usize, 
     filter_and_truncate_pv_controlled(board, pv, &mut ctl).unwrap_or_else(|_| (pv.to_vec(), 0, 0))
 }
 
-/// Node budget for one [`select_nominal_pv`] call. The selection is
-/// presentation-layer post-processing bounded by the caller's deadline
-/// and stop flag as well: when either budget runs out, the caller
-/// keeps the incumbent line, so a stop here never degrades a proven
-/// result. `DfpnSolver` passes a dedicated sub-deadline (the time
-/// remaining at the step minus a capped cleaning reserve) rather
-/// than its own deadline, so the post-processing steps that follow
-/// selection keep their share of the budget.
+/// Floor and no-deadline default for the node budget of one
+/// [`select_nominal_pv`] call. The selection is presentation-layer
+/// post-processing bounded by the caller's deadline and stop flag as
+/// well: when either budget runs out, the caller keeps the incumbent
+/// line, so a stop here never degrades a proven result.
+/// `DfpnSolver` passes a dedicated sub-deadline (the time remaining
+/// at the step minus a capped cleaning reserve) rather than its own
+/// deadline, so the post-processing steps that follow selection keep
+/// their share of the budget.
+///
+/// The budget actually used is derived from the time remaining to
+/// the caller's deadline by [`selection_node_limit`]: a fixed cap
+/// turned out to be the binding constraint for the hardest works
+/// (z003's selection needs more than this many nodes; z221 / z045 /
+/// z048 / z041 need more than 150M), so the cap must scale with the
+/// time budget instead of sitting at one absolute value. This
+/// constant remains as the floor (short deadlines still get a
+/// meaningful budget) and as the budget when no deadline is given.
 pub const SELECT_NOMINAL_NODE_LIMIT: u64 = 500_000_000;
+
+/// Assumed selection speed used to translate a time budget into a
+/// node budget, in nodes per millisecond. Deliberately set far above
+/// the observed selection speed (~0.5M nodes/sec on the bench host),
+/// so that whenever a deadline exists the deadline -- not the derived
+/// node budget -- is what stops the search.
+pub const SELECT_NOMINAL_NODES_PER_MS: u64 = 5_000;
+
+/// Absolute runaway cap for [`selection_node_limit`]. High enough
+/// that no realistic deadline / speed combination reaches it before
+/// the deadline does; it exists so the selection stays bounded even
+/// if a caller hands it an effectively unbounded deadline.
+pub const SELECT_NOMINAL_NODE_LIMIT_MAX: u64 = 50_000_000_000;
+
+/// Node budget for one [`select_nominal_pv`] call, derived from the
+/// time remaining to the caller's deadline (`None` = no deadline).
+/// See [`SELECT_NOMINAL_NODE_LIMIT`] for why the budget is derived
+/// rather than fixed.
+pub fn selection_node_limit(remaining_ms: Option<u64>) -> u64 {
+    match remaining_ms {
+        Some(ms) => {
+            let by_time = (ms as u128 * SELECT_NOMINAL_NODES_PER_MS as u128)
+                .min(SELECT_NOMINAL_NODE_LIMIT_MAX as u128) as u64;
+            by_time.clamp(SELECT_NOMINAL_NODE_LIMIT, SELECT_NOMINAL_NODE_LIMIT_MAX)
+        }
+        None => SELECT_NOMINAL_NODE_LIMIT,
+    }
+}
 
 /// How far past the incumbent line's length the nominal (mudaai
 /// exclusion) search may look. An incumbent extracted from the strict
@@ -493,10 +531,26 @@ pub fn select_nominal_pv(
         }
     }
     let cap = incumbent.len() + SELECT_NOMINAL_EXTRA_PLIES;
-    let mut solver = Solver::new(SELECT_NOMINAL_NODE_LIMIT);
+    let remaining_ms = deadline.map(|d| {
+        d.saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u64
+    });
+    let node_limit = selection_node_limit(remaining_ms);
+    let mut solver = Solver::new(node_limit);
     solver.set_exclude_mudaai(true);
     solver.set_cancellation(stop, deadline);
-    match solver.solve(board, cap) {
+    let result = solver.solve(board, cap);
+    if std::env::var_os("RT_SELECT_NOMINAL").is_some() {
+        let (kind, nodes) = match &result {
+            SolveResult::Mate { nodes, .. } => ("mate", *nodes),
+            SolveResult::NoMateWithinDepth { nodes } => ("nomate_within", *nodes),
+            SolveResult::Unknown { nodes } => ("unknown", *nodes),
+        };
+        eprintln!(
+            "select_nominal_pv: verdict={kind} nodes={nodes} node_limit={node_limit} cap={cap}"
+        );
+    }
+    match result {
         SolveResult::Mate { pv, .. } if pv != incumbent && verify_line_modulo(board, &pv) => {
             Some(pv)
         }
