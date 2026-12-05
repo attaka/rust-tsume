@@ -1045,6 +1045,147 @@ pub fn any_evasion(board: &Board) -> bool {
     false
 }
 
+/// Like [`any_evasion`], returns `None` iff `board` has no legal evasion
+/// (mated). When a legal evasion exists, returns `Some(None)` if a non-drop
+/// evasion (king move, capture, or board-piece interposition) exists, or
+/// `Some(Some(hk))` if only a drop interposition of `hk` is available.
+/// Used for sound upward `def_need` generalization on disproof leaves.
+pub fn evasion_needed_hand(board: &Board) -> Option<Option<HandKind>> {
+    let mover = board.turn;
+    let ksq = board.king_sq(mover)?;
+    let checkers = attackers_of(board, ksq, mover.opp());
+    if checkers.is_empty() {
+        let mut first_drop = None;
+        for mv in legal_moves(board) {
+            if mv.from.is_some() {
+                return Some(None);
+            }
+            if first_drop.is_none() {
+                first_drop = mv.drop_kind.and_then(|k| k.as_hand_kind());
+            }
+        }
+        return first_drop.map(Some);
+    }
+    let mut work = board.clone();
+    let has_opp_king = board.king_sq(mover.opp()).is_some();
+    let mut is_legal = |mv: Move| -> bool {
+        let u = work.make_move(mv);
+        let ok = !in_check(&work, mover);
+        work.unmake_move(mv, u);
+        ok
+    };
+    let king_piece = board.squares[ksq as usize].unwrap();
+    for &(df, dr) in step_offsets(king_piece.kind, king_piece.color) {
+        let Some(to) = make_sq(file_of(ksq) + df, rank_of(ksq) + dr) else {
+            continue;
+        };
+        if let Some(dest) = board.squares[to as usize] {
+            if dest.color == mover || dest.kind == PieceKind::King {
+                continue;
+            }
+        }
+        let mv = Move {
+            from: Some(ksq),
+            to,
+            promote: false,
+            drop_kind: None,
+        };
+        if is_legal(mv) {
+            return Some(None);
+        }
+    }
+    if checkers.len() == 1 {
+        let csq = checkers[0];
+        let cpiece = board.squares[csq as usize].unwrap();
+        let occ_mover = board.occ(mover) & !(1u128 << ksq);
+        let mut cands = Vec::with_capacity(2);
+        let mut bb = occ_mover;
+        while bb != 0 {
+            let sq = bb.trailing_zeros() as Square;
+            bb &= bb - 1;
+            let Some(p) = board.squares[sq as usize] else {
+                continue;
+            };
+            if piece_attacks_square(board, sq, p, csq) {
+                cands.clear();
+                push_move_variants(&mut cands, sq, csq, p);
+                for &mv in &cands {
+                    if is_legal(mv) {
+                        return Some(None);
+                    }
+                }
+            }
+        }
+        if matches!(
+            cpiece.kind,
+            PieceKind::Lance
+                | PieceKind::Bishop
+                | PieceKind::Rook
+                | PieceKind::Horse
+                | PieceKind::Dragon
+        ) {
+            let df = (file_of(ksq) - file_of(csq)).signum();
+            let dr = (rank_of(ksq) - rank_of(csq)).signum();
+            let (mut f, mut r) = (file_of(csq) + df, rank_of(csq) + dr);
+            let mut drop_hk: Option<HandKind> = None;
+            while let Some(bsq) = make_sq(f, r) {
+                if bsq == ksq {
+                    break;
+                }
+                // Check board-piece interpositions first so non-drop evasions
+                // yield `def_need = [0; 7]` (`Some(None)`).
+                let mut bb = occ_mover;
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as Square;
+                    bb &= bb - 1;
+                    let Some(p) = board.squares[sq as usize] else {
+                        continue;
+                    };
+                    if piece_attacks_square(board, sq, p, bsq) {
+                        cands.clear();
+                        push_move_variants(&mut cands, sq, bsq, p);
+                        for &mv in &cands {
+                            if is_legal(mv) {
+                                return Some(None);
+                            }
+                        }
+                    }
+                }
+                if drop_hk.is_none() {
+                    for hk in HandKind::ALL {
+                        if board.hand(mover)[hk as usize] == 0 {
+                            continue;
+                        }
+                        if !drop_square_ok(board, mover, hk, bsq) {
+                            continue;
+                        }
+                        if hk != HandKind::Pawn || !has_opp_king {
+                            drop_hk = Some(hk);
+                            break;
+                        }
+                        let mv = Move {
+                            from: None,
+                            to: bsq,
+                            promote: false,
+                            drop_kind: Some(PieceKind::Pawn),
+                        };
+                        if !is_uchifuzume(board, mv) {
+                            drop_hk = Some(hk);
+                            break;
+                        }
+                    }
+                }
+                f += df;
+                r += dr;
+            }
+            if let Some(hk) = drop_hk {
+                return Some(Some(hk));
+            }
+        }
+    }
+    None
+}
+
 /// Is `mv` a pawn-drop mate (打ち歩詰め)? Only a pawn drop can be:
 /// it is illegal exactly when the drop gives check and the opponent
 /// is mated. This is the single definition every generation entry

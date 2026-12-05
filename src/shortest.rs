@@ -350,11 +350,44 @@ impl SharedBounds {
         self.record_disproof(board, MateLen::UNBOUNDED);
     }
 
+    /// Default maximum non-root disproof entries retained in `SharedBounds`
+    /// (matching Method A's transfer cap). With persistent `BoundedTt`
+    /// (Track A), the TT itself retains millions of disproofs in fixed memory;
+    /// capping `SharedBounds` prevents unbounded `ExactBoardKey` +
+    /// `BoundedDomEntry` heap growth (e.g., `z038` reaching 561 MiB RSS in 20s).
+    /// Override via `RT_SHARED_BOUNDS_CAP` for speed/memory ablation experiments.
+    const DEFAULT_MAX_NON_ROOT_DISPROOFS: usize = 16_384;
+
+    pub(super) fn max_non_root_disproofs() -> usize {
+        use std::sync::OnceLock;
+        static CAP: OnceLock<usize> = OnceLock::new();
+        *CAP.get_or_init(|| {
+            std::env::var("RT_SHARED_BOUNDS_CAP")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(Self::DEFAULT_MAX_NON_ROOT_DISPROOFS)
+        })
+    }
+
     fn record_disproof(&mut self, board: &Board, dlen: MateLen) {
+        self.record_disproof_with_priority(board, dlen, true);
+    }
+
+    fn record_disproof_non_root(&mut self, board: &Board, dlen: MateLen) {
+        self.record_disproof_with_priority(board, dlen, false);
+    }
+
+    fn record_disproof_with_priority(&mut self, board: &Board, dlen: MateLen, force: bool) {
         if dlen == MateLen::MINUS_1 {
             return;
         }
         let key = ExactBoardKey::from_board(board);
+        if !force
+            && self.entries.len() >= Self::max_non_root_disproofs()
+            && !self.entries.contains_key(&key)
+        {
+            return;
+        }
         let entry = self.entries.entry(key).or_default();
         if entry.proven_len <= dlen {
             // Never violate disproven_len < proven_len.
