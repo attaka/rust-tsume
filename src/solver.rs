@@ -192,9 +192,12 @@ impl Solver {
         if self.rep_events != rep_snapshot {
             return; // the fail may have been caused by the current path
         }
-        let e = self.fail_memo.entry(key).or_insert(plies_left);
-        if plies_left > *e {
-            *e = plies_left;
+        if let Some(e) = self.fail_memo.get_mut(&key) {
+            if plies_left > *e {
+                *e = plies_left;
+            }
+        } else if self.fail_memo.len() < 2_000_000 {
+            self.fail_memo.insert(key, plies_left);
         }
     }
 
@@ -215,8 +218,8 @@ impl Solver {
                 return None;
             }
             let mv = mv?;
+            cur = cur.try_apply(mv)?;
             out.push(mv);
-            cur = cur.apply(mv);
             len -= 1;
         }
         Some(out)
@@ -240,17 +243,27 @@ impl Solver {
         let result = self.run_deepening(board, max_plies);
         // Safety net: a returned PV is verified independently; if a
         // transposition-table defect ever produced a bad line, redo
-        // the search once with the table disabled.
-        if let SolveResult::Mate { pv, .. } = &result {
+        // the search once with the table disabled (preserving `use_tt`).
+        if let SolveResult::Mate { pv, nodes, .. } = &result {
             let ok = if self.exclude_mudaai {
                 verify_pv_excl(board, pv)
             } else {
                 verify_pv(board, pv)
             };
-            if !ok && self.use_tt {
+            if !ok {
+                if !self.use_tt {
+                    return SolveResult::Unknown { nodes: *nodes };
+                }
+                let prev_use_tt = self.use_tt;
                 self.use_tt = false;
                 let retry = self.run_deepening(board, max_plies);
-                if let SolveResult::Mate { pv: pv2, nodes, .. } = &retry {
+                self.use_tt = prev_use_tt;
+                if let SolveResult::Mate {
+                    pv: pv2,
+                    nodes: nodes2,
+                    ..
+                } = &retry
+                {
                     let ok2 = if self.exclude_mudaai {
                         verify_pv_excl(board, pv2)
                     } else {
@@ -258,7 +271,7 @@ impl Solver {
                     };
                     if !ok2 {
                         // Never present an unverified line as mate.
-                        return SolveResult::Unknown { nodes: *nodes };
+                        return SolveResult::Unknown { nodes: *nodes2 };
                     }
                 }
                 return retry;
@@ -317,18 +330,37 @@ impl Solver {
     /// predicate to the exclusion search instead of re-implementing
     /// its counting. It adds no semantics of its own.
     pub fn solve_defender(&mut self, board: &Board, max_plies: usize) -> SolveResult {
+        let exclude_mudaai = self.exclude_mudaai;
+        let verify_def = |pv: &[Move]| {
+            if exclude_mudaai {
+                verify_defender_pv(board, pv)
+            } else {
+                verify_pv_for(board, pv, board.turn.opp())
+            }
+        };
         let result = self.run_defender(board, max_plies);
         // Safety net, mirroring `solve`: a returned PV is verified
         // independently; if a transposition-table defect ever
         // produced a bad line, redo the search once with the table
-        // disabled, and never present an unverified line as mate.
-        if let SolveResult::Mate { pv, .. } = &result {
-            if !verify_defender_pv(board, pv) && self.use_tt {
+        // disabled (preserving `use_tt`), and never present an
+        // unverified line as mate.
+        if let SolveResult::Mate { pv, nodes, .. } = &result {
+            if !verify_def(pv) {
+                if !self.use_tt {
+                    return SolveResult::Unknown { nodes: *nodes };
+                }
+                let prev_use_tt = self.use_tt;
                 self.use_tt = false;
                 let retry = self.run_defender(board, max_plies);
-                if let SolveResult::Mate { pv: pv2, nodes, .. } = &retry {
-                    if !verify_defender_pv(board, pv2) {
-                        return SolveResult::Unknown { nodes: *nodes };
+                self.use_tt = prev_use_tt;
+                if let SolveResult::Mate {
+                    pv: pv2,
+                    nodes: nodes2,
+                    ..
+                } = &retry
+                {
+                    if !verify_def(pv2) {
+                        return SolveResult::Unknown { nodes: *nodes2 };
                     }
                 }
                 return retry;
@@ -615,8 +647,12 @@ impl Solver {
         if !self.use_futile_cache {
             return;
         }
+        let key = (node_key, move_pack(d));
+        if self.futile_cache.len() >= 1_000_000 && !self.futile_cache.contains_key(&key) {
+            return;
+        }
         self.futile_cache.insert(
-            (node_key, move_pack(d)),
+            key,
             FutileEntry {
                 bound,
                 path: path_snapshot.to_vec(),

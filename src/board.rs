@@ -109,9 +109,8 @@ const fn build_sq_table_seeded(mut seed: u64) -> [[u64; 81]; 28] {
     }
     table
 }
-const fn build_hand_table() -> [[[u64; 20]; 7]; 2] {
+const fn build_hand_table_seeded(mut seed: u64) -> [[[u64; 20]; 7]; 2] {
     let mut table = [[[0u64; 20]; 7]; 2];
-    let mut seed = 0x0FEDCBA987654321u64;
     let mut c = 0;
     while c < 2 {
         let mut k = 0;
@@ -130,7 +129,8 @@ const fn build_hand_table() -> [[[u64; 20]; 7]; 2] {
 }
 pub static Z_SQ: [[u64; 81]; 28] = build_sq_table_seeded(0x12345678ABCDEF01u64);
 pub static Z_SQ2: [[u64; 81]; 28] = build_sq_table_seeded(0x9E3779B97F4A7C15u64);
-pub static Z_HAND: [[[u64; 20]; 7]; 2] = build_hand_table();
+pub static Z_HAND: [[[u64; 20]; 7]; 2] = build_hand_table_seeded(0x0FEDCBA987654321u64);
+pub static Z_HAND2: [[[u64; 20]; 7]; 2] = build_hand_table_seeded(0x517CC1B727220A95u64);
 pub const Z_TURN: u64 = 0xA0761D6478BD642F;
 pub const Z_TURN2: u64 = 0xE7037ED1A0B428DB;
 
@@ -144,6 +144,9 @@ fn piece_key2(piece: Piece, sq: Square) -> u64 {
 }
 fn hand_key(color: Color, hk: HandKind, count: u8) -> u64 {
     Z_HAND[(color == Color::White) as usize][hk as usize][count as usize]
+}
+fn hand_key2(color: Color, hk: HandKind, count: u8) -> u64 {
+    Z_HAND2[(color == Color::White) as usize][hk as usize][count as usize]
 }
 
 /// Board-only hash pair for an arbitrary squares/turn snapshot; identical
@@ -707,10 +710,29 @@ impl Board {
     /// Collision-resistant position identity for memoisation.
     ///
     /// [`Board::key`] is a single 64-bit Zobrist value. Pairing it with
-    /// the independent second board hash gives roughly 128 bits, which
-    /// matters for caches that feed verifiers: a collision there would
-    /// return a verdict computed for a different position.
+    /// an independent second hash covering both board squares and hands
+    /// gives roughly 128 bits even for positions that differ only in
+    /// hand counts, which matters for caches that feed verifiers.
     pub fn position_key(&self) -> (u64, u64) {
-        (self.hash, self.board_hash2)
+        let mut h2 = self.board_hash2;
+        for color in [Color::Black, Color::White] {
+            for hk in HandKind::ALL {
+                h2 ^= hand_key2(color, hk, self.hand(color)[hk as usize]);
+            }
+        }
+        (self.hash, h2)
+    }
+}
+
+#[cfg(test)]
+mod position_key_tests {
+    use super::*;
+
+    #[test]
+    fn position_key_second_lane_distinguishes_hand_differences() {
+        let b1 = Board::from_sfen("4k4/9/4G4/9/9/9/9/9/4K4 b P 1").unwrap();
+        let b2 = Board::from_sfen("4k4/9/4G4/9/9/9/9/9/4K4 b 2P 1").unwrap();
+        assert_eq!(b1.board_hash2, b2.board_hash2);
+        assert_ne!(b1.position_key().1, b2.position_key().1);
     }
 }
