@@ -274,3 +274,107 @@ fn contract_ab_diverge_in_history_proof_checker_on_legal_shogi_position() {
         }
     );
 }
+
+/// Issue #124 single-king (片玉) real-shogi witness separating Contract A
+/// (`Multiple`) from Contract B (`Unique`): 10 pieces, zero hand, no Black
+/// king, and White is not in check at the root.
+///
+/// Checking moves from the root:
+/// - `1h1g`: immediate 1-ply mate (`A = Mate(0)`, `B = Mate(0)`).
+/// - `2g2f`: White captures `1f2f`, leaving Black with zero checks
+///   (`A = NoMate`, `B = NoMate`).
+/// - `2g1g`: White's only evasion is `1f2f`; Black's only mating reply is
+///   `1g2g` (protected by `3i=N`), forcing `2f1f` back to the exact root
+///   state, after which `1h1g` mates. Thus `A = Mate(4)` while `B = NoMate`
+///   (root revisit = first-repetition failure).
+const SINGLE_KING_CONTRACT_AB_WITNESS_SFEN: &str = "9/9/9/9/6pbp/6l1k/6lR1/8P/6NN1 b - 1";
+
+#[test]
+fn single_king_real_shogi_witness_separates_contract_a_and_b() {
+    use rust_tsume::board::Move;
+    use rust_tsume::movegen::in_check;
+    use rust_tsume::piece::Color;
+    use rust_tsume::proof_history::{check_proof_dag_history_for, HistoryContract, HistoryVerdict};
+
+    let board = Board::from_sfen(SINGLE_KING_CONTRACT_AB_WITNESS_SFEN).unwrap();
+    assert!(
+        board.king_sq(Color::Black).is_none(),
+        "witness must be single-king (片玉)"
+    );
+    assert!(board.king_sq(Color::White).is_some());
+    assert!(!in_check(&board, Color::White));
+
+    let checks = checking_moves(&board);
+    assert_eq!(checks.len(), 3, "expected exactly 3 checking moves");
+
+    let mv_mate = Move::from_usi("1h1g").unwrap();
+    let mv_loop = Move::from_usi("2g1g").unwrap();
+    let mv_sac = Move::from_usi("2g2f").unwrap();
+    assert!(checks.contains(&mv_mate));
+    assert!(checks.contains(&mv_loop));
+    assert!(checks.contains(&mv_sac));
+
+    // Per-child oracle separation (all resolved in <= 13 nodes).
+    let c_mate = board.apply(mv_mate);
+    assert_eq!(
+        oracle_solve_as(&c_mate, Color::Black, 1000).0,
+        OracleVerdict::Mate(0)
+    );
+    assert_eq!(
+        oracle_solve_as_root_visited(&c_mate, Color::Black, &board, 1000).0,
+        OracleVerdict::Mate(0)
+    );
+
+    let c_sac = board.apply(mv_sac);
+    assert_eq!(
+        oracle_solve_as(&c_sac, Color::Black, 1000).0,
+        OracleVerdict::NoMate
+    );
+    assert_eq!(
+        oracle_solve_as_root_visited(&c_sac, Color::Black, &board, 1000).0,
+        OracleVerdict::NoMate
+    );
+
+    let c_loop = board.apply(mv_loop);
+    assert_eq!(
+        oracle_solve_as(&c_loop, Color::Black, 1000).0,
+        OracleVerdict::Mate(4)
+    );
+    assert_eq!(
+        oracle_solve_as_root_visited(&c_loop, Color::Black, &board, 1000).0,
+        OracleVerdict::NoMate
+    );
+
+    // First-move uniqueness classification diverges: A = Multiple, B = Unique.
+    let pair = first_move_uniqueness_both(&board, 1000);
+    assert_eq!(pair.fresh_root, FirstMoveUniqueness::Multiple);
+    assert_eq!(pair.root_visited, FirstMoveUniqueness::Unique);
+
+    // Proof-history verifier also separates the 5-ply round-trip ProofDag
+    // starting with `2g1g` (ply 4 revisits root, ply 5 mates with `1h1g`).
+    let mut ctl = rust_tsume::control::Control::unlimited();
+    let mut loop_dag =
+        rust_tsume::proof::build_proof_dag_for_with_control(&c_loop, Color::Black, 4, &mut ctl)
+            .dag
+            .expect("4-ply proof DAG after 2g1g must build");
+    let sub_root = loop_dag.root;
+    let new_root = loop_dag.add_attack(mv_loop, sub_root);
+    loop_dag.set_root(new_root);
+
+    assert_eq!(
+        check_proof_dag_history_for(&board, &loop_dag, Color::Black, HistoryContract::ContractA),
+        HistoryVerdict::Accepted { upper_bound: 5 },
+        "Contract A must accept the 5-ply round-trip ProofDag"
+    );
+    match check_proof_dag_history_for(&board, &loop_dag, Color::Black, HistoryContract::ContractB) {
+        HistoryVerdict::Revisit {
+            contract,
+            repeated_ply,
+            ..
+        } => {
+            assert_eq!(contract, HistoryContract::ContractB);
+            assert_eq!(repeated_ply, 4);
+        }
+        other => panic!("Contract B must reject the round-trip ProofDag at ply 4, got {other:?}"),
+    }
+}
