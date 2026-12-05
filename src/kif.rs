@@ -174,6 +174,16 @@ mod tests {
     fn extra_or_zero_digits_in_origin_are_rejected() {
         assert!(sakui_line_from_kif("1 ２三金(03)").is_err());
         assert!(sakui_line_from_kif("1 ２三金(321)").is_err());
+        assert!(sakui_line_from_kif("1 ２三金(076)").is_err());
+        assert!(sakui_line_from_kif("1 ２三金(706)").is_err());
+        assert!(sakui_line_from_kif("1 ２三金(7a6)").is_err());
+        assert!(sakui_line_from_kif("1 ２三金()").is_err());
+    }
+
+    #[test]
+    fn drop_move_with_elapsed_time_parens_is_accepted() {
+        let moves = sakui_line_from_kif("1 ２三金打 ( 0:01/00:00:01)\n2 詰み\n").unwrap();
+        assert_eq!(moves, vec![Move::from_usi("G*2c").unwrap()]);
     }
 
     #[test]

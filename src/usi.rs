@@ -479,11 +479,11 @@ impl Drop for SearchingGuard {
     }
 }
 
-fn run_worker_with_guard<F>(searching: Arc<AtomicBool>, work: F) -> UsiMateResult
+fn run_worker_with_guard<F>(guard: SearchingGuard, work: F) -> UsiMateResult
 where
     F: FnOnce() -> UsiMateResult + std::panic::UnwindSafe,
 {
-    let _guard = SearchingGuard(searching);
+    let _guard = guard;
     match std::panic::catch_unwind(work) {
         Ok(result) => result,
         Err(_) => UsiMateResult::Timeout,
@@ -537,8 +537,10 @@ pub fn run() {
                 output.emit("usiok");
             }
             "isready" => {
-                if let Some(h) = handle.take() {
-                    let _ = h.join();
+                if !searching.load(Ordering::Acquire) {
+                    if let Some(h) = handle.take() {
+                        let _ = h.join();
+                    }
                 }
                 output.emit("readyok");
             }
@@ -573,12 +575,12 @@ pub fn run() {
                 let stop = Arc::new(AtomicBool::new(false));
                 stop_flag = Some(stop.clone());
                 searching.store(true, Ordering::Release);
-                let searching2 = searching.clone();
+                let guard = SearchingGuard(searching.clone());
                 let output2 = output.clone();
                 let is_mate = go.mate;
                 handle = Some(std::thread::spawn(move || {
                     let result = run_worker_with_guard(
-                        searching2,
+                        guard,
                         std::panic::AssertUnwindSafe(move || {
                             solve_mate(&snapshot_board, &snapshot_options, &go, Some(stop))
                         }),
@@ -641,9 +643,11 @@ mod route_tests {
     #[test]
     fn setoption_rejects_out_of_range_values() {
         let mut opts = UsiOptions::default();
+        let orig_hash = opts.hash_mb;
         assert!(
             apply_setoption(&mut opts, &["setoption", "name", "USI_Hash", "value", "0"]).is_err()
         );
+        assert_eq!(opts.hash_mb, orig_hash);
         assert!(apply_setoption(
             &mut opts,
             &["setoption", "name", "USI_Hash", "value", "4097"]
@@ -662,6 +666,14 @@ mod route_tests {
             &["setoption", "name", "ArenaCap", "value", "999"]
         )
         .is_err());
+        assert!(
+            apply_setoption(&mut opts, &["setoption", "name", "USI_Hash", "value", "1"]).is_ok()
+        );
+        assert!(apply_setoption(
+            &mut opts,
+            &["setoption", "name", "USI_Hash", "value", "4096"]
+        )
+        .is_ok());
         assert!(apply_setoption(
             &mut opts,
             &["setoption", "name", "USI_Hash", "value", "128"]
@@ -673,7 +685,8 @@ mod route_tests {
     #[test]
     fn worker_panic_resets_searching_flag_and_returns_timeout() {
         let searching = Arc::new(AtomicBool::new(true));
-        let res = run_worker_with_guard(searching.clone(), || {
+        let guard = SearchingGuard(searching.clone());
+        let res = run_worker_with_guard(guard, || {
             panic!("simulated search panic");
         });
         assert_eq!(res, UsiMateResult::Timeout);
