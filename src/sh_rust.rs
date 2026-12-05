@@ -24,16 +24,19 @@
 
 use crate::board::{file_of, rank_of, Board, Move};
 use crate::control::{Control, StopReason};
-use crate::dfpn::build_delayed_evasions;
 use crate::engine::{EngineConfig, EngineResult, EngineVerdict};
-use crate::movegen::{checking_moves, evasion_moves, is_mated};
-use crate::piece::Color;
+use crate::movegen::{
+    checking_moves, checking_moves_into, evasion_moves, evasion_moves_into, is_mated,
+};
+use crate::piece::{Color, Piece, PieceKind};
 use crate::proof::{
-    check_proof_dag_for_controlled, verify_proof_dag_covering, ExactBoardKey, ProofDag, ProofId,
+    check_proof_dag_for_controlled, verify_proof_dag_covering, BoardCoreKey, ExactBoardKey,
+    ProofDag, ProofId, StrictHandEnvelope,
 };
 use crate::solver::{verify_pv, verify_pv_excl};
 use crate::tt_dfpn::{
-    adjust_atk_hand_back_or, hand_geq, pack_hand, pack_move, unpack_hand, unpack_move, MAX_HAND,
+    adjust_atk_hand_back_or, adjust_packed_hand_forward, hand_geq, pack_hand, pack_move,
+    unpack_hand, unpack_move, MAX_HAND,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -183,7 +186,7 @@ impl ShFlatTt {
         let dp_i8 = dp.min(127) as i8;
         let gen_bits = self.gen_bits();
 
-        let mut equal_tsumi: Option<ShSlot> = None;
+        let mut best_tsumi: Option<ShSlot> = None;
         let mut equal_fudumi: Option<ShSlot> = None;
         let mut equal_unknown: Option<ShSlot> = None;
         let mut tmp_pn: u16 = 1;
@@ -194,19 +197,18 @@ impl ShFlatTt {
             }
             if s.mkey == cur_mkey {
                 if s.pn == 0 {
-                    if equal_tsumi.is_none_or(|e| s.sh < e.sh) {
-                        equal_tsumi = Some(s);
+                    if best_tsumi.is_none_or(|e| s.sh < e.sh) {
+                        best_tsumi = Some(s);
                     }
                 } else if s.dn == 0 {
                     equal_fudumi = Some(s);
-                    break;
                 } else if equal_unknown.is_none() || s.dp == dp_i8 {
                     equal_unknown = Some(s);
                 }
             } else if hand_geq(cur_mkey, s.mkey) {
-                // cur_mkey >= s.mkey (SUPER)
-                if s.pn == 0 {
-                    return (s.tdata(), s.mkey, true, unpack_move(s.best_mv));
+                // cur_mkey >= s.mkey (SUPER): keep shortest proven `sh` across all matching slots.
+                if s.pn == 0 && best_tsumi.is_none_or(|e| s.sh < e.sh) {
+                    best_tsumi = Some(s);
                 }
             } else if hand_geq(s.mkey, cur_mkey) {
                 // cur_mkey <= s.mkey (INFER)
@@ -221,7 +223,7 @@ impl ShFlatTt {
             }
         }
 
-        if let Some(s) = equal_tsumi {
+        if let Some(s) = best_tsumi {
             return (s.tdata(), s.mkey, true, unpack_move(s.best_mv));
         }
         if let Some(s) = equal_fudumi {
@@ -462,6 +464,20 @@ fn chebyshev_dist(a: u8, b: u8) -> u16 {
 }
 
 #[inline]
+fn drop_piece_priority(k: PieceKind) -> u8 {
+    match k {
+        PieceKind::Pawn => 0,
+        PieceKind::Lance => 1,
+        PieceKind::Knight => 2,
+        PieceKind::Silver => 3,
+        PieceKind::Gold => 4,
+        PieceKind::Bishop => 5,
+        PieceKind::Rook => 6,
+        _ => 7,
+    }
+}
+
+#[inline]
 fn or_child_better(a: &ShChild, b: &ShChild) -> bool {
     // shtsume OR priority: pn asc, sh asc, dn desc, dist asc
     if a.tdata.pn != b.tdata.pn {
@@ -496,7 +512,11 @@ pub(crate) struct ShRustSolver {
     deadline: Option<Instant>,
     aborted: bool,
     path: Vec<u64>,
+    path_cnt: [u16; 256],
     child_pool: Vec<ShChild>,
+    scratch_a: Vec<Move>,
+    scratch_b: Vec<Move>,
+    deferred_pool: Vec<Move>,
 }
 
 impl ShRustSolver {
@@ -515,8 +535,30 @@ impl ShRustSolver {
             deadline,
             aborted: false,
             path: Vec::with_capacity(256),
+            path_cnt: [0; 256],
             child_pool: Vec::with_capacity(4096),
+            scratch_a: Vec::with_capacity(128),
+            scratch_b: Vec::with_capacity(128),
+            deferred_pool: Vec::with_capacity(1024),
         }
+    }
+
+    #[inline]
+    fn path_push(&mut self, h: u64) {
+        self.path.push(h);
+        self.path_cnt[(h as usize) & 255] = self.path_cnt[(h as usize) & 255].saturating_add(1);
+    }
+
+    #[inline]
+    fn path_pop(&mut self) {
+        if let Some(h) = self.path.pop() {
+            self.path_cnt[(h as usize) & 255] = self.path_cnt[(h as usize) & 255].saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    fn path_contains(&self, h: u64) -> bool {
+        self.path_cnt[(h as usize) & 255] != 0 && self.path.contains(&h)
     }
 
     #[inline]
@@ -544,32 +586,53 @@ impl ShRustSolver {
         &self,
         board: &mut Board,
         mv: Move,
+        cur_mkey: u32,
         depth: u16,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
     ) -> ShChild {
-        let captured = if mv.from.is_some() {
-            board.squares[mv.to as usize]
+        if let Some(avoid) = reprove_avoid {
+            let captured = if mv.from.is_some() {
+                board.squares[mv.to as usize]
+            } else {
+                None
+            };
+            let undo = board.make_move(mv);
+            let child_hash = board.hash;
+            let avoid_hit = avoid.contains(&ExactBoardKey::from_board(board));
+            let (tdata, mkey, search, hd) = if self.path_contains(child_hash) || avoid_hit {
+                (ShTData::FUDUMI, cur_mkey, true, true)
+            } else {
+                let (td, mk, s, _) = self.tt.lookup(
+                    board.board_hash,
+                    board.board_hash2,
+                    true,
+                    cur_mkey,
+                    (depth + 1) as i16,
+                );
+                (td, mk, s, false)
+            };
+            board.unmake_move(mv, undo);
+            return ShChild {
+                mv,
+                captured,
+                tdata,
+                mkey,
+                search,
+                dist: 0,
+                hd,
+            };
+        }
+        // Hot path (shtsume `sdata_key_forward` equivalent): zero board mutation.
+        // Defender moves never change the attacker's hand (`cur_mkey`).
+        let (child_hash, child_bh1, child_bh2, captured) = board.peek_move_hashes(mv);
+        let (tdata, mkey, search, hd) = if self.path_contains(child_hash) {
+            (ShTData::FUDUMI, cur_mkey, true, true)
         } else {
-            None
-        };
-        let undo = board.make_move(mv);
-        let child_hash = board.hash;
-        let child_mkey = pack_hand(board.hand(self.attacker));
-        let avoid_hit =
-            reprove_avoid.is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(board)));
-        let (tdata, mkey, search, hd) = if self.path.contains(&child_hash) || avoid_hit {
-            (ShTData::FUDUMI, child_mkey, true, true)
-        } else {
-            let (td, mk, s, _) = self.tt.lookup(
-                board.board_hash,
-                board.board_hash2,
-                true,
-                child_mkey,
-                (depth + 1) as i16,
-            );
+            let (td, mk, s, _) =
+                self.tt
+                    .lookup(child_bh1, child_bh2, true, cur_mkey, (depth + 1) as i16);
             (td, mk, s, false)
         };
-        board.unmake_move(mv, undo);
         ShChild {
             mv,
             captured,
@@ -594,8 +657,8 @@ impl ShRustSolver {
         }
 
         let cur_mkey = pack_hand(board.hand(self.attacker));
-        let moves = checking_moves(board);
-        if moves.is_empty() {
+        checking_moves_into(board, &mut self.scratch_a);
+        if self.scratch_a.is_empty() {
             let dp_mkey = pack_hand(&MAX_HAND);
             if reprove_avoid.is_none() {
                 self.tt.store(
@@ -613,30 +676,46 @@ impl ShRustSolver {
 
         let enemy_king = board.king_sq(self.attacker.opp());
         let start = self.child_pool.len();
-        for mv in moves {
-            let captured = if mv.from.is_some() {
-                board.squares[mv.to as usize]
+        let n_moves = self.scratch_a.len();
+        for i in 0..n_moves {
+            let mv = self.scratch_a[i];
+            let (captured, mut tdata, mkey, search, hd) = if let Some(avoid) = reprove_avoid {
+                let cap = if mv.from.is_some() {
+                    board.squares[mv.to as usize]
+                } else {
+                    None
+                };
+                let undo = board.make_move(mv);
+                let child_hash = board.hash;
+                let child_mkey = pack_hand(board.hand(self.attacker));
+                let avoid_hit = avoid.contains(&ExactBoardKey::from_board(board));
+                let res = if self.path_contains(child_hash) || avoid_hit {
+                    (ShTData::FUDUMI, child_mkey, true, true)
+                } else {
+                    let (td, mk, s, _) = self.tt.lookup(
+                        board.board_hash,
+                        board.board_hash2,
+                        false,
+                        child_mkey,
+                        (depth + 1) as i16,
+                    );
+                    (td, mk, s, false)
+                };
+                board.unmake_move(mv, undo);
+                (cap, res.0, res.1, res.2, res.3)
             } else {
-                None
+                let (child_hash, child_bh1, child_bh2, cap) = board.peek_move_hashes(mv);
+                let child_mkey = adjust_packed_hand_forward(cur_mkey, mv, cap);
+                let res = if self.path_contains(child_hash) {
+                    (ShTData::FUDUMI, child_mkey, true, true)
+                } else {
+                    let (td, mk, s, _) =
+                        self.tt
+                            .lookup(child_bh1, child_bh2, false, child_mkey, (depth + 1) as i16);
+                    (td, mk, s, false)
+                };
+                (cap, res.0, res.1, res.2, res.3)
             };
-            let undo = board.make_move(mv);
-            let child_hash = board.hash;
-            let child_mkey = pack_hand(board.hand(self.attacker));
-            let avoid_hit = reprove_avoid
-                .is_some_and(|avoid| avoid.contains(&ExactBoardKey::from_board(board)));
-            let (mut tdata, mkey, search, hd) = if self.path.contains(&child_hash) || avoid_hit {
-                (ShTData::FUDUMI, child_mkey, true, true)
-            } else {
-                let (td, mk, s, _) = self.tt.lookup(
-                    board.board_hash,
-                    board.board_hash2,
-                    false,
-                    child_mkey,
-                    (depth + 1) as i16,
-                );
-                (td, mk, s, false)
-            };
-            board.unmake_move(mv, undo);
 
             let dist = enemy_king
                 .map_or(1, |ksq| chebyshev_dist(ksq, mv.to))
@@ -659,7 +738,7 @@ impl ShRustSolver {
 
         let bh1 = board.board_hash;
         let bh2 = board.board_hash2;
-        self.path.push(board.hash);
+        self.path_push(board.hash);
 
         let result = loop {
             // Single O(k) pass: best child, second-smallest pn, disproof_number, any_hd.
@@ -787,7 +866,7 @@ impl ShRustSolver {
             self.child_pool[abs_idx].hd = res_hd;
         };
 
-        self.path.pop();
+        self.path_pop();
         self.child_pool.truncate(start);
         result
     }
@@ -805,8 +884,8 @@ impl ShRustSolver {
         }
 
         let cur_mkey = pack_hand(board.hand(self.attacker));
-        let (real, inters) = evasion_moves(board);
-        if real.is_empty() && inters.is_empty() {
+        evasion_moves_into(board, &mut self.scratch_a, &mut self.scratch_b);
+        if self.scratch_a.is_empty() && self.scratch_b.is_empty() {
             let zero_mk = pack_hand(&[0u8; 7]);
             self.tt.store(
                 board.board_hash,
@@ -820,29 +899,105 @@ impl ShRustSolver {
             return (ShTData::TSUMI, zero_mk, false);
         }
 
-        // Phase SH-5: Sound delayed interposition collapsing.
-        // Only eager evasions (king moves, captures, 1 representative drop per
-        // blocking square) are awakened initially; redundant drops stay deferred
-        // with a positive `pn` penalty so `pn == 0` is NEVER returned until 100%
-        // of legal evasions are awakened and proven.
-        let (moves, defer_start) = build_delayed_evasions(board, real, inters);
-        let total_moves = moves.len();
-        let initial_awake = defer_start.min(total_moves).max(1);
-
+        // Phase SH-5b: Sound zero-allocation delayed interposition collapsing.
+        // Eager evasions are initialized directly into `child_pool`; deferred
+        // drops are appended to `deferred_pool[def_start..def_end]` and awakened
+        // on demand so `pn == 0` is NEVER returned until 100% of legal evasions
+        // are awakened and proven.
+        let def_start = self.deferred_pool.len();
         let start = self.child_pool.len();
-        for &mv in &moves[..initial_awake] {
-            let child = self.init_and_child(board, mv, depth, reprove_avoid);
-            self.child_pool.push(child);
+        if self.scratch_b.len() <= 1 {
+            let n_a = self.scratch_a.len();
+            for i in 0..n_a {
+                let mv = self.scratch_a[i];
+                let child = self.init_and_child(board, mv, cur_mkey, depth, reprove_avoid);
+                self.child_pool.push(child);
+            }
+            if let Some(&mv) = self.scratch_b.first() {
+                let child = self.init_and_child(board, mv, cur_mkey, depth, reprove_avoid);
+                self.child_pool.push(child);
+            }
+        } else {
+            let king_sq = board.king_sq(board.turn);
+            let mut best_drop: [Option<(u8, usize)>; 81] = [None; 81];
+            let mut drop_squares: [u8; 9] = [0; 9];
+            let mut n_drop_sq = 0usize;
+            let mut is_rep = [false; 128];
+
+            let n_a = self.scratch_a.len();
+            for i in 0..n_a {
+                let mv = self.scratch_a[i];
+                let child = self.init_and_child(board, mv, cur_mkey, depth, reprove_avoid);
+                self.child_pool.push(child);
+            }
+            let n_b = self.scratch_b.len();
+            for i in 0..n_b {
+                let mv = self.scratch_b[i];
+                if mv.from.is_some() {
+                    let child = self.init_and_child(board, mv, cur_mkey, depth, reprove_avoid);
+                    self.child_pool.push(child);
+                    if i < is_rep.len() {
+                        is_rep[i] = true;
+                    }
+                } else {
+                    let sq = mv.to as usize;
+                    let prio = mv.drop_kind.map_or(7u8, drop_piece_priority);
+                    match best_drop[sq] {
+                        None => {
+                            best_drop[sq] = Some((prio, i));
+                            if n_drop_sq < drop_squares.len() {
+                                drop_squares[n_drop_sq] = mv.to;
+                                n_drop_sq += 1;
+                            }
+                        }
+                        Some((bp, _)) if prio < bp => {
+                            best_drop[sq] = Some((prio, i));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let sqs = &mut drop_squares[..n_drop_sq];
+            if let Some(ksq) = king_sq {
+                sqs.sort_unstable_by_key(|&sq| chebyshev_dist(ksq, sq));
+            }
+            let eager_sq_count = if n_drop_sq >= 3 { 1 } else { n_drop_sq };
+            for &sq in &sqs[..eager_sq_count] {
+                if let Some((_, idx)) = best_drop[sq as usize] {
+                    let mv = self.scratch_b[idx];
+                    let child = self.init_and_child(board, mv, cur_mkey, depth, reprove_avoid);
+                    self.child_pool.push(child);
+                    if idx < is_rep.len() {
+                        is_rep[idx] = true;
+                    }
+                }
+            }
+            for &sq in &sqs[eager_sq_count..] {
+                if let Some((_, idx)) = best_drop[sq as usize] {
+                    self.deferred_pool.push(self.scratch_b[idx]);
+                    if idx < is_rep.len() {
+                        is_rep[idx] = true;
+                    }
+                }
+            }
+            for i in 0..n_b {
+                if i >= is_rep.len() || !is_rep[i] {
+                    self.deferred_pool.push(self.scratch_b[i]);
+                }
+            }
         }
+        let def_end = self.deferred_pool.len();
+        let mut def_cursor = def_start;
+        let total_moves = (self.child_pool.len() - start) + (def_end - def_start);
 
         let bh1 = board.board_hash;
         let bh2 = board.board_hash2;
-        self.path.push(board.hash);
+        self.path_push(board.hash);
 
         let result = loop {
             let end = self.child_pool.len();
             let awake = end - start;
-            let deferred_remaining = total_moves - awake;
+            let deferred_remaining = def_end - def_cursor;
 
             let children = &self.child_pool[start..end];
             let mut best_i = 0usize;
@@ -874,13 +1029,12 @@ impl ShRustSolver {
             // deferred interpositions remain, awaken deferred moves (stopping at
             // the first unproven one; TT proof-hand dominance resolves most in O(1)).
             if !has_nomate && live_pn == 0 && deferred_remaining > 0 {
-                let mut next_idx = awake;
-                while next_idx < total_moves {
-                    let mv = moves[next_idx];
-                    let child = self.init_and_child(board, mv, depth, reprove_avoid);
+                while def_cursor < def_end {
+                    let mv = self.deferred_pool[def_cursor];
+                    def_cursor += 1;
+                    let child = self.init_and_child(board, mv, cur_mkey, depth, reprove_avoid);
                     let proven_immediately = child.tdata.pn == 0;
                     self.child_pool.push(child);
-                    next_idx += 1;
                     if !proven_immediately {
                         break;
                     }
@@ -983,8 +1137,9 @@ impl ShRustSolver {
             self.child_pool[abs_idx].hd = res_hd;
         };
 
-        self.path.pop();
+        self.path_pop();
         self.child_pool.truncate(start);
+        self.deferred_pool.truncate(def_start);
         result
     }
 
@@ -1016,7 +1171,7 @@ impl ShRustSolver {
         max_depth: u16,
         visited: &mut HashSet<u64>,
     ) -> Option<(u16, u32, Move)> {
-        const PROBE_PN: u16 = 4;
+        const PROBE_PN: u16 = 64;
 
         if self.check_abort() || depth >= max_depth || !visited.insert(board.hash) {
             return None;
@@ -1062,7 +1217,16 @@ impl ShRustSolver {
         let mut best: Option<(u16, u32, Move, Option<crate::piece::Piece>)> = None;
         let mut limit_sh = sh_cap;
 
-        for mv in checks {
+        // Probe closer checks (near enemy king) first so a deep non-mating far
+        // check cannot starve shorter mates of `make_tree` budget.
+        let enemy_king = board.king_sq(self.attacker.opp());
+        let mut ordered_checks = checks;
+        if let Some(ksq) = enemy_king {
+            ordered_checks.sort_by_key(|&mv| (chebyshev_dist(ksq, mv.to), mv.from.is_some()));
+        }
+        const PER_MOVE_PROBE_BUDGET: u64 = 2_000;
+
+        for mv in ordered_checks {
             if self.check_abort() {
                 break;
             }
@@ -1081,12 +1245,19 @@ impl ShRustSolver {
                 (depth + 1) as i16,
             );
             if td.pn > 0 && td.dn > 0 && (!searched || td.pn <= PROBE_PN) && limit_sh > 1 {
+                let saved_budget = self.visit_budget;
+                let saved_aborted = self.aborted;
+                self.visit_budget =
+                    saved_budget.min(self.nodes.saturating_add(PER_MOVE_PROBE_BUDGET));
                 let probe_th = ShTData {
                     pn: PROBE_PN,
                     dn: SH_INF - 1,
                     sh: limit_sh.saturating_sub(1),
                 };
                 let (ptd, pmk, _) = self.bn_search_and(board, probe_th, depth + 1, None);
+                self.visit_budget = saved_budget;
+                // Only propagate abort if outer budget/deadline was actually hit.
+                self.aborted = saved_aborted || self.nodes >= saved_budget;
                 td = ptd;
                 mk = pmk;
             }
@@ -1264,8 +1435,9 @@ impl ShRustSolver {
         out
     }
 
-    /// Phase SH-4: Extract a strictly acyclic `ProofDag` rooted at `root`
-    /// covering 100% of legal defender evasions, re-proving any evicted or
+    /// Phase SH-4/SH-5b: Extract a strictly acyclic `ProofDag` rooted at `root`
+    /// covering 100% of legal defender evasions, sharing isomorphic sub-DAGs
+    /// via sound `StrictHandEnvelope` dominance and re-proving any evicted or
     /// cyclic OR subtrees on demand.
     pub(crate) fn extract_proof_dag(
         &mut self,
@@ -1273,10 +1445,10 @@ impl ShRustSolver {
         ctl: &mut Control,
     ) -> Result<Option<(ProofDag, ProofId)>, StopReason> {
         let mut dag = ProofDag::new();
-        let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
+        let mut memo: HashMap<BoardCoreKey, Vec<(ProofId, StrictHandEnvelope)>> = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
         let mut work = root.clone();
-        let Some(root_id) =
+        let Some((root_id, _)) =
             self.extract_rec(&mut work, true, &mut dag, &mut memo, &mut on_stack, ctl, 0)?
         else {
             return Ok(None);
@@ -1294,11 +1466,11 @@ impl ShRustSolver {
         &mut self,
         board: &mut Board,
         dag: &mut ProofDag,
-        memo: &mut HashMap<ExactBoardKey, ProofId>,
+        memo: &mut HashMap<BoardCoreKey, Vec<(ProofId, StrictHandEnvelope)>>,
         on_stack: &mut HashSet<ExactBoardKey>,
         ctl: &mut Control,
         depth: usize,
-    ) -> Result<Option<ProofId>, StopReason> {
+    ) -> Result<Option<(ProofId, StrictHandEnvelope)>, StopReason> {
         self.extract_rec(board, true, dag, memo, on_stack, ctl, depth)
     }
 
@@ -1308,41 +1480,64 @@ impl ShRustSolver {
         board: &mut Board,
         is_or: bool,
         dag: &mut ProofDag,
-        memo: &mut HashMap<ExactBoardKey, ProofId>,
+        memo: &mut HashMap<BoardCoreKey, Vec<(ProofId, StrictHandEnvelope)>>,
         on_stack: &mut HashSet<ExactBoardKey>,
         ctl: &mut Control,
         depth: usize,
-    ) -> Result<Option<ProofId>, StopReason> {
+    ) -> Result<Option<(ProofId, StrictHandEnvelope)>, StopReason> {
         if depth > MAX_EXTRACT_DEPTH {
             return Ok(None);
         }
         ctl.step()?;
-        let key = ExactBoardKey::from_board(board);
-        if let Some(&pid) = memo.get(&key) {
-            return Ok(Some(pid));
+        let core_key = BoardCoreKey::from_board(board);
+        let cur_atk = pack_hand(board.hand(self.attacker));
+        let cur_def = pack_hand(board.hand(self.attacker.opp()));
+        if let Some(entries) = memo.get(&core_key) {
+            for &(pid, env) in entries {
+                if env.covers(cur_atk, cur_def) {
+                    return Ok(Some((pid, env)));
+                }
+            }
         }
+        let key = ExactBoardKey::from_board(board);
         if !on_stack.insert(key) {
             return Ok(None);
         }
 
         let out = if !is_or {
             if is_mated(board) {
-                Ok(Some(ProofDag::MATED_ID))
+                Ok(Some((
+                    ProofDag::MATED_ID,
+                    StrictHandEnvelope::for_mated(board, self.attacker),
+                )))
             } else {
                 let (mut evs, inter) = evasion_moves(board);
                 evs.extend(inter);
                 if evs.is_empty() {
-                    Ok(Some(ProofDag::MATED_ID))
+                    Ok(Some((
+                        ProofDag::MATED_ID,
+                        StrictHandEnvelope::for_mated(board, self.attacker),
+                    )))
                 } else {
                     let mut replies = Vec::with_capacity(evs.len());
+                    let mut envs_buf: Vec<(Move, Option<Piece>, StrictHandEnvelope)> =
+                        Vec::with_capacity(evs.len());
                     let mut all_ok = true;
                     for mv in evs {
+                        let captured = if mv.from.is_some() {
+                            board.squares[mv.to as usize]
+                        } else {
+                            None
+                        };
                         let undo = board.make_move(mv);
                         let sub =
                             self.extract_rec(board, true, dag, memo, on_stack, ctl, depth + 1);
                         board.unmake_move(mv, undo);
                         match sub? {
-                            Some(cid) => replies.push((mv, cid)),
+                            Some((cid, cenv)) => {
+                                replies.push((mv, cid));
+                                envs_buf.push((mv, captured, cenv));
+                            }
                             None => {
                                 all_ok = false;
                                 break;
@@ -1350,7 +1545,8 @@ impl ShRustSolver {
                         }
                     }
                     if all_ok {
-                        Ok(Some(dag.add_defend(replies)))
+                        let env = StrictHandEnvelope::for_defend(board, self.attacker, &envs_buf);
+                        Ok(Some((dag.add_defend(replies), env)))
                     } else {
                         Ok(None)
                     }
@@ -1363,8 +1559,9 @@ impl ShRustSolver {
                 let undo = board.make_move(mv);
                 let sub = self.extract_rec(board, false, dag, memo, on_stack, ctl, depth + 1);
                 board.unmake_move(mv, undo);
-                if let Some(cid) = sub? {
-                    found = Some(dag.add_attack(mv, cid));
+                if let Some((cid, cenv)) = sub? {
+                    let env = StrictHandEnvelope::for_attack(board, self.attacker, mv, cenv);
+                    found = Some((dag.add_attack(mv, cid), env));
                     break;
                 }
             }
@@ -1374,6 +1571,7 @@ impl ShRustSolver {
                 let saved_aborted = self.aborted;
                 let saved_nodes = self.nodes;
                 let saved_path = std::mem::take(&mut self.path);
+                let saved_path_cnt = std::mem::replace(&mut self.path_cnt, [0; 256]);
 
                 let rem_budget = ctl.remaining_budget().unwrap_or(500_000).min(500_000);
                 self.visit_budget = rem_budget;
@@ -1388,6 +1586,7 @@ impl ShRustSolver {
                 let reprove_aborted = self.aborted;
 
                 self.path = saved_path;
+                self.path_cnt = saved_path_cnt;
                 self.visit_budget = saved_budget;
                 self.aborted = saved_aborted;
                 self.nodes = saved_nodes.saturating_add(self.nodes);
@@ -1404,8 +1603,10 @@ impl ShRustSolver {
                         let sub =
                             self.extract_rec(board, false, dag, memo, on_stack, ctl, depth + 1);
                         board.unmake_move(mv, undo);
-                        if let Some(cid) = sub? {
-                            found = Some(dag.add_attack(mv, cid));
+                        if let Some((cid, cenv)) = sub? {
+                            let env =
+                                StrictHandEnvelope::for_attack(board, self.attacker, mv, cenv);
+                            found = Some((dag.add_attack(mv, cid), env));
                             break;
                         }
                     }
@@ -1415,8 +1616,11 @@ impl ShRustSolver {
         };
 
         on_stack.remove(&key);
-        if let Ok(Some(pid)) = out {
-            memo.insert(key, pid);
+        if let Ok(Some(entry)) = out {
+            let slot = memo.entry(core_key).or_default();
+            if slot.len() < 16 {
+                slot.push(entry);
+            }
         }
         out
     }
@@ -1517,7 +1721,11 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
         deadline,
         aborted: false,
         path: Vec::with_capacity(256),
+        path_cnt: [0; 256],
         child_pool: Vec::with_capacity(4096),
+        scratch_a: Vec::with_capacity(128),
+        scratch_b: Vec::with_capacity(128),
+        deferred_pool: Vec::with_capacity(1024),
     };
     let mut work = board.clone();
     let root_th = ShTData {

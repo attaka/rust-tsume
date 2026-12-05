@@ -278,6 +278,72 @@ fn attackers_impl(
     found
 }
 
+/// Stack-allocated attackers of `target` by `by` (sorted ascending, zero heap allocation).
+#[inline]
+fn attackers_stack(board: &Board, target: Square, by: Color) -> ([Square; 24], usize) {
+    let (tf, tr) = (file_of(target), rank_of(target));
+    let mut out = [0u8; 24];
+    let mut len = 0usize;
+    const STEP_DIRS: [(i32, i32); 12] = [
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-1, 0),
+        (1, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+        (-1, -2),
+        (1, -2),
+        (-1, 2),
+        (1, 2),
+    ];
+    for (df, dr) in STEP_DIRS {
+        let Some(sq) = make_sq(tf - df, tr - dr) else {
+            continue;
+        };
+        if let Some(p) = board.squares[sq as usize] {
+            if p.color == by && is_step_attack(p.kind, by, df, dr) {
+                out[len] = sq;
+                len += 1;
+            }
+        }
+    }
+    for (df, dr) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        let (mut f, mut r) = (tf + df, tr + dr);
+        while let Some(sq) = make_sq(f, r) {
+            if let Some(p) = board.squares[sq as usize] {
+                if p.color == by && matches!(p.kind, PieceKind::Bishop | PieceKind::Horse) {
+                    out[len] = sq;
+                    len += 1;
+                }
+                break;
+            }
+            f += df;
+            r += dr;
+        }
+    }
+    for (df, dr) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        let (mut f, mut r) = (tf + df, tr + dr);
+        while let Some(sq) = make_sq(f, r) {
+            if let Some(p) = board.squares[sq as usize] {
+                if p.color == by
+                    && (matches!(p.kind, PieceKind::Rook | PieceKind::Dragon)
+                        || (p.kind == PieceKind::Lance && df == 0 && -dr == by.forward()))
+                {
+                    out[len] = sq;
+                    len += 1;
+                }
+                break;
+            }
+            f += df;
+            r += dr;
+        }
+    }
+    out[..len].sort_unstable();
+    (out, len)
+}
+
 pub fn is_attacked(board: &Board, target: Square, by: Color) -> bool {
     // Match the reference semantics: a square occupied by the attacker's
     // own piece is never a "destination", hence never attacked. (For the
@@ -742,9 +808,6 @@ impl BbBoard {
         }
         bb
     }
-    fn occ_all(&self) -> Bb {
-        self.occ[0] | self.occ[1]
-    }
 }
 
 /// Evasion moves for the side to move, which must be in check (every
@@ -772,19 +835,11 @@ pub fn evasion_moves_into(board: &Board, real: &mut Vec<Move>, inter: &mut Vec<M
     let Some(ksq) = board.king_sq(mover) else {
         return;
     };
-    let checkers = attackers_of(board, ksq, mover.opp());
-    if checkers.is_empty() {
-        real.extend(legal_moves(board));
+    let (checkers_buf, checkers_len) = attackers_stack(board, ksq, mover.opp());
+    if checkers_len == 0 {
+        *real = legal_moves(board);
         return;
     }
-    let mut work = board.clone();
-    let has_opp_king = board.king_sq(mover.opp()).is_some();
-    let mut is_legal = |mv: Move| -> bool {
-        let u = work.make_move(mv);
-        let ok = !in_check(&work, mover);
-        work.unmake_move(mv, u);
-        ok
-    };
     // King moves (real defences), in the original destination order.
     // Two exact tests for whether a destination is attacked, chosen
     // by opponent piece count (ported from PR #37): on sparse boards
@@ -793,16 +848,17 @@ pub fn evasion_moves_into(board: &Board, real: &mut Vec<Move>, inter: &mut Vec<M
     // removed); on dense boards a reverse lookup per destination
     // (at most eight), which early-exits and never pays for the many
     // pieces that cannot reach the king.
-    let bb = BbBoard::build(board);
-    let occ_all = bb.occ_all();
+    let occ_all = board.occ(Color::Black) | board.occ(Color::White);
     let opp = mover.opp();
+    let opp_occ = board.occ(opp);
     let t = bb_tables();
     let occ_xray = occ_all & !bb_bit(ksq);
     let neigh = t.step_attack[PieceKind::King as usize][mover as usize][ksq as usize];
-    let use_map = bb.occ[opp as usize].count_ones() <= 11;
+    let use_map = opp_occ.count_ones() <= 11;
     let mut attacked_neigh: Bb = 0;
+    let mut bb_dense: Option<BbBoard> = None;
     if use_map {
-        let mut rest = bb.occ[opp as usize];
+        let mut rest = opp_occ;
         while rest != 0 {
             let sq = rest.trailing_zeros() as Square;
             rest &= rest - 1;
@@ -826,7 +882,8 @@ pub fn evasion_moves_into(board: &Board, real: &mut Vec<Move>, inter: &mut Vec<M
         let attacked = if use_map {
             attacked_neigh & bb_bit(to) != 0
         } else {
-            square_attacked_bb(&bb, t, to, opp, occ_xray)
+            let bb = bb_dense.get_or_insert_with(|| BbBoard::build(board));
+            square_attacked_bb(bb, t, to, opp, occ_xray)
         };
         if !attacked {
             real.push(Move {
@@ -837,25 +894,29 @@ pub fn evasion_moves_into(board: &Board, real: &mut Vec<Move>, inter: &mut Vec<M
             });
         }
     }
-    if checkers.len() == 1 {
-        let csq = checkers[0];
+    if checkers_len == 1 {
+        let csq = checkers_buf[0];
         let cpiece = board.squares[csq as usize].unwrap();
-        let mut cands = Vec::with_capacity(2);
-        let mut atk_scratch: Vec<Square> = Vec::new();
+        let has_opp_king = board.king_sq(mover.opp()).is_some();
+        let mut work: Option<Board> = None;
+        let mut is_legal = |mv: Move| -> bool {
+            let w = work.get_or_insert_with(|| board.clone());
+            let u = w.make_move(mv);
+            let ok = !in_check(w, mover);
+            w.unmake_move(mv, u);
+            ok
+        };
         // Captures of the checking piece (real defences): the
         // attackers of the checker square, in ascending order (the
         // king itself is skipped; its moves are handled above).
-        atk_scratch.clear();
-        attackers_impl(board, csq, mover, Some(&mut atk_scratch));
-        atk_scratch.sort_unstable();
-        for &sq in &atk_scratch {
+        let (cap_buf, cap_len) = attackers_stack(board, csq, mover);
+        for &sq in &cap_buf[..cap_len] {
             if sq == ksq {
                 continue;
             }
             let p = board.squares[sq as usize].unwrap();
-            cands.clear();
-            push_move_variants(&mut cands, sq, csq, p);
-            for &mv in &cands {
+            let (cands, cands_len) = move_variants_stack(sq, csq, p);
+            for &mv in &cands[..cands_len] {
                 if is_legal(mv) {
                     real.push(mv);
                 }
@@ -877,17 +938,14 @@ pub fn evasion_moves_into(board: &Board, real: &mut Vec<Move>, inter: &mut Vec<M
                 if bsq == ksq {
                     break;
                 }
-                atk_scratch.clear();
-                attackers_impl(board, bsq, mover, Some(&mut atk_scratch));
-                atk_scratch.sort_unstable();
-                for &sq in &atk_scratch {
+                let (blk_buf, blk_len) = attackers_stack(board, bsq, mover);
+                for &sq in &blk_buf[..blk_len] {
                     if sq == ksq {
                         continue;
                     }
                     let p = board.squares[sq as usize].unwrap();
-                    cands.clear();
-                    push_move_variants(&mut cands, sq, bsq, p);
-                    for &mv in &cands {
+                    let (cands, cands_len) = move_variants_stack(sq, bsq, p);
+                    for &mv in &cands[..cands_len] {
                         if is_legal(mv) {
                             inter.push(mv);
                         }
@@ -948,8 +1006,8 @@ pub fn any_evasion(board: &Board) -> bool {
     let Some(ksq) = board.king_sq(mover) else {
         return false;
     };
-    let checkers = attackers_of(board, ksq, mover.opp());
-    if checkers.is_empty() {
+    let (checkers_buf, checkers_len) = attackers_stack(board, ksq, mover.opp());
+    if checkers_len == 0 {
         return !legal_moves(board).is_empty();
     }
     let mut work = board.clone();
@@ -980,11 +1038,10 @@ pub fn any_evasion(board: &Board) -> bool {
             return true;
         }
     }
-    if checkers.len() == 1 {
-        let csq = checkers[0];
+    if checkers_len == 1 {
+        let csq = checkers_buf[0];
         let cpiece = board.squares[csq as usize].unwrap();
         let occ_mover = board.occ(mover) & !(1u128 << ksq);
-        let mut cands = Vec::with_capacity(2);
         let mut bb = occ_mover;
         while bb != 0 {
             let sq = bb.trailing_zeros() as Square;
@@ -993,9 +1050,8 @@ pub fn any_evasion(board: &Board) -> bool {
                 continue;
             };
             if piece_attacks_square(board, sq, p, csq) {
-                cands.clear();
-                push_move_variants(&mut cands, sq, csq, p);
-                for &mv in &cands {
+                let (cands, cands_len) = move_variants_stack(sq, csq, p);
+                for &mv in &cands[..cands_len] {
                     if is_legal(mv) {
                         return true;
                     }
@@ -1046,9 +1102,8 @@ pub fn any_evasion(board: &Board) -> bool {
                         continue;
                     };
                     if piece_attacks_square(board, sq, p, bsq) {
-                        cands.clear();
-                        push_move_variants(&mut cands, sq, bsq, p);
-                        for &mv in &cands {
+                        let (cands, cands_len) = move_variants_stack(sq, bsq, p);
+                        for &mv in &cands[..cands_len] {
                             if is_legal(mv) {
                                 return true;
                             }
