@@ -297,8 +297,11 @@ fn main() {
         // Incomplete/Unknown) is a distinct determination. C2 naming (PR #107):
         // the strict bound is `proven_bound_strict` and the operational
         // nominal length is `nominal_certified=uncertified`.
-        use rust_tsume::check::check_composition;
+        use rust_tsume::check::{check_composition, MateStatus};
+        use rust_tsume::convention::LengthBreakdown;
         let r = check_composition(&board, node_limit, 2_000_000);
+        println!("ruleset: {}", r.ruleset);
+        println!("mate_status: {}", r.mate_status.as_str());
         match r.solution {
             Some(sol) => {
                 let usi: Vec<String> = sol.line.iter().map(|m| m.to_usi()).collect();
@@ -314,8 +317,30 @@ fn main() {
                     sol.proven_bound_strict,
                     certified
                 );
+                println!("length.strict: {}", sol.lengths.strict);
+                println!("length.mudaai_excluded: {}", sol.lengths.mudaai_excluded);
+                println!(
+                    "length.composition_evaluated: {}",
+                    sol.lengths.composition_evaluated
+                );
+                println!("author_intent_asserted: {}", sol.author_intent_asserted);
             }
-            None => println!("solution: none (no mate proven)"),
+            None => {
+                match r.mate_status {
+                    MateStatus::NoMate => println!("solution: none (no mate)"),
+                    MateStatus::Unknown | MateStatus::ProvenMate => {
+                        println!("solution: none (unknown)")
+                    }
+                }
+                let unknown = LengthBreakdown::unknown(&r.ruleset);
+                println!("length.strict: {}", unknown.strict);
+                println!("length.mudaai_excluded: {}", unknown.mudaai_excluded);
+                println!(
+                    "length.composition_evaluated: {}",
+                    unknown.composition_evaluated
+                );
+                println!("author_intent_asserted: false");
+            }
         }
         println!("completeness: {:?}", r.completeness);
         if r.defects.is_empty() {
@@ -324,6 +349,12 @@ fn main() {
             let ds: Vec<String> = r.defects.iter().map(|d| format!("{d:?}")).collect();
             println!("defects: {}", ds.join(", "));
         }
+        if r.convention_notes.is_empty() {
+            println!("convention_notes: none");
+        } else {
+            let ns: Vec<&str> = r.convention_notes.iter().map(|n| n.as_str()).collect();
+            println!("convention_notes: {}", ns.join(", "));
+        }
         println!("variations: {}", r.variations);
         let holds = match r.unverified.report_holds {
             Some(true) => "true",
@@ -331,8 +362,11 @@ fn main() {
             None => "none",
         };
         println!(
-            "unverified: report_holds={} unknown_alternatives={} defender_unique_undetermined={}",
-            holds, r.unverified.unknown_alternatives, r.unverified.defender_uniqueness_undetermined
+            "unverified: report_holds={} unknown_alternatives={} defender_unique_undetermined={} convention_policy_undetermined={}",
+            holds,
+            r.unverified.unknown_alternatives,
+            r.unverified.defender_uniqueness_undetermined,
+            r.unverified.convention_policy_undetermined
         );
         return;
     }
