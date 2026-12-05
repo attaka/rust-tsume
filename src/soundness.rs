@@ -1045,11 +1045,12 @@ impl<'a> GraphDfpn<'a> {
             }
             map
         }
-        let old = member_sets(&self.scc);
+        let old_scc = self.scc.clone();
+        let old = member_sets(&old_scc);
         self.scc = tarjan_scc(&self.discovered_graph());
         let new = member_sets(&self.scc);
         (0..self.scc.len())
-            .filter(|&v| old.get(&self.scc[v]) != new.get(&self.scc[v]))
+            .filter(|&v| old.get(&old_scc[v]) != new.get(&self.scc[v]))
             .collect()
     }
 
@@ -1372,7 +1373,7 @@ impl<'a> GraphDfpn<'a> {
                 NodeKind::Or => {
                     let mut best = node.children[0];
                     let mut second_pn = G_INF;
-                    for &c in &node.children {
+                    for &c in &node.children[1..] {
                         let (cpn, _) = self.eff(c);
                         let (bpn, _) = self.eff(best);
                         if cpn < bpn {
@@ -1390,7 +1391,7 @@ impl<'a> GraphDfpn<'a> {
                 NodeKind::And => {
                     let mut best = node.children[0];
                     let mut second_dn = G_INF;
-                    for &c in &node.children {
+                    for &c in &node.children[1..] {
                         let (_, cdn) = self.eff(c);
                         let (_, bdn0) = self.eff(best);
                         if cdn < bdn0 {

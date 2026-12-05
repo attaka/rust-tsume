@@ -374,6 +374,13 @@ impl FrontierArena {
         for &mv in moves {
             self.moves.push(PackedMove::encode(mv));
         }
+        self.edges.resize(
+            self.edges.len() + moves.len(),
+            ArenaEdge {
+                mv: PackedMove(0),
+                child: NO_NODE,
+            },
+        );
         let n = &mut self.nodes[id as usize];
         debug_assert_eq!(n.state(), STATE_UNEXPANDED);
         n.moves_start = moves_start;
@@ -386,21 +393,22 @@ impl FrontierArena {
     /// move list (delayed expansion), so `mv` must equal the move at
     /// position `children_len` — asserted in debug builds.
     pub fn add_child(&mut self, id: NodeId, mv: Move, child: NodeId) {
-        let (expect, children_len) = {
+        let (expect, children_start, children_len) = {
             let n = &self.nodes[id as usize];
             debug_assert_eq!(n.state(), STATE_EXPANDED);
             debug_assert!((n.children_len as usize) < n.moves_len as usize);
             (
                 self.moves[n.moves_start as usize + n.children_len as usize],
-                n.children_len,
+                n.children_start as usize,
+                n.children_len as usize,
             )
         };
         debug_assert_eq!(expect, PackedMove::encode(mv));
-        self.nodes[id as usize].children_len = children_len + 1;
-        self.edges.push(ArenaEdge {
+        self.edges[children_start + children_len] = ArenaEdge {
             mv: PackedMove::encode(mv),
             child,
-        });
+        };
+        self.nodes[id as usize].children_len = (children_len + 1) as u16;
     }
 
     pub fn children(&self, id: NodeId) -> &[ArenaEdge] {
