@@ -129,7 +129,7 @@ use crate::board::{Board, Move};
 use crate::movegen::{checking_moves, evasion_moves, in_check, legal_moves};
 use crate::oracle::{Graph, NodeKind};
 use crate::piece::{Color, Piece, PieceKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
 /// Interpretation of the `L0` yardstick over real defences
@@ -522,12 +522,12 @@ impl NominalOracle {
     }
 
     fn deepen_loop(mut self, cap: usize) -> NominalOracle {
-        let mut frontier: Vec<usize> = vec![0];
+        let mut frontier: VecDeque<usize> = VecDeque::from([0]);
         let mut max_depth: u32 = 1;
         loop {
             // --- expansion round -------------------------------------
-            let mut next_frontier: Vec<usize> = Vec::new();
-            while let Some(u) = frontier.pop() {
+            let mut next_frontier: VecDeque<usize> = VecDeque::new();
+            while let Some(u) = frontier.pop_front() {
                 if self.boards.len() > cap {
                     self.capped = true;
                     break;
@@ -552,7 +552,7 @@ impl NominalOracle {
                 }
                 if d >= max_depth {
                     self.cached_moves[u] = Some((moves, real_n));
-                    next_frontier.push(u);
+                    next_frontier.push_back(u);
                     continue;
                 }
                 self.expanded[u] = true;
@@ -583,7 +583,7 @@ impl NominalOracle {
                             self.expanded.push(false);
                             self.cached_moves.push(None);
                             self.inter_b.push(Vec::new());
-                            frontier.push(c);
+                            frontier.push_back(c);
                             c
                         }
                     };
