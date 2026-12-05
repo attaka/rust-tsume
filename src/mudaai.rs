@@ -406,10 +406,10 @@ pub fn filter_and_truncate_pv(board: &Board, pv: &[Move]) -> (Vec<Move>, usize, 
 /// presentation-layer post-processing bounded by the caller's deadline
 /// and stop flag as well: when either budget runs out, the caller
 /// keeps the incumbent line, so a stop here never degrades a proven
-/// result. `DfpnSolver` passes a dedicated sub-deadline (half of the
-/// time remaining at the step) rather than its own deadline, so the
-/// post-processing steps that follow selection keep their share of
-/// the budget.
+/// result. `DfpnSolver` passes a dedicated sub-deadline (the time
+/// remaining at the step minus a capped cleaning reserve) rather
+/// than its own deadline, so the post-processing steps that follow
+/// selection keep their share of the budget.
 pub const SELECT_NOMINAL_NODE_LIMIT: u64 = 500_000_000;
 
 /// How far past the incumbent line's length the nominal (mudaai
