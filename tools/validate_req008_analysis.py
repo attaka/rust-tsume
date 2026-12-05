@@ -217,35 +217,77 @@ def check_record(rec):
         if not isinstance(structure, dict):
             errs.append("structure must be an object when present")
         else:
+            def validate_transform(t, where):
+                if not isinstance(t, dict):
+                    errs.append(f"{where} must be an object")
+                    return
+                for k in (
+                    "ply_start", "ply_end", "king_start", "king_end",
+                    "king_delta", "attacker_hand_delta", "defender_hand_delta",
+                    "captures", "drops", "promotions",
+                ):
+                    if k not in t:
+                        errs.append(f"{where} missing required field: {k}")
+                ps, pe = t.get("ply_start"), t.get("ply_end")
+                if not (is_int(ps) and is_int(pe) and 1 <= ps <= pe <= len(line)):
+                    errs.append(f"{where} has invalid ply span")
+                kd = t.get("king_delta")
+                if not (isinstance(kd, list) and len(kd) == 2 and all(is_int(x) for x in kd)):
+                    errs.append(f"{where}.king_delta must be [int, int]")
+                for hk in ("attacker_hand_delta", "defender_hand_delta"):
+                    hd = t.get(hk)
+                    if not (isinstance(hd, list) and len(hd) == 7 and all(is_int(x) for x in hd)):
+                        errs.append(f"{where}.{hk} must be 7 ints")
+                for ck in ("captures", "drops", "promotions"):
+                    v = t.get(ck)
+                    if not (is_int(v) and v >= 0):
+                        errs.append(f"{where}.{ck} must be a non-negative int")
+
             for key in ("total_transform", "repetitions", "segments", "tesuji"):
                 if key not in structure:
                     errs.append(f"structure missing required field: {key}")
-            tt = structure.get("total_transform")
-            if isinstance(tt, dict):
-                ps, pe = tt.get("ply_start"), tt.get("ply_end")
-                if not (is_int(ps) and is_int(pe) and 1 <= ps <= pe <= len(line)):
-                    errs.append("structure.total_transform has invalid ply span")
+            if "total_transform" in structure:
+                validate_transform(structure.get("total_transform"), "structure.total_transform")
+
             reps = structure.get("repetitions")
-            if isinstance(reps, list):
+            if not isinstance(reps, list):
+                errs.append("structure.repetitions must be an array")
+            else:
                 for j, r in enumerate(reps):
                     if not isinstance(r, dict):
                         errs.append(f"structure.repetitions[{j}] is not an object")
                         continue
                     ps, pe = r.get("ply_start"), r.get("ply_end")
+                    pp, rc = r.get("period_plies"), r.get("repetitions")
                     if not (is_int(ps) and is_int(pe) and 1 <= ps <= pe <= len(line)):
                         errs.append(f"structure.repetitions[{j}] has invalid ply span")
-                    if not (is_int(r.get("period_plies")) and r["period_plies"] >= 1):
+                    if not (is_int(pp) and pp >= 1):
                         errs.append(f"structure.repetitions[{j}].period_plies must be >= 1")
-                    if not (is_int(r.get("repetitions")) and r["repetitions"] >= 2):
+                    if not (is_int(rc) and rc >= 2):
                         errs.append(f"structure.repetitions[{j}].repetitions must be >= 2")
-                    if not r.get("observation"):
+                    if (
+                        is_int(ps) and is_int(pe) and is_int(pp) and is_int(rc)
+                        and pe - ps + 1 < pp * rc
+                    ):
+                        errs.append(f"structure.repetitions[{j}] span shorter than period_plies * repetitions")
+                    ksd = r.get("king_step_delta")
+                    if not (isinstance(ksd, list) and len(ksd) == 2 and all(is_int(x) for x in ksd)):
+                        errs.append(f"structure.repetitions[{j}].king_step_delta must be [int, int]")
+                    obs = r.get("observation")
+                    if not (isinstance(obs, str) and obs.strip()):
                         errs.append(f"structure.repetitions[{j}] needs non-empty observation")
+
             segs = structure.get("segments")
-            if isinstance(segs, list):
+            if not isinstance(segs, list):
+                errs.append("structure.segments must be an array")
+            else:
                 for j, s in enumerate(segs):
                     if not isinstance(s, dict):
                         errs.append(f"structure.segments[{j}] is not an object")
                         continue
+                    ps, pe = s.get("ply_start"), s.get("ply_end")
+                    if not (is_int(ps) and is_int(pe) and 1 <= ps <= pe <= len(line)):
+                        errs.append(f"structure.segments[{j}] has invalid ply span")
                     if s.get("kind") not in (
                         "repetition_block",
                         "capture_reuse_chain",
@@ -255,10 +297,15 @@ def check_record(rec):
                         errs.append(f"structure.segments[{j}] has unknown kind")
                     if s.get("backing") not in BACKINGS:
                         errs.append(f"structure.segments[{j}].backing invalid")
-                    if not s.get("summary"):
+                    summ = s.get("summary")
+                    if not (isinstance(summ, str) and summ.strip()):
                         errs.append(f"structure.segments[{j}] needs non-empty summary")
+                    validate_transform(s.get("transform"), f"structure.segments[{j}].transform")
+
             tesuji = structure.get("tesuji")
-            if isinstance(tesuji, list):
+            if not isinstance(tesuji, list):
+                errs.append("structure.tesuji must be an array")
+            else:
                 for j, t in enumerate(tesuji):
                     if not isinstance(t, dict):
                         errs.append(f"structure.tesuji[{j}] is not an object")
@@ -274,7 +321,8 @@ def check_record(rec):
                         "uchifuzume_avoidance",
                     ):
                         errs.append(f"structure.tesuji[{j}] has unknown kind")
-                    if not t.get("name") or not t.get("observation"):
+                    nm, obs = t.get("name"), t.get("observation")
+                    if not (isinstance(nm, str) and nm.strip() and isinstance(obs, str) and obs.strip()):
                         errs.append(f"structure.tesuji[{j}] needs name and observation")
 
     cfs = rec.get("counterfactuals")
@@ -286,8 +334,13 @@ def check_record(rec):
                 if not isinstance(cf, dict):
                     errs.append(f"counterfactuals[{j}] is not an object")
                     continue
-                if not cf.get("op") or not cf.get("backing") or not cf.get("detail"):
-                    errs.append(f"counterfactuals[{j}] needs op, backing and detail")
+                op, backing, detail = cf.get("op"), cf.get("backing"), cf.get("detail")
+                if not (isinstance(op, str) and op.strip() and isinstance(detail, str) and detail.strip()):
+                    errs.append(f"counterfactuals[{j}] needs non-empty op and detail")
+                if backing not in ("decider", "legality_rule", "none"):
+                    errs.append(f"counterfactuals[{j}].backing must be decider / legality_rule / none")
+                if "verdict" not in cf:
+                    errs.append(f"counterfactuals[{j}] missing required field: verdict")
                 legal = cf.get("legal")
                 verdict = cf.get("verdict")
                 if not isinstance(legal, bool):

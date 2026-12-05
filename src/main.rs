@@ -255,11 +255,23 @@ fn main() {
         eprintln!("SFEN error: {e}");
         std::process::exit(2);
     });
+    let analysis_mode = analysis_json || !cf_ops.is_empty();
     if analyze && sakui_line.is_none() {
         die("--analyze requires --sakui");
     }
-    if (analysis_json || work_id.is_some() || !cf_ops.is_empty()) && sakui_line.is_none() {
+    if (analysis_mode || work_id.is_some()) && sakui_line.is_none() {
         die("--analysis-json, --work-id, and --cf require --sakui");
+    }
+    if work_id.is_some() && !analysis_mode {
+        die("--work-id requires --analysis-json or --cf");
+    }
+    if let Some(ref wid) = work_id {
+        if wid.trim().is_empty() {
+            die("--work-id must be non-empty");
+        }
+    }
+    if analysis_mode && (analyze || check || use_dfpn || proof_only || explain) {
+        die("--analysis-json and --cf cannot be combined with --analyze, --check, --dfpn, --proof-only, or --explain");
     }
     if check {
         if sakui_line.is_some() {
@@ -322,13 +334,23 @@ fn main() {
                 }
             }
         }
-        if analysis_json || !cf_ops.is_empty() {
+        if analysis_mode {
             use rust_tsume::analysis_gen::{generate_record, GenConfig};
             use rust_tsume::counterfactual::evaluate_counterfactual;
             use rust_tsume::sakui::{AltBudgetPlan, PlyBudget};
 
             if line.is_empty() {
                 die("--analysis-json and --cf require a non-empty --sakui line");
+            }
+            let mut replay = board.clone();
+            for (idx, &mv) in line.iter().enumerate() {
+                replay = replay.try_apply(mv).unwrap_or_else(|| {
+                    die(&format!(
+                        "illegal move at ply {} in --sakui: {}",
+                        idx + 1,
+                        mv.to_usi()
+                    ))
+                });
             }
             let mut plan = AltBudgetPlan::uniform(alt_budget.unwrap_or(2_000_000));
             for (ply, fast) in &alt_budget_ply {

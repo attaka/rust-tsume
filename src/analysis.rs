@@ -536,9 +536,15 @@ impl AnalysisRecord {
             structure.validate(self.line.len())?;
         }
         for (idx, cf) in self.counterfactuals.iter().enumerate() {
-            if cf.op.is_empty() || cf.backing.is_empty() || cf.detail.is_empty() {
+            if cf.op.trim().is_empty() || cf.detail.trim().is_empty() {
                 return Err(format!(
-                    "counterfactuals[{idx}] needs non-empty op, backing and detail"
+                    "counterfactuals[{idx}] needs non-empty op and detail"
+                ));
+            }
+            if !matches!(cf.backing, "decider" | "legality_rule" | "none") {
+                return Err(format!(
+                    "counterfactuals[{idx}] has unknown backing {}",
+                    cf.backing
                 ));
             }
             if cf.legal != cf.verdict.is_some() {

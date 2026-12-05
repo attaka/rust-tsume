@@ -302,4 +302,20 @@ fn analysis_json_and_cf_require_sakui() {
         &run(&[SFEN, "--sakui", "G*5b", "--cf", "bogus:1a"]),
         "--cf invalid op",
     );
+    assert_exit_2(
+        &run(&[SFEN, "--sakui", "G*5b", "--work-id", "orphan"]),
+        "--work-id without --analysis-json/--cf",
+    );
+    assert_exit_2(
+        &run(&[SFEN, "--sakui", "G*5b", "--analysis-json", "--work-id", ""]),
+        "empty --work-id",
+    );
+    assert_exit_2(
+        &run(&[SFEN, "--sakui", "G*5b", "--analysis-json", "--analyze"]),
+        "--analysis-json + --analyze conflict",
+    );
+    assert_exit_2(
+        &run(&[SFEN, "--sakui", "9i9a", "--analysis-json"]),
+        "illegal move in --sakui with --analysis-json",
+    );
 }

@@ -8,8 +8,10 @@
 //!    net changes across a ply span (defender-king displacement,
 //!    attacker/defender hand deltas, captures, drops, promotions).
 //! 2. **Repetition / periodic motif detection ([`RepetitionMotif`])**:
-//!    translation-invariant detection of repeated 2/4/6/8-ply
-//!    sequences (chases, staircases, pendulums, cyclic themes).
+//!    translation-invariant detection of repeated even-ply
+//!    sequences (2..=16-ply chases, staircases, pendulums, cyclic
+//!    themes), starting on attacker plies and free of overlapping
+//!    coverage.
 //! 3. **Substructure segmentation ([`SubstructureSegment`])**:
 //!    deterministic extraction of structural blocks (`repetition_block`,
 //!    `capture_reuse_chain`, `forced_skeleton`, `mating_net`) with
@@ -24,12 +26,12 @@
 //!    - `邪魔駒消去` (`clearance`)
 //!    - `打歩詰回避` (`uchifuzume_avoidance`)
 //!
-//! Every entry is derived strictly from board replay and move
-//! generation (`scan_fact` / `full_enumeration`); nothing here
-//! fabricates unproven necessity or artistic claims.
+//! Every entry is derived strictly from verified legal board replay
+//! and move generation (`scan_fact` / `full_enumeration`); nothing
+//! here fabricates unproven necessity or artistic claims.
 
 use crate::analysis::BackingKind;
-use crate::analysis_gen::{line_positions, scan_line};
+use crate::analysis_gen::scan_line;
 use crate::board::{file_of, make_sq, rank_of, sq_to_usi, Board, Move, Square};
 use crate::movegen::{checking_moves, in_check, is_mated, legal_moves};
 use crate::piece::{Color, HandKind, PieceKind};
@@ -41,9 +43,10 @@ pub struct StateTransform {
     pub ply_end: usize,
     pub king_start: Option<String>,
     pub king_end: Option<String>,
-    /// Defender king displacement `(delta_file, delta_rank)` in
-    /// internal coordinates (`file_of(end) - file_of(start)`,
-    /// `rank_of(end) - rank_of(start)`).
+    /// Defender king displacement `(dx_right, dy_down)` in internal
+    /// board coordinates (`file_of(end) - file_of(start)` where
+    /// `0 = 9筋, 8 = 1筋`, and `rank_of(end) - rank_of(start)` where
+    /// `0 = 1段, 8 = 9段`).
     pub king_delta: (i32, i32),
     /// Net hand change for the attacker, indexed by `HandKind`.
     pub attacker_hand_delta: [i16; 7],
@@ -59,11 +62,11 @@ pub struct StateTransform {
 pub struct RepetitionMotif {
     pub ply_start: usize,
     pub ply_end: usize,
-    /// Period length in plies (2, 4, 6, or 8).
+    /// Period length in plies (even integer in `2..=16`).
     pub period_plies: usize,
     /// Number of consecutive cycles (`>= 2`).
     pub repetitions: usize,
-    /// Defender king displacement per cycle `(delta_file, delta_rank)`.
+    /// Defender king displacement per cycle `(dx_right, dy_down)`.
     pub king_step_delta: (i32, i32),
     /// Fact-layer observation describing the repeated pattern.
     pub observation: String,
@@ -105,6 +108,22 @@ pub struct LineStructure {
     pub tesuji: Vec<TesujiHit>,
 }
 
+/// Replay `line` from `board` using checked legality (`Board::try_apply`),
+/// returning `None` if `line` is empty or any move is illegal.
+fn checked_line_positions(board: &Board, line: &[Move]) -> Option<Vec<Board>> {
+    if line.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(line.len() + 1);
+    let mut pos = board.clone();
+    out.push(pos.clone());
+    for &mv in line {
+        pos = pos.try_apply(mv)?;
+        out.push(pos.clone());
+    }
+    Some(out)
+}
+
 /// Compute the state transformation over the 1-based inclusive span
 /// `ply_start..=ply_end`.
 fn compute_transform(
@@ -114,6 +133,10 @@ fn compute_transform(
     ply_start: usize,
     ply_end: usize,
 ) -> StateTransform {
+    assert!(
+        ply_start >= 1 && ply_start <= ply_end && ply_end < positions.len(),
+        "invalid ply span {ply_start}..={ply_end}"
+    );
     let defender = attacker.opp();
     let start_pos = &positions[ply_start - 1];
     let end_pos = &positions[ply_end];
@@ -217,20 +240,22 @@ fn build_step_sigs(positions: &[Board], line: &[Move], defender: Color) -> Vec<S
 fn detect_repetitions(positions: &[Board], line: &[Move], defender: Color) -> Vec<RepetitionMotif> {
     let sigs = build_step_sigs(positions, line, defender);
     let n = sigs.len();
+    let max_period = (n / 2).min(16);
     let mut found: Vec<RepetitionMotif> = Vec::new();
     let mut covered = vec![false; n];
 
-    // Prefer shorter fundamental periods first so a 2-ply repeat is
-    // not shadowed by its 4-ply multiple.
-    for period in [2usize, 4, 6, 8] {
+    for period in (2..=max_period).step_by(2) {
         let mut i = 0;
         while i + 2 * period <= n {
             if covered[i..i + period].iter().any(|&c| c) {
-                i += 1;
+                i += 2;
                 continue;
             }
             let mut reps = 1usize;
             while i + (reps + 1) * period <= n
+                && !covered[i + reps * period..i + (reps + 1) * period]
+                    .iter()
+                    .any(|&c| c)
                 && sigs[i..i + period] == sigs[i + reps * period..i + (reps + 1) * period]
             {
                 reps += 1;
@@ -253,7 +278,7 @@ fn detect_repetitions(positions: &[Board], line: &[Move], defender: Color) -> Ve
                     )
                 } else {
                     format!(
-                        "{}〜{}手目で{}手周期の並進反復（玉変位 Δfile={}, Δrank={}）が{}回連続して観測された",
+                        "{}〜{}手目で{}手周期の並進反復（玉変位 dx={}, dy={}）が{}回連続して観測された",
                         i + 1,
                         end_idx,
                         period,
@@ -275,7 +300,8 @@ fn detect_repetitions(positions: &[Board], line: &[Move], defender: Color) -> Ve
                 }
                 i = end_idx;
             } else {
-                i += 1;
+                // Step by 2 so motifs always align to attacker plies.
+                i += 2;
             }
         }
     }
@@ -285,6 +311,45 @@ fn detect_repetitions(positions: &[Board], line: &[Move], defender: Color) -> Ve
 
 fn is_sliding_drop_kind(kind: PieceKind) -> bool {
     matches!(kind, PieceKind::Rook | PieceKind::Bishop | PieceKind::Lance)
+}
+
+fn piece_sacrifice_rank(kind: PieceKind) -> u8 {
+    match kind {
+        PieceKind::Pawn => 1,
+        PieceKind::Lance | PieceKind::Knight => 2,
+        PieceKind::Silver | PieceKind::Gold => 3,
+        PieceKind::Tokin
+        | PieceKind::PromotedLance
+        | PieceKind::PromotedKnight
+        | PieceKind::PromotedSilver => 4,
+        PieceKind::Bishop | PieceKind::Rook => 5,
+        PieceKind::Horse | PieceKind::Dragon => 6,
+        PieceKind::King => 7,
+    }
+}
+
+/// Whether `kind` belonging to `owner` slides along the ray from `from`
+/// to `to` (assuming `from` and `to` are distinct and collinear).
+fn slides_along_ray(kind: PieceKind, owner: Color, from: Square, to: Square) -> bool {
+    let df = file_of(to) - file_of(from);
+    let dr = rank_of(to) - rank_of(from);
+    if df == 0 && dr == 0 {
+        return false;
+    }
+    let orthogonal = df == 0 || dr == 0;
+    let diagonal = df.abs() == dr.abs();
+    match kind {
+        PieceKind::Rook | PieceKind::Dragon => orthogonal,
+        PieceKind::Bishop | PieceKind::Horse => diagonal,
+        PieceKind::Lance => {
+            df == 0
+                && match owner {
+                    Color::Black => dr < 0,
+                    Color::White => dr > 0,
+                }
+        }
+        _ => false,
+    }
 }
 
 /// Squares strictly between `a` and `b` if they lie on the same
@@ -316,13 +381,14 @@ fn squares_between(a: Square, b: Square) -> Option<Vec<Square>> {
 /// Check whether dropping a pawn directly in front of the defender
 /// king at `pos` would be an illegal uchifuzume (pawn-drop mate).
 fn pawn_drop_would_be_uchifuzume(pos: &Board, attacker: Color) -> Option<Square> {
+    if pos.turn != attacker {
+        return None;
+    }
     if pos.hand(attacker)[HandKind::Pawn as usize] == 0 {
         return None;
     }
     let defender = attacker.opp();
     let ksq = pos.king_sq(defender)?;
-    // Front of defender king from attacker's perspective:
-    // if attacker is Black (moves rank -1), drop square is ksq rank + 1.
     let drop_rank = match attacker {
         Color::Black => rank_of(ksq) + 1,
         Color::White => rank_of(ksq) - 1,
@@ -348,13 +414,9 @@ fn pawn_drop_would_be_uchifuzume(pos: &Board, attacker: Color) -> Option<Square>
         promote: false,
         drop_kind: Some(PieceKind::Pawn),
     };
-    // If legal_moves already contains pawn_drop, it is NOT uchifuzume.
     if legal_moves(pos).contains(&pawn_drop) {
         return None;
     }
-    // Apply the pseudo-legal pawn drop: if it leaves attacker's own
-    // king safe, gives check to defender, and defender has no legal
-    // evasions, then it was specifically blocked by uchifuzume.
     let next = pos.apply(pawn_drop);
     if !in_check(&next, attacker) && in_check(&next, defender) && is_mated(&next) {
         Some(drop_sq)
@@ -364,9 +426,13 @@ fn pawn_drop_would_be_uchifuzume(pos: &Board, attacker: Color) -> Option<Square>
 }
 
 fn detect_tesuji(positions: &[Board], line: &[Move], attacker: Color) -> Vec<TesujiHit> {
+    if positions.len() <= line.len() {
+        return Vec::new();
+    }
     let defender = attacker.opp();
     let mut hits: Vec<TesujiHit> = Vec::new();
     let n = line.len();
+    let mut last_uf_sq: Option<Square> = None;
 
     for idx in 0..n {
         if idx % 2 != 0 {
@@ -378,30 +444,45 @@ fn detect_tesuji(positions: &[Board], line: &[Move], attacker: Color) -> Vec<Tes
         let after = &positions[idx + 1];
 
         // 1. 捨駒 (sacrifice): attacker places a piece on `mv.to`
-        // (drop or non-capturing move) and defender captures it on the
-        // very next ply.
-        let is_non_capture = mv.from.is_none() || before.squares[mv.to as usize].is_none();
-        if is_non_capture && idx + 1 < n {
+        // (drop, non-capture, or capturing a strictly lower-ranked
+        // piece such as a Dragon taking an interposed Pawn) and the
+        // defender captures it on the very next ply.
+        if idx + 1 < n {
             let reply = line[idx + 1];
             if reply.from.is_some() && reply.to == mv.to {
-                hits.push(TesujiHit {
-                    ply,
-                    kind: "sacrifice".to_string(),
-                    name: "捨駒".to_string(),
-                    observation: format!(
-                        "{}手目 {} に対し直後の{}手目 {} で同地点の駒が取られた",
+                let moved_kind = after.squares[mv.to as usize].map(|p| p.kind);
+                let captured_kind = if mv.from.is_some() {
+                    before.squares[mv.to as usize].map(|p| p.kind)
+                } else {
+                    None
+                };
+                let qualifies = match (moved_kind, captured_kind) {
+                    (Some(_), None) => true,
+                    (Some(mk), Some(ck)) => piece_sacrifice_rank(mk) > piece_sacrifice_rank(ck),
+                    _ => false,
+                };
+                if qualifies {
+                    hits.push(TesujiHit {
                         ply,
-                        mv.to_usi(),
-                        ply + 1,
-                        reply.to_usi()
-                    ),
-                });
+                        kind: "sacrifice".to_string(),
+                        name: "捨駒".to_string(),
+                        observation: format!(
+                            "{}手目 {} に対し直後の{}手目 {} で同地点の駒が取られた",
+                            ply,
+                            mv.to_usi(),
+                            ply + 1,
+                            reply.to_usi()
+                        ),
+                    });
+                }
             }
         }
 
         // 2. 不成 (non_promotion): attacker plays an unpromoted board
-        // move when the promoted move to the same square was also a
-        // legal checking move.
+        // move when the promoted move to the same square was also
+        // legal (covers both voluntary non-promotion where promotion
+        // also checks and canonical 銀不成 / 桂不成 / 香不成 where
+        // only the unpromoted piece retains the checking vector).
         if mv.from.is_some() && !mv.promote {
             let promoted_alt = Move {
                 from: mv.from,
@@ -409,13 +490,13 @@ fn detect_tesuji(positions: &[Board], line: &[Move], attacker: Color) -> Vec<Tes
                 promote: true,
                 drop_kind: None,
             };
-            if checking_moves(before).contains(&promoted_alt) {
+            if legal_moves(before).contains(&promoted_alt) {
                 hits.push(TesujiHit {
                     ply,
                     kind: "non_promotion".to_string(),
                     name: "不成".to_string(),
                     observation: format!(
-                        "{}手目 {} は成る王手（{}）も合法である中で不成を選択した",
+                        "{}手目 {} は成り（{}）も合法である中で不成を選択した",
                         ply,
                         mv.to_usi(),
                         promoted_alt.to_usi()
@@ -424,68 +505,93 @@ fn detect_tesuji(positions: &[Board], line: &[Move], attacker: Color) -> Vec<Tes
             }
         }
 
-        // 3. 限定打 (limited_drop): sliding-piece drop where another
-        // drop of the same kind on the same ray toward/away from the
-        // defender king was also a legal checking move.
+        // 3. 限定打 (limited_drop): non-adjacent sliding-piece drop
+        // where at least one closer square strictly between the
+        // defender king and `mv.to` was also a legal checking drop of
+        // the same kind (avoids false positives on standard adjacent
+        // drops like 1二飛).
         if let Some(dk) = mv.drop_kind {
             if is_sliding_drop_kind(dk) {
                 if let Some(ksq) = after.king_sq(defender) {
-                    let df = (file_of(mv.to) - file_of(ksq)).signum();
-                    let dr = (rank_of(mv.to) - rank_of(ksq)).signum();
-                    if df != 0 || dr != 0 {
-                        let checks = checking_moves(before);
-                        let mut other_ray_drops = Vec::new();
-                        let mut cf = file_of(ksq) + df;
-                        let mut cr = rank_of(ksq) + dr;
-                        while let Some(sq) = make_sq(cf, cr) {
-                            if sq != mv.to {
-                                let cand = Move {
-                                    from: None,
-                                    to: sq,
-                                    promote: false,
-                                    drop_kind: Some(dk),
-                                };
-                                if checks.contains(&cand) {
-                                    other_ray_drops.push(sq_to_usi(sq));
-                                }
-                            }
-                            cf += df;
-                            cr += dr;
-                        }
-                        if !other_ray_drops.is_empty() {
-                            hits.push(TesujiHit {
-                                ply,
-                                kind: "limited_drop".to_string(),
-                                name: "限定打".to_string(),
-                                observation: format!(
-                                    "{}手目 {} は同一筋／斜線上の他地点（{}）にも同種の王手打ちが合法な中での打点選択",
+                    if let Some(closer_sqs) = squares_between(ksq, mv.to) {
+                        if !closer_sqs.is_empty() {
+                            let checks = checking_moves(before);
+                            let closer_checks: Vec<String> = closer_sqs
+                                .into_iter()
+                                .filter(|&sq| {
+                                    checks.contains(&Move {
+                                        from: None,
+                                        to: sq,
+                                        promote: false,
+                                        drop_kind: Some(dk),
+                                    })
+                                })
+                                .map(sq_to_usi)
+                                .collect();
+                            if !closer_checks.is_empty() {
+                                hits.push(TesujiHit {
                                     ply,
-                                    mv.to_usi(),
-                                    other_ray_drops.join("・")
-                                ),
-                            });
+                                    kind: "limited_drop".to_string(),
+                                    name: "限定打".to_string(),
+                                    observation: format!(
+                                        "{}手目 {} は玉との間の近接地点（{}）にも同種の王手打ちが合法な中での遠打・限定打",
+                                        ply,
+                                        mv.to_usi(),
+                                        closer_checks.join("・")
+                                    ),
+                                });
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 4. 邪魔駒消去 (clearance): attacker vacates `from`, and a
-        // later attacker move either lands on `from` or checks across
-        // `from` along a ray to the defender king.
+        // 4. 邪魔駒消去 (clearance): attacker vacates `from_sq`, the
+        // square stays empty until a later attacker ply `j`, and
+        // `later_mv` either lands on `from_sq` (excluding trivial
+        // switchbacks), slides through `from_sq` on its movement path,
+        // or delivers a sliding check through `from_sq`.
         if let Some(from_sq) = mv.from {
             let mut cleared_for: Option<usize> = None;
             for j in (idx + 2..n).step_by(2) {
-                let later_mv = line[j];
-                if later_mv.to == from_sq {
-                    cleared_for = Some(j + 1);
+                // `from_sq` must remain empty throughout idx+1..=j.
+                if positions[idx + 1..=j]
+                    .iter()
+                    .any(|p| p.squares[from_sq as usize].is_some())
+                {
                     break;
                 }
-                if let Some(ksq) = positions[j + 1].king_sq(defender) {
-                    if let Some(between) = squares_between(later_mv.to, ksq) {
-                        if between.contains(&from_sq) {
+                let later_mv = line[j];
+                // Exclude trivial immediate switchback by the same piece.
+                if later_mv.to == from_sq {
+                    if !(j == idx + 2 && later_mv.from == Some(mv.to)) {
+                        cleared_for = Some(j + 1);
+                        break;
+                    }
+                    continue;
+                }
+                // Movement-path clearance (通り道開け).
+                if let Some(later_from) = later_mv.from {
+                    if let Some(path_between) = squares_between(later_from, later_mv.to) {
+                        if path_between.contains(&from_sq) {
                             cleared_for = Some(j + 1);
                             break;
+                        }
+                    }
+                }
+                // Check-ray clearance (only when the landing piece actually slides along that ray).
+                if let Some(ksq) = positions[j + 1].king_sq(defender) {
+                    if let Some(p) = positions[j + 1].squares[later_mv.to as usize] {
+                        if p.color == attacker
+                            && slides_along_ray(p.kind, attacker, later_mv.to, ksq)
+                        {
+                            if let Some(between) = squares_between(later_mv.to, ksq) {
+                                if between.contains(&from_sq) {
+                                    cleared_for = Some(j + 1);
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -496,7 +602,7 @@ fn detect_tesuji(positions: &[Board], line: &[Move], attacker: Color) -> Vec<Tes
                     kind: "clearance".to_string(),
                     name: "邪魔駒消去".to_string(),
                     observation: format!(
-                        "{}手目 {} で空けた {} を、{}手目 {} が着地点または王手筋として利用した",
+                        "{}手目 {} で空けた {} を、{}手目 {} が着地点・通過経路または王手筋として利用した",
                         ply,
                         mv.to_usi(),
                         sq_to_usi(from_sq),
@@ -509,9 +615,15 @@ fn detect_tesuji(positions: &[Board], line: &[Move], attacker: Color) -> Vec<Tes
 
         // 5. 打歩詰回避 (uchifuzume_avoidance): attacker holds a pawn,
         // does not drop it here, and dropping it directly in front of
-        // the defender king would be illegal uchifuzume.
-        if mv.drop_kind != Some(PieceKind::Pawn) {
-            if let Some(uf_sq) = pawn_drop_would_be_uchifuzume(before, attacker) {
+        // the defender king would be illegal uchifuzume. Deduplicate
+        // consecutive identical `uf_sq` across adjacent attacker plies.
+        let cur_uf = if mv.drop_kind != Some(PieceKind::Pawn) {
+            pawn_drop_would_be_uchifuzume(before, attacker)
+        } else {
+            None
+        };
+        if let Some(uf_sq) = cur_uf {
+            if last_uf_sq != Some(uf_sq) {
                 hits.push(TesujiHit {
                     ply,
                     kind: "uchifuzume_avoidance".to_string(),
@@ -525,6 +637,7 @@ fn detect_tesuji(positions: &[Board], line: &[Move], attacker: Color) -> Vec<Tes
                 });
             }
         }
+        last_uf_sq = cur_uf;
     }
 
     hits
@@ -638,11 +751,12 @@ fn build_segments(
         }
     }
 
-    // 4. Final mating net (convergence suffix ending at ply n)
-    if n >= 1 {
+    // 4. Final mating net (only emitted when the line ends on an odd
+    // attacker ply that actually mates the defender).
+    if n >= 1 && n % 2 == 1 && scans[n - 1].mated_after {
         let mut net_start = n;
         for ply in (2..n + 1).step_by(2).rev() {
-            if scans[ply - 2].legal_replies > 1 {
+            if scans[ply - 2].legal_replies != 1 {
                 net_start = (ply + 1).min(n);
                 break;
             }
@@ -662,25 +776,30 @@ fn build_segments(
     segments
 }
 
-/// Perform full deterministic structural abstraction on `line` from `board`.
-pub fn analyze_structure(board: &Board, line: &[Move]) -> LineStructure {
-    assert!(
-        !line.is_empty(),
-        "analyze_structure requires a non-empty line"
-    );
-    let positions = line_positions(board, line);
+/// Checked structural abstraction: returns `None` if `line` is empty
+/// or contains any move that is not legal from `board`.
+pub fn try_analyze_structure(board: &Board, line: &[Move]) -> Option<LineStructure> {
+    let positions = checked_line_positions(board, line)?;
     let attacker = board.turn;
     let defender = attacker.opp();
     let total_transform = compute_transform(&positions, line, attacker, 1, line.len());
     let repetitions = detect_repetitions(&positions, line, defender);
     let segments = build_segments(board, &positions, line, &repetitions);
     let tesuji = detect_tesuji(&positions, line, attacker);
-    LineStructure {
+    Some(LineStructure {
         total_transform,
         repetitions,
         segments,
         tesuji,
-    }
+    })
+}
+
+/// Perform full deterministic structural abstraction on a legal
+/// non-empty `line` from `board`. Panics if `line` is empty or illegal;
+/// prefer [`try_analyze_structure`] for untrusted input.
+pub fn analyze_structure(board: &Board, line: &[Move]) -> LineStructure {
+    try_analyze_structure(board, line)
+        .expect("analyze_structure requires a non-empty legal line from board")
 }
 
 impl StateTransform {
@@ -741,7 +860,13 @@ impl LineStructure {
                     "structure.repetitions[{i}] needs period_plies >= 1 and repetitions >= 2"
                 ));
             }
-            if r.observation.is_empty() {
+            let span = r.ply_end - r.ply_start + 1;
+            if span < r.period_plies.saturating_mul(r.repetitions) {
+                return Err(format!(
+                    "structure.repetitions[{i}] span ({span}) shorter than period_plies * repetitions"
+                ));
+            }
+            if r.observation.trim().is_empty() {
                 return Err(format!(
                     "structure.repetitions[{i}] needs non-empty observation"
                 ));
@@ -760,7 +885,7 @@ impl LineStructure {
             if s.ply_start == 0 || s.ply_end > line_len || s.ply_start > s.ply_end {
                 return Err(format!("structure.segments[{i}] has invalid ply span"));
             }
-            if s.summary.is_empty() {
+            if s.summary.trim().is_empty() {
                 return Err(format!("structure.segments[{i}] needs non-empty summary"));
             }
             s.transform
@@ -783,7 +908,7 @@ impl LineStructure {
             ) {
                 return Err(format!("structure.tesuji[{i}] has unknown kind {}", t.kind));
             }
-            if t.name.is_empty() || t.observation.is_empty() {
+            if t.name.trim().is_empty() || t.observation.trim().is_empty() {
                 return Err(format!(
                     "structure.tesuji[{i}] needs non-empty name and observation"
                 ));

@@ -174,3 +174,63 @@ fn detects_cyclic_and_translated_repetition_motifs() {
         st_shift.repetitions
     );
 }
+
+#[test]
+fn adversarial_swarm_regressions() {
+    use rust_tsume::structure::try_analyze_structure;
+
+    // 1. Illegal line must return None (no panic).
+    let b = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b G 1").unwrap();
+    assert!(try_analyze_structure(&b, &usi_line("9i9a")).is_none());
+
+    // 2. Canonical 銀不成 where promotion does NOT give check must still be detected.
+    let b_gin = Board::from_sfen("7S1/9/7k1/9/9/9/9/9/4K4 b - 1").unwrap();
+    let st_gin = analyze_structure(&b_gin, &usi_line("2a3b"));
+    assert!(
+        st_gin
+            .tesuji
+            .iter()
+            .any(|t| t.ply == 1 && t.kind == "non_promotion"),
+        "canonical 銀不成 must be detected: {:?}",
+        st_gin.tesuji
+    );
+
+    // 3. Adjacent sliding drop (1二飛) must NOT false-positive as 限定打.
+    let b_adj = Board::from_sfen("8k/9/9/9/9/9/9/9/4K4 b R 1").unwrap();
+    let st_adj = analyze_structure(&b_adj, &usi_line("R*1b"));
+    assert!(
+        !st_adj.tesuji.iter().any(|t| t.kind == "limited_drop"),
+        "adjacent drop R*1b must not trigger limited_drop: {:?}",
+        st_adj.tesuji
+    );
+
+    // 4. Non-mating even-ply line must NOT emit mating_net.
+    let b_ev = Board::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b R 1").unwrap();
+    let st_ev = analyze_structure(&b_ev, &usi_line("R*5b 5a5b"));
+    assert!(
+        !st_ev.segments.iter().any(|s| s.kind == "mating_net"),
+        "non-mating line must not emit mating_net: {:?}",
+        st_ev.segments
+    );
+
+    // 5. Switchback (2g1g 1f2f 1g2g) must NOT false-positive as clearance.
+    let b_sw = Board::from_sfen("9/9/9/9/6ppp/6l1k/6lR1/7KP/9 b - 1").unwrap();
+    let st_sw = analyze_structure(&b_sw, &usi_line("2g1g 1f2f 1g2g"));
+    assert!(
+        !st_sw.tesuji.iter().any(|t| t.kind == "clearance"),
+        "immediate switchback must not trigger clearance: {:?}",
+        st_sw.tesuji
+    );
+
+    // 6. Movement-path clearance (通り道開け): Silver vacates 3b, Rook slides 5b->1b through 3b.
+    let b_clr = Board::from_sfen("8k/4R1S2/9/9/9/9/9/9/4K4 b - 1").unwrap();
+    let st_clr = analyze_structure(&b_clr, &usi_line("3b2a 1a2a 5b1b"));
+    assert!(
+        st_clr
+            .tesuji
+            .iter()
+            .any(|t| t.ply == 1 && t.kind == "clearance"),
+        "movement-path clearance must be detected: {:?}",
+        st_clr.tesuji
+    );
+}

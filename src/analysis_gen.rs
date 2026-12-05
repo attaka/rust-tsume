@@ -1368,9 +1368,7 @@ pub fn generate_record(
         }
     }
 
-    if !line.is_empty() {
-        record.structure = Some(crate::structure::analyze_structure(board, line));
-    }
+    record.structure = crate::structure::try_analyze_structure(board, line);
 
     let details = GenDetails {
         scans,
