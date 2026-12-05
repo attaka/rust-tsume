@@ -1050,7 +1050,7 @@ impl<'a> GraphDfpn<'a> {
         self.scc = tarjan_scc(&self.discovered_graph());
         let new = member_sets(&self.scc);
         (0..self.scc.len())
-            .filter(|&v| old.get(&old_scc[v]) != new.get(&self.scc[v]))
+            .filter(|&v| old_scc.get(v).and_then(|id| old.get(id)) != new.get(&self.scc[v]))
             .collect()
     }
 

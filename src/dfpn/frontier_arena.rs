@@ -404,6 +404,7 @@ impl FrontierArena {
             )
         };
         debug_assert_eq!(expect, PackedMove::encode(mv));
+        debug_assert_eq!(self.edges[children_start + children_len].child, NO_NODE);
         self.edges[children_start + children_len] = ArenaEdge {
             mv: PackedMove::encode(mv),
             child,
@@ -753,5 +754,37 @@ mod tests {
             std::mem::size_of::<ArenaNode>(),
             std::mem::size_of::<super::super::Node>()
         );
+    }
+
+    #[test]
+    fn interleaved_add_child_does_not_corrupt_sibling_edges() {
+        let b1 = Board::from_sfen("8k/9/7G1/9/9/9/9/9/K7R b - 1").unwrap();
+        let b2 = Board::from_sfen("8k/9/7G1/9/9/9/9/9/K7R b G 1").unwrap();
+        let m1a = Move::from_usi("2c1b").unwrap();
+        let m1b = Move::from_usi("2c2b").unwrap();
+        let m2a = Move::from_usi("G*1b").unwrap();
+        let m2b = Move::from_usi("2c1b").unwrap();
+
+        let mut arena = FrontierArena::new();
+        let p1 = arena.alloc(&b1, true, 1, 1);
+        let p2 = arena.alloc(&b2, true, 1, 1);
+        let c1a = arena.alloc(&b1, false, 1, 1);
+        let c1b = arena.alloc(&b1, false, 1, 1);
+        let c2a = arena.alloc(&b2, false, 1, 1);
+        let c2b = arena.alloc(&b2, false, 1, 1);
+
+        arena.expand(p1, &[m1a, m1b]);
+        arena.expand(p2, &[m2a, m2b]);
+
+        // Interleave add_child across p1 and p2.
+        arena.add_child(p1, m1a, c1a);
+        arena.add_child(p2, m2a, c2a);
+        arena.add_child(p1, m1b, c1b);
+        arena.add_child(p2, m2b, c2b);
+
+        let p1_children: Vec<NodeId> = arena.children(p1).iter().map(|e| e.child).collect();
+        let p2_children: Vec<NodeId> = arena.children(p2).iter().map(|e| e.child).collect();
+        assert_eq!(p1_children, vec![c1a, c1b]);
+        assert_eq!(p2_children, vec![c2a, c2b]);
     }
 }

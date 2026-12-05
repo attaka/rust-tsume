@@ -940,3 +940,57 @@ impl LemmaTable {
         true
     }
 }
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::proof::{ProofDag, ProofId};
+
+    #[test]
+    fn extract_footprint_rejects_out_of_bounds_and_cyclic_dag() {
+        let board = Board::from_sfen("8k/9/7G1/9/9/9/9/9/8R b - 1").unwrap();
+        let dag = ProofDag::new();
+        let mut budget = 100;
+        let oob = extract_footprint_from_dag(&board, &dag, ProofId(999), Color::Black, &mut budget);
+        assert!(!oob.valid);
+
+        let mut cyc = ProofDag::new();
+        let mv = Move::from_usi("2c1b").unwrap();
+        let id = cyc.add_attack(mv, ProofId(1));
+        assert_eq!(id, ProofId(1));
+        let mut budget2 = 100;
+        let fp = extract_footprint_from_dag(&board, &cyc, id, Color::Black, &mut budget2);
+        assert!(!fp.valid);
+    }
+
+    #[test]
+    fn record_interposition_constraints_keeps_nifu_file_when_other_square_is_legal() {
+        // White king on 5a, Black bishop checking from 2d along 4b and 3c.
+        // White has a pawn on file 4 (4e), so pawn drop on 4b is nifu while 3c is legal.
+        let board = Board::from_sfen("4k4/9/9/7B1/5p3/9/9/9/9 w p 1").unwrap();
+        let mut req_and_pawn_files = 0u16;
+        let mut max_and_hand = [255u8; 7];
+        record_interposition_constraints(
+            &board,
+            Color::Black,
+            &mut max_and_hand,
+            &mut req_and_pawn_files,
+        );
+        let p_sq = board
+            .squares
+            .iter()
+            .position(|s| {
+                matches!(
+                    s,
+                    Some(p) if p.color == Color::White && p.kind == PieceKind::Pawn
+                )
+            })
+            .unwrap() as u8;
+        let fbit = 1u16 << (file_of(p_sq) as u32);
+        assert_ne!(
+            req_and_pawn_files & fbit,
+            0,
+            "nifu-blocked file must stay recorded even when another interposition square is legal"
+        );
+    }
+}
