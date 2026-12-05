@@ -1017,7 +1017,7 @@ struct NodeOut {
 
 enum ThreePlyOutcome {
     Proven(Move, usize),
-    Disproven([u8; 7]),
+    Disproven([u8; 7], [u8; 7]),
     PathTainted,
     Aborted,
 }
@@ -1219,12 +1219,46 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 return ThreePlyOutcome::Proven(mv, 1);
             }
         }
+        // Exact 3-ply attacker hand-cap widening masks:
+        // - `cur_atk[k] >= 2`: attacker can drop at most 2 pieces across ply 1 & 3 -> MAX_HAND[k].
+        // - `cur_atk[k] == 1 && !can_drop_check_of_kind(root, hk)`: at most 1 drop (ply 3) -> MAX_HAND[k].
+        // - `cur_atk[k] == 1 && can_drop_check_of_kind(root, hk)`: widens to MAX_HAND[k] iff every
+        //   ply-1 drop of `hk` is refuted by a ply-2 board where `!can_drop_check_of_kind(post_ev, hk)`.
+        // - `cur_atk[k] == 0 && !can_drop_check_of_kind(root, hk)`: widens to MAX_HAND[k] iff every
+        //   refuting ply-2 board satisfies `!can_drop_check_of_kind(post_ev, hk)`.
+        let cur_atk = *board.hand(self.attacker_color);
+        let mut widen_mask: u8 = 0;
+        let mut need_ply3_all: u8 = 0;
+        let mut need_ply3_on_drop: u8 = 0;
+        if self.use_dominance {
+            for (k, &hk) in HandKind::ALL.iter().enumerate() {
+                if cur_atk[k] >= 2 {
+                    widen_mask |= 1u8 << k;
+                } else if cur_atk[k] == 1 {
+                    if !can_drop_check_of_kind(board, hk) {
+                        widen_mask |= 1u8 << k;
+                    } else {
+                        need_ply3_on_drop |= 1u8 << k;
+                    }
+                } else if !can_drop_check_of_kind(board, hk) {
+                    need_ply3_all |= 1u8 << k;
+                }
+            }
+        }
+
         let mut hit_path = false;
         let mut total_def_need = [0u8; 7];
         for &mv in moves {
             if !self.step_budget() {
                 return ThreePlyOutcome::Aborted;
             }
+            let mv_drop_k: Option<usize> = if mv.from.is_none() {
+                mv.drop_kind
+                    .and_then(|pk| pk.as_hand_kind())
+                    .map(|hk| hk as usize)
+            } else {
+                None
+            };
             let undo1 = board.make_move(mv);
             if self.is_on_path(board.hash) {
                 board.unmake_move(mv, undo1);
@@ -1267,12 +1301,28 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         Some(None) => {}
                     }
                 }
-                board.unmake_move(ev, undo2);
                 if !ev_mated {
+                    let mut m = need_ply3_all;
+                    while m != 0 {
+                        let k = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if can_drop_check_of_kind(board, HandKind::ALL[k]) {
+                            need_ply3_all &= !(1u8 << k);
+                        }
+                    }
+                    if let Some(dk) = mv_drop_k {
+                        if (need_ply3_on_drop & (1u8 << dk)) != 0
+                            && can_drop_check_of_kind(board, HandKind::ALL[dk])
+                        {
+                            need_ply3_on_drop &= !(1u8 << dk);
+                        }
+                    }
+                    board.unmake_move(ev, undo2);
                     refute_def_need = adjust_def_hand_back_and(ev, ev_cap, p3_def_need);
                     all_mated = false;
                     break;
                 }
+                board.unmake_move(ev, undo2);
             }
             if all_mated {
                 for i in 0..n_inter {
@@ -1305,12 +1355,28 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             Some(None) => {}
                         }
                     }
-                    board.unmake_move(ev, undo2);
                     if !ev_mated {
+                        let mut m = need_ply3_all;
+                        while m != 0 {
+                            let k = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if can_drop_check_of_kind(board, HandKind::ALL[k]) {
+                                need_ply3_all &= !(1u8 << k);
+                            }
+                        }
+                        if let Some(dk) = mv_drop_k {
+                            if (need_ply3_on_drop & (1u8 << dk)) != 0
+                                && can_drop_check_of_kind(board, HandKind::ALL[dk])
+                            {
+                                need_ply3_on_drop &= !(1u8 << dk);
+                            }
+                        }
+                        board.unmake_move(ev, undo2);
                         refute_def_need = adjust_def_hand_back_and(ev, ev_cap, p3_def_need);
                         all_mated = false;
                         break;
                     }
+                    board.unmake_move(ev, undo2);
                 }
             }
             board.unmake_move(mv, undo1);
@@ -1326,7 +1392,16 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         if hit_path {
             ThreePlyOutcome::PathTainted
         } else {
-            ThreePlyOutcome::Disproven(total_def_need)
+            let final_widen = widen_mask | need_ply3_all | need_ply3_on_drop;
+            let mut atk_cap = cur_atk;
+            if self.use_dominance {
+                for (k, cap) in atk_cap.iter_mut().enumerate() {
+                    if (final_widen & (1u8 << k)) != 0 {
+                        *cap = MAX_HAND[k];
+                    }
+                }
+            }
+            ThreePlyOutcome::Disproven(atk_cap, total_def_need)
         }
     }
 
@@ -2000,14 +2075,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             disproven_len: MateLen::MINUS_1,
                         };
                     }
-                    ThreePlyOutcome::Disproven(def_need) => {
+                    ThreePlyOutcome::Disproven(atk_cap, def_need) => {
                         let (ha, hd) = if self.use_dominance {
-                            let mut atk_cap = cur_atk;
-                            for k in 0..7 {
-                                if cur_atk[k] >= 2 {
-                                    atk_cap[k] = MAX_HAND[k];
-                                }
-                            }
                             (pack_hand(&atk_cap), pack_hand(&def_need))
                         } else {
                             (cur_atk_bits, cur_def_bits)
