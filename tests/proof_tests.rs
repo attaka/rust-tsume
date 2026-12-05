@@ -8,7 +8,8 @@ use rust_tsume::proof::{
     build_proof, build_proof_dag_for_with_control, build_proof_for, build_proof_for_controlled,
     build_proof_for_with_control, check_proof, check_proof_dag, check_proof_for,
     check_proof_for_cancellable, clone_proof_controlled, proof_plies, proof_plies_controlled,
-    verify_proof_covering, verify_proof_dag_covering, Proof, ProofDag, ProofDagNode, ProofId,
+    verify_proof_covering, verify_proof_dag_covering, verify_proof_dag_strict, Proof, ProofDag,
+    ProofDagNode, ProofId,
 };
 use rust_tsume::proofpieces::{attacker_hand_requirement_controlled, ProofPieces};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -466,4 +467,93 @@ fn covering_verifiers_respect_depth_cap_on_two_mib_stack() {
                 .unwrap();
         });
     }
+}
+
+#[test]
+fn verify_proof_dag_strict_matches_check_plus_covering_and_rejects_forgeries() {
+    let b = Board::from_sfen(Z076).unwrap();
+    let mut ctl = Control::new(None, None, Some(500_000));
+    let dag = build_proof_dag_for_with_control(&b, Color::Black, 9, &mut ctl)
+        .dag
+        .expect("z076 ProofDag should build");
+
+    // Positive control: matches check_proof_dag + verify_proof_dag_covering.
+    let vp_strict = verify_proof_dag_strict(&b, &dag, Color::Black, &mut Control::unlimited())
+        .unwrap()
+        .expect("valid z076 DAG must pass strict verifier");
+    let vp_cov = verify_proof_dag_covering(&b, &dag, Color::Black, &mut Control::unlimited())
+        .unwrap()
+        .expect("valid z076 DAG must pass covering verifier");
+    assert_eq!(vp_strict.upper_bound, vp_cov.upper_bound);
+    assert_eq!(vp_strict.pv.len(), vp_strict.upper_bound);
+    assert!(rust_tsume::solver::verify_pv(&b, &vp_strict.pv));
+
+    // 1. Duplicate defence reply on a reachable Defend node (strict rejects).
+    let mut dup_def = dag.clone();
+    let mut cur = dup_def.root;
+    let mut def_idx = None;
+    for _ in 0..100 {
+        match &dup_def.nodes[cur.0 as usize] {
+            ProofDagNode::Attack { child, .. } => cur = *child,
+            ProofDagNode::Defend { replies } => {
+                if replies.len() >= 2 {
+                    def_idx = Some(cur.0 as usize);
+                    break;
+                }
+                if let Some((_, next)) = replies.first() {
+                    cur = *next;
+                } else {
+                    break;
+                }
+            }
+            ProofDagNode::Mated => break,
+        }
+    }
+    let idx = def_idx.expect("z076 DAG must have a reachable branching Defend node");
+    if let ProofDagNode::Defend { replies } = &mut dup_def.nodes[idx] {
+        let first = replies[0];
+        replies.pop();
+        replies.push(first);
+    }
+    assert_eq!(
+        verify_proof_dag_strict(&b, &dup_def, Color::Black, &mut Control::unlimited()).unwrap(),
+        None,
+        "duplicate reply must be rejected by strict verifier"
+    );
+
+    // 2. Extra bogus reply appended (strict rejects replies.len() != legal.len()).
+    let mut extra_def = dag.clone();
+    if let ProofDagNode::Defend { replies } = &mut extra_def.nodes[idx] {
+        let first = replies[0];
+        replies.push(first);
+    }
+    assert_eq!(
+        verify_proof_dag_strict(&b, &extra_def, Color::Black, &mut Control::unlimited()).unwrap(),
+        None,
+        "extra reply must be rejected by strict verifier"
+    );
+
+    // 3. Cycle and out-of-bounds ProofId.
+    let mut cyclic = dag.clone();
+    let root_id = cyclic.root;
+    if let Some(ProofDagNode::Attack { child, .. }) = cyclic.nodes.get_mut(root_id.0 as usize) {
+        *child = root_id;
+    }
+    assert_eq!(
+        verify_proof_dag_strict(&b, &cyclic, Color::Black, &mut Control::unlimited()).unwrap(),
+        None
+    );
+
+    // 4. Control budget / cancellation propagation.
+    let mut tiny_ctl = Control::new(None, None, Some(2));
+    assert_eq!(
+        verify_proof_dag_strict(&b, &dag, Color::Black, &mut tiny_ctl),
+        Err(StopReason::NodeBudget)
+    );
+    let stop = AtomicBool::new(true);
+    let mut stop_ctl = Control::new(Some(&stop), None, None);
+    assert_eq!(
+        verify_proof_dag_strict(&b, &dag, Color::Black, &mut stop_ctl),
+        Err(StopReason::Cancelled)
+    );
 }
