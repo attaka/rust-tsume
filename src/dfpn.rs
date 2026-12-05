@@ -3190,11 +3190,19 @@ impl DfpnSolver {
             let (thpn_c, thdn_c) = if attacker {
                 (
                     thpn.min(second_val.saturating_add(1).min(INF)),
-                    sat_add(thdn.saturating_sub(dn_n), bdn),
+                    if thdn >= INF {
+                        INF
+                    } else {
+                        sat_add(thdn.saturating_sub(dn_n), bdn)
+                    },
                 )
             } else {
                 (
-                    sat_add(thpn.saturating_sub(pn_n), bpn),
+                    if thpn >= INF {
+                        INF
+                    } else {
+                        sat_add(thpn.saturating_sub(pn_n), bpn)
+                    },
                     thdn.min(second_val.saturating_add(1).min(INF)),
                 )
             };

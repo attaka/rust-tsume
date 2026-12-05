@@ -1133,7 +1133,12 @@ impl TtSolver {
         self.deadline = deadline;
     }
 
-    fn cancelled(&self) -> bool {
+    fn cancelled_with(&self, ext_stop: Option<&AtomicBool>) -> bool {
+        if let Some(flag) = ext_stop {
+            if flag.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
         if let Some(flag) = &self.stop {
             if flag.load(Ordering::Relaxed) {
                 return true;
@@ -1173,7 +1178,7 @@ impl TtSolver {
 
         let mut work = board.clone();
         let t0 = Instant::now();
-        let (pn, dn, hd, _, _) = self.search_node(&mut work, true, INF, INF, None);
+        let (pn, dn, hd, _, _) = self.search_node(&mut work, true, INF, INF, None, None);
         let elapsed = t0.elapsed();
 
         let verdict = if self.aborted {
@@ -1696,10 +1701,12 @@ impl TtSolver {
         thpn: u32,
         thdn: u32,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+        ext_stop: Option<&AtomicBool>,
     ) -> SearchNodeOut {
         self.visits += 1;
         if self.visits > self.visit_budget
-            || ((self.visits == 1 || self.visits.is_multiple_of(64)) && self.cancelled())
+            || ((self.visits == 1 || self.visits.is_multiple_of(64))
+                && self.cancelled_with(ext_stop))
         {
             self.aborted = true;
             return (1, 1, false, None, None);
@@ -1711,7 +1718,7 @@ impl TtSolver {
         if self.path.len() > self.max_depth {
             self.max_depth = self.path.len();
         }
-        let res = self.search_inner(board, is_or, thpn, thdn, reprove_avoid);
+        let res = self.search_inner(board, is_or, thpn, thdn, reprove_avoid, ext_stop);
         self.path.pop();
         res
     }
@@ -1723,6 +1730,7 @@ impl TtSolver {
         thpn: u32,
         thdn: u32,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+        ext_stop: Option<&AtomicBool>,
     ) -> SearchNodeOut {
         let visits_at_entry = self.visits;
         let cur_atk = *board.hand(self.attacker_color);
@@ -2270,7 +2278,7 @@ impl TtSolver {
             let prev = (bpn, bdn);
             let undo = board.make_move(mv);
             let (cpn, cdn, chd, cph, cdh) =
-                self.search_node(board, !is_or, thpn_c, thdn_c, reprove_avoid);
+                self.search_node(board, !is_or, thpn_c, thdn_c, reprove_avoid, ext_stop);
             board.unmake_move(mv, undo);
 
             if self.aborted {
@@ -2509,7 +2517,8 @@ impl TtSolver {
                 };
                 self.visits = 0;
                 self.aborted = false;
-                let (pn, _, _, _, _) = self.search_node(board, true, INF, INF, Some(on_stack));
+                let (pn, _, _, _, _) =
+                    self.search_node(board, true, INF, INF, Some(on_stack), ctl.stop_flag());
                 let reprove_visits = self.visits;
                 let reprove_aborted = self.aborted;
 
@@ -2527,7 +2536,7 @@ impl TtSolver {
                         return Err(r);
                     }
                 }
-                if pn == 0 {
+                if !reprove_aborted && pn == 0 {
                     for mv in self.ordered_or_proof_candidates(board) {
                         let undo = board.make_move(mv);
                         let sub =
@@ -3040,5 +3049,23 @@ mod tests {
         terminal.sort();
         exported.sort();
         assert_eq!(exported, terminal);
+    }
+
+    #[test]
+    fn extract_proof_dag_honors_control_stop_flag_and_budget() {
+        let board = Board::from_sfen("9/9/9/9/4k4/9/9/9/4R4 b - 1").unwrap();
+        let mut solver = TtSolver::with_clusters_for_test(16);
+        let stop = AtomicBool::new(true);
+        let mut ctl = Control::new(Some(&stop), None, None);
+        assert_eq!(
+            solver.extract_proof_dag(&board, &mut ctl).err(),
+            Some(StopReason::Cancelled)
+        );
+        let mut ctl_budget = Control::new(None, None, Some(10));
+        let res = solver.extract_proof_dag(&board, &mut ctl_budget);
+        assert!(
+            matches!(res, Err(StopReason::NodeBudget)) || matches!(res, Ok(None)),
+            "small node budget must bound on-demand reprove"
+        );
     }
 }

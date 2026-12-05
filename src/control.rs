@@ -146,6 +146,10 @@ impl<'a> Control<'a> {
         self.deadline
     }
 
+    pub fn stop_flag(&self) -> Option<&'a AtomicBool> {
+        self.stop
+    }
+
     /// Charge `n` externally counted nodes/visits against this control's budget.
     pub fn charge_nodes(&mut self, n: u64) {
         self.nodes_used = self.nodes_used.saturating_add(n);
