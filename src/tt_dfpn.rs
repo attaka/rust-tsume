@@ -15,7 +15,7 @@ use crate::movegen::{
     evasion_moves, is_mated, piece_attacks_square,
 };
 use crate::piece::{Color, HandKind, Piece, PieceKind};
-use crate::proof::{ExactBoardKey, ProofDag, ProofId};
+use crate::proof::{BoardCoreKey, ExactBoardKey, ProofDag, ProofId, StrictHandEnvelope};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2753,6 +2753,7 @@ impl TtSolver {
     }
 
     /// Re-extract a strictly acyclic `ProofDag` rooted at `root` from the TT,
+    /// sharing isomorphic sub-DAGs via sound `StrictHandEnvelope` dominance and
     /// re-proving any evicted or cyclic subtrees inside the same TT on demand.
     pub fn extract_proof_dag(
         &mut self,
@@ -2760,10 +2761,10 @@ impl TtSolver {
         ctl: &mut Control,
     ) -> Result<Option<(ProofDag, ProofId)>, StopReason> {
         let mut dag = ProofDag::new();
-        let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
+        let mut memo: HashMap<BoardCoreKey, Vec<(ProofId, StrictHandEnvelope)>> = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
         let mut work = root.clone();
-        let Some(root_id) =
+        let Some((root_id, _)) =
             self.extract_rec(&mut work, true, &mut dag, &mut memo, &mut on_stack, ctl, 0)?
         else {
             return Ok(None);
@@ -2778,11 +2779,11 @@ impl TtSolver {
         board: &mut Board,
         is_or: bool,
         dag: &mut ProofDag,
-        memo: &mut HashMap<ExactBoardKey, ProofId>,
+        memo: &mut HashMap<BoardCoreKey, Vec<(ProofId, StrictHandEnvelope)>>,
         on_stack: &mut HashSet<ExactBoardKey>,
         ctl: &mut Control,
         depth: usize,
-    ) -> Result<Option<ProofId>, StopReason> {
+    ) -> Result<Option<(ProofId, StrictHandEnvelope)>, StopReason> {
         if depth > MAX_EXTRACT_DEPTH {
             // Depth-capped failure (finding F1): extraction failure
             // degrades the verdict to Unknown; it can never certify
@@ -2795,7 +2796,8 @@ impl TtSolver {
             .len()
             .saturating_mul(std::mem::size_of::<crate::proof::ProofDagNode>())
             .saturating_add(memo.len().saturating_mul(
-                std::mem::size_of::<ExactBoardKey>() + std::mem::size_of::<crate::proof::ProofId>(),
+                std::mem::size_of::<BoardCoreKey>()
+                    + std::mem::size_of::<Vec<(ProofId, StrictHandEnvelope)>>(),
             ))
             .saturating_add(
                 on_stack
@@ -2803,32 +2805,54 @@ impl TtSolver {
                     .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
             );
         ctl.check_memory(dag_bytes)?;
-        let key = ExactBoardKey::from_board(board);
-        if let Some(&pid) = memo.get(&key) {
-            return Ok(Some(pid));
+        let core_key = BoardCoreKey::from_board(board);
+        let cur_atk = pack_hand(board.hand(self.attacker_color));
+        let cur_def = pack_hand(board.hand(self.attacker_color.opp()));
+        if let Some(entries) = memo.get(&core_key) {
+            for &(pid, env) in entries {
+                if env.covers(cur_atk, cur_def) {
+                    return Ok(Some((pid, env)));
+                }
+            }
         }
+        let key = ExactBoardKey::from_board(board);
         if !on_stack.insert(key) {
             return Ok(None);
         }
 
         let out = if !is_or {
             if is_mated(board) {
-                Ok(Some(ProofDag::MATED_ID))
+                Ok(Some((
+                    ProofDag::MATED_ID,
+                    StrictHandEnvelope::for_mated(board, self.attacker_color),
+                )))
             } else {
                 let (mut evs, inter) = evasion_moves(board);
                 evs.extend(inter);
                 if evs.is_empty() {
-                    Ok(Some(ProofDag::MATED_ID))
+                    Ok(Some((
+                        ProofDag::MATED_ID,
+                        StrictHandEnvelope::for_mated(board, self.attacker_color),
+                    )))
                 } else {
                     let mut replies = Vec::with_capacity(evs.len());
+                    let mut envs = Vec::with_capacity(evs.len());
                     let mut all_ok = true;
                     for mv in evs {
+                        let captured = if mv.from.is_some() {
+                            board.squares[mv.to as usize]
+                        } else {
+                            None
+                        };
                         let undo = board.make_move(mv);
                         let sub =
                             self.extract_rec(board, true, dag, memo, on_stack, ctl, depth + 1);
                         board.unmake_move(mv, undo);
                         match sub? {
-                            Some(cid) => replies.push((mv, cid)),
+                            Some((cid, cenv)) => {
+                                replies.push((mv, cid));
+                                envs.push((mv, captured, cenv));
+                            }
                             None => {
                                 all_ok = false;
                                 break;
@@ -2836,7 +2860,8 @@ impl TtSolver {
                         }
                     }
                     if all_ok {
-                        Ok(Some(dag.add_defend(replies)))
+                        let env = StrictHandEnvelope::for_defend(board, self.attacker_color, &envs);
+                        Ok(Some((dag.add_defend(replies), env)))
                     } else {
                         Ok(None)
                     }
@@ -2849,8 +2874,9 @@ impl TtSolver {
                 let undo = board.make_move(mv);
                 let sub = self.extract_rec(board, false, dag, memo, on_stack, ctl, depth + 1);
                 board.unmake_move(mv, undo);
-                if let Some(cid) = sub? {
-                    found = Some(dag.add_attack(mv, cid));
+                if let Some((cid, cenv)) = sub? {
+                    let env = StrictHandEnvelope::for_attack(board, self.attacker_color, mv, cenv);
+                    found = Some((dag.add_attack(mv, cid), env));
                     break;
                 }
             }
@@ -2890,8 +2916,14 @@ impl TtSolver {
                         let sub =
                             self.extract_rec(board, false, dag, memo, on_stack, ctl, depth + 1);
                         board.unmake_move(mv, undo);
-                        if let Some(cid) = sub? {
-                            found = Some(dag.add_attack(mv, cid));
+                        if let Some((cid, cenv)) = sub? {
+                            let env = StrictHandEnvelope::for_attack(
+                                board,
+                                self.attacker_color,
+                                mv,
+                                cenv,
+                            );
+                            found = Some((dag.add_attack(mv, cid), env));
                             break;
                         }
                     }
@@ -2901,8 +2933,11 @@ impl TtSolver {
         };
 
         on_stack.remove(&key);
-        if let Ok(Some(pid)) = out {
-            memo.insert(key, pid);
+        if let Ok(Some((pid, env))) = out {
+            let slot = memo.entry(core_key).or_default();
+            if slot.len() < 16 {
+                slot.push((pid, env));
+            }
         }
         out
     }
