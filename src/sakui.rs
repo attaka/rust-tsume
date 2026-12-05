@@ -43,7 +43,14 @@
 
 use crate::board::{Board, Move};
 use crate::control::Control;
-use crate::movegen::{checking_moves, is_mated, legal_moves};
+use crate::movegen::{checking_moves, evasion_moves, is_mated};
+
+fn all_evasions(board: &Board) -> Vec<Move> {
+    debug_assert!(crate::movegen::in_check(board, board.turn));
+    let (mut real, inters) = evasion_moves(board);
+    real.extend(inters);
+    real
+}
 use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo, verify_line_modulo_controlled};
 use crate::solver::{SolveResult, Solver};
 use std::collections::HashMap;
@@ -229,7 +236,7 @@ fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
         return Verdict::Unknown;
     }
     let mut saw_unknown = false;
-    for d in legal_moves(board) {
+    for d in all_evasions(board) {
         let child = board.apply(d);
         match attacker_mates(&child, plies - 1, ctx) {
             Verdict::Yes => {}
@@ -397,7 +404,7 @@ fn decide_defender_node(
         return Verdict::No;
     }
     let mut saw_unknown = false;
-    for d in legal_moves(board) {
+    for d in all_evasions(board) {
         let child = board.apply(d);
         let mut ctx = Ctx::new(fast_budget);
         let fast_verdict = attacker_mates(&child, nominal_at_parent - 1, &mut ctx);
@@ -703,7 +710,7 @@ fn verify_sakui_impl(
         let ply_budget = plan.budget_for(i + 1);
         let budget = ply_budget.fast_nodes;
         if i % 2 == 1 {
-            let alts: Vec<Move> = legal_moves(pos)
+            let alts: Vec<Move> = all_evasions(pos)
                 .into_iter()
                 .filter(|m| *m != line[i])
                 .collect();
@@ -1081,7 +1088,7 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                 });
             }
         } else {
-            for mv in legal_moves(pos) {
+            for mv in all_evasions(pos) {
                 if mv == line[i] {
                     continue;
                 }
@@ -1138,6 +1145,40 @@ pub fn equal_length_variations(analysis: &LineAnalysis) -> Vec<(usize, Move)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod evasion_equivalence_tests {
+    use super::*;
+    use crate::movegen::legal_moves;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_evasions_matches_legal_moves_across_check_types() {
+        let positions = [
+            // Single check with drop and board interpositions
+            "4k4/9/9/9/9/9/4R4/9/4K4 w 2p2g 1",
+            // Double check (king must move, no interpositions)
+            "4k4/9/3B5/9/9/9/4R4/9/4K4 w g 1",
+            // Pinned defender piece near king (5b gold pinned by 5e rook, while 3c bishop checks 5a)
+            "4k4/4g4/6B2/9/4R4/9/9/9/4K4 w - 1",
+            // Check by rook with defender pawn available for interposition
+            "4k4/9/9/9/4R4/9/9/9/4K4 w p 1",
+        ];
+        for sfen in positions {
+            let b = Board::from_sfen(sfen).unwrap();
+            assert!(
+                crate::movegen::in_check(&b, b.turn),
+                "precondition: {sfen} must be in check"
+            );
+            let evs = all_evasions(&b);
+            let leg = legal_moves(&b);
+            let ev_set: HashSet<Move> = evs.iter().copied().collect();
+            let leg_set: HashSet<Move> = leg.iter().copied().collect();
+            assert_eq!(evs.len(), ev_set.len(), "duplicate evasions on {sfen}");
+            assert_eq!(ev_set, leg_set, "mismatch vs legal_moves on {sfen}");
+        }
+    }
 }
 
 /// Three-valued defender uniqueness of a line analysis.
