@@ -1797,7 +1797,6 @@ impl DfpnSolver {
     }
 
     fn solve_inner_tt(&mut self, board: &Board) -> DfpnResult {
-        use crate::proof::verify_proof_dag_covering;
         use crate::tt_dfpn::{verify_disproof_certificate, TtSolver, TtVerifiedVerdict};
 
         let mut engine = TtSolver::new(self.tt_mb);
@@ -1862,19 +1861,21 @@ impl DfpnSolver {
                 let stop_arc = self.stop.clone();
                 let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
                 let dag = &*dag_arc;
-                let Ok(true) =
-                    check_proof_dag_for_controlled(board, dag, self.attacker_color, &mut post_ctl)
-                else {
-                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
-                    self.aborted = post_ctl.is_aborted_externally();
-                    return DfpnResult::Unknown { visits, nodes };
-                };
-                let Ok(Some(vp)) =
-                    verify_proof_dag_covering(board, dag, self.attacker_color, &mut post_ctl)
-                else {
-                    self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
-                    self.aborted = post_ctl.is_aborted_externally();
-                    return DfpnResult::Unknown { visits, nodes };
+                let vp = match vstats.verified_proof {
+                    Some(vp) => vp,
+                    None => match crate::proof::verify_proof_dag_strict(
+                        board,
+                        dag,
+                        self.attacker_color,
+                        &mut post_ctl,
+                    ) {
+                        Ok(Some(vp)) => vp,
+                        _ => {
+                            self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                            self.aborted = post_ctl.is_aborted_externally();
+                            return DfpnResult::Unknown { visits, nodes };
+                        }
+                    },
                 };
                 self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
                 if !verify_pv(board, &vp.pv) {
