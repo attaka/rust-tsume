@@ -1355,142 +1355,200 @@ impl TtSolver {
         ctl: &mut Control,
     ) -> Result<Option<DisproofCertificate>, StopReason> {
         self.attacker_color = root.turn;
-        let mut cert = DisproofCertificate {
-            attacker: root.turn,
-            choices: HashMap::new(),
-            or_nodes: HashSet::new(),
-            and_nodes: HashSet::new(),
-        };
-        let mut failed: HashSet<ExactBoardKey> = HashSet::new();
-        let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
-        let mut work = root.clone();
-        let ok = self.extract_disproof_rec(
-            &mut work,
-            true,
-            &mut cert,
-            &mut failed,
-            &mut on_stack,
-            ctl,
-            0,
-        )?;
-        Ok(if ok { Some(cert) } else { None })
+        let attacker = self.attacker_color;
+        let use_dom = self.use_dominance;
+        let tt = &self.tt;
+        extract_disproof_certificate_guided(root, ctl, |board| {
+            match tt.lookup(board, attacker, true, use_dom) {
+                LookupHit::Disproven { .. } => 0,
+                LookupHit::Proven { .. } => u32::MAX,
+                LookupHit::Exact { pn, dn, .. } => 1u32
+                    .saturating_add(dn.min(1_000_000))
+                    .saturating_sub(pn.min(1000) / 1000),
+                LookupHit::Miss => 10_000,
+            }
+        })
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn extract_disproof_rec(
-        &mut self,
-        board: &mut Board,
-        is_or: bool,
-        cert: &mut DisproofCertificate,
-        failed: &mut HashSet<ExactBoardKey>,
-        on_stack: &mut HashSet<ExactBoardKey>,
-        ctl: &mut Control,
-        depth: usize,
-    ) -> Result<bool, StopReason> {
-        if depth > MAX_EXTRACT_DEPTH {
-            // Depth-capped failure (finding F1): soundness is
-            // unaffected (extraction success proves nothing without
-            // verification); only completeness is lost, degrading the
-            // verdict to Unknown.
-            return Ok(false);
-        }
-        ctl.step()?;
-        let cert_bytes = disproof_cert_bytes(cert)
-            .saturating_add(
-                failed
-                    .len()
-                    .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
-            )
-            .saturating_add(
-                on_stack
-                    .len()
-                    .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
+/// Extract a positional defender strategy (`DisproofCertificate`) using a
+/// caller-supplied guidance priority `or_priority` (smaller value = tried first)
+/// to order candidate evasions. Guidance affects ordering only; the resulting
+/// certificate must always be verified independently with
+/// [`verify_disproof_certificate`].
+pub(crate) fn extract_disproof_certificate_guided<F>(
+    root: &Board,
+    ctl: &mut Control,
+    mut or_priority: F,
+) -> Result<Option<DisproofCertificate>, StopReason>
+where
+    F: FnMut(&Board) -> u32,
+{
+    let mut cert = DisproofCertificate {
+        attacker: root.turn,
+        choices: HashMap::new(),
+        or_nodes: HashSet::new(),
+        and_nodes: HashSet::new(),
+    };
+    let mut failed: HashSet<ExactBoardKey> = HashSet::new();
+    let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+    let mut work = root.clone();
+    let ok = extract_disproof_rec_guided(
+        &mut work,
+        true,
+        &mut cert,
+        &mut failed,
+        &mut on_stack,
+        ctl,
+        0,
+        &mut or_priority,
+    )?;
+    Ok(if ok { Some(cert) } else { None })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_disproof_rec_guided<F>(
+    board: &mut Board,
+    is_or: bool,
+    cert: &mut DisproofCertificate,
+    failed: &mut HashSet<ExactBoardKey>,
+    on_stack: &mut HashSet<ExactBoardKey>,
+    ctl: &mut Control,
+    depth: usize,
+    or_priority: &mut F,
+) -> Result<bool, StopReason>
+where
+    F: FnMut(&Board) -> u32,
+{
+    if depth > MAX_EXTRACT_DEPTH {
+        // Depth-capped failure (finding F1): soundness is
+        // unaffected (extraction success proves nothing without
+        // verification); only completeness is lost, degrading the
+        // verdict to Unknown.
+        return Ok(false);
+    }
+    ctl.step()?;
+    let cert_bytes = disproof_cert_bytes(cert)
+        .saturating_add(
+            failed
+                .len()
+                .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
+        )
+        .saturating_add(
+            on_stack
+                .len()
+                .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
+        );
+    ctl.check_memory(cert_bytes)?;
+    let key = ExactBoardKey::from_board(board);
+    if (is_or && cert.or_nodes.contains(&key)) || (!is_or && cert.and_nodes.contains(&key)) {
+        return Ok(true);
+    }
+    if failed.contains(&key) {
+        return Ok(false);
+    }
+    if on_stack.contains(&key) {
+        // Coinductive assumption: a cycle back to an ancestor is a
+        // candidate repetition line. The assumption is only ever
+        // discharged by the independent certificate verification;
+        // extraction success alone proves nothing.
+        return Ok(true);
+    }
+    on_stack.insert(key);
+    let ok = if is_or {
+        let mut all = true;
+        for mv in checking_moves(board) {
+            let undo = board.make_move(mv);
+            let sub = extract_disproof_rec_guided(
+                board,
+                false,
+                cert,
+                failed,
+                on_stack,
+                ctl,
+                depth + 1,
+                or_priority,
             );
-        ctl.check_memory(cert_bytes)?;
-        let key = ExactBoardKey::from_board(board);
-        if (is_or && cert.or_nodes.contains(&key)) || (!is_or && cert.and_nodes.contains(&key)) {
-            return Ok(true);
+            board.unmake_move(mv, undo);
+            if !sub? {
+                all = false;
+                break;
+            }
         }
-        if failed.contains(&key) {
-            return Ok(false);
-        }
-        if on_stack.contains(&key) {
-            // Coinductive assumption: a cycle back to an ancestor is a
-            // candidate repetition line. The assumption is only ever
-            // discharged by the independent certificate verification;
-            // extraction success alone proves nothing.
-            return Ok(true);
-        }
-        on_stack.insert(key);
-        let ok = if is_or {
-            let mut all = true;
-            for mv in checking_moves(board) {
-                let undo = board.make_move(mv);
-                let sub =
-                    self.extract_disproof_rec(board, false, cert, failed, on_stack, ctl, depth + 1);
-                board.unmake_move(mv, undo);
-                if !sub? {
-                    all = false;
-                    break;
-                }
-            }
-            all
-        } else {
-            let (real, inter) = evasion_moves(board);
-            let mut evasions: Vec<Move> = real;
-            evasions.extend(inter);
-            // Guidance: evasions whose child the TT currently reports as
-            // disproven first, then the rest. Ordering only; every
-            // candidate is still fully explored on failure.
-            let mut ordered: Vec<Move> = Vec::with_capacity(evasions.len());
-            let mut rest: Vec<Move> = Vec::new();
-            for mv in evasions {
-                let undo = board.make_move(mv);
-                let guided = matches!(
-                    self.tt
-                        .lookup(board, self.attacker_color, true, self.use_dominance),
-                    LookupHit::Disproven { .. }
-                );
-                board.unmake_move(mv, undo);
-                if guided {
-                    ordered.push(mv);
-                } else {
-                    rest.push(mv);
-                }
-            }
-            ordered.extend(rest);
-            let mut chosen = None;
-            for mv in ordered {
-                let undo = board.make_move(mv);
-                let sub =
-                    self.extract_disproof_rec(board, true, cert, failed, on_stack, ctl, depth + 1);
-                board.unmake_move(mv, undo);
-                if sub? {
-                    chosen = Some(mv);
-                    break;
-                }
-            }
-            match chosen {
-                Some(mv) => {
-                    cert.choices.insert(key, mv);
-                    true
-                }
-                None => false,
-            }
-        };
-        on_stack.remove(&key);
-        if ok {
-            if is_or {
-                cert.or_nodes.insert(key);
+        all
+    } else {
+        let (real, inter) = evasion_moves(board);
+        let mut evasions: Vec<Move> = real;
+        evasions.extend(inter);
+        // Guidance: prefer evasions that immediately close a cycle (`on_stack`)
+        // or merge into an already-certified OR position (`cert.or_nodes`),
+        // then TT-proven disproofs, then non-drop evasions (which avoid handing
+        // new pieces to the attacker), then drop interpositions, ordered by
+        // `or_priority` within each tier. Ordering only; every candidate is
+        // still explored on failure.
+        let mut scored: Vec<(u8, u32, Move)> = Vec::with_capacity(evasions.len());
+        for mv in evasions {
+            let undo = board.make_move(mv);
+            let ck = ExactBoardKey::from_board(board);
+            let (tier, prio) = if cert.or_nodes.contains(&ck) || on_stack.contains(&ck) {
+                (0u8, 0u32)
+            } else if failed.contains(&ck) {
+                (4u8, u32::MAX)
             } else {
-                cert.and_nodes.insert(key);
-            }
-        } else {
-            failed.insert(key);
+                let p = or_priority(board);
+                if p == 0 {
+                    (1u8, 0u32)
+                } else if mv.from.is_some() {
+                    (2u8, p)
+                } else {
+                    (3u8, p)
+                }
+            };
+            board.unmake_move(mv, undo);
+            scored.push((tier, prio, mv));
         }
-        Ok(ok)
+        scored.sort_by_key(|&(tier, prio, _)| (tier, prio));
+        let mut chosen = None;
+        for (_, _, mv) in scored {
+            let undo = board.make_move(mv);
+            let sub = extract_disproof_rec_guided(
+                board,
+                true,
+                cert,
+                failed,
+                on_stack,
+                ctl,
+                depth + 1,
+                or_priority,
+            );
+            board.unmake_move(mv, undo);
+            if sub? {
+                chosen = Some(mv);
+                break;
+            }
+        }
+        match chosen {
+            Some(mv) => {
+                cert.choices.insert(key, mv);
+                true
+            }
+            None => false,
+        }
+    };
+    on_stack.remove(&key);
+    if ok {
+        if is_or {
+            cert.or_nodes.insert(key);
+        } else {
+            cert.and_nodes.insert(key);
+        }
+    } else {
+        failed.insert(key);
     }
+    Ok(ok)
+}
 
+impl TtSolver {
     fn init_child(
         &mut self,
         board: &mut Board,
