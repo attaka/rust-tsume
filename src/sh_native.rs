@@ -103,13 +103,16 @@ fn extract_sh_native_dag_rec(
         return Ok(None);
     }
     ctl.step()?;
+    let std_hands = crate::proof::hands_within_standard_bounds(board);
     let core_key = BoardCoreKey::from_board(board);
-    let cur_atk = pack_hand(board.hand(attacker));
-    let cur_def = pack_hand(board.hand(attacker.opp()));
-    if let Some(entries) = memo.get(&core_key) {
-        for &(pid, env) in entries {
-            if env.covers(cur_atk, cur_def) {
-                return Ok(Some((pid, env)));
+    if std_hands {
+        let cur_atk = pack_hand(board.hand(attacker));
+        let cur_def = pack_hand(board.hand(attacker.opp()));
+        if let Some(entries) = memo.get(&core_key) {
+            for &(pid, env) in entries {
+                if env.covers(cur_atk, cur_def) {
+                    return Ok(Some((pid, env)));
+                }
             }
         }
     }
@@ -240,10 +243,12 @@ fn extract_sh_native_dag_rec(
     };
 
     on_stack.remove(&key);
-    if let Ok(Some(entry)) = out {
-        let slot = memo.entry(core_key).or_default();
-        if slot.len() < 16 {
-            slot.push(entry);
+    if std_hands {
+        if let Ok(Some(entry)) = out {
+            let slot = memo.entry(core_key).or_default();
+            if slot.len() < 16 {
+                slot.push(entry);
+            }
         }
     }
     out

@@ -43,7 +43,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SH_INF: u16 = i16::MAX as u16; // 32767, matches shtsume INFINATE = SHRT_MAX
-const SH_PROOF_MAX: u16 = 256;
 const SH_MAX_DEPTH: u16 = 2000;
 const MAX_EXTRACT_DEPTH: usize = 2048;
 
@@ -1489,13 +1488,16 @@ impl ShRustSolver {
             return Ok(None);
         }
         ctl.step()?;
+        let std_hands = crate::proof::hands_within_standard_bounds(board);
         let core_key = BoardCoreKey::from_board(board);
-        let cur_atk = pack_hand(board.hand(self.attacker));
-        let cur_def = pack_hand(board.hand(self.attacker.opp()));
-        if let Some(entries) = memo.get(&core_key) {
-            for &(pid, env) in entries {
-                if env.covers(cur_atk, cur_def) {
-                    return Ok(Some((pid, env)));
+        if std_hands {
+            let cur_atk = pack_hand(board.hand(self.attacker));
+            let cur_def = pack_hand(board.hand(self.attacker.opp()));
+            if let Some(entries) = memo.get(&core_key) {
+                for &(pid, env) in entries {
+                    if env.covers(cur_atk, cur_def) {
+                        return Ok(Some((pid, env)));
+                    }
                 }
             }
         }
@@ -1578,7 +1580,7 @@ impl ShRustSolver {
                 self.nodes = 0;
                 self.aborted = false;
                 let th = ShTData {
-                    pn: SH_PROOF_MAX - 1,
+                    pn: SH_INF - 1,
                     dn: SH_INF - 1,
                     sh: SH_MAX_DEPTH,
                 };
@@ -1616,10 +1618,12 @@ impl ShRustSolver {
         };
 
         on_stack.remove(&key);
-        if let Ok(Some(entry)) = out {
-            let slot = memo.entry(core_key).or_default();
-            if slot.len() < 16 {
-                slot.push(entry);
+        if std_hands {
+            if let Ok(Some(entry)) = out {
+                let slot = memo.entry(core_key).or_default();
+                if slot.len() < 16 {
+                    slot.push(entry);
+                }
             }
         }
         out
@@ -1729,7 +1733,7 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
     };
     let mut work = board.clone();
     let root_th = ShTData {
-        pn: SH_PROOF_MAX - 1,
+        pn: SH_INF - 1,
         dn: SH_INF - 1,
         sh: SH_MAX_DEPTH,
     };
