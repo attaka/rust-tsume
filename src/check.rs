@@ -1,5 +1,6 @@
 //! Independent composition-completeness check, separated from solving
-//! (REQ-001), with a conservative completeness classification (REQ-005).
+//! (REQ-001), with a conservative completeness classification (REQ-005) and
+//! versioned convention rulesets + separated mate-length reporting (REQ-003).
 //!
 //! `solve` answers "is there a mate, and how long?"; `check` answers
 //! "is this a complete, defect-free work?". The two are deliberately kept
@@ -7,8 +8,36 @@
 //! never be confused with the (already certified) solve result.
 
 use crate::board::{Board, Move};
+use crate::convention::{
+    CertificateRef, ConventionNote, ConventionRuleset, LengthBreakdown, SameLengthSurplusPolicy,
+    VariableLengthPolicy,
+};
 use crate::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome};
+use crate::movegen::is_mated;
 use crate::sakui::DefenderUniqueness;
+
+/// Three-valued mate outcome preserved independently of completeness
+/// classification so proven `NoMate` is never conflated with `Unknown`
+/// (resource/budget exhaustion).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MateStatus {
+    /// A forced mate was proven and independently verified by covering `ProofDag`.
+    ProvenMate,
+    /// Search concluded no mate exists (disproof).
+    NoMate,
+    /// Mate status could not be established within the resource budget.
+    Unknown,
+}
+
+impl MateStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProvenMate => "proven_mate",
+            Self::NoMate => "no_mate",
+            Self::Unknown => "unknown",
+        }
+    }
+}
 
 /// Completeness status of a position treated as a composed mate problem.
 ///
@@ -26,7 +55,9 @@ pub enum Completeness {
     /// Full-domain verification finished with no defect.
     Complete,
     /// The solution holds and no defect was proven, but full-domain
-    /// completeness is not established (alternative checking is bounded).
+    /// completeness is not established (alternative checking is bounded and
+    /// convention criteria such as variable-length defences remain
+    /// undetermined/unchecked).
     CompleteWithNotes,
     /// At least one defect was proven.
     Incomplete,
@@ -46,7 +77,10 @@ pub enum Defect {
     /// *shorter* is a normal variation and is reported separately via
     /// [`CheckResult::variations`], not as a defect.
     NonLimitedDefence,
-    /// The attacker still holds pieces at the mating leaf (駒余り).
+    /// The attacker still holds pieces at the mating leaf on the main line
+    /// (`本手順駒余り`). Kept distinct from same-length alternative surplus
+    /// hand (`同手数駒余り`), which is governed by
+    /// [`ConventionRuleset::same_length_surplus_hand`].
     SurplusHand,
 }
 
@@ -59,7 +93,8 @@ pub struct Solution {
     /// operational derivation (not certified); reported as
     /// `nominal_certified=uncertified` at the CLI.
     pub nominal_len: usize,
-    /// Whether [`Solution::nominal_len`] is certified. Always `false` for the
+    /// Whether [`Solution::nominal_len`] is certified, derived directly from
+    /// [`LengthBreakdown::composition_evaluated`]. Always `false` for the
     /// current operational derivation (C2 naming: `nominal_certified`).
     pub nominal_certified: bool,
     /// Proven forced-mate upper bound under strict (mudaai-allowing) rules
@@ -67,6 +102,14 @@ pub struct Solution {
     /// futile interpositions lengthen the strict value (REQ-003: report both
     /// separately).
     pub proven_bound_strict: usize,
+    /// Separated strict, mudaai-excluded, and composition-evaluated lengths
+    /// with explicit claim kinds, bounds, certification status, applied rules,
+    /// and certificate references (REQ-003).
+    pub lengths: LengthBreakdown,
+    /// Whether composer intent (`作者の意図`) is asserted, derived directly
+    /// from [`ConventionRuleset::author_intent`]. Always `false` for
+    /// board-only derivation (REQ-003).
+    pub author_intent_asserted: bool,
 }
 
 /// What the check could *not* verify, surfaced explicitly (REQ-005: unverified
@@ -85,12 +128,21 @@ pub struct Unverified {
     /// `alt_budget` (`SakuiFlags::defender_uniqueness == Undetermined`). In
     /// that case the absence of [`Defect::NonLimitedDefence`] is not proven.
     pub defender_uniqueness_undetermined: bool,
+    /// True when the applied [`ConventionRuleset`] contains at least one
+    /// undetermined policy (such as `variable_length_defence == Undetermined`).
+    pub convention_policy_undetermined: bool,
 }
 
 /// A completed check: the solution and the completeness assessment are
-/// separate fields so they can be reported independently (REQ-001).
+/// separate fields so they can be reported independently (REQ-001), and the
+/// versioned [`ConventionRuleset`] applied to composition evaluation is
+/// recorded explicitly (REQ-003).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckResult {
+    /// Three-valued mate outcome (`ProvenMate` / `NoMate` / `Unknown`),
+    /// preserved separately from completeness so disproof and timeout are
+    /// never conflated.
+    pub mate_status: MateStatus,
     /// Solve result, when a mate was proven.
     pub solution: Option<Solution>,
     /// Completeness assessment.
@@ -104,17 +156,50 @@ pub struct CheckResult {
     pub variations: bool,
     /// Explicit record of unverified ranges (REQ-005).
     pub unverified: Unverified,
+    /// Versioned convention ruleset applied to composition evaluation (REQ-003).
+    pub ruleset: ConventionRuleset,
+    /// Explicit convention notes (non-defect policy observations, undetermined
+    /// convention criteria, unchecked convention domains, and the board-only
+    /// author-intent disclaimer).
+    pub convention_notes: Vec<ConventionNote>,
 }
 
-/// Classify proven derivation flags into defects (REQ-005: a detection fact is
-/// not a defect by itself).
+fn ruleset_notes(ruleset: &ConventionRuleset) -> Vec<ConventionNote> {
+    let mut notes = Vec::new();
+    match ruleset.same_length_surplus_hand {
+        SameLengthSurplusPolicy::Undetermined => {
+            notes.push(ConventionNote::SameLengthSurplusPolicyUndetermined);
+        }
+        SameLengthSurplusPolicy::Defect | SameLengthSurplusPolicy::AllowedNote => {
+            notes.push(ConventionNote::SameLengthSurplusNotChecked);
+        }
+    }
+    match ruleset.variable_length_defence {
+        VariableLengthPolicy::Undetermined => {
+            notes.push(ConventionNote::VariableLengthPolicyUndetermined);
+        }
+        VariableLengthPolicy::Defect | VariableLengthPolicy::AllowedNote => {
+            notes.push(ConventionNote::VariableLengthNotChecked);
+        }
+    }
+    notes.push(ConventionNote::AuthorIntentNotAssertedFromBoard);
+    notes
+}
+
+/// Classify proven derivation flags into defects and convention notes under an
+/// explicit, versioned [`ConventionRuleset`] (REQ-003 / REQ-005).
 ///
-/// `NonLimitedDefence` is decided by [`SakuiFlags::defender_uniqueness`], not by
-/// [`SakuiFlags::variations`]: `variations` also counts *shorter* defender
-/// alternatives, which are normal composition variations. Mapping `variations`
-/// to a defect misclassified z082-type works (Issue #128). An `Undetermined`
-/// uniqueness is unproven and must never become a defect.
-fn classify_defects(flags: &SakuiFlags) -> Vec<Defect> {
+/// - `NonLimitedDefence` is decided by [`SakuiFlags::defender_uniqueness`],
+///   not by [`SakuiFlags::variations`]: `variations` also counts *shorter*
+///   defender alternatives, which are normal composition variations.
+/// - `flags.surplus` is main-line surplus hand (`本手順駒余り`), which is
+///   always [`Defect::SurplusHand`]. Same-length alternative surplus hand
+///   (`同手数駒余り`, governed by `ruleset.same_length_surplus_hand`) is
+///   tracked separately via [`ConventionNote`] until dedicated checking exists.
+pub fn classify_defects_with_ruleset(
+    flags: &SakuiFlags,
+    ruleset: &ConventionRuleset,
+) -> (Vec<Defect>, Vec<ConventionNote>) {
     let mut defects = Vec::new();
     if flags.tsumekawari {
         defects.push(Defect::SideSolution);
@@ -125,28 +210,66 @@ fn classify_defects(flags: &SakuiFlags) -> Vec<Defect> {
     if flags.surplus {
         defects.push(Defect::SurplusHand);
     }
-    defects
+    let notes = ruleset_notes(ruleset);
+    (defects, notes)
 }
 
-/// Check the completeness of a position.
+#[cfg(test)]
+fn classify_defects(flags: &SakuiFlags) -> Vec<Defect> {
+    classify_defects_with_ruleset(flags, &ConventionRuleset::DEFAULT).0
+}
+
+/// Check the completeness of a position under [`ConventionRuleset::DEFAULT`].
 ///
 /// This reuses the solver-derived composed line and alternative verdicts
 /// ([`crate::derive::derive_sakui`]) and reclassifies them under the
 /// completeness contract above. The solve result and the completeness
 /// assessment are returned separately.
 pub fn check_composition(board: &Board, node_limit: u64, alt_budget: u64) -> CheckResult {
+    check_composition_with_ruleset(board, node_limit, alt_budget, &ConventionRuleset::DEFAULT)
+}
+
+/// Check the completeness of a position under an explicit, versioned
+/// [`ConventionRuleset`] separated from search (REQ-003).
+pub fn check_composition_with_ruleset(
+    board: &Board,
+    node_limit: u64,
+    alt_budget: u64,
+    ruleset: &ConventionRuleset,
+) -> CheckResult {
     match derive_sakui(board, node_limit, alt_budget) {
-        DeriveOutcome::NoMate | DeriveOutcome::Unknown => CheckResult {
+        DeriveOutcome::NoMate => CheckResult {
+            mate_status: MateStatus::NoMate,
             solution: None,
             completeness: Completeness::Unknown,
             defects: Vec::new(),
             variations: false,
-            unverified: Unverified::default(),
+            unverified: Unverified {
+                convention_policy_undetermined: ruleset.has_undetermined_policy(),
+                ..Unverified::default()
+            },
+            ruleset: *ruleset,
+            convention_notes: ruleset_notes(ruleset),
+        },
+        DeriveOutcome::Unknown => CheckResult {
+            mate_status: MateStatus::Unknown,
+            solution: None,
+            completeness: Completeness::Unknown,
+            defects: Vec::new(),
+            variations: false,
+            unverified: Unverified {
+                convention_policy_undetermined: ruleset.has_undetermined_policy(),
+                ..Unverified::default()
+            },
+            ruleset: *ruleset,
+            convention_notes: ruleset_notes(ruleset),
         },
         DeriveOutcome::Derived(d) => {
-            let defects = classify_defects(&d.flags);
+            let (defects, convention_notes) = classify_defects_with_ruleset(&d.flags, ruleset);
             let completeness = if defects.is_empty() {
-                // No defect proven, but the alternative check is bounded, so
+                // No defect proven, but the alternative check is bounded (and
+                // convention rules such as variable-length / same-length
+                // surplus criteria remain undetermined/unchecked), so
                 // full-domain completeness is not established (REQ-005:
                 // "Complete" requires every required verification to finish).
                 Completeness::CompleteWithNotes
@@ -160,12 +283,26 @@ pub fn check_composition(board: &Board, node_limit: u64, alt_budget: u64) -> Che
                 .chain(&d.report.attackers)
                 .map(|a| a.unknown_alternatives)
                 .sum();
+            let nominal_len = d.line.len();
+            let root_is_attacker_not_mated = !is_mated(board);
+            let cert_ref = CertificateRef::covering_proof_dag(d.proof_dag_nodes);
+            let lengths = LengthBreakdown::from_derived(
+                d.bound,
+                nominal_len,
+                root_is_attacker_not_mated,
+                cert_ref,
+                ruleset,
+            );
+            let nominal_certified = lengths.composition_evaluated.certification.is_certified();
             CheckResult {
+                mate_status: MateStatus::ProvenMate,
                 solution: Some(Solution {
-                    nominal_len: d.line.len(),
-                    nominal_certified: false,
+                    nominal_len,
+                    nominal_certified,
                     line: d.line,
                     proven_bound_strict: d.bound,
+                    lengths,
+                    author_intent_asserted: ruleset.author_intent.asserts_intent(),
                 }),
                 completeness,
                 defects,
@@ -175,7 +312,10 @@ pub fn check_composition(board: &Board, node_limit: u64, alt_budget: u64) -> Che
                     unknown_alternatives,
                     defender_uniqueness_undetermined: d.flags.defender_uniqueness
                         == DefenderUniqueness::Undetermined,
+                    convention_policy_undetermined: ruleset.has_undetermined_policy(),
                 },
+                ruleset: *ruleset,
+                convention_notes,
             }
         }
     }
@@ -217,5 +357,35 @@ mod tests {
     fn undetermined_uniqueness_is_not_a_defect() {
         let f = flags(true, DefenderUniqueness::Undetermined);
         assert!(classify_defects(&f).is_empty());
+    }
+
+    #[test]
+    fn mainline_surplus_is_always_defect_and_same_length_surplus_is_tracked_separately() {
+        let mut f = flags(false, DefenderUniqueness::Unique);
+        f.surplus = true;
+
+        let (defects_default, notes_default) =
+            classify_defects_with_ruleset(&f, &ConventionRuleset::DEFAULT);
+        assert_eq!(defects_default, vec![Defect::SurplusHand]);
+        assert!(notes_default.contains(&ConventionNote::SameLengthSurplusNotChecked));
+        assert!(notes_default.contains(&ConventionNote::VariableLengthPolicyUndetermined));
+        assert!(notes_default.contains(&ConventionNote::AuthorIntentNotAssertedFromBoard));
+
+        // Even under SURPLUS_ALLOWED_NOTE (which governs 同手数駒余り),
+        // main-line surplus hand (本手順駒余り) remains Defect::SurplusHand.
+        let (defects_note, notes_note) =
+            classify_defects_with_ruleset(&f, &ConventionRuleset::SURPLUS_ALLOWED_NOTE);
+        assert_eq!(defects_note, vec![Defect::SurplusHand]);
+        assert!(notes_note.contains(&ConventionNote::SameLengthSurplusNotChecked));
+        assert!(notes_note.contains(&ConventionNote::VariableLengthPolicyUndetermined));
+        assert!(notes_note.contains(&ConventionNote::AuthorIntentNotAssertedFromBoard));
+
+        let undetermined_ruleset = ConventionRuleset {
+            same_length_surplus_hand: SameLengthSurplusPolicy::Undetermined,
+            ..ConventionRuleset::DEFAULT
+        };
+        let (defects_und, notes_und) = classify_defects_with_ruleset(&f, &undetermined_ruleset);
+        assert_eq!(defects_und, vec![Defect::SurplusHand]);
+        assert!(notes_und.contains(&ConventionNote::SameLengthSurplusPolicyUndetermined));
     }
 }
