@@ -46,6 +46,7 @@ use crate::control::Control;
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
 
 fn all_evasions(board: &Board) -> Vec<Move> {
+    debug_assert!(crate::movegen::in_check(board, board.turn));
     let (mut real, inters) = evasion_moves(board);
     real.extend(inters);
     real
@@ -1144,6 +1145,40 @@ pub fn equal_length_variations(analysis: &LineAnalysis) -> Vec<(usize, Move)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod evasion_equivalence_tests {
+    use super::*;
+    use crate::movegen::legal_moves;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_evasions_matches_legal_moves_across_check_types() {
+        let positions = [
+            // Single check with drop and board interpositions
+            "4k4/9/9/9/9/9/4R4/9/4K4 w 2p2g 1",
+            // Double check (king must move, no interpositions)
+            "4k4/9/3B5/9/9/9/4R4/9/4K4 w g 1",
+            // Pinned defender piece near king (5b gold pinned by 5e rook, while 3c bishop checks 5a)
+            "4k4/4g4/6B2/9/4R4/9/9/9/4K4 w - 1",
+            // Check by rook with defender pawn available for interposition
+            "4k4/9/9/9/4R4/9/9/9/4K4 w p 1",
+        ];
+        for sfen in positions {
+            let b = Board::from_sfen(sfen).unwrap();
+            assert!(
+                crate::movegen::in_check(&b, b.turn),
+                "precondition: {sfen} must be in check"
+            );
+            let evs = all_evasions(&b);
+            let leg = legal_moves(&b);
+            let ev_set: HashSet<Move> = evs.iter().copied().collect();
+            let leg_set: HashSet<Move> = leg.iter().copied().collect();
+            assert_eq!(evs.len(), ev_set.len(), "duplicate evasions on {sfen}");
+            assert_eq!(ev_set, leg_set, "mismatch vs legal_moves on {sfen}");
+        }
+    }
 }
 
 /// Three-valued defender uniqueness of a line analysis.
