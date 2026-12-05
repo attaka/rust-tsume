@@ -1892,6 +1892,17 @@ pub fn minimize_strict_mate_with_bounds(
         }
     }
 
+    // Allocate the bounded-search TT once across all 2-ply shortening
+    // iterations instead of zero-allocating ~100 MiB and discarding every
+    // learned `disproven_len` / `proven_len` / `best_mv` entry per iteration.
+    // Soundness: every slot carries explicit `proven_len`, `disproven_len`,
+    // and `est_rem`; `lookup_keys` only returns terminal hits when
+    // `plen <= rem` or `dlen >= rem`, and only returns undecided `Exact` hits
+    // when `est_rem == rem`. Advancing `generation` each iteration ages out
+    // stale undecided entries naturally while preserving all terminal bounds.
+    let mut tt = shortest_tt::BoundedTt::with_clusters(min_tt_clusters());
+    shortest_tt::seed_bounds_into_tt(bounds, &mut tt, use_guidance);
+
     // Main KH loop: first obtain a verified proof at `norm_ub` if none was
     // valid on entry, then repeatedly probe `best_plies - 2`.
     let mut need_initial_verify = best_proof.is_none();
@@ -1930,6 +1941,9 @@ pub fn minimize_strict_mate_with_bounds(
         };
 
         let rem = MateLen::from_plies(target_plies);
+        if stats.iterations > 0 {
+            tt.next_generation();
+        }
         stats.iterations += 1;
 
         // BoundedTtDfpn (Stage 6 port, `shortest_tt.rs`): cluster-TT bounded
@@ -1945,8 +1959,6 @@ pub fn minimize_strict_mate_with_bounds(
         //   copies SharedBounds entries verbatim (never widened).
         // - Proof soundness does not rely on the TT search: extracted DAGs
         //   go through the same independent check/verify below.
-        let mut tt = shortest_tt::BoundedTt::with_clusters(min_tt_clusters());
-        shortest_tt::seed_bounds_into_tt(bounds, &mut tt, use_guidance);
         let mut solver = shortest_tt::BoundedTtDfpn::new(&mut tt, bounds, use_guidance, ctl);
         let res = solver.solve(board, true, rem);
         let (
@@ -2089,20 +2101,25 @@ pub fn minimize_strict_mate_with_bounds(
             best_proof = Some(Arc::clone(&dag));
             need_initial_verify = false;
 
-            if let Ok(Some(hints)) = index_proof_dag_controlled(board, &dag, attacker, solver.ctl) {
+            drop(solver);
+            if let Ok(Some(hints)) = index_proof_dag_controlled(board, &dag, attacker, ctl) {
+                let use_dom = bounds.use_dominance();
                 for (k, h) in hints {
-                    solver.bounds.record_proven(
+                    bounds.record_proven(
                         k,
                         MateLen::from_plies(h.exact_plies),
                         Some((Arc::clone(&dag), h.proof_id, h.attack_move)),
                     );
+                    if use_guidance {
+                        tt.seed_proof_entry(attacker, use_dom, &k, h.exact_plies, h.attack_move);
+                    }
                 }
             }
             if best_plies == 1 {
                 if let (Some(pv), Some(proof_dag)) = (best_pv.clone(), best_proof.clone()) {
                     if verify_pv_for(board, &pv, attacker) {
-                        stats.disproof_entries = solver.bounds.disproof_entries();
-                        stats.proof_entries = solver.bounds.proof_entries();
+                        stats.disproof_entries = bounds.disproof_entries();
+                        stats.proof_entries = bounds.proof_entries();
                         return ShortestOutcome::ExactMinimal {
                             strict_plies: 1,
                             pv,
