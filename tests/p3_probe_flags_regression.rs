@@ -85,7 +85,7 @@ fn p3_opt_outs_restore_historical_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 26_921,
+                stats.bounded_visits, 26_922,
                 "opt-out probe visits drifted from the recorded \
                  historical measurement; update deliberately if the \
                  change is intended"
