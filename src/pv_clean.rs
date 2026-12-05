@@ -402,7 +402,7 @@ struct LineSearch<'a> {
     /// shortcut layer. Only conclusive answers and budget-exhausted
     /// negatives are stored; both are safe to reuse within one
     /// `clean_pv` call (see `fm`).
-    fm_cache: HashMap<(u64, u8), bool>,
+    fm_cache: HashMap<(u64, usize), bool>,
     /// (board key, plies left) -> exact-length line failure memo
     line_fail: HashSet<(u64, u8)>,
     /// board key -> DAG longest-path value (FM shortcut)
@@ -556,7 +556,7 @@ impl<'a> LineSearch<'a> {
     /// negative transfers. `Unknown` (budget / stop) counts as
     /// inadmissible and, once the stage budget is spent, aborts the
     /// stage.
-    fn fm(&mut self, board: &Board, k: u8) -> bool {
+    fn fm(&mut self, board: &Board, k: usize) -> bool {
         if self.aborted {
             return false;
         }
@@ -567,7 +567,7 @@ impl<'a> LineSearch<'a> {
             return false;
         }
         if let Some(&v) = self.pos_value.get(&board.key()) {
-            if v <= k as usize {
+            if v <= k {
                 return true;
             }
         }
@@ -581,7 +581,7 @@ impl<'a> LineSearch<'a> {
         }
         let remaining = self.node_budget - self.nodes;
         self.oracle.node_limit = self.query_node_limit.min(remaining).max(1);
-        let (result, used) = match self.oracle.solve_defender(board, k as usize) {
+        let (result, used) = match self.oracle.solve_defender(board, k) {
             SolveResult::Mate { nodes, .. } => (true, nodes),
             SolveResult::NoMateWithinDepth { nodes } => (false, nodes),
             SolveResult::Unknown { nodes } => (false, nodes),
@@ -659,10 +659,7 @@ impl<'a> LineSearch<'a> {
                 // within the root proof's pace: the bound minus the
                 // plies consumed up to and including this move.
                 let depth = self.target_len - k as usize;
-                let fm_k = self
-                    .root_bound
-                    .saturating_sub(depth + 1)
-                    .min(u8::MAX as usize) as u8;
+                let fm_k = self.root_bound.saturating_sub(depth + 1);
                 if !self.fm(&next, fm_k) {
                     if self.aborted {
                         break;
