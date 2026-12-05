@@ -43,7 +43,13 @@
 
 use crate::board::{Board, Move};
 use crate::control::Control;
-use crate::movegen::{checking_moves, is_mated, legal_moves};
+use crate::movegen::{checking_moves, evasion_moves, is_mated};
+
+fn all_evasions(board: &Board) -> Vec<Move> {
+    let (mut real, inters) = evasion_moves(board);
+    real.extend(inters);
+    real
+}
 use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo, verify_line_modulo_controlled};
 use crate::solver::{SolveResult, Solver};
 use std::collections::HashMap;
@@ -229,7 +235,7 @@ fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
         return Verdict::Unknown;
     }
     let mut saw_unknown = false;
-    for d in legal_moves(board) {
+    for d in all_evasions(board) {
         let child = board.apply(d);
         match attacker_mates(&child, plies - 1, ctx) {
             Verdict::Yes => {}
@@ -397,7 +403,7 @@ fn decide_defender_node(
         return Verdict::No;
     }
     let mut saw_unknown = false;
-    for d in legal_moves(board) {
+    for d in all_evasions(board) {
         let child = board.apply(d);
         let mut ctx = Ctx::new(fast_budget);
         let fast_verdict = attacker_mates(&child, nominal_at_parent - 1, &mut ctx);
@@ -703,7 +709,7 @@ fn verify_sakui_impl(
         let ply_budget = plan.budget_for(i + 1);
         let budget = ply_budget.fast_nodes;
         if i % 2 == 1 {
-            let alts: Vec<Move> = legal_moves(pos)
+            let alts: Vec<Move> = all_evasions(pos)
                 .into_iter()
                 .filter(|m| *m != line[i])
                 .collect();
@@ -1081,7 +1087,7 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                 });
             }
         } else {
-            for mv in legal_moves(pos) {
+            for mv in all_evasions(pos) {
                 if mv == line[i] {
                     continue;
                 }
