@@ -88,7 +88,7 @@ fn p3_defaults_on_keep_adopted_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 13_859,
+                stats.bounded_visits, 13_860,
                 "default-path probe visits drifted; if this change is \
                  deliberate, update the anchor and the PR record"
             );

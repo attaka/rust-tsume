@@ -328,9 +328,16 @@ pub(super) fn clamp_cluster_count(requested: usize) -> usize {
     requested.min(MAX_TT_CLUSTERS).next_power_of_two().max(64)
 }
 
+/// Initial cluster count for adaptive `BoundedTt` growth (2,048 clusters ×
+/// 384 B = 768 KiB, 16,384 slots). Tables start small so trivial/mid-length
+/// problems do not allocate ~96 MiB upfront, and double in place at 50% load
+/// up to `max_clusters`.
+const INITIAL_TT_CLUSTERS: usize = 1 << 11;
+
 pub(super) struct BoundedTt {
     clusters: Vec<BCluster>,
     mask: usize,
+    max_clusters: usize,
     generation: u8,
     stored_entries: usize,
     /// H-S2/S2-A: aggregation operator for this table (`None` =
@@ -349,16 +356,73 @@ impl BoundedTt {
     }
 
     fn with_clusters_op(num_clusters: usize, s2a_op: Option<S2aOp>) -> Self {
-        let n = clamp_cluster_count(num_clusters);
+        let max_n = clamp_cluster_count(num_clusters);
+        assert!(
+            max_n >= 1 && max_n.is_power_of_two(),
+            "max_clusters must be a power of two"
+        );
+        let init_n = max_n.min(INITIAL_TT_CLUSTERS);
         Self {
-            clusters: vec![BCluster::default(); n],
-            mask: n - 1,
+            clusters: vec![BCluster::default(); init_n],
+            mask: init_n - 1,
+            max_clusters: max_n,
             generation: 0,
             stored_entries: 0,
             s2a_op,
             agg_hits: std::cell::Cell::new(0),
             agg_folds: 0,
             agg_converts: 0,
+        }
+    }
+
+    /// Lossless in-place power-of-two table doubling.
+    ///
+    /// Every valid entry in `clusters[i]` (`0 <= i < old_n`) stores raw
+    /// unshifted `key_lo: u64` in `tags[w]` with `(tag as usize) & (old_n - 1) == i`,
+    /// so under `new_mask = (old_n * 2) - 1` it maps to either `i` or `i + old_n`.
+    /// Splitting each cluster into `i` and the freshly zeroed `i + old_n` loses
+    /// zero entries and degrades gracefully if reservation fails under OOM.
+    #[cold]
+    fn grow_in_place(&mut self) {
+        let old_n = self.clusters.len();
+        let Some(new_n) = old_n.checked_mul(2) else {
+            self.max_clusters = old_n;
+            return;
+        };
+        if new_n > self.max_clusters {
+            return;
+        }
+        debug_assert!(old_n.is_power_of_two() && new_n.is_power_of_two());
+        if self.clusters.try_reserve_exact(old_n).is_err() {
+            self.max_clusters = old_n;
+            return;
+        }
+        self.clusters.resize(new_n, BCluster::default());
+        self.mask = new_n - 1;
+        for i in 0..old_n {
+            let old = self.clusters[i];
+            let mut lo = BCluster::default();
+            let mut hi = BCluster::default();
+            let mut lo_len = 0usize;
+            let mut hi_len = 0usize;
+            for w in 0..B_CLUSTER_WAYS {
+                let slot = old.slots[w];
+                if !slot.valid() {
+                    continue;
+                }
+                let tag = old.tags[w];
+                if ((tag as usize) & old_n) == 0 {
+                    lo.tags[lo_len] = tag;
+                    lo.slots[lo_len] = slot;
+                    lo_len += 1;
+                } else {
+                    hi.tags[hi_len] = tag;
+                    hi.slots[hi_len] = slot;
+                    hi_len += 1;
+                }
+            }
+            self.clusters[i] = lo;
+            self.clusters[i + old_n] = hi;
         }
     }
 
@@ -543,6 +607,11 @@ impl BoundedTt {
         best_mv: Option<Move>,
         use_dominance: bool,
     ) {
+        if self.clusters.len() < self.max_clusters
+            && self.stored_entries.saturating_mul(4) >= self.clusters.len() * B_CLUSTER_WAYS
+        {
+            self.grow_in_place();
+        }
         let idx = self.cluster_idx(key_lo);
         let gen = self.generation;
         let cluster = &mut self.clusters[idx];
@@ -2565,6 +2634,140 @@ mod tests {
         // Saturates at INF like sat_add.
         assert_eq!(agg_maxcount_value(INF, 3), INF);
         assert_eq!(agg_maxcount_value(INF - 2, 5), INF);
+    }
+
+    #[test]
+    fn adaptive_grow_in_place_preserves_all_entries_and_bounds() {
+        let max_clusters = INITIAL_TT_CLUSTERS * 4;
+        let mut tt = BoundedTt::with_clusters_op(max_clusters, None);
+        assert_eq!(tt.clusters.len(), INITIAL_TT_CLUSTERS);
+        assert_eq!(tt.max_clusters, max_clusters);
+
+        // Insert enough distinct keys to trigger at least two in-place doublings
+        // (2048 -> 4096 -> 8192 clusters) across Proven, Disproven, and Exact slots.
+        let n_entries = INITIAL_TT_CLUSTERS * B_CLUSTER_WAYS / 2 + 256;
+        for i in 1..=(n_entries as u64) {
+            let key_lo = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let key_hi = i.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let kind = i % 3;
+            match kind {
+                0 => tt.store(
+                    key_lo,
+                    key_hi,
+                    true,
+                    10,
+                    20,
+                    0,
+                    INF,
+                    MateLen::MINUS_1,
+                    MateLen::from_plies(5),
+                    MateLen::from_plies(9),
+                    1,
+                    None,
+                    false,
+                ),
+                1 => tt.store(
+                    key_lo,
+                    key_hi,
+                    false,
+                    10,
+                    20,
+                    INF,
+                    0,
+                    MateLen::from_plies(7),
+                    MateLen::UNBOUNDED_PLUS_1,
+                    MateLen::from_plies(7),
+                    1,
+                    None,
+                    false,
+                ),
+                _ => tt.store(
+                    key_lo,
+                    key_hi,
+                    true,
+                    10,
+                    20,
+                    3,
+                    11,
+                    MateLen::MINUS_1,
+                    MateLen::UNBOUNDED_PLUS_1,
+                    MateLen::from_plies(9),
+                    2,
+                    None,
+                    false,
+                ),
+            }
+        }
+
+        assert_eq!(
+            tt.clusters.len(),
+            max_clusters,
+            "table should have doubled up to max_clusters"
+        );
+        assert_eq!(tt.mask, max_clusters - 1);
+
+        // Every stored entry that was not evicted by random hash collision must
+        // remain retrievable with its exact terminal/undecided semantics.
+        let mut found = 0usize;
+        for i in 1..=(n_entries as u64) {
+            let key_lo = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let key_hi = i.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            match i % 3 {
+                0 => match tt.lookup_keys(
+                    key_lo,
+                    key_hi,
+                    10,
+                    20,
+                    true,
+                    MateLen::from_plies(9),
+                    false,
+                ) {
+                    BLookupHit::Proven { plen, .. } => {
+                        assert_eq!(plen, MateLen::from_plies(5));
+                        found += 1;
+                    }
+                    BLookupHit::Miss => {}
+                    _ => panic!("corrupted Proven slot after grow_in_place"),
+                },
+                1 => match tt.lookup_keys(
+                    key_lo,
+                    key_hi,
+                    10,
+                    20,
+                    false,
+                    MateLen::from_plies(7),
+                    false,
+                ) {
+                    BLookupHit::Disproven { dlen, .. } => {
+                        assert_eq!(dlen, MateLen::from_plies(7));
+                        found += 1;
+                    }
+                    BLookupHit::Miss => {}
+                    _ => panic!("corrupted Disproven slot after grow_in_place"),
+                },
+                _ => match tt.lookup_keys(
+                    key_lo,
+                    key_hi,
+                    10,
+                    20,
+                    true,
+                    MateLen::from_plies(9),
+                    false,
+                ) {
+                    BLookupHit::Exact { pn, dn, .. } => {
+                        assert_eq!((pn, dn), (3, 11));
+                        found += 1;
+                    }
+                    BLookupHit::Miss => {}
+                    _ => panic!("corrupted Exact slot after grow_in_place"),
+                },
+            }
+        }
+        assert_eq!(
+            found,
+            tt.stored_entries(),
+            "every stored entry must survive grow_in_place without loss or corruption"
+        );
     }
 }
 
