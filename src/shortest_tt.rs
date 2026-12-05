@@ -1,5 +1,7 @@
 use super::*;
+#[cfg(test)]
 use crate::movegen::evasion_needed_hand;
+use crate::movegen::evasion_needed_hand_mut;
 
 use crate::dfpn::order_checking_moves;
 use crate::movegen::{any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind};
@@ -1181,7 +1183,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         let mut def_need = [0u8; 7];
         for &mv in moves.as_slice() {
             let undo = board.make_move(mv);
-            let needed = evasion_needed_hand(board);
+            let needed = evasion_needed_hand_mut(board);
             board.unmake_move(mv, undo);
             match needed {
                 None => return Ok(mv),
@@ -1254,7 +1256,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 let mut p3_def_need = [0u8; 7];
                 for &cmv in &self.m3_ply1 {
                     let undo3 = board.make_move(cmv);
-                    let needed = evasion_needed_hand(board);
+                    let needed = evasion_needed_hand_mut(board);
                     board.unmake_move(cmv, undo3);
                     match needed {
                         None => {
@@ -1292,7 +1294,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     let mut p3_def_need = [0u8; 7];
                     for &cmv in &self.m3_ply1 {
                         let undo3 = board.make_move(cmv);
-                        let needed = evasion_needed_hand(board);
+                        let needed = evasion_needed_hand_mut(board);
                         board.unmake_move(cmv, undo3);
                         match needed {
                             None => {
@@ -1572,7 +1574,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
 
         if !child_is_or && rem_c <= MateLen::from_plies(1) {
             let (ba, bd) = if self.use_dominance {
-                match evasion_needed_hand(board) {
+                match evasion_needed_hand_mut(board) {
                     Some(None) => (pack_hand(&MAX_HAND), 0u32),
                     Some(Some(hk)) => {
                         let mut dn_hand = [0u8; 7];
@@ -1804,7 +1806,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 self.bounds.record_disproof(board, MateLen::from_plies(1));
             }
             let (ba, bd) = if self.use_dominance {
-                match evasion_needed_hand(board) {
+                match evasion_needed_hand_mut(board) {
                     Some(None) => (pack_hand(&MAX_HAND), 0u32),
                     Some(Some(hk)) => {
                         let mut dn_hand = [0u8; 7];

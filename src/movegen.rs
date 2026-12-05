@@ -1123,11 +1123,99 @@ pub fn any_evasion(board: &Board) -> bool {
 /// evasion (king move, capture, or board-piece interposition) exists, or
 /// `Some(Some(hk))` if only a drop interposition of `hk` is available.
 /// Used for sound upward `def_need` generalization on disproof leaves.
+/// Zero-allocation checker finder: returns up to 2 attackers of `target` by
+/// `by` (`n == 0`: not in check, `n == 1`: single checker at `out[0]`,
+/// `n == 2`: double check, short-circuits immediately).
+#[inline]
+fn checkers_up_to_two(board: &Board, target: Square, by: Color) -> ([Square; 2], usize) {
+    let mut out = [0u8; 2];
+    let mut n = 0usize;
+    let (tf, tr) = (file_of(target), rank_of(target));
+    const STEP_DIRS: [(i32, i32); 12] = [
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-1, 0),
+        (1, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+        (-1, -2),
+        (1, -2),
+        (-1, 2),
+        (1, 2),
+    ];
+    for (df, dr) in STEP_DIRS {
+        let Some(sq) = make_sq(tf - df, tr - dr) else {
+            continue;
+        };
+        if let Some(p) = board.squares[sq as usize] {
+            if p.color == by && is_step_attack(p.kind, by, df, dr) {
+                out[n] = sq;
+                n += 1;
+                if n == 2 {
+                    return (out, n);
+                }
+            }
+        }
+    }
+    for (df, dr) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        let (mut f, mut r) = (tf + df, tr + dr);
+        while let Some(sq) = make_sq(f, r) {
+            if let Some(p) = board.squares[sq as usize] {
+                if p.color == by && matches!(p.kind, PieceKind::Bishop | PieceKind::Horse) {
+                    out[n] = sq;
+                    n += 1;
+                    if n == 2 {
+                        return (out, n);
+                    }
+                }
+                break;
+            }
+            f += df;
+            r += dr;
+        }
+    }
+    for (df, dr) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        let (mut f, mut r) = (tf + df, tr + dr);
+        while let Some(sq) = make_sq(f, r) {
+            if let Some(p) = board.squares[sq as usize] {
+                if p.color == by
+                    && (matches!(p.kind, PieceKind::Rook | PieceKind::Dragon)
+                        || (p.kind == PieceKind::Lance && df == 0 && -dr == by.forward()))
+                {
+                    out[n] = sq;
+                    n += 1;
+                    if n == 2 {
+                        return (out, n);
+                    }
+                }
+                break;
+            }
+            f += df;
+            r += dr;
+        }
+    }
+    (out, n)
+}
+
+/// Like [`any_evasion`], returns `None` iff `board` has no legal evasion
+/// (mated). When a legal evasion exists, returns `Some(None)` if a non-drop
+/// evasion (king move, capture, or board-piece interposition) exists, or
+/// `Some(Some(hk))` if only a drop interposition of `hk` is available.
+/// Used for sound upward `def_need` generalization on disproof leaves.
 pub fn evasion_needed_hand(board: &Board) -> Option<Option<HandKind>> {
+    let mut work = board.clone();
+    evasion_needed_hand_mut(&mut work)
+}
+
+/// Zero-allocation in-place variant of [`evasion_needed_hand`]: mutates `board`
+/// via `make_move`/`unmake_move` and restores it identically before returning.
+pub fn evasion_needed_hand_mut(board: &mut Board) -> Option<Option<HandKind>> {
     let mover = board.turn;
     let ksq = board.king_sq(mover)?;
-    let checkers = attackers_of(board, ksq, mover.opp());
-    if checkers.is_empty() {
+    let (checkers, n_checkers) = checkers_up_to_two(board, ksq, mover.opp());
+    if n_checkers == 0 {
         let mut first_drop = None;
         for mv in legal_moves(board) {
             if mv.from.is_some() {
@@ -1139,14 +1227,7 @@ pub fn evasion_needed_hand(board: &Board) -> Option<Option<HandKind>> {
         }
         return first_drop.map(Some);
     }
-    let mut work = board.clone();
     let has_opp_king = board.king_sq(mover.opp()).is_some();
-    let mut is_legal = |mv: Move| -> bool {
-        let u = work.make_move(mv);
-        let ok = !in_check(&work, mover);
-        work.unmake_move(mv, u);
-        ok
-    };
     let king_piece = board.squares[ksq as usize].unwrap();
     for &(df, dr) in step_offsets(king_piece.kind, king_piece.color) {
         let Some(to) = make_sq(file_of(ksq) + df, rank_of(ksq) + dr) else {
@@ -1163,15 +1244,17 @@ pub fn evasion_needed_hand(board: &Board) -> Option<Option<HandKind>> {
             promote: false,
             drop_kind: None,
         };
-        if is_legal(mv) {
+        let u = board.make_move(mv);
+        let ok = !in_check(board, mover);
+        board.unmake_move(mv, u);
+        if ok {
             return Some(None);
         }
     }
-    if checkers.len() == 1 {
+    if n_checkers == 1 {
         let csq = checkers[0];
         let cpiece = board.squares[csq as usize].unwrap();
         let occ_mover = board.occ(mover) & !(1u128 << ksq);
-        let mut cands = Vec::with_capacity(2);
         let mut bb = occ_mover;
         while bb != 0 {
             let sq = bb.trailing_zeros() as Square;
@@ -1180,12 +1263,20 @@ pub fn evasion_needed_hand(board: &Board) -> Option<Option<HandKind>> {
                 continue;
             };
             if piece_attacks_square(board, sq, p, csq) {
-                cands.clear();
-                push_move_variants(&mut cands, sq, csq, p);
-                for &mv in &cands {
-                    if is_legal(mv) {
-                        return Some(None);
-                    }
+                // Own-king safety depends only on `(from, to)`, not promotion.
+                let promote =
+                    p.kind.promoted().is_some() && is_dead_rank(mover, p.kind, rank_of(csq));
+                let mv = Move {
+                    from: Some(sq),
+                    to: csq,
+                    promote,
+                    drop_kind: None,
+                };
+                let u = board.make_move(mv);
+                let ok = !in_check(board, mover);
+                board.unmake_move(mv, u);
+                if ok {
+                    return Some(None);
                 }
             }
         }
@@ -1215,12 +1306,19 @@ pub fn evasion_needed_hand(board: &Board) -> Option<Option<HandKind>> {
                         continue;
                     };
                     if piece_attacks_square(board, sq, p, bsq) {
-                        cands.clear();
-                        push_move_variants(&mut cands, sq, bsq, p);
-                        for &mv in &cands {
-                            if is_legal(mv) {
-                                return Some(None);
-                            }
+                        let promote = p.kind.promoted().is_some()
+                            && is_dead_rank(mover, p.kind, rank_of(bsq));
+                        let mv = Move {
+                            from: Some(sq),
+                            to: bsq,
+                            promote,
+                            drop_kind: None,
+                        };
+                        let u = board.make_move(mv);
+                        let ok = !in_check(board, mover);
+                        board.unmake_move(mv, u);
+                        if ok {
+                            return Some(None);
                         }
                     }
                 }
