@@ -1078,6 +1078,8 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     /// historical sum aggregation.
     agg_maxcount: bool,
     use_tca: bool,
+    seq_or_rem: MateLen,
+    or_nodrop_first: bool,
     pub(super) aborted: bool,
     pub(super) stop_reason: Option<StopReason>,
     path: Vec<u64>,
@@ -1115,6 +1117,13 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             disproof_reuse_hits: 0,
             agg_maxcount: probe_agg_maxcount(),
             use_tca: env_flag_default_on("RT_TCA"),
+            seq_or_rem: MateLen::from_plies(
+                std::env::var("RT_MIN_SEQ_OR_REM")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(7),
+            ),
+            or_nodrop_first: env_flag_default_on("RT_MIN_OR_NODROP"),
             aborted: false,
             stop_reason: None,
             path: Vec::with_capacity(256),
@@ -2082,6 +2091,11 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             )
         };
 
+        if self.or_nodrop_first && is_or && rem >= MateLen::from_plies(5) {
+            self.scratch_moves
+                .as_mut_slice()
+                .sort_by_key(|m| usize::from(m.from.is_none()));
+        }
         if let Some(hmv) = hint_mv {
             let lim = defer_start.min(self.scratch_moves.len());
             let slice = &mut self.scratch_moves.as_mut_slice()[..lim];
@@ -2673,7 +2687,12 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 } else {
                     sat_add(thdn.saturating_sub(dn_n), bdn)
                 };
-                (thpn.min(min_bound), thdn_child)
+                let thpn_child = if self.seq_or_rem > MateLen::ZERO && rem <= self.seq_or_rem {
+                    thpn
+                } else {
+                    thpn.min(min_bound)
+                };
+                (thpn_child, thdn_child)
             } else {
                 let thpn_child = if self.agg_maxcount {
                     if thpn >= INF {
