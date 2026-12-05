@@ -132,3 +132,53 @@ fn z027_unverified_holds_is_visible() {
         "z027's report.holds == false must be visible in the result"
     );
 }
+
+#[test]
+fn req001_eleven_ply_solution_and_longer_side_solution_reported_separately() {
+    use rust_tsume::board::Move;
+    use rust_tsume::dfpn::{DfpnResult, DfpnSolver};
+    use rust_tsume::movegen::evasion_moves;
+
+    // 12-piece zero-hand single-king corridor position:
+    // - `9a8b+`: shortest forced mate in 11 plies (nominal = strict = 11).
+    // - `9b8a+`: alternative first-move side solution (余詰) in 19 plies.
+    // REQ-001: solve result (11-ply mate) and completeness incompleteness
+    // (`Defect::SideSolution`) must be reported separately.
+    let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
+    let r = check_composition(&board, 2_000_000, 2_000_000);
+    let sol = r.solution.expect("11-ply mate must still be solved");
+    assert_eq!(sol.nominal_len, 11, "intended shortest mate is 11 plies");
+    assert_eq!(sol.proven_bound_strict, 11);
+    assert_eq!(sol.line.len(), 11);
+    assert_eq!(sol.line[0], Move::from_usi("9a8b+").unwrap());
+    assert_eq!(r.completeness, Completeness::Incomplete);
+    assert_eq!(r.defects, vec![Defect::SideSolution]);
+
+    // Independently verify that the side-solution first move `9b8a+` forces
+    // a strictly longer (19-ply) mate across all legal evasions.
+    let alt_mv = Move::from_usi("9b8a+").unwrap();
+    let alt_child = board.apply(alt_mv);
+    let (mut evasions, inter) = evasion_moves(&alt_child);
+    evasions.extend(inter);
+    assert!(!evasions.is_empty());
+    let mut worst_alt_plies = 0usize;
+    for ev in evasions {
+        let next = alt_child.apply(ev);
+        let mut solver = DfpnSolver::new(1_000_000);
+        match solver.solve(&next) {
+            DfpnResult::Mate {
+                pv_minimal: true, ..
+            } => {
+                let ub = solver
+                    .last_proven_upper_bound()
+                    .expect("known strict bound");
+                worst_alt_plies = worst_alt_plies.max(2 + ub);
+            }
+            other => panic!("expected minimal mate after 9b8a+ {ev:?}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        worst_alt_plies, 19,
+        "alternative first move 9b8a+ must force a 19-ply side solution"
+    );
+}
