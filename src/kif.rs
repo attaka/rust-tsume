@@ -60,6 +60,7 @@ fn is_space(c: char) -> bool {
 
 /// Extract the composed line from KIF text as a list of moves.
 pub fn sakui_line_from_kif(text: &str) -> Result<Vec<Move>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut moves: Vec<Move> = Vec::new();
     let mut prev_to: Option<(u8, u8)> = None; // (file, rank 1-9)
     for raw in text.lines() {
@@ -123,17 +124,23 @@ pub fn sakui_line_from_kif(text: &str) -> Result<Vec<Move>, String> {
             let open = after
                 .find('(')
                 .ok_or_else(|| format!("no origin in {rest}"))?;
-            let close = after.find(')').ok_or("unclosed origin")?;
-            let inner = &after[open + 1..close];
+            let after_open = &after[open + 1..];
+            let close_rel = after_open.find(')').ok_or("unclosed origin")?;
+            let inner = &after_open[..close_rel];
             let mut it = inner.chars();
             let ff: u8 = it
                 .next()
                 .and_then(|c| c.to_digit(10))
+                .filter(|&d| (1..=9).contains(&d))
                 .ok_or("bad from file")? as u8;
             let fr: u8 = it
                 .next()
                 .and_then(|c| c.to_digit(10))
+                .filter(|&d| (1..=9).contains(&d))
                 .ok_or("bad from rank")? as u8;
+            if it.next().is_some() {
+                return Err(format!("bad origin in {rest}"));
+            }
             format!(
                 "{}{}{}{}{}",
                 ff,
@@ -151,4 +158,27 @@ pub fn sakui_line_from_kif(text: &str) -> Result<Vec<Move>, String> {
         return Err("no moves found".into());
     }
     Ok(moves)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_paren_before_open_paren_returns_err_instead_of_panicking() {
+        let err = sakui_line_from_kif("1 ２三金)(32").unwrap_err();
+        assert!(err.contains("unclosed origin"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn extra_or_zero_digits_in_origin_are_rejected() {
+        assert!(sakui_line_from_kif("1 ２三金(03)").is_err());
+        assert!(sakui_line_from_kif("1 ２三金(321)").is_err());
+    }
+
+    #[test]
+    fn utf8_bom_prefix_is_accepted() {
+        let moves = sakui_line_from_kif("\u{feff}1 ２三金(32)\n2 詰み\n").unwrap();
+        assert_eq!(moves, vec![Move::from_usi("3b2c").unwrap()]);
+    }
 }

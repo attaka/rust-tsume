@@ -243,9 +243,13 @@ pub fn apply_setoption(options: &mut UsiOptions, tokens: &[&str]) -> Result<(), 
     };
     match name.as_str() {
         "usihash" => {
-            options.hash_mb = value
+            let v = value
                 .parse::<u64>()
                 .map_err(|_| "bad USI_Hash".to_string())?;
+            if !(1..=4096).contains(&v) {
+                return Err(format!("USI_Hash out of range (1..=4096): {v}"));
+            }
+            options.hash_mb = v;
         }
         "usiponder" => {
             let _ = parse_bool(&value)?; // accepted, no pondering in a mate engine
@@ -254,19 +258,31 @@ pub fn apply_setoption(options: &mut UsiOptions, tokens: &[&str]) -> Result<(), 
             options.use_dfpn = parse_bool(&value)?;
         }
         "nodelimit" => {
-            options.node_limit = value
+            let v = value
                 .parse::<u64>()
                 .map_err(|_| "bad NodeLimit".to_string())?;
+            if !(1..=1_000_000_000).contains(&v) {
+                return Err(format!("NodeLimit out of range (1..=1000000000): {v}"));
+            }
+            options.node_limit = v;
         }
         "maxplies" => {
-            options.max_plies = value
+            let v = value
                 .parse::<usize>()
                 .map_err(|_| "bad MaxPlies".to_string())?;
+            if !(1..=999).contains(&v) {
+                return Err(format!("MaxPlies out of range (1..=999): {v}"));
+            }
+            options.max_plies = v;
         }
         "arenacap" => {
-            options.arena_cap = value
+            let v = value
                 .parse::<usize>()
                 .map_err(|_| "bad ArenaCap".to_string())?;
+            if !(1_000..=100_000_000).contains(&v) {
+                return Err(format!("ArenaCap out of range (1000..=100000000): {v}"));
+            }
+            options.arena_cap = v;
         }
         other => return Err(format!("unknown option {other}")),
     }
@@ -455,18 +471,45 @@ impl Output {
     }
 }
 
+struct SearchingGuard(Arc<AtomicBool>);
+
+impl Drop for SearchingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn run_worker_with_guard<F>(searching: Arc<AtomicBool>, work: F) -> UsiMateResult
+where
+    F: FnOnce() -> UsiMateResult + std::panic::UnwindSafe,
+{
+    let _guard = SearchingGuard(searching);
+    match std::panic::catch_unwind(work) {
+        Ok(result) => result,
+        Err(_) => UsiMateResult::Timeout,
+    }
+}
+
 /// Run the USI loop on stdin/stdout until `quit` or EOF.
 pub fn run() {
     let output = Output {
         inner: Arc::new(Mutex::new(std::io::stdout())),
     };
-    let board = Arc::new(Mutex::new(
-        Board::from_sfen(STARTPOS_SFEN).expect("startpos parses"),
-    ));
-    let options = Arc::new(Mutex::new(UsiOptions::default()));
-    let stop_flag: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let mut board = Board::from_sfen(STARTPOS_SFEN).expect("startpos parses");
+    let mut options = UsiOptions::default();
+    let mut stop_flag: Option<Arc<AtomicBool>> = None;
     let searching = Arc::new(AtomicBool::new(false));
     let mut handle: Option<std::thread::JoinHandle<()>> = None;
+
+    let stop_and_join = |stop_flag: &mut Option<Arc<AtomicBool>>,
+                         handle: &mut Option<std::thread::JoinHandle<()>>| {
+        if let Some(s) = stop_flag.as_ref() {
+            s.store(true, Ordering::Relaxed);
+        }
+        if let Some(h) = handle.take() {
+            let _ = h.join();
+        }
+    };
 
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
@@ -480,7 +523,7 @@ pub fn run() {
             "usi" => {
                 output.emit(&format!("id name {ENGINE_NAME}"));
                 output.emit(&format!("id author {ENGINE_AUTHOR}"));
-                let hash_mb = options.lock().unwrap().hash_mb;
+                let hash_mb = options.hash_mb;
                 output.emit(&format!(
                     "option name USI_Hash type spin default {hash_mb} min 1 max 4096"
                 ));
@@ -494,44 +537,53 @@ pub fn run() {
                 output.emit("usiok");
             }
             "isready" => {
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
                 output.emit("readyok");
             }
             "setoption" => {
-                let mut opts = options.lock().unwrap();
-                if let Err(e) = apply_setoption(&mut opts, &tokens) {
+                if let Err(e) = apply_setoption(&mut options, &tokens) {
                     output.emit(&format!("info string setoption error: {e}"));
                 }
             }
             "usinewgame" => {
-                if let Some(s) = stop_flag.lock().unwrap().as_ref() {
-                    s.store(true, Ordering::Relaxed);
-                }
-                *board.lock().unwrap() = Board::from_sfen(STARTPOS_SFEN).expect("startpos parses");
+                stop_and_join(&mut stop_flag, &mut handle);
+                board = Board::from_sfen(STARTPOS_SFEN).expect("startpos parses");
             }
             "position" => match parse_position(&tokens) {
                 Ok(b) => {
-                    *board.lock().unwrap() = b;
+                    board = b;
                 }
                 Err(e) => {
                     output.emit(&format!("info string position error: {e}"));
                 }
             },
             "go" => {
-                if searching.load(Ordering::Relaxed) {
+                if searching.load(Ordering::Acquire) {
                     output.emit("info string already searching");
                     continue;
                 }
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
                 let go = parse_go(&tokens);
-                let snapshot_board = board.lock().unwrap().clone();
-                let snapshot_options = options.lock().unwrap().clone();
+                let snapshot_board = board.clone();
+                let snapshot_options = options.clone();
                 let stop = Arc::new(AtomicBool::new(false));
-                *stop_flag.lock().unwrap() = Some(stop.clone());
-                searching.store(true, Ordering::Relaxed);
+                stop_flag = Some(stop.clone());
+                searching.store(true, Ordering::Release);
                 let searching2 = searching.clone();
                 let output2 = output.clone();
+                let is_mate = go.mate;
                 handle = Some(std::thread::spawn(move || {
-                    let result = solve_mate(&snapshot_board, &snapshot_options, &go, Some(stop));
-                    if go.mate {
+                    let result = run_worker_with_guard(
+                        searching2,
+                        std::panic::AssertUnwindSafe(move || {
+                            solve_mate(&snapshot_board, &snapshot_options, &go, Some(stop))
+                        }),
+                    );
+                    if is_mate {
                         output2.emit(&format_mate_result(&result));
                     } else {
                         if matches!(result, UsiMateResult::Timeout) {
@@ -539,35 +591,27 @@ pub fn run() {
                         }
                         output2.emit(&format_bestmove_result(&result));
                     }
-                    searching2.store(false, Ordering::Relaxed);
                 }));
             }
             "stop" => {
-                if let Some(s) = stop_flag.lock().unwrap().as_ref() {
-                    s.store(true, Ordering::Relaxed);
-                }
+                stop_and_join(&mut stop_flag, &mut handle);
             }
             "quit" => {
-                if let Some(s) = stop_flag.lock().unwrap().as_ref() {
-                    s.store(true, Ordering::Relaxed);
-                }
+                stop_and_join(&mut stop_flag, &mut handle);
                 break;
             }
             "gameover" => {
                 // Notification from the GUI; nothing to do.
             }
             "d" | "sfen" => {
-                let b = board.lock().unwrap();
-                output.emit(&format!("info string {}", b.to_sfen()));
+                output.emit(&format!("info string {}", board.to_sfen()));
             }
             other => {
                 output.emit(&format!("info string unknown command: {other}"));
             }
         }
     }
-    if let Some(h) = handle.take() {
-        let _ = h.join();
-    }
+    stop_and_join(&mut stop_flag, &mut handle);
 }
 
 #[cfg(test)]
@@ -592,5 +636,47 @@ mod route_tests {
                 crate::dfpn::DEFAULT_TT_MB as u64
             );
         }
+    }
+
+    #[test]
+    fn setoption_rejects_out_of_range_values() {
+        let mut opts = UsiOptions::default();
+        assert!(
+            apply_setoption(&mut opts, &["setoption", "name", "USI_Hash", "value", "0"]).is_err()
+        );
+        assert!(apply_setoption(
+            &mut opts,
+            &["setoption", "name", "USI_Hash", "value", "4097"]
+        )
+        .is_err());
+        assert!(
+            apply_setoption(&mut opts, &["setoption", "name", "NodeLimit", "value", "0"]).is_err()
+        );
+        assert!(apply_setoption(
+            &mut opts,
+            &["setoption", "name", "MaxPlies", "value", "1000"]
+        )
+        .is_err());
+        assert!(apply_setoption(
+            &mut opts,
+            &["setoption", "name", "ArenaCap", "value", "999"]
+        )
+        .is_err());
+        assert!(apply_setoption(
+            &mut opts,
+            &["setoption", "name", "USI_Hash", "value", "128"]
+        )
+        .is_ok());
+        assert_eq!(opts.hash_mb, 128);
+    }
+
+    #[test]
+    fn worker_panic_resets_searching_flag_and_returns_timeout() {
+        let searching = Arc::new(AtomicBool::new(true));
+        let res = run_worker_with_guard(searching.clone(), || {
+            panic!("simulated search panic");
+        });
+        assert_eq!(res, UsiMateResult::Timeout);
+        assert!(!searching.load(Ordering::Acquire));
     }
 }
