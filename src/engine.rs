@@ -320,5 +320,42 @@ mod tests {
         assert!(sr.verified);
         assert_eq!(sr.proven_bound, Some(29));
         assert_eq!(sr.pv.len(), 29);
+
+        // Independently distinguish the 29-ply proof upper bound from true
+        // minimality by certifying that NO forced mate exists within 27 plies.
+        let mut bounds = crate::shortest::SharedBounds::new(board.turn, true);
+        let mut ctl = Control::new(None, None, Some(2_000_000));
+        match crate::shortest::minimize_strict_mate_with_bounds(
+            &board,
+            board.turn,
+            29,
+            sr.proof_dag.as_ref(),
+            &mut bounds,
+            crate::shortest::MinimizationPolicy::ProofDagGuided,
+            &mut ctl,
+        ) {
+            crate::shortest::ShortestOutcome::ExactMinimal {
+                strict_plies,
+                pv,
+                proof_dag,
+                ..
+            } => {
+                assert_eq!(
+                    strict_plies, 29,
+                    "muso_030 must be independently certified ExactMinimal at 29 plies (no mate <= 27 plies)"
+                );
+                assert_eq!(pv.len(), 29);
+                assert_eq!(
+                    check_proof_dag_for_controlled(
+                        &board,
+                        &proof_dag,
+                        board.turn,
+                        &mut Control::unlimited()
+                    ),
+                    Ok(true)
+                );
+            }
+            other => panic!("expected ExactMinimal 29p certification on muso_030, got {other:?}"),
+        }
     }
 }

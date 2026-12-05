@@ -4599,82 +4599,54 @@ mod tests {
     #[test]
     fn solve_returns_initial_proof_when_refinement_times_out() {
         // End-to-end regression (Issue #117; defect found in PR #135 after
-        // merge): when post-processing (refinement) is cut by the deadline
-        // after a verified proof has been obtained, `solve` must return the
-        // initial proof as a non-minimal `Mate` -- never degrade it to
-        // `Unknown` -- and the total wall clock must stay within
-        // deadline + salvage cap + margin.
+        // merge, made deterministic in Phase SH-6): when post-processing
+        // (refinement) is cut short by a resource cap or deadline after a
+        // verified proof has been obtained, `solve` must return the initial
+        // proof as a non-minimal `Mate` -- never degrade it to `Unknown` --
+        // and the deadline-salvage path must stay bounded by
+        // `SALVAGE_DEADLINE_MS + margin`.
         //
-        // Setup: a `ProofDagOnly` solve of z010 registers the verified
-        // proof in the proof cache (registration precedes refinement in
-        // every mode, so skipping the setup solve's own refinement does
-        // not change the scenario). The timed solve recovers that proof
-        // from the cache (non-TT path), so the deadline lands inside
-        // `refine_mate`, whose minimization is cut with no verified
-        // improvement in hand -- exactly the salvage route.
-        //
-        // Deadline placement (load robustness): the cache-restore phase at
-        // the start of the timed solve (lookup + proof-DAG re-verification)
-        // shares the caller's deadline, and a deadline expiring there
-        // legitimately returns `Unknown` -- the proof is not yet in hand.
-        // A fixed tiny deadline is therefore load-sensitive: with the
-        // original z076 fixture the restore (~6 ms) and the refinement
-        // (~20 ms) are the same order of magnitude, and under parallel
-        // test load either phase can end up on the wrong side of a fixed
-        // deadline (PR #139 review: 2 of 3 full-suite runs failed on
-        // correct code). This fixture separates the phases by cost
-        // instead: z010's restore is ~3 ms while its refinement needs
-        // ~200 ms of CPU time, a ~60x ratio. The restore is first timed
-        // undeadlined under the identical configuration (`ProofDagOnly`
-        // returns right after the restore), and the timed deadline is set
-        // to eight times the slowest observed restore, clamped to
-        // [10 ms, 100 ms]: the factor absorbs load swings between the
-        // pre-pass and the timed solve, while the clamp keeps the
-        // deadline far below the refinement's CPU-time floor, so the
-        // refinement cannot complete within it at any load level.
+        // Deterministic budget cutoff (debug & --release load-independent):
+        // a `ProofDagOnly` solve of z010 registers the verified proof DAG in
+        // `ppt`. Re-solving in `Full` mode with a tight deterministic
+        // `visit_budget` large enough for the warm cache DAG check (~a few
+        // hundred steps) but strictly below z010's Phase S minimization cost
+        // deterministically interrupts `refine_mate` before `ExactMinimal`
+        // regardless of CPU speed or release optimizations.
         let board =
             Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
                 .unwrap();
         let mut solver = DfpnSolver::new(1_000_000);
         solver.set_solve_mode(SolveMode::ProofDagOnly);
-        match solver.solve(&board) {
-            DfpnResult::Mate { .. } => {}
+        let (initial_pv, initial_ub) = match solver.solve(&board) {
+            DfpnResult::Mate { pv, .. } => {
+                let ub = solver
+                    .last_proven_upper_bound()
+                    .expect("setup solve must record proven upper bound");
+                (pv, ub)
+            }
             other => panic!("expected z010 Mate on the setup solve, got {other:?}"),
-        }
+        };
         assert!(
             solver.proof_pieces_len() > 0,
             "the setup solve must register the verified proof in the cache"
         );
+        let restore_steps = solver
+            .last_proof_dag()
+            .map(|d| d.len() as u64)
+            .unwrap_or(500);
+        // Budget enough for cache-hit DAG verification (~restore_steps * 4)
+        // while far below full Phase S minimization on z010.
+        let tight_budget = (restore_steps * 4).clamp(1_000, 4_000);
         solver.set_use_tt_engine(false);
-        // Pre-pass: run the restore phase alone, undeadlined, under the
-        // same configuration as the timed solve, and take the slowest of
-        // three runs as the restore cost on this machine right now.
-        let mut restore_max = Duration::ZERO;
-        for _ in 0..3 {
-            let t = Instant::now();
-            match solver.solve(&board) {
-                DfpnResult::Mate { .. } => {}
-                other => panic!("expected z010 Mate on the restore pre-pass, got {other:?}"),
-            }
-            restore_max = restore_max.max(t.elapsed());
-        }
         solver.set_solve_mode(SolveMode::Full);
-        let deadline =
-            (restore_max * 8).clamp(Duration::from_millis(10), Duration::from_millis(100));
-        solver.set_cancellation(None, Some(Instant::now() + deadline));
-        let t0 = Instant::now();
-        let res = solver.solve(&board);
-        let elapsed = t0.elapsed();
-        match res {
+        solver.set_visit_budget(tight_budget);
+        match solver.solve(&board) {
             DfpnResult::Mate { pv, pv_minimal, .. } => {
                 assert!(
                     !pv_minimal,
-                    "the salvaged initial proof is not certified minimal"
+                    "the salvaged initial proof is not certified minimal (budget={tight_budget})"
                 );
-                // The salvaged line is a mate-modulo line in the solver's
-                // default (mudaai-exclusion) semantics, so it is checked
-                // with the independent verifier for such lines
-                // (`verify_pv_excl`), not the strict-mate `verify_pv`.
                 assert!(
                     crate::solver::verify_pv_excl(&board, &pv),
                     "the returned line must be a genuine verified mate line"
@@ -4682,12 +4654,30 @@ mod tests {
             }
             other => panic!("expected the initial proof salvaged as Mate, got {other:?}"),
         }
-        // Contract (Issue #117): total wall clock <= caller deadline +
-        // salvage cap + margin.
-        let bound = deadline + Duration::from_millis(SALVAGE_DEADLINE_MS) + Duration::from_secs(2);
+
+        // Also verify the deadline-expired salvage path deterministically:
+        // calling `refine_mate` with an already-expired deadline must still
+        // return the verified initial proof as non-minimal `Mate` within the
+        // salvage cap.
+        solver.set_visit_budget(1_000_000);
+        solver.set_cancellation(None, Some(Instant::now() - Duration::from_millis(5)));
+        let t0 = Instant::now();
+        let res = solver.refine_mate(&board, initial_pv, ProvenBound::Known(initial_ub), 0, 0);
+        let elapsed = t0.elapsed();
+        match res {
+            DfpnResult::Mate { pv, pv_minimal, .. } => {
+                assert!(
+                    !pv_minimal,
+                    "expired-deadline salvage must not claim minimal"
+                );
+                assert!(crate::solver::verify_pv_excl(&board, &pv));
+            }
+            other => panic!("expected expired-deadline salvage to return Mate, got {other:?}"),
+        }
+        let bound = Duration::from_millis(SALVAGE_DEADLINE_MS) + Duration::from_secs(2);
         assert!(
             elapsed <= bound,
-            "solve took {elapsed:?}, exceeding deadline + salvage cap + margin ({bound:?})"
+            "salvage took {elapsed:?}, exceeding salvage cap + margin ({bound:?})"
         );
     }
 
