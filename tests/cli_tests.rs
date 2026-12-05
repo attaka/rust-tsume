@@ -319,3 +319,21 @@ fn analysis_json_and_cf_require_sakui() {
         "illegal move in --sakui with --analysis-json",
     );
 }
+
+#[test]
+fn mutually_exclusive_or_orphan_flags_are_rejected() {
+    for args in [
+        vec![SFEN, "--proof-only", "--explain"],
+        vec![SFEN, "--check", "--dfpn"],
+        vec![SFEN, "--check", "--proof-only"],
+        vec![SFEN, "--check", "--explain"],
+        vec![SFEN, "--sakui", "G*5b", "--dfpn"],
+        vec![SFEN, "--sakui", "G*5b", "--proof-only"],
+        vec![SFEN, "--sakui", "G*5b", "--explain"],
+        vec![SFEN, "--alt-budget", "1000"],
+        vec![SFEN, "--alt-budget-ply", "1:1000"],
+    ] {
+        let out = run(&args);
+        assert_exit_2(&out, &format!("{args:?}"));
+    }
+}
