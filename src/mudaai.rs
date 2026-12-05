@@ -401,3 +401,85 @@ pub fn filter_and_truncate_pv(board: &Board, pv: &[Move]) -> (Vec<Move>, usize, 
     let mut ctl = Control::unlimited();
     filter_and_truncate_pv_controlled(board, pv, &mut ctl).unwrap_or_else(|_| (pv.to_vec(), 0, 0))
 }
+
+/// Node budget for one [`select_nominal_pv`] call. The selection is
+/// presentation-layer post-processing bounded by the caller's deadline
+/// and stop flag as well: when either budget runs out, the caller
+/// keeps the incumbent line, so a stop here never degrades a proven
+/// result. `DfpnSolver` passes a dedicated sub-deadline (half of the
+/// time remaining at the step) rather than its own deadline, so the
+/// post-processing steps that follow selection keep their share of
+/// the budget.
+pub const SELECT_NOMINAL_NODE_LIMIT: u64 = 500_000_000;
+
+/// How far past the incumbent line's length the nominal (mudaai
+/// exclusion) search may look. An incumbent extracted from the strict
+/// proof can be *shorter* than the nominal value (its defender
+/// under-resisted) or much longer (it carries futile interposition
+/// pairs the nominal accounting discards); the search depth must
+/// cover the nominal value in both directions.
+pub const SELECT_NOMINAL_EXTRA_PLIES: usize = 24;
+
+/// Re-derive the presented line under the nominal (mudaai exclusion)
+/// accounting, so the presented length is the nominal game value
+/// rather than whatever line the strict proof happened to extract.
+///
+/// Rationale (Issue: PV selection soundness). The strict df-pn proof
+/// optimises only for *existence* of mate; the line extracted from it
+/// follows arbitrary defences, so its length routinely disagrees with
+/// the work's nominal (sakui) length in both directions: futile
+/// interposition pairs inflate it, early-collapsing defences deflate
+/// it. Post-processing (pair removal, truncation) cannot repair this
+/// in general, because removing an interposition pair whose capture
+/// displaces the capturing piece breaks the rest of the line.
+///
+/// The exclusion solver ([`crate::solver::Solver`] with
+/// `exclude_mudaai`) implements the nominal counting directly: futile
+/// interpositions are not defences, and its iterative deepening
+/// returns a line at the first depth that solves, i.e. a
+/// defender-maximal line of exactly the nominal value. This function
+/// runs that search from the root with a depth cap of
+/// `incumbent.len() + SELECT_NOMINAL_EXTRA_PLIES` and returns its
+/// line when
+///
+/// * the search reports `Mate`,
+/// * the line differs from the incumbent (an equal line needs no
+///   replacement), and
+/// * the line passes the independent structural gate
+///   [`verify_line_modulo`].
+///
+/// Anything else (no mate within the cap, budget / deadline / stop,
+/// gate failure) returns `None` and the caller keeps the incumbent.
+/// The nominal length itself is never an input: the depth is derived
+/// by the search's own deepening, so this stays a blind solve.
+pub fn select_nominal_pv(
+    board: &Board,
+    incumbent: &[Move],
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Option<std::time::Instant>,
+) -> Option<Vec<Move>> {
+    use crate::solver::{SolveResult, Solver};
+    if incumbent.is_empty() {
+        return None;
+    }
+    if let Some(limit) = deadline {
+        if std::time::Instant::now() >= limit {
+            return None;
+        }
+    }
+    if let Some(flag) = &stop {
+        if flag.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+    }
+    let cap = incumbent.len() + SELECT_NOMINAL_EXTRA_PLIES;
+    let mut solver = Solver::new(SELECT_NOMINAL_NODE_LIMIT);
+    solver.set_exclude_mudaai(true);
+    solver.set_cancellation(stop, deadline);
+    match solver.solve(board, cap) {
+        SolveResult::Mate { pv, .. } if pv != incumbent && verify_line_modulo(board, &pv) => {
+            Some(pv)
+        }
+        _ => None,
+    }
+}

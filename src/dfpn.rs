@@ -414,6 +414,14 @@ pub struct DfpnSolver {
     /// when one is found. Presentation only -- verdicts, proven
     /// bounds, and `pv_minimal` are never affected.
     pv_clean: bool,
+    /// Whether the PV selection (`mudaai::select_nominal_pv`) runs in
+    /// `finish_with_mudaai`, between the filter/truncate cleanup and
+    /// the presentation cleaning: re-deriving the presented line
+    /// under the nominal (mudaai exclusion) accounting when the
+    /// exclusion search resolves one within its dedicated sub-budget.
+    /// Presentation only -- verdicts, proven bounds, and
+    /// `pv_minimal` are never affected.
+    pv_select: bool,
 }
 
 /// Independent resource cap for root fallback `build_proof_for_with_control`
@@ -1073,6 +1081,11 @@ impl DfpnSolver {
             pv_clean: std::env::var("RT_PV_CLEAN")
                 .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                 .unwrap_or(true),
+            // PV selection is on by default; opt out with
+            // `RT_PV_SELECT=0` (or `false`) or `set_pv_select(false)`.
+            pv_select: std::env::var("RT_PV_SELECT")
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true),
         }
     }
 
@@ -1367,6 +1380,34 @@ impl DfpnSolver {
 
     pub fn pv_clean(&self) -> bool {
         self.pv_clean
+    }
+
+    /// Enable/disable the PV selection (nominal-accounting
+    /// re-derivation) applied inside `finish_with_mudaai`. On by
+    /// default; `RT_PV_SELECT=0` at construction has the same effect.
+    pub fn set_pv_select(&mut self, on: bool) {
+        self.pv_select = on;
+    }
+
+    pub fn pv_select(&self) -> bool {
+        self.pv_select
+    }
+
+    /// Dedicated sub-deadline for the PV selection step inside
+    /// `finish_with_mudaai`: at most half of the time remaining until
+    /// the solver deadline, measured when the step starts. The other
+    /// half stays reserved for the steps that follow selection (the
+    /// 駒余り presentation cleaning), so selection can never starve
+    /// them of budget (PR #165 review: with the full shared deadline,
+    /// selection consumed the whole finish budget on z019 / z045 and
+    /// the cleaning's bounded search had no time left, regressing
+    /// the clean-PV guarantee). With no solver deadline, the
+    /// selection is bounded by its node budget alone.
+    fn selection_deadline(&self) -> Option<Instant> {
+        self.deadline.map(|d| {
+            let now = Instant::now();
+            now + d.saturating_duration_since(now) / 2
+        })
     }
 
     /// Number of disproof facts currently retained for transfer
@@ -1914,11 +1955,13 @@ impl DfpnSolver {
     /// (Issue #117 acceptance criteria; the PR #135 behaviour of
     /// degrading to `Unknown` here was a defect).
     ///
-    /// After filtering, the line passes through the 駒余り
-    /// presentation cleaning (`clean_pv_post`): a same-length line
-    /// ending with an empty attacker hand is substituted when one is
-    /// found and re-verified; the step is best-effort and never
-    /// changes the verdict, the proven bound, or `pv_minimal`.
+    /// After filtering and tail truncation, the line passes through
+    /// the PV selection step (nominal-accounting re-derivation under
+    /// a dedicated sub-budget; see `selection_deadline`) and then the
+    /// 駒余り presentation cleaning (`clean_pv_post`): a same-length
+    /// line ending with an empty attacker hand is substituted when
+    /// one is found and re-verified; both steps are best-effort and
+    /// never change the verdict, the proven bound, or `pv_minimal`.
     fn finish_with_mudaai(
         &mut self,
         board: &Board,
@@ -1953,6 +1996,37 @@ impl DfpnSolver {
                     }
                 }
             };
+        // PV selection soundness: replace the filtered line with a
+        // nominal-accounting (mudaai exclusion) line whenever the
+        // exclusion search resolves one within its dedicated
+        // sub-budget (see `mudaai::select_nominal_pv` and
+        // `selection_deadline`). The incumbent extracted from the
+        // strict proof follows arbitrary defences, so its length
+        // routinely disagrees with the work's nominal length in both
+        // directions; the selected line is defender-maximal under the
+        // nominal counting, so its length is the nominal game value
+        // rather than an artefact of the proof's defence choices.
+        // Any failure keeps the filtered line, so this step can
+        // never degrade a proven mate.
+        let final_line = if self.pv_select {
+            let t_select = Instant::now();
+            let selected = crate::mudaai::select_nominal_pv(
+                board,
+                &final_line,
+                self.stop.clone(),
+                self.selection_deadline(),
+            );
+            self.last_timings.mudaai_filter_us = self
+                .last_timings
+                .mudaai_filter_us
+                .saturating_add(t_select.elapsed().as_micros() as u64);
+            match selected {
+                Some(selected) => selected,
+                None => final_line,
+            }
+        } else {
+            final_line
+        };
         let final_line = self.clean_pv_post(board, final_line, post_ctl);
         DfpnResult::Mate {
             pv: final_line,

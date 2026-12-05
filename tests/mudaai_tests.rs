@@ -1,5 +1,5 @@
 use rust_tsume::board::{Board, Move};
-use rust_tsume::mudaai::{filter_pv, verify_line_modulo};
+use rust_tsume::mudaai::{filter_pv, select_nominal_pv, verify_line_modulo};
 
 fn parse_pv(s: &str) -> Vec<Move> {
     s.split_whitespace()
@@ -148,6 +148,31 @@ fn truncate_controlled_respects_cancellation() {
         truncate_pv_controlled(&board, &pv, &mut ctl),
         Err(StopReason::Cancelled)
     );
+}
+
+#[test]
+fn select_nominal_pv_z076_picks_nominal_line_not_strict_line() {
+    // Kanju No.76: the strict 9-ply line follows futile interpositions;
+    // the nominal (mudaai exclusion) value is 3, and selection must
+    // return a 3-ply nominal line instead of the incumbent strict line.
+    let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let incumbent = parse_pv("7e7b+ 6d5d 7f5f P*8g 9h8g P*7f 8g7f L*6e 7f6e");
+    let selected = select_nominal_pv(&board, &incumbent, None, None).expect("nominal resolves");
+    assert_eq!(selected.len(), 3, "selected: {selected:?}");
+    assert!(verify_line_modulo(&board, &selected));
+}
+
+#[test]
+fn select_nominal_pv_z177_corrects_under_resisted_line() {
+    // Kanju No.177: the strict incumbent is 9 plies, but under the
+    // nominal counting the value is 7 (the work's stated length): the
+    // incumbent's tail carries a futile interposition pair that pair
+    // removal cannot splice out. Selection must return a 7-ply line.
+    let board = Board::from_sfen("2l6/3RS4/B1nSp4/3k1+p3/9/1s2P4/9/9/9 b RSb4g3n3l15p 1").unwrap();
+    let incumbent = parse_pv("S*6e 7c6e R*9d B*7d 6c7d 6d5d B*3f 4d4e 7d6c");
+    let selected = select_nominal_pv(&board, &incumbent, None, None).expect("nominal resolves");
+    assert_eq!(selected.len(), 7, "selected: {selected:?}");
+    assert!(verify_line_modulo(&board, &selected));
 }
 
 #[test]
