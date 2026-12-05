@@ -211,6 +211,145 @@ def check_record(rec):
                     "line-level result must name what is undecided")
     if rec.get("outcome") == "complete" and undecided:
         errs.append("outcome is complete but undecided is not empty")
+
+    structure = rec.get("structure")
+    if structure is not None:
+        if not isinstance(structure, dict):
+            errs.append("structure must be an object when present")
+        else:
+            def validate_transform(t, where):
+                if not isinstance(t, dict):
+                    errs.append(f"{where} must be an object")
+                    return
+                for k in (
+                    "ply_start", "ply_end", "king_start", "king_end",
+                    "king_delta", "attacker_hand_delta", "defender_hand_delta",
+                    "captures", "drops", "promotions",
+                ):
+                    if k not in t:
+                        errs.append(f"{where} missing required field: {k}")
+                ps, pe = t.get("ply_start"), t.get("ply_end")
+                if not (is_int(ps) and is_int(pe) and 1 <= ps <= pe <= len(line)):
+                    errs.append(f"{where} has invalid ply span")
+                kd = t.get("king_delta")
+                if not (isinstance(kd, list) and len(kd) == 2 and all(is_int(x) for x in kd)):
+                    errs.append(f"{where}.king_delta must be [int, int]")
+                for hk in ("attacker_hand_delta", "defender_hand_delta"):
+                    hd = t.get(hk)
+                    if not (isinstance(hd, list) and len(hd) == 7 and all(is_int(x) for x in hd)):
+                        errs.append(f"{where}.{hk} must be 7 ints")
+                for ck in ("captures", "drops", "promotions"):
+                    v = t.get(ck)
+                    if not (is_int(v) and v >= 0):
+                        errs.append(f"{where}.{ck} must be a non-negative int")
+
+            for key in ("total_transform", "repetitions", "segments", "tesuji"):
+                if key not in structure:
+                    errs.append(f"structure missing required field: {key}")
+            if "total_transform" in structure:
+                validate_transform(structure.get("total_transform"), "structure.total_transform")
+
+            reps = structure.get("repetitions")
+            if not isinstance(reps, list):
+                errs.append("structure.repetitions must be an array")
+            else:
+                for j, r in enumerate(reps):
+                    if not isinstance(r, dict):
+                        errs.append(f"structure.repetitions[{j}] is not an object")
+                        continue
+                    ps, pe = r.get("ply_start"), r.get("ply_end")
+                    pp, rc = r.get("period_plies"), r.get("repetitions")
+                    if not (is_int(ps) and is_int(pe) and 1 <= ps <= pe <= len(line)):
+                        errs.append(f"structure.repetitions[{j}] has invalid ply span")
+                    if not (is_int(pp) and pp >= 1):
+                        errs.append(f"structure.repetitions[{j}].period_plies must be >= 1")
+                    if not (is_int(rc) and rc >= 2):
+                        errs.append(f"structure.repetitions[{j}].repetitions must be >= 2")
+                    if (
+                        is_int(ps) and is_int(pe) and is_int(pp) and is_int(rc)
+                        and pe - ps + 1 < pp * rc
+                    ):
+                        errs.append(f"structure.repetitions[{j}] span shorter than period_plies * repetitions")
+                    ksd = r.get("king_step_delta")
+                    if not (isinstance(ksd, list) and len(ksd) == 2 and all(is_int(x) for x in ksd)):
+                        errs.append(f"structure.repetitions[{j}].king_step_delta must be [int, int]")
+                    obs = r.get("observation")
+                    if not (isinstance(obs, str) and obs.strip()):
+                        errs.append(f"structure.repetitions[{j}] needs non-empty observation")
+
+            segs = structure.get("segments")
+            if not isinstance(segs, list):
+                errs.append("structure.segments must be an array")
+            else:
+                for j, s in enumerate(segs):
+                    if not isinstance(s, dict):
+                        errs.append(f"structure.segments[{j}] is not an object")
+                        continue
+                    ps, pe = s.get("ply_start"), s.get("ply_end")
+                    if not (is_int(ps) and is_int(pe) and 1 <= ps <= pe <= len(line)):
+                        errs.append(f"structure.segments[{j}] has invalid ply span")
+                    if s.get("kind") not in (
+                        "repetition_block",
+                        "capture_reuse_chain",
+                        "forced_skeleton",
+                        "mating_net",
+                    ):
+                        errs.append(f"structure.segments[{j}] has unknown kind")
+                    if s.get("backing") not in BACKINGS:
+                        errs.append(f"structure.segments[{j}].backing invalid")
+                    summ = s.get("summary")
+                    if not (isinstance(summ, str) and summ.strip()):
+                        errs.append(f"structure.segments[{j}] needs non-empty summary")
+                    validate_transform(s.get("transform"), f"structure.segments[{j}].transform")
+
+            tesuji = structure.get("tesuji")
+            if not isinstance(tesuji, list):
+                errs.append("structure.tesuji must be an array")
+            else:
+                for j, t in enumerate(tesuji):
+                    if not isinstance(t, dict):
+                        errs.append(f"structure.tesuji[{j}] is not an object")
+                        continue
+                    tp = t.get("ply")
+                    if not (is_int(tp) and 1 <= tp <= len(line)):
+                        errs.append(f"structure.tesuji[{j}].ply outside line")
+                    if t.get("kind") not in (
+                        "sacrifice",
+                        "non_promotion",
+                        "limited_drop",
+                        "clearance",
+                        "uchifuzume_avoidance",
+                    ):
+                        errs.append(f"structure.tesuji[{j}] has unknown kind")
+                    nm, obs = t.get("name"), t.get("observation")
+                    if not (isinstance(nm, str) and nm.strip() and isinstance(obs, str) and obs.strip()):
+                        errs.append(f"structure.tesuji[{j}] needs name and observation")
+
+    cfs = rec.get("counterfactuals")
+    if cfs is not None:
+        if not isinstance(cfs, list):
+            errs.append("counterfactuals must be an array when present")
+        else:
+            for j, cf in enumerate(cfs):
+                if not isinstance(cf, dict):
+                    errs.append(f"counterfactuals[{j}] is not an object")
+                    continue
+                op, backing, detail = cf.get("op"), cf.get("backing"), cf.get("detail")
+                if not (isinstance(op, str) and op.strip() and isinstance(detail, str) and detail.strip()):
+                    errs.append(f"counterfactuals[{j}] needs non-empty op and detail")
+                if backing not in ("decider", "legality_rule", "none"):
+                    errs.append(f"counterfactuals[{j}].backing must be decider / legality_rule / none")
+                if "verdict" not in cf:
+                    errs.append(f"counterfactuals[{j}] missing required field: verdict")
+                legal = cf.get("legal")
+                verdict = cf.get("verdict")
+                if not isinstance(legal, bool):
+                    errs.append(f"counterfactuals[{j}].legal must be boolean")
+                elif legal and verdict not in ("holds", "fails", "undetermined"):
+                    errs.append(f"counterfactuals[{j}].verdict invalid for legal op")
+                elif not legal and verdict is not None:
+                    errs.append(f"counterfactuals[{j}].verdict must be null for illegal op")
+
     return errs
 
 

@@ -2,7 +2,7 @@ use rust_tsume::board::Board;
 use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
 
 const USAGE: &str = "\
-usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--sakui \"<USI moves>\"] [--alt-budget N] [--alt-budget-ply PLY:N] [--max-plies N] [--node-limit N]
+usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--analysis-json] [--work-id ID] [--cf OP] [--sakui \"<USI moves>\"] [--alt-budget N] [--alt-budget-ply PLY:N] [--max-plies N] [--node-limit N]
        rust-tsume --kif-to-usi <KIF file>
        rust-tsume [usi|--usi]";
 
@@ -26,6 +26,91 @@ fn parse_value<T: std::str::FromStr>(args: &[String], i: &mut usize, flag: &str)
     let raw = take_value(args, i, flag);
     raw.parse()
         .unwrap_or_else(|_| die(&format!("invalid value for {flag}: {raw}")))
+}
+
+fn parse_cf_op(raw: &str) -> Result<rust_tsume::counterfactual::CfOp, String> {
+    use rust_tsume::board::usi_to_sq;
+    use rust_tsume::counterfactual::CfOp;
+    use rust_tsume::piece::{Color, HandKind};
+
+    let Some((tag, body)) = raw.split_once(':') else {
+        return Err(format!("--cf expects <kind>:<spec>, got {raw}"));
+    };
+    match tag {
+        "remove" => {
+            let sq = usi_to_sq(body).ok_or_else(|| format!("invalid square in --cf: {raw}"))?;
+            Ok(CfOp::RemovePiece { sq })
+        }
+        "move" => {
+            let Some((f, t)) = body.split_once('>') else {
+                return Err(format!("--cf move expects move:<from>><to>, got {raw}"));
+            };
+            let from = usi_to_sq(f).ok_or_else(|| format!("invalid from square in --cf: {raw}"))?;
+            let to = usi_to_sq(t).ok_or_else(|| format!("invalid to square in --cf: {raw}"))?;
+            Ok(CfOp::MovePiece { from, to })
+        }
+        "hand" => {
+            let Some((c_str, rest)) = body.split_once(':') else {
+                return Err(format!(
+                    "--cf hand expects hand:<b|w>:<kind>=<count>, got {raw}"
+                ));
+            };
+            let color = match c_str {
+                "b" => Color::Black,
+                "w" => Color::White,
+                _ => return Err(format!("invalid color in --cf hand: {raw}")),
+            };
+            let Some((k_str, cnt_str)) = rest.split_once('=') else {
+                return Err(format!(
+                    "--cf hand expects hand:<b|w>:<kind>=<count>, got {raw}"
+                ));
+            };
+            let kind = match k_str {
+                "pawn" | "p" => HandKind::Pawn,
+                "lance" | "l" => HandKind::Lance,
+                "knight" | "n" => HandKind::Knight,
+                "silver" | "s" => HandKind::Silver,
+                "gold" | "g" => HandKind::Gold,
+                "bishop" | "b" => HandKind::Bishop,
+                "rook" | "r" => HandKind::Rook,
+                _ => return Err(format!("invalid piece kind in --cf hand: {raw}")),
+            };
+            let count: u8 = cnt_str
+                .parse()
+                .map_err(|_| format!("invalid count in --cf hand: {raw}"))?;
+            Ok(CfOp::SetHand { color, kind, count })
+        }
+        "swap" => {
+            let Some((a_str, b_str)) = body.split_once("<>") else {
+                return Err(format!("--cf swap expects swap:<a><><b>, got {raw}"));
+            };
+            let a: usize = a_str
+                .parse()
+                .map_err(|_| format!("invalid ply in --cf swap: {raw}"))?;
+            let b: usize = b_str
+                .parse()
+                .map_err(|_| format!("invalid ply in --cf swap: {raw}"))?;
+            Ok(CfOp::SwapPlies { a, b })
+        }
+        "earlier" => {
+            let Some((s_str, t_str)) = body.split_once('>') else {
+                return Err(format!(
+                    "--cf earlier expects earlier:<source>><target>, got {raw}"
+                ));
+            };
+            let source_ply: usize = s_str
+                .parse()
+                .map_err(|_| format!("invalid source ply in --cf earlier: {raw}"))?;
+            let target_ply: usize = t_str
+                .parse()
+                .map_err(|_| format!("invalid target ply in --cf earlier: {raw}"))?;
+            Ok(CfOp::PlayEarlier {
+                source_ply,
+                target_ply,
+            })
+        }
+        _ => Err(format!("unknown --cf operation: {raw}")),
+    }
 }
 
 fn print_explanation(board: &Board, solver: &rust_tsume::dfpn::DfpnSolver) {
@@ -86,6 +171,9 @@ fn main() {
     let mut proof_only = false;
     let mut explain = false;
     let mut analyze = false;
+    let mut analysis_json = false;
+    let mut work_id: Option<String> = None;
+    let mut cf_ops: Vec<rust_tsume::counterfactual::CfOp> = Vec::new();
     let mut check = false;
     let mut sakui_line: Option<String> = None;
     let mut alt_budget: Option<u64> = None;
@@ -115,6 +203,18 @@ fn main() {
             "--analyze" => {
                 analyze = true;
                 i += 1;
+            }
+            "--analysis-json" => {
+                analysis_json = true;
+                i += 1;
+            }
+            "--work-id" => {
+                work_id = Some(take_value(&args, &mut i, "--work-id").to_string());
+            }
+            "--cf" => {
+                let raw = take_value(&args, &mut i, "--cf");
+                let op = parse_cf_op(raw).unwrap_or_else(|e| die(&e));
+                cf_ops.push(op);
             }
             "--check" => {
                 check = true;
@@ -155,8 +255,23 @@ fn main() {
         eprintln!("SFEN error: {e}");
         std::process::exit(2);
     });
+    let analysis_mode = analysis_json || !cf_ops.is_empty();
     if analyze && sakui_line.is_none() {
         die("--analyze requires --sakui");
+    }
+    if (analysis_mode || work_id.is_some()) && sakui_line.is_none() {
+        die("--analysis-json, --work-id, and --cf require --sakui");
+    }
+    if work_id.is_some() && !analysis_mode {
+        die("--work-id requires --analysis-json or --cf");
+    }
+    if let Some(ref wid) = work_id {
+        if wid.trim().is_empty() {
+            die("--work-id must be non-empty");
+        }
+    }
+    if analysis_mode && (analyze || check || use_dfpn || proof_only || explain) {
+        die("--analysis-json and --cf cannot be combined with --analyze, --check, --dfpn, --proof-only, or --explain");
     }
     if check {
         if sakui_line.is_some() {
@@ -218,6 +333,49 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+        }
+        if analysis_mode {
+            use rust_tsume::analysis_gen::{generate_record, GenConfig};
+            use rust_tsume::counterfactual::evaluate_counterfactual;
+            use rust_tsume::sakui::{AltBudgetPlan, PlyBudget};
+
+            if line.is_empty() {
+                die("--analysis-json and --cf require a non-empty --sakui line");
+            }
+            let mut replay = board.clone();
+            for (idx, &mv) in line.iter().enumerate() {
+                replay = replay.try_apply(mv).unwrap_or_else(|| {
+                    die(&format!(
+                        "illegal move at ply {} in --sakui: {}",
+                        idx + 1,
+                        mv.to_usi()
+                    ))
+                });
+            }
+            let mut plan = AltBudgetPlan::uniform(alt_budget.unwrap_or(2_000_000));
+            for (ply, fast) in &alt_budget_ply {
+                plan.per_ply.push((
+                    *ply,
+                    PlyBudget {
+                        fast_nodes: *fast,
+                        decider_multiplier: plan.default.decider_multiplier,
+                    },
+                ));
+            }
+            let wid = work_id.as_deref().unwrap_or("cli");
+            let (mut record, _details) =
+                generate_record(&board, &line, wid, &plan, &GenConfig::default());
+            for op in &cf_ops {
+                record
+                    .counterfactuals
+                    .push(evaluate_counterfactual(&board, &line, op, &plan));
+            }
+            if let Err(e) = record.validate() {
+                eprintln!("analysis record validation error: {e}");
+                std::process::exit(1);
+            }
+            print!("{}", record.to_json());
+            return;
         }
         if alt_budget.is_some() || !alt_budget_ply.is_empty() {
             // REQ-008 stage 0-1: per-ply budgeted alternative checks,

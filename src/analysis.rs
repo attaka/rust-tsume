@@ -260,6 +260,13 @@ pub struct AnalysisRecord {
     /// Explicitly undecided places. Mandatory; see
     /// [`UndecidedItem`].
     pub undecided: Vec<UndecidedItem>,
+    /// Optional structural abstraction (repetitions, state
+    /// transformations, substructure segments, and extended tesuji;
+    /// stage 3). Omitted from JSON when `None`.
+    pub structure: Option<crate::structure::LineStructure>,
+    /// Optional counterfactual verification outcomes (stage 2/3).
+    /// Omitted from JSON when empty.
+    pub counterfactuals: Vec<crate::counterfactual::CfOutcome>,
 }
 
 impl AnalysisRecord {
@@ -355,6 +362,8 @@ impl AnalysisRecord {
             plies,
             causal_claims: Vec::new(),
             undecided,
+            structure: None,
+            counterfactuals: Vec::new(),
         }
     }
 
@@ -522,6 +531,27 @@ impl AnalysisRecord {
         }
         if self.outcome == SakuiOutcome::Complete && !self.undecided.is_empty() {
             return Err("outcome is Complete but `undecided` is not empty".to_string());
+        }
+        if let Some(structure) = &self.structure {
+            structure.validate(self.line.len())?;
+        }
+        for (idx, cf) in self.counterfactuals.iter().enumerate() {
+            if cf.op.trim().is_empty() || cf.detail.trim().is_empty() {
+                return Err(format!(
+                    "counterfactuals[{idx}] needs non-empty op and detail"
+                ));
+            }
+            if !matches!(cf.backing, "decider" | "legality_rule" | "none") {
+                return Err(format!(
+                    "counterfactuals[{idx}] has unknown backing {}",
+                    cf.backing
+                ));
+            }
+            if cf.legal != cf.verdict.is_some() {
+                return Err(format!(
+                    "counterfactuals[{idx}] legal flag inconsistent with verdict presence"
+                ));
+            }
         }
         Ok(())
     }
@@ -719,7 +749,24 @@ impl AnalysisRecord {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
-        s.push_str("]\n}\n");
+        s.push(']');
+        if let Some(structure) = &self.structure {
+            s.push_str(",\n  \"structure\": ");
+            s.push_str(&structure.to_json());
+        }
+        if !self.counterfactuals.is_empty() {
+            s.push_str(",\n  \"counterfactuals\": [");
+            s.push_str(
+                &self
+                    .counterfactuals
+                    .iter()
+                    .map(|cf| cf.to_json())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            s.push(']');
+        }
+        s.push_str("\n}\n");
         s
     }
 }

@@ -1368,6 +1368,8 @@ pub fn generate_record(
         }
     }
 
+    record.structure = crate::structure::try_analyze_structure(board, line);
+
     let details = GenDetails {
         scans,
         interpositions,

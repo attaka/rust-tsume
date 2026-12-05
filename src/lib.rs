@@ -25,5 +25,6 @@ pub mod sakui;
 pub mod shortest;
 pub mod solver;
 pub mod soundness;
+pub mod structure;
 pub mod tt_dfpn;
 pub mod usi;
