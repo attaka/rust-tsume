@@ -6,14 +6,23 @@
 //! certified bound and minimality result is unchanged — the adopted
 //! defaults change convergence speed only.
 //!
+//! Since PR #189 (Track F) made TCA and Small-Tree GC default-on in
+//! the same tables, the historical configuration additionally
+//! requires `RT_TCA=0` and `RT_SMALL_TREE_GC=0`; with all four
+//! opt-outs applied the historical visit counts below are restored
+//! exactly (re-verified on the integrated tree at the PR #189
+//! integration).
+//!
 //! Companion to `p3_probe_default_regression.rs`, which pins the
 //! default (opted-in) behavior on the same positions and budget:
 //! - z010 at a 7,000-step budget: Incomplete with the opt-outs,
 //!   ExactMinimal (19 plies) by default. The probe's visit count
-//!   rises from 6,095 (default configuration: persistent BoundedTt +
-//!   exact max+count threshold inversion + mate-in-3 leaf solver)
-//!   to 7,747 with the D1/D3 opt-outs applied, re-measured on the
-//!   integrated tree when PRs #183 and #186 were merged.
+//!   rises from 6,008 (default configuration after PR #189:
+//!   persistent BoundedTt + exact max+count threshold inversion +
+//!   mate-in-3 leaf solver + TCA + Small-Tree GC)
+//!   to 7,747 with the D1/D3 and Track F opt-outs applied (the
+//!   historical count itself is unchanged since the re-measurement
+//!   on the integrated tree when PRs #183 and #186 were merged).
 //! - z076 under a generous budget: ExactMinimal (9 plies) in both
 //!   configurations — the opt-outs change convergence speed only
 //!   (499 -> 521 visits).
@@ -71,6 +80,9 @@ fn p3_opt_outs_restore_historical_minimization_behavior() {
     // reads are OnceLock-cached).
     std::env::set_var("RT_MIN_TT_LARGE", "0");
     std::env::set_var("RT_MIN_AGG_MAXCOUNT", "0");
+    // Track F (PR #189) opt-outs: restore the pre-Track-F search.
+    std::env::set_var("RT_TCA", "0");
+    std::env::set_var("RT_SMALL_TREE_GC", "0");
 
     let z010 = Board::from_sfen(Z010_SFEN).unwrap();
     let (dag, ub) = prove_exact_dag(&z010, 2_000_000);

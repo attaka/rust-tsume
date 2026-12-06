@@ -13,7 +13,12 @@
 //!   configuration (persistent BoundedTt + exact max+count threshold
 //!   inversion + mate-in-3 leaf solver; 6,095 visits, re-measured on
 //!   the integrated tree when PRs #183 and #186 were merged; any
-//!   drift in the default path must update this anchor deliberately), and
+//!   drift in the default path must update this anchor deliberately).
+//!   PR #189 (Track F: TCA + Small-Tree GC, default-on) deliberately
+//!   changed the default path again; the anchors in this file were
+//!   re-measured on the rebased integrated tree at the PR #189
+//!   integration (z010: 6,095 -> 6,008 visits; outcomes, strict
+//!   plies and certified bounds unchanged), and
 //! - the reach baseline for the opt-out comparison in
 //!   `p3_probe_flags_regression.rs`: at a 7,000-step node budget
 //!   the default configuration finishes z010's minimization
@@ -76,6 +81,9 @@ fn p3_defaults_on_keep_adopted_minimization_behavior() {
     // configuration.
     assert!(std::env::var("RT_MIN_TT_LARGE").is_err());
     assert!(std::env::var("RT_MIN_AGG_MAXCOUNT").is_err());
+    // Track F (PR #189) is part of the default configuration now.
+    assert!(std::env::var("RT_TCA").is_err());
+    assert!(std::env::var("RT_SMALL_TREE_GC").is_err());
 
     let z010 = Board::from_sfen(Z010_SFEN).unwrap();
     let (dag, ub) = prove_exact_dag(&z010, 2_000_000);
@@ -90,7 +98,7 @@ fn p3_defaults_on_keep_adopted_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 6_095,
+                stats.bounded_visits, 6_008,
                 "default-path probe visits drifted; if this change is \
                  deliberate, update the anchor and the PR record"
             );
