@@ -1,5 +1,8 @@
 use rust_tsume::board::{Board, Move};
-use rust_tsume::mudaai::{filter_pv, select_nominal_pv, verify_line_modulo};
+use rust_tsume::mudaai::{
+    filter_pv, select_nominal_pv, selection_node_limit, verify_line_modulo,
+    SELECT_NOMINAL_NODE_LIMIT, SELECT_NOMINAL_NODE_LIMIT_MAX,
+};
 
 fn parse_pv(s: &str) -> Vec<Move> {
     s.split_whitespace()
@@ -320,4 +323,39 @@ fn mate_modulo_budget_exhaustion_is_err_not_a_verdict() {
         "a 100-node budget must stop before the verdict"
     );
     assert_eq!(is_mate_modulo_checked(&board), Some(true));
+}
+
+/// The selection node budget is derived from the caller's remaining
+/// time, not fixed: the old fixed cap (500M) was itself the binding
+/// constraint for z003's selection (threshold above 500M nodes) and
+/// sat close to the thresholds of z221 / z045 / z048 / z041 (>150M).
+#[test]
+fn selection_node_limit_scales_with_time_budget() {
+    // No deadline: the historical fixed budget.
+    assert_eq!(selection_node_limit(None), SELECT_NOMINAL_NODE_LIMIT);
+    // The floor applies to negligible budgets.
+    assert_eq!(selection_node_limit(Some(0)), SELECT_NOMINAL_NODE_LIMIT);
+    assert_eq!(selection_node_limit(Some(10)), SELECT_NOMINAL_NODE_LIMIT);
+    // A 120-second bench budget derives a limit far above the old
+    // fixed cap, so the deadline -- not the node budget -- binds.
+    assert!(selection_node_limit(Some(120_000)) > SELECT_NOMINAL_NODE_LIMIT);
+    // Exact values across the derived range: the floor crossing
+    // (100,000 ms x 5,000 nodes/ms = the old fixed cap), the linear
+    // region, the cap point, and overflow safety at u64::MAX.
+    assert_eq!(selection_node_limit(Some(100_000)), 500_000_000);
+    assert_eq!(selection_node_limit(Some(100_001)), 500_005_000);
+    assert_eq!(selection_node_limit(Some(120_000)), 600_000_000);
+    assert_eq!(
+        selection_node_limit(Some(10_000_000)),
+        SELECT_NOMINAL_NODE_LIMIT_MAX
+    );
+    assert_eq!(
+        selection_node_limit(Some(u64::MAX)),
+        SELECT_NOMINAL_NODE_LIMIT_MAX
+    );
+    // The absolute runaway cap binds for effectively unbounded budgets.
+    assert_eq!(
+        selection_node_limit(Some(86_400_000)),
+        SELECT_NOMINAL_NODE_LIMIT_MAX
+    );
 }
