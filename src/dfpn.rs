@@ -119,6 +119,40 @@ pub const SALVAGE_DEADLINE_MS: u64 = 1_000;
 /// 7391190509) confirmed verdict/bound parity with the transfer off.
 pub const TT_DISPROOF_TRANSFER_CAP: usize = 16_384;
 
+/// Cap on the time `finish_with_mudaai` reserves for the 駒余り
+/// cleaning after the PV selection step, in milliseconds. The
+/// reserve is half of the time remaining at the selection step,
+/// capped at this value: the cleaning's bounded search needs only a
+/// small share, and an uncapped half would leave too little for the
+/// selection on long finishes (z070's selection needs ~82 s).
+pub const SELECTION_CLEAN_RESERVE_MS: u64 = 20_000;
+
+/// Cap on the time `refine_mate` reserves for the finish steps that
+/// follow minimization, in milliseconds. The reserve is a sixth of
+/// the time remaining when refinement starts, capped at this value:
+/// enough for the selection to run meaningfully (it previously got
+/// 2-3 ms on z182 / z038) and for the cleaning to run, small enough
+/// that minimization keeps the bulk of the budget -- a larger
+/// reserve (a quarter, capped at 30 s) measurably cost z038 its
+/// ExactMinimal completion, whose refinement finishes only ~15 s
+/// before the deadline.
+pub const FINISH_RESERVE_MS: u64 = 20_000;
+
+/// Time the PV selection step may use out of `remaining`: what is
+/// left after the cleaning reserve (half of `remaining`, capped at
+/// [`SELECTION_CLEAN_RESERVE_MS`]).
+fn selection_budget(remaining: Duration) -> Duration {
+    let reserve = (remaining / 2).min(Duration::from_millis(SELECTION_CLEAN_RESERVE_MS));
+    remaining - reserve
+}
+
+/// Time reserved for the finish steps out of `remaining` when
+/// minimization starts: a sixth of `remaining`, capped at
+/// [`FINISH_RESERVE_MS`].
+fn finish_reserve(remaining: Duration) -> Duration {
+    (remaining / 6).min(Duration::from_millis(FINISH_RESERVE_MS))
+}
+
 /// How `DfpnSolver` computes initial `(pn, dn)` priors on newly created nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EstMode {
@@ -1394,19 +1428,39 @@ impl DfpnSolver {
     }
 
     /// Dedicated sub-deadline for the PV selection step inside
-    /// `finish_with_mudaai`: at most half of the time remaining until
-    /// the solver deadline, measured when the step starts. The other
-    /// half stays reserved for the steps that follow selection (the
-    /// 駒余り presentation cleaning), so selection can never starve
-    /// them of budget (PR #165 review: with the full shared deadline,
-    /// selection consumed the whole finish budget on z019 / z045 and
-    /// the cleaning's bounded search had no time left, regressing
-    /// the clean-PV guarantee). With no solver deadline, the
+    /// `finish_with_mudaai`: the solve deadline minus the cleaning
+    /// reserve computed by [`selection_budget`] -- half of the time
+    /// remaining when the step starts, capped at
+    /// [`SELECTION_CLEAN_RESERVE_MS`]. The reserve keeps the steps
+    /// that follow selection (the 駒余り presentation cleaning)
+    /// funded, so selection can never starve them of budget
+    /// (PR #165 review: with the full shared deadline, selection
+    /// consumed the whole finish budget on z019 / z045 and the
+    /// cleaning's bounded search had no time left, regressing the
+    /// clean-PV guarantee). The cap keeps long finishes from
+    /// reserving far more than the cleaning can use: z070's
+    /// selection needs ~82 s, which half of its ~118 s finish
+    /// remainder could not cover. With no solver deadline, the
     /// selection is bounded by its node budget alone.
     fn selection_deadline(&self) -> Option<Instant> {
         self.deadline.map(|d| {
             let now = Instant::now();
-            now + d.saturating_duration_since(now) / 2
+            let remaining = d.saturating_duration_since(now);
+            now + selection_budget(remaining)
+        })
+    }
+
+    /// Deadline for the minimization stage of `refine_mate`: the
+    /// solve deadline pulled back by [`finish_reserve`], so the
+    /// finish steps (filtering, PV selection, 駒余り cleaning)
+    /// keep a guaranteed share of the budget instead of whatever
+    /// the minimization happened to leave. Before this, a
+    /// minimization that ran to the deadline left the selection
+    /// 2-3 ms (z182 / z038), so the selection never actually ran.
+    fn refine_deadline(&self) -> Option<Instant> {
+        self.deadline.map(|d| {
+            let remaining = d.saturating_duration_since(Instant::now());
+            d - finish_reserve(remaining)
         })
     }
 
@@ -2095,6 +2149,11 @@ impl DfpnSolver {
     ) -> DfpnResult {
         let stop_arc = self.stop.clone();
         let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+        // Minimization runs against a pulled-back deadline so the
+        // finish steps keep their reserved share (see
+        // `refine_deadline`); `post_ctl` keeps the real deadline
+        // because it also funds the finish itself.
+        let refine_deadline = self.refine_deadline();
         if post_ctl.check_now().is_err() {
             // The deadline has already passed, but `pv` is a verified
             // mate line (checked by the caller before refinement):
@@ -2113,7 +2172,7 @@ impl DfpnSolver {
                 MinimizationPolicy::LegacyAndOr => {
                     let mut andor = crate::solver::Solver::new(self.visit_budget);
                     andor.set_exclude_mudaai(false);
-                    andor.set_cancellation(self.stop.clone(), self.deadline);
+                    andor.set_cancellation(self.stop.clone(), refine_deadline);
                     let t_andor = Instant::now();
                     let andor_res = andor.solve(board, ub);
                     self.last_timings.refine_andor_us = t_andor.elapsed().as_micros() as u64;
@@ -2154,7 +2213,7 @@ impl DfpnSolver {
                     let mut seed_used = 0u64;
                     if self.disproof_seed_policy == DisproofSeedPolicy::CertifiedAcyclic {
                         let mut seed_ctl =
-                            Control::new(stop_arc.as_deref(), self.deadline, Some(seed_budget));
+                            Control::new(stop_arc.as_deref(), refine_deadline, Some(seed_budget));
                         let cert_res = self.certify_acyclic_unbounded_disproofs(&mut seed_ctl);
                         seed_used = seed_ctl.nodes_used();
                         match cert_res {
@@ -2166,12 +2225,15 @@ impl DfpnSolver {
                                     );
                                 }
                             }
-                            Err(StopReason::Cancelled | StopReason::Deadline) => {
+                            Err(StopReason::Cancelled | StopReason::Deadline)
+                                if post_ctl.check_now().is_err() =>
+                            {
                                 self.aborted = true;
-                                // Seeding was cut, but the incoming
-                                // verified line still stands: finish with
-                                // it instead of discarding the proof
-                                // (Issue #117).
+                                // Seeding was cut by the shared solve
+                                // deadline or the stop flag, but the
+                                // incoming verified line still stands:
+                                // finish with it instead of discarding
+                                // the proof (Issue #117).
                                 return self.finish_with_mudaai(
                                     board,
                                     fallback_pv,
@@ -2180,6 +2242,13 @@ impl DfpnSolver {
                                     nodes,
                                     &mut post_ctl,
                                 );
+                            }
+                            Err(StopReason::Cancelled | StopReason::Deadline) => {
+                                // Only the pulled-back refine deadline
+                                // fired (the shared solve deadline is
+                                // still ahead, checked above): proceed
+                                // unseeded, like a node-budget stop.
+                                seeded_count = 0;
                             }
                             Err(StopReason::NodeBudget | StopReason::MemoryBudget) => {
                                 seeded_count = 0;
@@ -2215,7 +2284,7 @@ impl DfpnSolver {
                     // accounting for the steps spent by seeding against `visit_budget`.
                     let mut min_ctl = Control::new(
                         stop_arc.as_deref(),
-                        self.deadline,
+                        refine_deadline,
                         Some(self.visit_budget.saturating_sub(seed_used)),
                     );
                     let t_min = Instant::now();
@@ -2275,10 +2344,17 @@ impl DfpnSolver {
                         } => {
                             stats.seeded_disproofs = seeded_count;
                             self.last_shortest_stats = Some(stats);
-                            if matches!(
-                                stop_reason,
-                                Some(StopReason::Cancelled | StopReason::Deadline)
-                            ) || post_ctl.check_now().is_err()
+                            // The salvage path below is only for a
+                            // genuine stop: cancellation, or the shared
+                            // solve deadline itself (post_ctl). A
+                            // Deadline stop from `min_ctl` can also be
+                            // the pulled-back refine deadline firing;
+                            // that case falls through to the normal
+                            // incomplete path, whose finish runs under
+                            // the real deadline with its reserved
+                            // share intact.
+                            if matches!(stop_reason, Some(StopReason::Cancelled))
+                                || post_ctl.check_now().is_err()
                             {
                                 self.aborted = true;
                                 // Salvage a verified improvement: when the
@@ -3920,6 +3996,46 @@ impl DfpnSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_budget_reserves_a_capped_share_for_cleaning() {
+        // Short finish: the reserve is half of the remaining time,
+        // as before.
+        assert_eq!(
+            selection_budget(Duration::from_millis(1_000)),
+            Duration::from_millis(500)
+        );
+        // Long finish: the reserve is capped, so the selection gets
+        // the bulk of the remaining time (z070 needs ~82 s of its
+        // ~118 s finish remainder).
+        assert_eq!(
+            selection_budget(Duration::from_millis(118_000)),
+            Duration::from_millis(118_000 - SELECTION_CLEAN_RESERVE_MS)
+        );
+        assert_eq!(selection_budget(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn finish_reserve_is_a_capped_sixth() {
+        assert_eq!(
+            finish_reserve(Duration::from_millis(6_000)),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            finish_reserve(Duration::from_millis(60_000)),
+            Duration::from_millis(10_000)
+        );
+        // The cap binds from 120 s of remaining time upward.
+        assert_eq!(
+            finish_reserve(Duration::from_millis(120_000)),
+            Duration::from_millis(FINISH_RESERVE_MS)
+        );
+        assert_eq!(
+            finish_reserve(Duration::from_millis(3_600_000)),
+            Duration::from_millis(FINISH_RESERVE_MS)
+        );
+        assert_eq!(finish_reserve(Duration::ZERO), Duration::ZERO);
+    }
 
     fn dummy_move() -> Move {
         Move {
