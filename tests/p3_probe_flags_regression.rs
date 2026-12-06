@@ -20,23 +20,36 @@
 //! (7,747 -> 7,735 visits; outcomes, strict plies and certified
 //! bounds unchanged).
 //!
+//! PR #194 (shallow OR sequential disproof, stall-triggered
+//! bottom-up warm-up, zero-alloc evasion movegen, rem==3 atk_cap
+//! widening) is likewise not behind an opt-out flag, so it also
+//! moves the opt-out path's counts: the anchors below were
+//! re-measured on the rebased integrated tree at the PR #194
+//! integration (z010: 7,735 -> 7,433 visits; z076: 521 -> 432
+//! visits; outcomes, strict plies and certified bounds unchanged).
+//!
 //! Companion to `p3_probe_default_regression.rs`, which pins the
 //! default (opted-in) behavior on the same positions and budget:
-//! - z010 at a 7,000-step budget: Incomplete with the opt-outs,
+//! - z010 at an 8,000-step budget: Incomplete with the opt-outs,
 //!   ExactMinimal (19 plies) by default. The probe's visit count
-//!   rises from 6,009 (default configuration after PRs #189 and
-//!   #192: persistent BoundedTt + exact max+count threshold
+//!   rises from 6,454 (default configuration after PRs #189, #192
+//!   and #194: persistent BoundedTt + exact max+count threshold
 //!   inversion + mate-in-3 leaf solver + TCA + Small-Tree GC +
-//!   generalized rem<=3 disproof hand-dominance)
-//!   to 7,735 with the D1/D3 and Track F opt-outs applied (the
+//!   generalized rem<=3 disproof hand-dominance + shallow OR
+//!   sequential disproof / bottom-up warm-up / rem==3 atk_cap
+//!   widening)
+//!   to 7,433 with the D1/D3 and Track F opt-outs applied (the
 //!   historical count itself moved from 7,747 at the PR #192
-//!   integration because the generalized disproof is not behind an
-//!   opt-out; before PR #192 it had been unchanged since the
-//!   re-measurement on the integrated tree when PRs #183 and #186
-//!   were merged).
+//!   integration and from 7,735 at the PR #194 integration because
+//!   neither change is behind an opt-out; before PR #192 it had
+//!   been unchanged since the re-measurement on the integrated
+//!   tree when PRs #183 and #186 were merged). The shared reach
+//!   budget was re-measured from 7,000 to 8,000 steps at the
+//!   PR #194 integration (default reaches at 7,500 steps, the
+//!   historical configuration only at 9,000 steps).
 //! - z076 under a generous budget: ExactMinimal (9 plies) in both
 //!   configurations — the opt-outs change convergence speed only
-//!   (499 -> 521 visits).
+//!   (429 -> 432 visits).
 //!
 //! This lives in its own integration-test binary (one test, one
 //! process) so the `OnceLock`-cached env reads in the minimization
@@ -56,7 +69,7 @@ const Z010_SFEN: &str = "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gs
 
 /// Same budget as the default-path anchor: out of reach here,
 /// reachable there.
-const REACH_BUDGET: u64 = 7_000;
+const REACH_BUDGET: u64 = 8_000;
 
 fn prove_exact_dag(board: &Board, budget: u64) -> (Arc<ProofDag>, usize) {
     let mut solver = DfpnSolver::new(budget);
@@ -109,7 +122,7 @@ fn p3_opt_outs_restore_historical_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 7_735,
+                stats.bounded_visits, 7_433,
                 "opt-out probe visits drifted from the recorded \
                  historical measurement; update deliberately if the \
                  change is intended"
@@ -136,7 +149,7 @@ fn p3_opt_outs_restore_historical_minimization_behavior() {
             ..
         } => {
             assert_eq!(strict_plies, 9);
-            assert_eq!(stats.bounded_visits, 521);
+            assert_eq!(stats.bounded_visits, 432);
         }
         other => panic!("expected ExactMinimal for z076, got {other:?}"),
     }

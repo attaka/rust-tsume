@@ -23,12 +23,24 @@
 //!   SharedBounds cap) changed the default path once more; the z010
 //!   anchor was re-measured on the rebased integrated tree at the
 //!   PR #192 integration (6,008 -> 6,009 visits; outcomes, strict
-//!   plies and certified bounds unchanged), and
+//!   plies and certified bounds unchanged).
+//!   PR #194 (shallow OR sequential disproof, stall-triggered
+//!   bottom-up warm-up, zero-alloc evasion movegen, rem==3 atk_cap
+//!   widening) changed the default path once more; the anchors were
+//!   re-measured on the rebased integrated tree at the PR #194
+//!   integration (z010: 6,009 -> 6,454 visits; z076: 499 -> 429
+//!   visits; outcomes, strict plies and certified bounds
+//!   unchanged), and
 //! - the reach baseline for the opt-out comparison in
-//!   `p3_probe_flags_regression.rs`: at a 7,000-step node budget
+//!   `p3_probe_flags_regression.rs`: at an 8,000-step node budget
 //!   the default configuration finishes z010's minimization
 //!   (ExactMinimal), while the historical configuration
 //!   (`RT_MIN_TT_LARGE=0` + `RT_MIN_AGG_MAXCOUNT=0`) does not.
+//!   (The reach budget was 7,000 steps until the PR #194
+//!   integration; on the integrated tree the default configuration
+//!   reaches ExactMinimal at 7,500 steps and the historical
+//!   configuration only at 9,000 steps, so the budget was
+//!   re-measured to 8,000 with the contrast preserved.)
 //!
 //! Node budgets are deterministic counters (no deadline / no
 //! cancellation is installed), so these assertions are machine
@@ -50,7 +62,7 @@ const Z010_SFEN: &str = "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gs
 /// Incomplete while the default configuration (persistent BoundedTt +
 /// exact max+count threshold inversion + mate-in-3 leaf solver)
 /// reaches ExactMinimal.
-const REACH_BUDGET: u64 = 7_000;
+const REACH_BUDGET: u64 = 8_000;
 
 fn prove_exact_dag(board: &Board, budget: u64) -> (Arc<ProofDag>, usize) {
     let mut solver = DfpnSolver::new(budget);
@@ -103,7 +115,7 @@ fn p3_defaults_on_keep_adopted_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 6_009,
+                stats.bounded_visits, 6_454,
                 "default-path probe visits drifted; if this change is \
                  deliberate, update the anchor and the PR record"
             );
@@ -130,7 +142,7 @@ fn p3_defaults_on_keep_adopted_minimization_behavior() {
             ..
         } => {
             assert_eq!(strict_plies, 9);
-            assert_eq!(stats.bounded_visits, 499);
+            assert_eq!(stats.bounded_visits, 429);
         }
         other => panic!("expected ExactMinimal for z076, got {other:?}"),
     }
