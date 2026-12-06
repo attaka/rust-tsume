@@ -193,6 +193,18 @@ const META_GEN_MASK: u32 = 0xFF << META_GEN_SHIFT;
 /// entries, which are only stored from hd-free aggregations.
 const META_HD: u32 = 1 << 10;
 const META_MV_SHIFT: u32 = 16;
+/// Low 21 bits of `TtEntry::amount` store subtree visit count (clamped to
+/// `AMOUNT_MASK` = 2,097,151); high 11 bits store Kishimoto TCA `min_dist`
+/// (minimum distance from root, 0..=2047, covering 1525-ply Mikrokosmos).
+const AMOUNT_MASK: u32 = (1 << 21) - 1;
+const MIN_DIST_SHIFT: u32 = 21;
+const MIN_DIST_MAX: u16 = 0x7FF;
+
+pub(crate) fn env_flag_default_on(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(true)
+}
 
 impl TtEntry {
     #[inline]
@@ -218,6 +230,21 @@ impl TtEntry {
     #[inline]
     fn hd(self) -> bool {
         (self.meta & META_HD) != 0
+    }
+
+    #[inline]
+    fn amount_val(self) -> u32 {
+        self.amount & AMOUNT_MASK
+    }
+
+    #[inline]
+    fn min_dist(self) -> u16 {
+        ((self.amount >> MIN_DIST_SHIFT) & u32::from(MIN_DIST_MAX)) as u16
+    }
+
+    #[inline]
+    fn pack_amount_dist(amount: u32, min_dist: u16) -> u32 {
+        amount.min(AMOUNT_MASK) | (u32::from(min_dist.min(MIN_DIST_MAX)) << MIN_DIST_SHIFT)
     }
 
     fn pack_meta(is_or: bool, generation: u8, best_mv: Option<Move>, hd: bool) -> u32 {
@@ -246,6 +273,7 @@ enum LookupHit {
         best_mv: Option<Move>,
         /// History-dependence taint recorded on the entry (see `META_HD`).
         hd: bool,
+        min_dist: u16,
     },
     Miss,
 }
@@ -267,6 +295,9 @@ struct TtTable {
     mask: usize,
     generation: u8,
     stored_entries: usize,
+    use_small_tree_gc: bool,
+    gc_next_trigger: usize,
+    gc_count: u64,
     hits: Cell<u64>,
     misses: Cell<u64>,
     stores: Cell<u64>,
@@ -291,11 +322,15 @@ impl TtTable {
     }
 
     fn with_cluster_pow2(num_clusters: usize) -> Self {
+        let cap = num_clusters * CLUSTER_WAYS;
         Self {
             clusters: vec![[TtEntry::default(); CLUSTER_WAYS]; num_clusters],
             mask: num_clusters - 1,
             generation: 0,
             stored_entries: 0,
+            use_small_tree_gc: env_flag_default_on("RT_SMALL_TREE_GC"),
+            gc_next_trigger: (cap * 3) / 4,
+            gc_count: 0,
             hits: Cell::new(0),
             misses: Cell::new(0),
             stores: Cell::new(0),
@@ -303,7 +338,50 @@ impl TtTable {
         }
     }
 
+    /// Small-Tree GC: sweep small-`amount` non-terminal entries when occupancy
+    /// reaches `gc_next_trigger`, freeing space so hot clusters stop evicting
+    /// large subtrees or terminal bounds. Terminal entries (`pn == 0 || dn == 0`)
+    /// are NEVER deleted, preserving proof/disproof soundness and extraction.
+    #[cold]
+    fn gc_small_trees(&mut self) {
+        let cap = self.capacity_entries();
+        if cap == 0 {
+            return;
+        }
+        let target_free = (cap / 4).max(1);
+        let mut freed = 0usize;
+        let mut level = 1u32;
+        while freed < target_free && level <= 64 {
+            for c in &mut self.clusters {
+                for e in c.iter_mut() {
+                    if e.valid() && e.pn != 0 && e.dn != 0 && e.amount_val() <= level {
+                        *e = TtEntry::default();
+                        self.stored_entries = self.stored_entries.saturating_sub(1);
+                        freed += 1;
+                    }
+                }
+            }
+            level <<= 1;
+        }
+        self.gc_count += 1;
+        let min_step = (cap / 8).max(1);
+        if freed >= (cap / 16).max(1) {
+            self.gc_next_trigger = self
+                .stored_entries
+                .saturating_add(cap / 4)
+                .clamp((cap * 3) / 4, (cap * 7) / 8)
+                .max(self.stored_entries.saturating_add(min_step))
+                .min(cap.saturating_add(1));
+        } else {
+            self.gc_next_trigger = self
+                .stored_entries
+                .saturating_add(min_step)
+                .min(cap.saturating_add(1));
+        }
+    }
+
     fn clear(&mut self) {
+        let cap = self.capacity_entries();
         self.generation = self.generation.wrapping_add(1);
         for c in &mut self.clusters {
             for e in c.iter_mut() {
@@ -311,6 +389,8 @@ impl TtTable {
             }
         }
         self.stored_entries = 0;
+        self.gc_next_trigger = (cap * 3) / 4;
+        self.gc_count = 0;
         self.hits.set(0);
         self.misses.set(0);
         self.stores.set(0);
@@ -452,6 +532,7 @@ impl TtTable {
                 dn: e.dn,
                 best_mv: e.best_mv(),
                 hd: e.hd(),
+                min_dist: e.min_dist(),
             };
         }
 
@@ -473,6 +554,41 @@ impl TtTable {
         use_dominance: bool,
         hd: bool,
     ) {
+        self.store_with_dist(
+            key_lo,
+            key_hi,
+            is_or,
+            hand_atk,
+            hand_def,
+            pn,
+            dn,
+            amount,
+            MIN_DIST_MAX,
+            best_mv,
+            use_dominance,
+            hd,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_with_dist(
+        &mut self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+        pn: u32,
+        dn: u32,
+        amount: u32,
+        min_dist: u16,
+        best_mv: Option<Move>,
+        use_dominance: bool,
+        hd: bool,
+    ) {
+        if self.use_small_tree_gc && self.stored_entries >= self.gc_next_trigger {
+            self.gc_small_trees();
+        }
         // History-dependence taint is only meaningful on non-terminal
         // entries; terminal values are hd-free by the store-time invariant.
         let hd = hd && pn != 0 && dn != 0;
@@ -497,18 +613,20 @@ impl TtTable {
                     if (e.pn == 0 && pn > 0) || (e.dn == 0 && dn > 0) {
                         return;
                     }
+                    let kept_dist = e.min_dist().min(min_dist);
                     if e.pn == 0 && pn == 0 && e.best_mv().is_some() {
-                        e.amount = e.amount.max(amount);
+                        e.amount = TtEntry::pack_amount_dist(e.amount_val().max(amount), kept_dist);
                         return;
                     }
                     let kept_mv = best_mv.or_else(|| e.best_mv());
-                    e.pn = pn;
-                    e.dn = dn;
-                    e.amount = if e.generation() == gen {
-                        e.amount.max(amount)
+                    let new_amt = if e.generation() == gen {
+                        e.amount_val().max(amount)
                     } else {
                         amount
                     };
+                    e.pn = pn;
+                    e.dn = dn;
+                    e.amount = TtEntry::pack_amount_dist(new_amt, kept_dist);
                     e.meta = TtEntry::pack_meta(is_or, gen, kept_mv, hd);
                     return;
                 }
@@ -519,6 +637,7 @@ impl TtTable {
                         }
                         if hand_geq(e.hand_atk, hand_atk) && hand_geq(hand_def, e.hand_def) {
                             let kept_mv = best_mv.or_else(|| e.best_mv());
+                            let kept_dist = e.min_dist().min(min_dist);
                             *e = TtEntry {
                                 key_lo,
                                 key_hi,
@@ -526,7 +645,10 @@ impl TtTable {
                                 hand_def,
                                 pn: 0,
                                 dn: INF,
-                                amount: e.amount.max(amount),
+                                amount: TtEntry::pack_amount_dist(
+                                    e.amount_val().max(amount),
+                                    kept_dist,
+                                ),
                                 meta: TtEntry::pack_meta(is_or, gen, kept_mv, false),
                             };
                             return;
@@ -537,6 +659,7 @@ impl TtTable {
                             return;
                         }
                         if hand_geq(hand_atk, e.hand_atk) && hand_geq(e.hand_def, hand_def) {
+                            let kept_dist = e.min_dist().min(min_dist);
                             *e = TtEntry {
                                 key_lo,
                                 key_hi,
@@ -544,7 +667,10 @@ impl TtTable {
                                 hand_def,
                                 pn: INF,
                                 dn: 0,
-                                amount: e.amount.max(amount),
+                                amount: TtEntry::pack_amount_dist(
+                                    e.amount_val().max(amount),
+                                    kept_dist,
+                                ),
                                 meta: TtEntry::pack_meta(is_or, gen, best_mv, false),
                             };
                             return;
@@ -554,7 +680,7 @@ impl TtTable {
             }
             let is_term = u64::from(e.pn == 0 || e.dn == 0);
             let same_gen = u64::from(e.generation() == gen);
-            let prio = (is_term << 40) | (same_gen << 39) | u64::from(e.amount);
+            let prio = (is_term << 40) | (same_gen << 39) | u64::from(e.amount_val());
             if prio < worst_prio {
                 worst_prio = prio;
                 worst_slot = i;
@@ -583,7 +709,7 @@ impl TtTable {
             hand_def,
             pn,
             dn,
-            amount,
+            amount: TtEntry::pack_amount_dist(amount, min_dist),
             meta: TtEntry::pack_meta(is_or, gen, best_mv, hd),
         };
     }
@@ -838,6 +964,7 @@ struct ChildState {
     hd: bool,
     ph: Option<([u8; 7], [u8; 7])>,
     dh: Option<([u8; 7], [u8; 7])>,
+    min_dist: u16,
     reprove_blocked: bool,
 }
 
@@ -1083,6 +1210,7 @@ pub struct TtSolver {
     /// (Issue #25, configuration DA) verified it; `RT_AGG_MAXCOUNT=0`
     /// (or `false`) restores the classical sum.
     agg_maxcount: bool,
+    use_tca: bool,
     visit_budget: u64,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
@@ -1112,9 +1240,8 @@ impl TtSolver {
             attacker_color: Color::Black,
             use_dominance: true,
             delayed_interpositions: true,
-            agg_maxcount: std::env::var("RT_AGG_MAXCOUNT")
-                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
-                .unwrap_or(true),
+            agg_maxcount: env_flag_default_on("RT_AGG_MAXCOUNT"),
+            use_tca: env_flag_default_on("RT_TCA"),
             visit_budget: 100_000_000,
             stop: None,
             deadline: None,
@@ -1260,7 +1387,7 @@ impl TtSolver {
                         is_or: e.is_or(),
                         hand_atk: e.hand_atk,
                         hand_def: e.hand_def,
-                        amount: e.amount,
+                        amount: e.amount_val(),
                     });
                 }
             }
@@ -1573,6 +1700,7 @@ impl TtSolver {
                 hd: true,
                 ph: None,
                 dh: None,
+                min_dist: MIN_DIST_MAX,
                 reprove_blocked,
             };
         }
@@ -1609,6 +1737,7 @@ impl TtSolver {
                     hd: false,
                     ph: Some(proof_hand),
                     dh: None,
+                    min_dist: MIN_DIST_MAX,
                     reprove_blocked,
                 };
             }
@@ -1636,10 +1765,17 @@ impl TtSolver {
                     hd: false,
                     ph: None,
                     dh: Some((atk_cap, def_need)),
+                    min_dist: MIN_DIST_MAX,
                     reprove_blocked,
                 };
             }
-            LookupHit::Exact { pn, dn, hd, .. } => {
+            LookupHit::Exact {
+                pn,
+                dn,
+                hd,
+                min_dist,
+                ..
+            } => {
                 if let Some(undo) = undo_opt {
                     board.unmake_move(mv, undo);
                 }
@@ -1659,6 +1795,7 @@ impl TtSolver {
                     hd,
                     ph: None,
                     dh: None,
+                    min_dist,
                     reprove_blocked,
                 };
             }
@@ -1718,6 +1855,7 @@ impl TtSolver {
                 hd: false,
                 ph: Some((atk_need, def_cap)),
                 dh: None,
+                min_dist: MIN_DIST_MAX,
                 reprove_blocked,
             };
         }
@@ -1755,6 +1893,7 @@ impl TtSolver {
             hd: false,
             ph: None,
             dh: None,
+            min_dist: MIN_DIST_MAX,
             reprove_blocked,
         }
     }
@@ -2011,8 +2150,8 @@ impl TtSolver {
         &mut self,
         board: &mut Board,
         is_or: bool,
-        thpn: u32,
-        thdn: u32,
+        mut thpn: u32,
+        mut thdn: u32,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
         ext_stop: Option<&AtomicBool>,
         visits_at_entry: u64,
@@ -2024,7 +2163,9 @@ impl TtSolver {
         moves: &[Move],
         child_start: usize,
     ) -> SearchNodeOut {
+        let cur_depth = (self.path.len().min(usize::from(MIN_DIST_MAX))) as u16;
         let mut loop_hd = false;
+        let mut expanded_any = false;
         let mut last_best_mv: Option<Move> = hint_mv;
 
         loop {
@@ -2049,6 +2190,7 @@ impl TtSolver {
             let mut min1_val = INF;
             let mut min1_idx: Option<usize> = None;
             let mut min2_val = INF;
+            let mut has_old_child = false;
 
             let (pn_n, dn_n, settled_idx) = if is_or {
                 let mut pn_min = INF;
@@ -2082,6 +2224,14 @@ impl TtSolver {
                         min1_idx = Some(i);
                     } else if cpn < min2_val {
                         min2_val = cpn;
+                    }
+                    if cpn != 0
+                        && cdn != 0
+                        && !c.reprove_blocked
+                        && c.min_dist < MIN_DIST_MAX
+                        && c.min_dist <= cur_depth
+                    {
+                        has_old_child = true;
                     }
                     if cpn != 0
                         && cdn != 0
@@ -2146,6 +2296,14 @@ impl TtSolver {
                         min1_idx = Some(i);
                     } else if cdn < min2_val {
                         min2_val = cdn;
+                    }
+                    if cpn != 0
+                        && cdn != 0
+                        && !c.reprove_blocked
+                        && c.min_dist < MIN_DIST_MAX
+                        && c.min_dist <= cur_depth
+                    {
+                        has_old_child = true;
                     }
                     if cpn != 0
                         && cdn != 0
@@ -2344,24 +2502,44 @@ impl TtSolver {
             }
 
             if pn_n >= thpn || dn_n >= thdn {
-                let amount = self
-                    .visits
-                    .saturating_sub(visits_at_entry)
-                    .clamp(1, u64::from(u32::MAX)) as u32;
-                self.tt.store(
-                    board.board_hash,
-                    board.board_hash2,
-                    is_or,
-                    cur_atk_bits,
-                    cur_def_bits,
-                    pn_n.min(EST_CLAMP),
-                    dn_n.min(EST_CLAMP),
-                    amount,
-                    last_best_mv,
-                    self.use_dominance,
-                    loop_hd || any_child_hd,
-                );
-                return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
+                let mut tca_raised = false;
+                if self.use_tca
+                    && !expanded_any
+                    && has_old_child
+                    && best_i.is_some()
+                    && pn_n < INF
+                    && dn_n < INF
+                {
+                    if pn_n >= thpn && thpn < INF {
+                        thpn = sat_add(pn_n, 1);
+                        tca_raised = true;
+                    }
+                    if dn_n >= thdn && thdn < INF {
+                        thdn = sat_add(dn_n, 1);
+                        tca_raised = true;
+                    }
+                }
+                if !tca_raised {
+                    let amount = self
+                        .visits
+                        .saturating_sub(visits_at_entry)
+                        .clamp(1, u64::from(u32::MAX)) as u32;
+                    self.tt.store_with_dist(
+                        board.board_hash,
+                        board.board_hash2,
+                        is_or,
+                        cur_atk_bits,
+                        cur_def_bits,
+                        pn_n.min(EST_CLAMP),
+                        dn_n.min(EST_CLAMP),
+                        amount,
+                        cur_depth,
+                        last_best_mv,
+                        self.use_dominance,
+                        loop_hd || any_child_hd,
+                    );
+                    return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
+                }
             }
 
             let Some(best_i) = best_i else {
@@ -2443,6 +2621,7 @@ impl TtSolver {
                 return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
             }
 
+            expanded_any = true;
             last_best_mv = Some(mv);
             let prev = (bpn, bdn);
             let undo = board.make_move(mv);
@@ -3221,7 +3400,7 @@ mod tests {
                         e.is_or(),
                         e.hand_atk,
                         e.hand_def,
-                        e.amount,
+                        e.amount_val(),
                     ));
                 }
             }
@@ -3343,6 +3522,88 @@ mod tests {
                 }
             }
             assert_eq!(fused_second, ref_second, "case={case:?}, bi={bi}");
+        }
+    }
+
+    #[test]
+    fn small_tree_gc_sweeps_small_non_terminals_and_never_evicts_terminals() {
+        let mut tt = TtTable::with_clusters_for_test(4);
+        tt.use_small_tree_gc = true;
+        let atk = pack_hand(&[1, 0, 0, 0, 0, 0, 0]);
+        let def = pack_hand(&[0; 7]);
+        // Store 4 terminal entries (2 proven, 2 disproven) with tiny amount=1.
+        for k in 0..2u64 {
+            tt.store_with_dist(k, 100 + k, true, atk, def, 0, INF, 1, 7, None, true, false);
+            tt.store_with_dist(
+                10 + k,
+                200 + k,
+                false,
+                atk,
+                def,
+                INF,
+                0,
+                1,
+                9,
+                None,
+                true,
+                false,
+            );
+        }
+        // Store 24 small non-terminal entries (amount=1) to exceed 75% of 32 slots.
+        for k in 100..124u64 {
+            tt.store_with_dist(k, 300 + k, true, atk, def, 5, 7, 1, 1525, None, true, false);
+        }
+        assert!(tt.gc_count >= 1, "Small-Tree GC must trigger at >=75% load");
+        // Verify all 4 terminal entries survived GC intact.
+        for k in 0..2u64 {
+            assert!(matches!(
+                tt.lookup_keys(k, 100 + k, atk, def, true, true),
+                LookupHit::Proven { .. }
+            ));
+            assert!(matches!(
+                tt.lookup_keys(10 + k, 200 + k, atk, def, false, true),
+                LookupHit::Disproven { .. }
+            ));
+        }
+        // Verify stored_entries matches exact live slot count and min_dist round-trips.
+        let actual_valid = tt.clusters.iter().flatten().filter(|e| e.valid()).count();
+        assert_eq!(tt.stored_entries(), actual_valid);
+        let packed = TtEntry::pack_amount_dist(123_456, 1525);
+        let e = TtEntry {
+            amount: packed,
+            ..TtEntry::default()
+        };
+        assert_eq!(e.amount_val(), 123_456);
+        assert_eq!(e.min_dist(), 1525);
+    }
+
+    #[test]
+    fn tca_preserves_soundness_and_termination_on_cyclic_and_mate_positions() {
+        for sfen in [
+            "4k4/9/4P4/9/9/9/9/9/9 b G 1",
+            "4k4/9/9/9/9/9/9/9/9 b P 1",
+            "9/9/9/9/4k4/9/9/9/4R4 b - 1",
+        ] {
+            let board = Board::from_sfen(sfen).unwrap();
+            let mut s_off = TtSolver::with_clusters_for_test(64);
+            s_off.use_tca = false;
+            s_off.configure(true, true, 100_000, None, None);
+            let r_off = s_off
+                .solve_verified(&board, &mut Control::unlimited())
+                .unwrap();
+
+            let mut s_on = TtSolver::with_clusters_for_test(64);
+            s_on.use_tca = true;
+            s_on.configure(true, true, 100_000, None, None);
+            let r_on = s_on
+                .solve_verified(&board, &mut Control::unlimited())
+                .unwrap();
+
+            assert_eq!(
+                std::mem::discriminant(&r_off.verdict),
+                std::mem::discriminant(&r_on.verdict),
+                "verified verdict mismatch on {sfen}"
+            );
         }
     }
 }
