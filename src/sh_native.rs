@@ -11,11 +11,14 @@ use crate::board::{Board, Move};
 use crate::control::{Control, StopReason};
 use crate::engine::{EngineConfig, EngineResult, EngineVerdict};
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
+use crate::piece::Piece;
 use crate::proof::{
-    check_proof_dag_for_controlled, verify_proof_dag_covering, ExactBoardKey, ProofDag, ProofId,
+    check_proof_dag_for_controlled, verify_proof_dag_covering, BoardCoreKey, ExactBoardKey,
+    ProofDag, ProofId, StrictHandEnvelope,
 };
 use crate::sh_rust::ShRustSolver;
 use crate::solver::{verify_pv, verify_pv_excl};
+use crate::tt_dfpn::pack_hand;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -88,38 +91,58 @@ fn extract_sh_native_dag_rec(
     board: &mut Board,
     is_or: bool,
     dag: &mut ProofDag,
-    memo: &mut HashMap<ExactBoardKey, ProofId>,
+    memo: &mut HashMap<BoardCoreKey, Vec<(ProofId, StrictHandEnvelope)>>,
     on_stack: &mut HashSet<ExactBoardKey>,
     fallback: &mut Option<ShRustSolver>,
     attacker: crate::piece::Color,
     deadline: Option<Instant>,
     ctl: &mut Control,
     depth: usize,
-) -> Result<Option<ProofId>, StopReason> {
+) -> Result<Option<(ProofId, StrictHandEnvelope)>, StopReason> {
     if depth > MAX_EXTRACT_DEPTH {
         return Ok(None);
     }
     ctl.step()?;
-    let key = ExactBoardKey::from_board(board);
-    if let Some(&pid) = memo.get(&key) {
-        return Ok(Some(pid));
+    let core_key = BoardCoreKey::from_board(board);
+    let cur_atk = pack_hand(board.hand(attacker));
+    let cur_def = pack_hand(board.hand(attacker.opp()));
+    if let Some(entries) = memo.get(&core_key) {
+        for &(pid, env) in entries {
+            if env.covers(cur_atk, cur_def) {
+                return Ok(Some((pid, env)));
+            }
+        }
     }
+    let key = ExactBoardKey::from_board(board);
     if !on_stack.insert(key) {
         return Ok(None);
     }
 
     let out = if !is_or {
         if is_mated(board) {
-            Ok(Some(ProofDag::MATED_ID))
+            Ok(Some((
+                ProofDag::MATED_ID,
+                StrictHandEnvelope::for_mated(board, attacker),
+            )))
         } else {
             let (mut evs, inter) = evasion_moves(board);
             evs.extend(inter);
             if evs.is_empty() {
-                Ok(Some(ProofDag::MATED_ID))
+                Ok(Some((
+                    ProofDag::MATED_ID,
+                    StrictHandEnvelope::for_mated(board, attacker),
+                )))
             } else {
                 let mut replies = Vec::with_capacity(evs.len());
+                let mut envs_buf: Vec<(Move, Option<Piece>, StrictHandEnvelope)> =
+                    Vec::with_capacity(evs.len());
                 let mut all_ok = true;
                 for mv in evs {
+                    let captured = if mv.from.is_some() {
+                        board.squares[mv.to as usize]
+                    } else {
+                        None
+                    };
                     let undo = board.make_move(mv);
                     let sub = extract_sh_native_dag_rec(
                         board,
@@ -135,7 +158,10 @@ fn extract_sh_native_dag_rec(
                     );
                     board.unmake_move(mv, undo);
                     match sub? {
-                        Some(cid) => replies.push((mv, cid)),
+                        Some((cid, cenv)) => {
+                            replies.push((mv, cid));
+                            envs_buf.push((mv, captured, cenv));
+                        }
                         None => {
                             all_ok = false;
                             break;
@@ -143,7 +169,8 @@ fn extract_sh_native_dag_rec(
                     }
                 }
                 if all_ok {
-                    Ok(Some(dag.add_defend(replies)))
+                    let env = StrictHandEnvelope::for_defend(board, attacker, &envs_buf);
+                    Ok(Some((dag.add_defend(replies), env)))
                 } else {
                     Ok(None)
                 }
@@ -157,9 +184,15 @@ fn extract_sh_native_dag_rec(
         for &mv in &checks {
             let undo = board.make_move(mv);
             let mated = is_mated(board);
+            let cenv = if mated {
+                Some(StrictHandEnvelope::for_mated(board, attacker))
+            } else {
+                None
+            };
             board.unmake_move(mv, undo);
-            if mated {
-                found = Some(dag.add_attack(mv, ProofDag::MATED_ID));
+            if let Some(ce) = cenv {
+                let env = StrictHandEnvelope::for_attack(board, attacker, mv, ce);
+                found = Some((dag.add_attack(mv, ProofDag::MATED_ID), env));
                 break;
             }
         }
@@ -182,8 +215,9 @@ fn extract_sh_native_dag_rec(
                     depth + 1,
                 );
                 board.unmake_move(mv, undo);
-                if let Some(cid) = sub? {
-                    found = Some(dag.add_attack(mv, cid));
+                if let Some((cid, cenv)) = sub? {
+                    let env = StrictHandEnvelope::for_attack(board, attacker, mv, cenv);
+                    found = Some((dag.add_attack(mv, cid), env));
                     break;
                 }
             }
@@ -206,8 +240,11 @@ fn extract_sh_native_dag_rec(
     };
 
     on_stack.remove(&key);
-    if let Ok(Some(pid)) = out {
-        memo.insert(key, pid);
+    if let Ok(Some(entry)) = out {
+        let slot = memo.entry(core_key).or_default();
+        if slot.len() < 16 {
+            slot.push(entry);
+        }
     }
     out
 }
@@ -219,11 +256,11 @@ fn extract_sh_native_proof_dag(
     ctl: &mut Control,
 ) -> Result<Option<ProofDag>, StopReason> {
     let mut dag = ProofDag::new();
-    let mut memo: HashMap<ExactBoardKey, ProofId> = HashMap::new();
+    let mut memo: HashMap<BoardCoreKey, Vec<(ProofId, StrictHandEnvelope)>> = HashMap::new();
     let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
     let mut fallback: Option<ShRustSolver> = None;
     let mut work = root.clone();
-    let Some(root_id) = extract_sh_native_dag_rec(
+    let Some((root_id, _)) = extract_sh_native_dag_rec(
         &mut work,
         true,
         &mut dag,
