@@ -7,14 +7,8 @@
 //! plays a 4-ply round trip back to `P` and then attaches the
 //! genuine proof. The positional checker accepts the spliced
 //! certificate and the covering bound inflates from 5 to 9. The
-//! history checker must reject it under contract B (the root is
-//! pre-recorded, so returning to it is a first-repetition failure),
-//! while contract A — whose initial recorded set is empty — accepts
-//! it, because the detour line never reaches a *recorded* position
-//! twice: the root's ply-0 occurrence is not recorded under A, and
-//! the genuine continuation never revisits the detour positions.
-//! The fixture therefore also pins the A/B separation on a real
-//! board.
+//! history checker rejects the detour at ply 4 under either fresh
+//! query, since the first arrival at the root was recorded.
 
 use rust_tsume::board::{Board, Move};
 use rust_tsume::control::Control;
@@ -176,18 +170,23 @@ fn round_trip_rejected_under_contract_b() {
 }
 
 #[test]
-fn round_trip_accepted_under_contract_a_separating_the_contracts() {
-    let (b0, dag, _d1) = round_trip_certificate();
-    // Under contract A the initial recorded set is empty: the
-    // root's ply-0 occurrence is not recorded, the detour positions
-    // are recorded exactly once each, and the genuine continuation
-    // (starting 5a6b) never reaches a recorded position again. The
-    // line is therefore history-clean under A with bound 9 — while
-    // contract B rejects the same certificate. Neither contract is
-    // a substitute for the other.
+fn contract_a_rejects_return_to_root_but_accepts_fresh_suffix() {
+    let (b0, mut dag, d1) = round_trip_certificate();
+    assert_eq!(covering_bound(&b0, &dag, Color::Black), 9);
+    let path = ["5e4d", "5c5d", "4d5e", "5d5c"].map(|usi| Move::from_usi(usi).unwrap());
     assert_eq!(
         check_proof_dag_history_for(&b0, &dag, Color::Black, HistoryContract::ContractA),
-        HistoryVerdict::Accepted { upper_bound: 9 }
+        HistoryVerdict::Revisit {
+            contract: HistoryContract::ContractA,
+            path: path.to_vec(),
+            repeated_ply: 4,
+        }
+    );
+    let suffix = b0.apply(path[0]);
+    dag.set_root(d1);
+    assert_eq!(
+        check_proof_dag_history_for(&suffix, &dag, Color::Black, HistoryContract::ContractA),
+        HistoryVerdict::Accepted { upper_bound: 8 }
     );
 }
 
@@ -266,10 +265,7 @@ mod naive {
         attacker: Color,
         contract: HistoryContract,
     ) -> Naive {
-        let mut recorded = BTreeSet::new();
-        if contract == HistoryContract::ContractB {
-            recorded.insert(pos_key(board));
-        }
+        let mut recorded = BTreeSet::from([pos_key(board)]);
         let mut on_path = BTreeSet::new();
         rec(
             board,
