@@ -13,16 +13,27 @@
 //! exactly (re-verified on the integrated tree at the PR #189
 //! integration).
 //!
+//! PR #192 (generalized rem<=3 disproof hand-dominance + non-root
+//! SharedBounds cap) is not behind an opt-out flag, so it also moves
+//! the opt-out path's counts: the z010 anchor below was re-measured
+//! on the rebased integrated tree at the PR #192 integration
+//! (7,747 -> 7,735 visits; outcomes, strict plies and certified
+//! bounds unchanged).
+//!
 //! Companion to `p3_probe_default_regression.rs`, which pins the
 //! default (opted-in) behavior on the same positions and budget:
 //! - z010 at a 7,000-step budget: Incomplete with the opt-outs,
 //!   ExactMinimal (19 plies) by default. The probe's visit count
-//!   rises from 6,008 (default configuration after PR #189:
-//!   persistent BoundedTt + exact max+count threshold inversion +
-//!   mate-in-3 leaf solver + TCA + Small-Tree GC)
-//!   to 7,747 with the D1/D3 and Track F opt-outs applied (the
-//!   historical count itself is unchanged since the re-measurement
-//!   on the integrated tree when PRs #183 and #186 were merged).
+//!   rises from 6,009 (default configuration after PRs #189 and
+//!   #192: persistent BoundedTt + exact max+count threshold
+//!   inversion + mate-in-3 leaf solver + TCA + Small-Tree GC +
+//!   generalized rem<=3 disproof hand-dominance)
+//!   to 7,735 with the D1/D3 and Track F opt-outs applied (the
+//!   historical count itself moved from 7,747 at the PR #192
+//!   integration because the generalized disproof is not behind an
+//!   opt-out; before PR #192 it had been unchanged since the
+//!   re-measurement on the integrated tree when PRs #183 and #186
+//!   were merged).
 //! - z076 under a generous budget: ExactMinimal (9 plies) in both
 //!   configurations — the opt-outs change convergence speed only
 //!   (499 -> 521 visits).
@@ -98,7 +109,7 @@ fn p3_opt_outs_restore_historical_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 7_747,
+                stats.bounded_visits, 7_735,
                 "opt-out probe visits drifted from the recorded \
                  historical measurement; update deliberately if the \
                  change is intended"

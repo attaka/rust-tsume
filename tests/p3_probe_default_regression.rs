@@ -18,6 +18,11 @@
 //!   changed the default path again; the anchors in this file were
 //!   re-measured on the rebased integrated tree at the PR #189
 //!   integration (z010: 6,095 -> 6,008 visits; outcomes, strict
+//!   plies and certified bounds unchanged).
+//!   PR #192 (generalized rem<=3 disproof hand-dominance + non-root
+//!   SharedBounds cap) changed the default path once more; the z010
+//!   anchor was re-measured on the rebased integrated tree at the
+//!   PR #192 integration (6,008 -> 6,009 visits; outcomes, strict
 //!   plies and certified bounds unchanged), and
 //! - the reach baseline for the opt-out comparison in
 //!   `p3_probe_flags_regression.rs`: at a 7,000-step node budget
@@ -98,7 +103,7 @@ fn p3_defaults_on_keep_adopted_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 6_008,
+                stats.bounded_visits, 6_009,
                 "default-path probe visits drifted; if this change is \
                  deliberate, update the anchor and the PR record"
             );
