@@ -800,6 +800,18 @@ impl Hash for BoardCoreKey {
     }
 }
 
+/// True iff both hands stay within standard 40-piece Shogi bounds (`<= MAX_HAND[k]`)
+/// so `pack_hand` is lossless (no bit-width clamping or saturation).
+#[inline]
+pub(crate) fn hands_within_standard_bounds(board: &Board) -> bool {
+    for k in 0..7 {
+        if board.hand_black[k] > MAX_HAND[k] || board.hand_white[k] > MAX_HAND[k] {
+            return false;
+        }
+    }
+    true
+}
+
 /// Sound hand-dominance envelope for a strictly verified `ProofDag` node at a
 /// fixed `(squares, turn)`.
 ///
@@ -807,10 +819,13 @@ impl Hash for BoardCoreKey {
 /// component-wise `>= atk_need` and whose defender hand lies component-wise in
 /// `[def_min, def_max]` has the **exact same** legal moves at every `Defend`
 /// node and every `Attack` move remains legal/non-uchifuzume (conservative
-/// exact-hand fallback whenever `board.king_sq(attacker).is_some()`).
+/// exact-hand fallback whenever `board.king_sq(attacker).is_some()`, whenever
+/// defender is not in check at a `Defend`/`Mated` node, or whenever hand counts
+/// exceed `MAX_HAND`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StrictHandEnvelope {
     pub atk_need: u32,
+    pub atk_max: u32,
     pub def_min: u32,
     pub def_max: u32,
 }
@@ -822,6 +837,7 @@ impl StrictHandEnvelope {
         let d = pack_hand(board.hand(attacker.opp()));
         Self {
             atk_need: a,
+            atk_max: a,
             def_min: d,
             def_max: d,
         }
@@ -830,12 +846,17 @@ impl StrictHandEnvelope {
     #[inline]
     pub(crate) fn covers(self, cur_atk: u32, cur_def: u32) -> bool {
         hand_geq(cur_atk, self.atk_need)
+            && hand_geq(self.atk_max, cur_atk)
             && hand_geq(cur_def, self.def_min)
             && hand_geq(self.def_max, cur_def)
     }
 
     pub(crate) fn for_mated(board: &Board, attacker: Color) -> Self {
-        if board.king_sq(attacker).is_some() {
+        if board.king_sq(attacker).is_some()
+            || !hands_within_standard_bounds(board)
+            || board.turn != attacker.opp()
+            || !in_check(board, attacker.opp())
+        {
             return Self::exact(board, attacker);
         }
         let cur_def = *board.hand(attacker.opp());
@@ -849,23 +870,42 @@ impl StrictHandEnvelope {
         }
         Self {
             atk_need: 0,
+            atk_max: pack_hand(&MAX_HAND),
             def_min: 0,
             def_max: pack_hand(&def_max),
         }
     }
 
     pub(crate) fn for_attack(board: &Board, attacker: Color, mv: Move, child_env: Self) -> Self {
-        if board.king_sq(attacker).is_some() {
+        if board.king_sq(attacker).is_some() || !hands_within_standard_bounds(board) {
             return Self::exact(board, attacker);
+        }
+        let child_need = unpack_hand(child_env.atk_need);
+        if mv.from.is_none() {
+            if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
+                let idx = hk as usize;
+                // Guard against saturation: never relax `atk_need` if +1 would saturate MAX_HAND.
+                if child_need[idx] >= MAX_HAND[idx] {
+                    return Self::exact(board, attacker);
+                }
+            }
         }
         let captured = if mv.from.is_some() {
             board.squares[mv.to as usize]
         } else {
             None
         };
-        let need = adjust_atk_hand_back_or(mv, captured, unpack_hand(child_env.atk_need));
+        let need = adjust_atk_hand_back_or(mv, captured, child_need);
+        let atk_max = adjust_atk_hand_back_or(mv, captured, unpack_hand(child_env.atk_max));
+        let cur_atk = *board.hand(attacker);
+        for k in 0..7 {
+            if need[k] > cur_atk[k] || atk_max[k] < cur_atk[k] {
+                return Self::exact(board, attacker);
+            }
+        }
         Self {
             atk_need: pack_hand(&need),
+            atk_max: pack_hand(&atk_max),
             def_min: child_env.def_min,
             def_max: child_env.def_max,
         }
@@ -876,20 +916,43 @@ impl StrictHandEnvelope {
         attacker: Color,
         replies_with_envs: &[(Move, Option<Piece>, Self)],
     ) -> Self {
-        if board.king_sq(attacker).is_some() {
+        // Soundness (Audit P0/P1): `can_drop_interposition_of_kind` is only
+        // complete when defender is in check, and `pack_hand` is lossless only
+        // within standard 40-piece bounds.
+        if board.king_sq(attacker).is_some()
+            || !hands_within_standard_bounds(board)
+            || board.turn != attacker.opp()
+            || !in_check(board, attacker.opp())
+        {
             return Self::exact(board, attacker);
         }
+        let cur_atk = *board.hand(attacker);
         let cur_def = *board.hand(attacker.opp());
         let mut atk_need = [0u8; 7];
+        let mut atk_max = MAX_HAND;
         let mut def_min = [0u8; 7];
         let mut def_max = MAX_HAND;
         for &(mv, captured, cenv) in replies_with_envs {
             let ca = unpack_hand(cenv.atk_need);
-            let cmin = adjust_def_hand_back_and(mv, captured, unpack_hand(cenv.def_min));
+            let camax = unpack_hand(cenv.atk_max);
+            let raw_cmin = unpack_hand(cenv.def_min);
+            if mv.from.is_none() {
+                if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
+                    let idx = hk as usize;
+                    // Guard against saturation on lower bound `def_min`.
+                    if raw_cmin[idx] >= MAX_HAND[idx] {
+                        return Self::exact(board, attacker);
+                    }
+                }
+            }
+            let cmin = adjust_def_hand_back_and(mv, captured, raw_cmin);
             let cmax = adjust_def_hand_back_and(mv, captured, unpack_hand(cenv.def_max));
             for k in 0..7 {
                 if ca[k] > atk_need[k] {
                     atk_need[k] = ca[k];
+                }
+                if camax[k] < atk_max[k] {
+                    atk_max[k] = camax[k];
                 }
                 if cmin[k] > def_min[k] {
                     def_min[k] = cmin[k];
@@ -911,16 +974,23 @@ impl StrictHandEnvelope {
             if cur_def[k] == 0 && can_drop_interposition_of_kind(board, hk) {
                 def_max[k] = 0;
             }
-            // Clamp safety: never exclude the current board itself.
-            if def_min[k] > cur_def[k] {
-                def_min[k] = cur_def[k];
-            }
-            if def_max[k] < cur_def[k] {
-                def_max[k] = cur_def[k];
+            // Audit P1: never silently widen `[def_min, def_max]` if a child
+            // envelope invariant is violated — fail closed to exact hands.
+            if atk_need[k] > cur_atk[k]
+                || atk_max[k] < cur_atk[k]
+                || def_min[k] > cur_def[k]
+                || def_max[k] < cur_def[k]
+            {
+                debug_assert!(
+                    false,
+                    "StrictHandEnvelope::for_defend child invariant violated at kind {k}"
+                );
+                return Self::exact(board, attacker);
             }
         }
         Self {
             atk_need: pack_hand(&atk_need),
+            atk_max: pack_hand(&atk_max),
             def_min: pack_hand(&def_min),
             def_max: pack_hand(&def_max),
         }
@@ -935,13 +1005,15 @@ fn strict_memo_lookup(
     ok_memo: &HashMap<(ProofId, BoardCoreKey), Vec<StrictHandEnvelope>>,
     fail_memo: &HashSet<(ProofId, ExactBoardKey)>,
 ) -> Option<Option<StrictHandEnvelope>> {
-    let core_key = (id, BoardCoreKey::from_board(board));
-    let cur_atk = pack_hand(board.hand(attacker));
-    let cur_def = pack_hand(board.hand(attacker.opp()));
-    if let Some(envs) = ok_memo.get(&core_key) {
-        for &env in envs {
-            if env.covers(cur_atk, cur_def) {
-                return Some(Some(env));
+    if hands_within_standard_bounds(board) {
+        let core_key = (id, BoardCoreKey::from_board(board));
+        let cur_atk = pack_hand(board.hand(attacker));
+        let cur_def = pack_hand(board.hand(attacker.opp()));
+        if let Some(envs) = ok_memo.get(&core_key) {
+            for &env in envs {
+                if env.covers(cur_atk, cur_def) {
+                    return Some(Some(env));
+                }
             }
         }
     }
@@ -958,6 +1030,9 @@ fn strict_memo_store_ok(
     env: StrictHandEnvelope,
     ok_memo: &mut HashMap<(ProofId, BoardCoreKey), Vec<StrictHandEnvelope>>,
 ) {
+    if !hands_within_standard_bounds(board) {
+        return;
+    }
     let slot = ok_memo
         .entry((id, BoardCoreKey::from_board(board)))
         .or_default();
@@ -988,6 +1063,8 @@ fn check_dag_strict_ctl(
 ) -> Result<Option<StrictHandEnvelope>, StopReason> {
     ctl.step()?;
     let idx = id.0 as usize;
+    // Audit P1 invariant: ALWAYS check `visiting[idx]` strictly BEFORE
+    // `ok_memo` lookup so ProofId cycles across different hands can never pass.
     if idx >= dag.nodes.len() || visiting[idx] {
         return Ok(None);
     }
@@ -1257,13 +1334,15 @@ fn covering_memo_lookup(
     ok_memo: &HashMap<(ProofId, BoardCoreKey), Vec<CoveringEntry>>,
     fail_memo: &HashSet<(ProofId, ExactBoardKey)>,
 ) -> Option<Option<(usize, StrictHandEnvelope)>> {
-    let core_key = (id, BoardCoreKey::from_board(board));
-    let cur_atk = pack_hand(board.hand(attacker));
-    let cur_def = pack_hand(board.hand(attacker.opp()));
-    if let Some(entries) = ok_memo.get(&core_key) {
-        for &(env, ub, _) in entries {
-            if env.covers(cur_atk, cur_def) {
-                return Some(Some((ub, env)));
+    if hands_within_standard_bounds(board) {
+        let core_key = (id, BoardCoreKey::from_board(board));
+        let cur_atk = pack_hand(board.hand(attacker));
+        let cur_def = pack_hand(board.hand(attacker.opp()));
+        if let Some(entries) = ok_memo.get(&core_key) {
+            for &(env, ub, _) in entries {
+                if env.covers(cur_atk, cur_def) {
+                    return Some(Some((ub, env)));
+                }
             }
         }
     }
@@ -1279,12 +1358,21 @@ fn covering_memo_store_ok(
     id: ProofId,
     entry: CoveringEntry,
     ok_memo: &mut HashMap<(ProofId, BoardCoreKey), Vec<CoveringEntry>>,
+    overflow_steps: &mut HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>>,
 ) {
+    if !hands_within_standard_bounds(board) {
+        overflow_steps.insert((id, ExactBoardKey::from_board(board)), entry.2);
+        return;
+    }
     let slot = ok_memo
         .entry((id, BoardCoreKey::from_board(board)))
         .or_default();
     if slot.len() < 16 {
         slot.push(entry);
+    } else {
+        // Audit P1: never lose PV reconstruction steps when >16 distinct
+        // envelopes collide on one `(ProofId, BoardCoreKey)`.
+        overflow_steps.insert((id, ExactBoardKey::from_board(board)), entry.2);
     }
 }
 
@@ -1305,6 +1393,7 @@ fn verify_dag_covering_rec(
     attacker: Color,
     visiting: &mut [bool],
     ok_memo: &mut HashMap<(ProofId, BoardCoreKey), Vec<CoveringEntry>>,
+    overflow_steps: &mut HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>>,
     fail_memo: &mut HashSet<(ProofId, ExactBoardKey)>,
     ctl: &mut Control,
     depth: usize,
@@ -1314,6 +1403,8 @@ fn verify_dag_covering_rec(
     }
     ctl.step()?;
     let idx = id.0 as usize;
+    // Audit P1 invariant: ALWAYS check `visiting[idx]` strictly BEFORE
+    // `ok_memo` lookup so ProofId cycles across different hands can never pass.
     if idx >= dag.nodes.len() || visiting[idx] {
         return Ok(None);
     }
@@ -1345,6 +1436,7 @@ fn verify_dag_covering_rec(
                     attacker,
                     visiting,
                     ok_memo,
+                    overflow_steps,
                     fail_memo,
                     ctl,
                     depth + 1,
@@ -1400,6 +1492,7 @@ fn verify_dag_covering_rec(
                             attacker,
                             visiting,
                             ok_memo,
+                            overflow_steps,
                             fail_memo,
                             ctl,
                             depth + 1,
@@ -1435,7 +1528,7 @@ fn verify_dag_covering_rec(
     visiting[idx] = false;
     match computed? {
         Some(entry) => {
-            covering_memo_store_ok(board, id, entry, ok_memo);
+            covering_memo_store_ok(board, id, entry, ok_memo, overflow_steps);
             Ok(Some((entry.1, entry.0)))
         }
         None => {
@@ -1456,6 +1549,8 @@ pub fn verify_proof_dag_covering(
     let start_nodes = ctl.nodes_used();
     let mut visiting = vec![false; dag.nodes.len()];
     let mut ok_memo: HashMap<(ProofId, BoardCoreKey), Vec<CoveringEntry>> = HashMap::new();
+    let mut overflow_steps: HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>> =
+        HashMap::new();
     let mut fail_memo: HashSet<(ProofId, ExactBoardKey)> = HashSet::new();
     let mut work = board.clone();
     let Some((upper_bound, _)) = verify_dag_covering_rec(
@@ -1465,6 +1560,7 @@ pub fn verify_proof_dag_covering(
         attacker,
         &mut visiting,
         &mut ok_memo,
+        &mut overflow_steps,
         &mut fail_memo,
         ctl,
         0,
@@ -1475,16 +1571,31 @@ pub fn verify_proof_dag_covering(
     let mut pv = Vec::with_capacity(upper_bound);
     let mut cur_board = board.clone();
     let mut cur_id = dag.root;
-    while pv.len() <= upper_bound {
-        let core_key = (cur_id, BoardCoreKey::from_board(&cur_board));
-        let cur_atk = pack_hand(cur_board.hand(attacker));
-        let cur_def = pack_hand(cur_board.hand(attacker.opp()));
-        let next_step = ok_memo.get(&core_key).and_then(|entries| {
-            entries
-                .iter()
-                .find(|&&(env, _, _)| env.covers(cur_atk, cur_def))
-                .and_then(|&(_, _, step)| step)
-        });
+    while pv.len() < upper_bound {
+        let next_step = if hands_within_standard_bounds(&cur_board) {
+            let core_key = (cur_id, BoardCoreKey::from_board(&cur_board));
+            let cur_atk = pack_hand(cur_board.hand(attacker));
+            let cur_def = pack_hand(cur_board.hand(attacker.opp()));
+            ok_memo
+                .get(&core_key)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|&&(env, _, _)| env.covers(cur_atk, cur_def))
+                        .map(|&(_, _, step)| step)
+                })
+                .or_else(|| {
+                    overflow_steps
+                        .get(&(cur_id, ExactBoardKey::from_board(&cur_board)))
+                        .copied()
+                })
+                .flatten()
+        } else {
+            overflow_steps
+                .get(&(cur_id, ExactBoardKey::from_board(&cur_board)))
+                .copied()
+                .flatten()
+        };
         let Some((mv, next_id)) = next_step else {
             break;
         };
@@ -1492,6 +1603,13 @@ pub fn verify_proof_dag_covering(
         cur_board = cur_board.apply(mv);
         cur_id = next_id;
     }
+    debug_assert!(
+        pv.len() <= upper_bound
+            && cur_board.turn == attacker.opp()
+            && in_check(&cur_board, cur_board.turn)
+            && legal_moves(&cur_board).is_empty(),
+        "verify_proof_dag_covering PV must terminate in checkmate within upper_bound"
+    );
     Ok(Some(VerifiedProof {
         upper_bound,
         pv,
@@ -2283,5 +2401,120 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod strict_hand_envelope_audit_tests {
+    use super::*;
+
+    #[test]
+    fn audit_p0_non_check_defend_and_mated_fall_back_to_exact() {
+        // White (defender) is NOT in check and has no pawn in hand.
+        let board = Board::from_sfen("4k4/9/9/9/9/9/9/9/3R5 w - 1").unwrap();
+        assert!(!in_check(&board, Color::White));
+        let env_def = StrictHandEnvelope::for_defend(&board, Color::Black, &[]);
+        let env_mated = StrictHandEnvelope::for_mated(&board, Color::Black);
+        let exact = StrictHandEnvelope::exact(&board, Color::Black);
+        assert_eq!(env_def, exact);
+        assert_eq!(env_mated, exact);
+        // Adding a pawn to defender's hand must NOT be covered.
+        let with_pawn = pack_hand(&[1, 0, 0, 0, 0, 0, 0]);
+        assert!(!env_def.covers(0, with_pawn));
+        assert!(!env_mated.covers(0, with_pawn));
+    }
+
+    #[test]
+    fn audit_p1_over_max_hand_disables_envelope_sharing() {
+        // Artificial board with 3 rooks in defender hand (> MAX_HAND[Rook] == 2).
+        let mut board = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 w r 1").unwrap();
+        board.hand_white[HandKind::Rook as usize] = 3;
+        assert!(!hands_within_standard_bounds(&board));
+        let mut ok_memo = HashMap::new();
+        let fail_memo = HashSet::new();
+        let env = StrictHandEnvelope::for_mated(&board, Color::Black);
+        strict_memo_store_ok(&board, ProofDag::MATED_ID, env, &mut ok_memo);
+        assert!(
+            ok_memo.is_empty(),
+            "over-MAX_HAND boards must not populate ok_memo"
+        );
+        assert!(strict_memo_lookup(
+            &board,
+            ProofDag::MATED_ID,
+            Color::Black,
+            &ok_memo,
+            &fail_memo
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn audit_p1_attacker_king_forces_exact_envelope() {
+        // Board with attacker king present: envelope must stay exact so
+        // reverse-check / uchifuzume edge cases can never alias across hands.
+        let board = Board::from_sfen("8k/9/8P/9/9/9/9/9/4K2R1 b G 1").unwrap();
+        assert!(board.king_sq(Color::Black).is_some());
+        let mv = Move::from_usi("G*1b").unwrap();
+        let child = board.apply(mv);
+        let cenv = StrictHandEnvelope::for_mated(&child, Color::Black);
+        let aenv = StrictHandEnvelope::for_attack(&board, Color::Black, mv, cenv);
+        assert_eq!(aenv, StrictHandEnvelope::exact(&board, Color::Black));
+        // Extra gold in attacker hand must NOT match exact fallback.
+        assert!(!aenv.covers(pack_hand(&[0, 0, 0, 0, 2, 0, 0]), 0));
+    }
+
+    #[test]
+    fn audit_p1_proof_id_cycle_across_hands_is_rejected() {
+        // Position where White has a legal king evasion after R check, so
+        // Defend(2) -> Attack(1) forms a genuine traversed cycle.
+        let board = Board::from_sfen("4k4/9/9/9/9/9/9/9/3R5 b - 1").unwrap();
+        let atk_mv = Move::from_usi("6i5i").unwrap();
+        let after_atk = board.apply(atk_mv);
+        let evs = legal_moves(&after_atk);
+        assert!(!evs.is_empty());
+        let mut dag = ProofDag::new();
+        // id 1 = Attack { atk_mv, child: 2 }, id 2 = Defend { all evasions -> ProofId(1) }
+        dag.nodes.push(ProofDagNode::Attack {
+            mv: atk_mv,
+            child: ProofId(2),
+        });
+        let replies = evs.into_iter().map(|m| (m, ProofId(1))).collect();
+        dag.nodes.push(ProofDagNode::Defend { replies });
+        dag.set_root(ProofId(1));
+        assert_eq!(
+            check_proof_dag_for_controlled(&board, &dag, Color::Black, &mut Control::unlimited()),
+            Ok(false)
+        );
+        assert_eq!(
+            verify_proof_dag_covering(&board, &dag, Color::Black, &mut Control::unlimited()),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn audit_p1_covering_overflow_preserves_steps_past_16_entries() {
+        let mut board = Board::from_sfen("8k/9/8P/9/9/9/9/9/4K2R1 b G 1").unwrap();
+        let id = ProofId(1);
+        let mv = Move::from_usi("G*1b").unwrap();
+        let mut ok_memo = HashMap::new();
+        let mut overflow = HashMap::new();
+        for p in 0..18u8 {
+            board.hand_white[HandKind::Pawn as usize] = p;
+            let env = StrictHandEnvelope::exact(&board, Color::Black);
+            covering_memo_store_ok(
+                &board,
+                id,
+                (env, 1, Some((mv, ProofDag::MATED_ID))),
+                &mut ok_memo,
+                &mut overflow,
+            );
+        }
+        assert_eq!(ok_memo.values().next().unwrap().len(), 16);
+        assert_eq!(overflow.len(), 2);
+        // The 18th hand (p = 17) must be retrievable via overflow_steps.
+        assert_eq!(
+            overflow.get(&(id, ExactBoardKey::from_board(&board))),
+            Some(&Some((mv, ProofDag::MATED_ID)))
+        );
     }
 }
