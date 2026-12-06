@@ -702,7 +702,18 @@ pub(crate) struct ExactBoardKey {
 impl ExactBoardKey {
     pub(crate) fn from_board(b: &Board) -> Self {
         Self {
-            hash: b.hash,
+            // Containment (Codex Rust audit follow-up, REQ-002): the
+            // key's hash is recomputed from the position itself, never
+            // copied from `b.hash`. `Board`'s stored hash fields are
+            // publicly writable, so a caller-supplied board can carry
+            // a stored hash that disagrees with its own squares /
+            // hands / turn, and every memo / recorded-set lookup in
+            // the certificate checkers keys on this value. For every
+            // honestly maintained board `compute_hash() == b.hash`
+            // (asserted by the board tests), so this changes no
+            // verdict — it only makes the key a pure function of the
+            // position.
+            hash: b.compute_hash(),
             squares: b.squares,
             hand_black: b.hand_black,
             hand_white: b.hand_white,
@@ -783,9 +794,22 @@ pub(crate) struct BoardCoreKey {
 impl BoardCoreKey {
     #[inline]
     pub(crate) fn from_board(b: &Board) -> Self {
+        // Containment (Codex Rust audit follow-up, REQ-002; added
+        // after independent review of the ExactKey containment found
+        // this fourth key type): the board-hash pair is recomputed
+        // from the position itself, never copied from
+        // `b.board_hash` / `b.board_hash2`. Those stored fields are
+        // publicly writable, so a caller-supplied board can carry a
+        // pair that disagrees with its own squares / turn; trusting
+        // it split this memo key for identical positions. For every
+        // honestly maintained board `compute_board_hashes()` equals
+        // the stored pair (asserted by the board tests), so this
+        // changes no verdict — it only makes the key a pure function
+        // of the position.
+        let (bh1, bh2) = b.compute_board_hashes();
         Self {
-            bh1: b.board_hash,
-            bh2: b.board_hash2,
+            bh1,
+            bh2,
             squares: b.squares,
             turn: b.turn,
         }
@@ -2447,6 +2471,52 @@ mod tests {
 
     fn move_key(mv: Move) -> (Option<u8>, u8, bool, Option<u8>) {
         (mv.from, mv.to, mv.promote, mv.drop_kind.map(|k| k as u8))
+    }
+
+    /// Containment pin (Codex Rust audit follow-up, REQ-002): the
+    /// exact board key must be a pure function of the position. Two
+    /// boards that differ only in the publicly writable stored hash
+    /// fields must key identically; a genuinely different position
+    /// must not.
+    #[test]
+    fn exact_board_key_ignores_stored_hash_fields() {
+        use std::collections::hash_map::DefaultHasher;
+        let board = Board::from_sfen("9/9/9/9/6ppp/6l1k/6lR1/7KP/9 b - 1").unwrap();
+        let mut tampered = board.clone();
+        tampered.hash ^= 1;
+        tampered.board_hash ^= 1;
+        tampered.board_hash2 ^= 1;
+        assert!(ExactBoardKey::from_board(&board) == ExactBoardKey::from_board(&tampered));
+        let mut h1 = DefaultHasher::new();
+        ExactBoardKey::from_board(&board).hash(&mut h1);
+        let mut h2 = DefaultHasher::new();
+        ExactBoardKey::from_board(&tampered).hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+        let other = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b G 1").unwrap();
+        assert!(ExactBoardKey::from_board(&board) != ExactBoardKey::from_board(&other));
+    }
+
+    /// Containment pin for `BoardCoreKey` (same audit follow-up; the
+    /// type was caught by independent review of the ExactKey
+    /// containment): the board-only key must likewise be a pure
+    /// function of the position, ignoring the publicly writable
+    /// stored board-hash fields.
+    #[test]
+    fn board_core_key_ignores_stored_hash_fields() {
+        use std::collections::hash_map::DefaultHasher;
+        let board = Board::from_sfen("9/9/9/9/6ppp/6l1k/6lR1/7KP/9 b - 1").unwrap();
+        let mut tampered = board.clone();
+        tampered.hash ^= 1;
+        tampered.board_hash ^= 1;
+        tampered.board_hash2 ^= 1;
+        assert!(BoardCoreKey::from_board(&board) == BoardCoreKey::from_board(&tampered));
+        let mut h1 = DefaultHasher::new();
+        BoardCoreKey::from_board(&board).hash(&mut h1);
+        let mut h2 = DefaultHasher::new();
+        BoardCoreKey::from_board(&tampered).hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+        let other = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b G 1").unwrap();
+        assert!(BoardCoreKey::from_board(&board) != BoardCoreKey::from_board(&other));
     }
 
     #[test]

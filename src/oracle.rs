@@ -244,7 +244,18 @@ struct ExactKey {
 impl ExactKey {
     fn from_board(b: &Board) -> Self {
         Self {
-            hash: b.hash,
+            // Containment (Codex Rust audit follow-up, REQ-002): the
+            // key's hash is recomputed from the position itself, never
+            // copied from `b.hash`. `Board`'s stored hash fields are
+            // publicly writable, so a caller-supplied board can carry
+            // a stored hash that disagrees with its own squares /
+            // hands / turn; trusting it let a one-bit flip of the
+            // stored hash on a contract-B `visited_root` board change
+            // the verdict from NoMate to Mate(0). For every honestly
+            // maintained board `compute_hash() == b.hash` (asserted
+            // by the board tests), so this changes no verdict — it
+            // only makes the key a pure function of the position.
+            hash: b.compute_hash(),
             squares: b.squares,
             hand_black: b.hand_black,
             hand_white: b.hand_white,
@@ -453,5 +464,37 @@ fn oracle_solve_impl(
         }
         frontier = next_frontier;
         max_depth += 2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::hash_map::DefaultHasher;
+
+    fn key_hash(k: &ExactKey) -> u64 {
+        let mut h = DefaultHasher::new();
+        k.hash(&mut h);
+        h.finish()
+    }
+
+    /// Containment pin (Codex Rust audit follow-up, REQ-002): the
+    /// exact key must be a pure function of the position. Two boards
+    /// that differ only in the publicly writable stored hash fields
+    /// must key identically; a genuinely different position must not.
+    #[test]
+    fn exact_key_ignores_stored_hash_fields() {
+        let board = Board::from_sfen("9/9/9/9/6ppp/6l1k/6lR1/7KP/9 b - 1").unwrap();
+        let mut tampered = board.clone();
+        tampered.hash ^= 1;
+        tampered.board_hash ^= 1;
+        tampered.board_hash2 ^= 1;
+        assert!(ExactKey::from_board(&board) == ExactKey::from_board(&tampered));
+        assert_eq!(
+            key_hash(&ExactKey::from_board(&board)),
+            key_hash(&ExactKey::from_board(&tampered))
+        );
+        let other = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b G 1").unwrap();
+        assert!(ExactKey::from_board(&board) != ExactKey::from_board(&other));
     }
 }
