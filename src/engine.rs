@@ -161,25 +161,48 @@ fn solve_hybrid(board: &Board, cfg: &EngineConfig) -> EngineResult {
 
 fn solve_cooperative(board: &Board, cfg: &EngineConfig) -> EngineResult {
     let t0 = Instant::now();
-    let shared_stop = cfg
-        .stop
-        .clone()
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    // Use a per-call internal stop flag so normal completion of one worker
+    // never mutates the caller-supplied `cfg.stop` (which may be reused across
+    // subsequent searches), while still forwarding external cancellation.
+    let initial_stopped = cfg.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed));
+    let internal_stop = Arc::new(AtomicBool::new(initial_stopped));
     let half_tt = (cfg.tt_mb / 2).max(16);
 
     let mut sh_cfg = cfg.clone();
     sh_cfg.kind = EngineKind::ShRust;
     sh_cfg.tt_mb = half_tt;
-    sh_cfg.stop = Some(Arc::clone(&shared_stop));
+    sh_cfg.stop = Some(Arc::clone(&internal_stop));
 
     let mut rt_cfg = cfg.clone();
     rt_cfg.kind = EngineKind::RtNative;
     rt_cfg.tt_mb = half_tt;
-    rt_cfg.stop = Some(Arc::clone(&shared_stop));
+    rt_cfg.stop = Some(Arc::clone(&internal_stop));
 
     let verify_ind = cfg.verify_independently;
     let (sh_res, rt_res) = std::thread::scope(|s| {
-        let stop_a = Arc::clone(&shared_stop);
+        let watcher = cfg.stop.as_ref().map(|ext| {
+            let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let done_bg = Arc::clone(&done);
+            let ext_bg = Arc::clone(ext);
+            let int_bg = Arc::clone(&internal_stop);
+            let h_watch = s.spawn(move || {
+                let (lock, cvar) = &*done_bg;
+                let mut finished = lock.lock().unwrap();
+                while !*finished {
+                    if ext_bg.load(Ordering::Relaxed) {
+                        int_bg.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(finished, Duration::from_millis(1))
+                        .unwrap();
+                    finished = guard;
+                }
+            });
+            (done, h_watch)
+        });
+
+        let stop_a = Arc::clone(&internal_stop);
         let h_sh = s.spawn(move || {
             let r = crate::sh_rust::solve_sh_rust(board, &sh_cfg);
             if is_accepted_definite(&r, verify_ind) {
@@ -187,7 +210,7 @@ fn solve_cooperative(board: &Board, cfg: &EngineConfig) -> EngineResult {
             }
             r
         });
-        let stop_b = Arc::clone(&shared_stop);
+        let stop_b = Arc::clone(&internal_stop);
         let h_rt = s.spawn(move || {
             let r = solve_rt_native(board, &rt_cfg);
             if is_accepted_definite(&r, verify_ind) {
@@ -195,10 +218,17 @@ fn solve_cooperative(board: &Board, cfg: &EngineConfig) -> EngineResult {
             }
             r
         });
-        (
+        let res = (
             h_sh.join().expect("sh-rust cooperative worker panicked"),
             h_rt.join().expect("rt-native cooperative worker panicked"),
-        )
+        );
+        if let Some((done, h_watch)) = watcher {
+            let (lock, cvar) = &*done;
+            *lock.lock().unwrap() = true;
+            cvar.notify_one();
+            let _ = h_watch.join();
+        }
+        res
     });
 
     let total_elapsed = t0.elapsed().as_micros() as u64;
@@ -499,6 +529,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cooperative_does_not_poison_shared_stop_flag_for_reuse() {
+        let shared_stop = Arc::new(AtomicBool::new(false));
+        let cfg = EngineConfig {
+            kind: EngineKind::Cooperative,
+            tt_mb: 32,
+            visit_budget: 2_000_000,
+            timeout_ms: None,
+            stop: Some(Arc::clone(&shared_stop)),
+            verify_independently: true,
+            ..EngineConfig::default()
+        };
+
+        // First search completes normally and must NOT mutate `shared_stop` to `true`.
+        let b1 = Board::from_sfen(Z076).unwrap();
+        let r1 = solve_with_engine(&b1, &cfg);
+        assert_eq!(r1.verdict, EngineVerdict::Mate);
+        assert!(r1.verified);
+        assert!(
+            !shared_stop.load(Ordering::SeqCst),
+            "Cooperative must not set caller-owned cfg.stop to true on normal completion"
+        );
+
+        // Reusing the exact same `shared_stop` flag for a second Cooperative search
+        // must start and complete normally.
+        let b2 = Board::from_sfen(Z147).unwrap();
+        let r2 = solve_with_engine(&b2, &cfg);
+        assert_eq!(r2.verdict, EngineVerdict::Mate);
+        assert!(r2.verified);
+        assert!(!shared_stop.load(Ordering::SeqCst));
+
+        // Pre-set external stop flag must still be honored.
+        shared_stop.store(true, Ordering::SeqCst);
+        let r3 = solve_with_engine(&b2, &cfg);
+        assert_eq!(r3.verdict, EngineVerdict::Unknown);
     }
 
     #[test]
