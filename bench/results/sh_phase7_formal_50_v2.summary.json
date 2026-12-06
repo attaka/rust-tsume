@@ -1,0 +1,578 @@
+{
+  "git_sha": "160d9fb",
+  "platform": "macOS-27.0.1-arm64-arm-64bit",
+  "machine": "arm64",
+  "ledger": "/tmp/rt-target-sh/corpus50_guidance.csv",
+  "tt_mb": 64,
+  "timeout_ms": 10000,
+  "timeout_scope": {
+    "proof_only": "10000ms search-only (no independent certification or minimization)",
+    "proof_dag_only": "10000ms end-to-end total (search + ProofDag/DisproofCertificate extraction + independent verification)",
+    "full": "10000ms end-to-end total (search + independent proof certification + Phase S shortest-mate certification)"
+  },
+  "total_problems": 50,
+  "summary": {
+    "main:proof_only": {
+      "total": 50,
+      "solved": 49,
+      "solve_rate_pct": 98.0,
+      "mates": 49,
+      "nomates": 0,
+      "plies_match": 7,
+      "plies_denom": 50,
+      "plies_match_pct": 14.0,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 0,
+      "search_ms_sum": 39575.4,
+      "total_ms_sum": 41367.8,
+      "peak_rss_kb": 208640,
+      "timeout_count": 1,
+      "timeouts": [
+        "z182"
+      ],
+      "solved_only_total_ms": 31367.6,
+      "common_tier_n": 49,
+      "common_tier_total_ms": 31367.6
+    },
+    "main:proof_dag_only": {
+      "total": 50,
+      "solved": 49,
+      "solve_rate_pct": 98.0,
+      "mates": 49,
+      "nomates": 0,
+      "plies_match": 7,
+      "plies_denom": 50,
+      "plies_match_pct": 14.0,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 0,
+      "search_ms_sum": 39810.4,
+      "total_ms_sum": 41693.3,
+      "peak_rss_kb": 208608,
+      "timeout_count": 1,
+      "timeouts": [
+        "z182"
+      ],
+      "solved_only_total_ms": 31693.2,
+      "common_tier_n": 49,
+      "common_tier_total_ms": 31693.2
+    },
+    "main:full": {
+      "total": 50,
+      "solved": 49,
+      "solve_rate_pct": 98.0,
+      "mates": 49,
+      "nomates": 0,
+      "plies_match": 32,
+      "plies_denom": 50,
+      "plies_match_pct": 64.0,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 46,
+      "false_verdicts": 0,
+      "search_ms_sum": 39888.9,
+      "total_ms_sum": 262132.1,
+      "peak_rss_kb": 500528,
+      "timeout_count": 1,
+      "timeouts": [
+        "z182"
+      ],
+      "solved_only_total_ms": 252132.1,
+      "common_tier_n": 49,
+      "common_tier_total_ms": 252132.1
+    },
+    "pr173:proof_only": {
+      "total": 50,
+      "solved": 49,
+      "solve_rate_pct": 98.0,
+      "mates": 49,
+      "nomates": 0,
+      "plies_match": 7,
+      "plies_denom": 50,
+      "plies_match_pct": 14.0,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 0,
+      "search_ms_sum": 39253.9,
+      "total_ms_sum": 40940.2,
+      "peak_rss_kb": 208640,
+      "timeout_count": 1,
+      "timeouts": [
+        "z182"
+      ],
+      "solved_only_total_ms": 30940.6,
+      "common_tier_n": 49,
+      "common_tier_total_ms": 30940.6
+    },
+    "pr173:proof_dag_only": {
+      "total": 50,
+      "solved": 49,
+      "solve_rate_pct": 98.0,
+      "mates": 49,
+      "nomates": 0,
+      "plies_match": 7,
+      "plies_denom": 50,
+      "plies_match_pct": 14.0,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 0,
+      "search_ms_sum": 38994.7,
+      "total_ms_sum": 40838.7,
+      "peak_rss_kb": 208656,
+      "timeout_count": 1,
+      "timeouts": [
+        "z182"
+      ],
+      "solved_only_total_ms": 30838.5,
+      "common_tier_n": 49,
+      "common_tier_total_ms": 30838.5
+    },
+    "pr173:full": {
+      "total": 50,
+      "solved": 49,
+      "solve_rate_pct": 98.0,
+      "mates": 49,
+      "nomates": 0,
+      "plies_match": 34,
+      "plies_denom": 50,
+      "plies_match_pct": 68.0,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 46,
+      "false_verdicts": 0,
+      "search_ms_sum": 38804.1,
+      "total_ms_sum": 258550.8,
+      "peak_rss_kb": 506816,
+      "timeout_count": 1,
+      "timeouts": [
+        "z182"
+      ],
+      "solved_only_total_ms": 248550.6,
+      "common_tier_n": 49,
+      "common_tier_total_ms": 248550.6
+    }
+  },
+  "common_by_tier": {
+    "proof_only": {
+      "common_count": 49,
+      "common_ids": [
+        "z003",
+        "z010",
+        "z014",
+        "z019",
+        "z027",
+        "z034",
+        "z037",
+        "z038",
+        "z041",
+        "z044",
+        "z045",
+        "z047",
+        "z048",
+        "z053",
+        "z063",
+        "z067",
+        "z068",
+        "z070",
+        "z073",
+        "z076",
+        "z080",
+        "z082",
+        "z086",
+        "z087",
+        "z090",
+        "z093",
+        "z096",
+        "z105",
+        "z115",
+        "z119",
+        "z123",
+        "z131",
+        "z140",
+        "z144",
+        "z147",
+        "z152",
+        "z157",
+        "z160",
+        "z171",
+        "z177",
+        "z185",
+        "z190",
+        "z191",
+        "z195",
+        "z199",
+        "z204",
+        "z211",
+        "z217",
+        "z221"
+      ],
+      "per_config": {
+        "main:proof_only": {
+          "common_search_ms": 29578.6,
+          "common_total_ms": 31367.6
+        },
+        "pr173:proof_only": {
+          "common_search_ms": 29257.9,
+          "common_total_ms": 30940.6
+        }
+      }
+    },
+    "proof_dag_only": {
+      "common_count": 49,
+      "common_ids": [
+        "z003",
+        "z010",
+        "z014",
+        "z019",
+        "z027",
+        "z034",
+        "z037",
+        "z038",
+        "z041",
+        "z044",
+        "z045",
+        "z047",
+        "z048",
+        "z053",
+        "z063",
+        "z067",
+        "z068",
+        "z070",
+        "z073",
+        "z076",
+        "z080",
+        "z082",
+        "z086",
+        "z087",
+        "z090",
+        "z093",
+        "z096",
+        "z105",
+        "z115",
+        "z119",
+        "z123",
+        "z131",
+        "z140",
+        "z144",
+        "z147",
+        "z152",
+        "z157",
+        "z160",
+        "z171",
+        "z177",
+        "z185",
+        "z190",
+        "z191",
+        "z195",
+        "z199",
+        "z204",
+        "z211",
+        "z217",
+        "z221"
+      ],
+      "per_config": {
+        "main:proof_dag_only": {
+          "common_search_ms": 29813.7,
+          "common_total_ms": 31693.2
+        },
+        "pr173:proof_dag_only": {
+          "common_search_ms": 28997.7,
+          "common_total_ms": 30838.5
+        }
+      }
+    },
+    "full": {
+      "common_count": 49,
+      "common_ids": [
+        "z003",
+        "z010",
+        "z014",
+        "z019",
+        "z027",
+        "z034",
+        "z037",
+        "z038",
+        "z041",
+        "z044",
+        "z045",
+        "z047",
+        "z048",
+        "z053",
+        "z063",
+        "z067",
+        "z068",
+        "z070",
+        "z073",
+        "z076",
+        "z080",
+        "z082",
+        "z086",
+        "z087",
+        "z090",
+        "z093",
+        "z096",
+        "z105",
+        "z115",
+        "z119",
+        "z123",
+        "z131",
+        "z140",
+        "z144",
+        "z147",
+        "z152",
+        "z157",
+        "z160",
+        "z171",
+        "z177",
+        "z185",
+        "z190",
+        "z191",
+        "z195",
+        "z199",
+        "z204",
+        "z211",
+        "z217",
+        "z221"
+      ],
+      "per_config": {
+        "main:full": {
+          "common_search_ms": 29892.0,
+          "common_total_ms": 252132.1
+        },
+        "pr173:full": {
+          "common_search_ms": 28807.3,
+          "common_total_ms": 248550.6
+        }
+      }
+    }
+  },
+  "h2h": {
+    "main:proof_only": {
+      "main:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 21,
+        "loss_speed": 17,
+        "tie": 11
+      },
+      "main:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 49,
+        "loss_speed": 0,
+        "tie": 0
+      },
+      "pr173:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 16,
+        "loss_speed": 25,
+        "tie": 8
+      },
+      "pr173:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 15,
+        "loss_speed": 27,
+        "tie": 7
+      },
+      "pr173:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 49,
+        "loss_speed": 0,
+        "tie": 0
+      }
+    },
+    "main:proof_dag_only": {
+      "main:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 17,
+        "loss_speed": 21,
+        "tie": 11
+      },
+      "main:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 49,
+        "loss_speed": 0,
+        "tie": 0
+      },
+      "pr173:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 14,
+        "loss_speed": 31,
+        "tie": 4
+      },
+      "pr173:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 15,
+        "loss_speed": 28,
+        "tie": 6
+      },
+      "pr173:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 49,
+        "loss_speed": 0,
+        "tie": 0
+      }
+    },
+    "main:full": {
+      "main:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 49,
+        "tie": 0
+      },
+      "main:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 49,
+        "tie": 0
+      },
+      "pr173:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 49,
+        "tie": 0
+      },
+      "pr173:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 49,
+        "tie": 0
+      },
+      "pr173:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 18,
+        "loss_speed": 30,
+        "tie": 1
+      }
+    },
+    "pr173:proof_only": {
+      "main:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 25,
+        "loss_speed": 16,
+        "tie": 8
+      },
+      "main:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 31,
+        "loss_speed": 14,
+        "tie": 4
+      },
+      "main:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 49,
+        "loss_speed": 0,
+        "tie": 0
+      },
+      "pr173:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 18,
+        "loss_speed": 23,
+        "tie": 8
+      },
+      "pr173:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 49,
+        "loss_speed": 0,
+        "tie": 0
+      }
+    },
+    "pr173:proof_dag_only": {
+      "main:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 27,
+        "loss_speed": 15,
+        "tie": 7
+      },
+      "main:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 28,
+        "loss_speed": 15,
+        "tie": 6
+      },
+      "main:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 49,
+        "loss_speed": 0,
+        "tie": 0
+      },
+      "pr173:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 23,
+        "loss_speed": 18,
+        "tie": 8
+      },
+      "pr173:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 49,
+        "loss_speed": 0,
+        "tie": 0
+      }
+    },
+    "pr173:full": {
+      "main:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 49,
+        "tie": 0
+      },
+      "main:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 49,
+        "tie": 0
+      },
+      "main:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 30,
+        "loss_speed": 18,
+        "tie": 1
+      },
+      "pr173:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 49,
+        "tie": 0
+      },
+      "pr173:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 49,
+        "tie": 0
+      }
+    }
+  }
+}
