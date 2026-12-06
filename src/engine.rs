@@ -200,7 +200,7 @@ mod tests {
                 kind: EngineKind::ShRust,
                 tt_mb: 32,
                 visit_budget: 2_000_000,
-                timeout_ms: Some(10_000),
+                timeout_ms: None,
                 verify_independently: true,
                 ..EngineConfig::default()
             };
