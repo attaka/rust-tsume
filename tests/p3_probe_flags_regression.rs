@@ -28,20 +28,32 @@
 //! integration (z010: 7,735 -> 7,433 visits; z076: 521 -> 432
 //! visits; outcomes, strict plies and certified bounds unchanged).
 //!
+//! PR #200 (A2-light: the ply-3 atk_cap widening predicate
+//! `can_drop_check_of_kind` replaced by
+//! `KingEscapeInfo::can_drop_mate1_candidate`) is likewise active
+//! on the opt-out path (it is not one of the four opt-outs above),
+//! so it also moves the opt-out path's counts: the z010 anchor
+//! below was re-measured on the rebased integrated tree at the
+//! PR #200 integration (7,433 -> 7,394 visits; z076 unchanged at
+//! 432 visits; outcomes, strict plies and certified bounds
+//! unchanged).
+//!
 //! Companion to `p3_probe_default_regression.rs`, which pins the
 //! default (opted-in) behavior on the same positions and budget:
 //! - z010 at an 8,000-step budget: Incomplete with the opt-outs,
 //!   ExactMinimal (19 plies) by default. The probe's visit count
-//!   rises from 6,454 (default configuration after PRs #189, #192
-//!   and #194: persistent BoundedTt + exact max+count threshold
-//!   inversion + mate-in-3 leaf solver + TCA + Small-Tree GC +
-//!   generalized rem<=3 disproof hand-dominance + shallow OR
-//!   sequential disproof / bottom-up warm-up / rem==3 atk_cap
-//!   widening)
-//!   to 7,433 with the D1/D3 and Track F opt-outs applied (the
+//!   rises from 6,381 (default configuration after PRs #189, #192,
+//!   #194 and #200: persistent BoundedTt + exact max+count
+//!   threshold inversion + mate-in-3 leaf solver + TCA +
+//!   Small-Tree GC + generalized rem<=3 disproof hand-dominance +
+//!   shallow OR sequential disproof / bottom-up warm-up / rem==3
+//!   atk_cap widening with the can_drop_mate1_candidate ply-3
+//!   predicate)
+//!   to 7,394 with the D1/D3 and Track F opt-outs applied (the
 //!   historical count itself moved from 7,747 at the PR #192
-//!   integration and from 7,735 at the PR #194 integration because
-//!   neither change is behind an opt-out; before PR #192 it had
+//!   integration, from 7,735 at the PR #194 integration and from
+//!   7,433 at the PR #200 integration because none of those changes
+//!   is behind an opt-out; before PR #192 it had
 //!   been unchanged since the re-measurement on the integrated
 //!   tree when PRs #183 and #186 were merged). The shared reach
 //!   budget was re-measured from 7,000 to 8,000 steps at the
@@ -122,7 +134,7 @@ fn p3_opt_outs_restore_historical_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 7_433,
+                stats.bounded_visits, 7_394,
                 "opt-out probe visits drifted from the recorded \
                  historical measurement; update deliberately if the \
                  change is intended"

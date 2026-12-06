@@ -30,7 +30,14 @@
 //!   re-measured on the rebased integrated tree at the PR #194
 //!   integration (z010: 6,009 -> 6,454 visits; z076: 499 -> 429
 //!   visits; outcomes, strict plies and certified bounds
-//!   unchanged), and
+//!   unchanged).
+//!   PR #200 (A2-light: the ply-3 atk_cap widening predicate
+//!   `can_drop_check_of_kind` replaced by
+//!   `KingEscapeInfo::can_drop_mate1_candidate`) changed the default
+//!   path once more; the anchors were re-measured on the rebased
+//!   integrated tree at the PR #200 integration (z010: 6,454 ->
+//!   6,381 visits; z076 unchanged at 429 visits; outcomes, strict
+//!   plies and certified bounds unchanged), and
 //! - the reach baseline for the opt-out comparison in
 //!   `p3_probe_flags_regression.rs`: at an 8,000-step node budget
 //!   the default configuration finishes z010's minimization
@@ -115,7 +122,7 @@ fn p3_defaults_on_keep_adopted_minimization_behavior() {
         } => {
             assert_eq!(strict_plies, 19);
             assert_eq!(
-                stats.bounded_visits, 6_454,
+                stats.bounded_visits, 6_381,
                 "default-path probe visits drifted; if this change is \
                  deliberate, update the anchor and the PR record"
             );
