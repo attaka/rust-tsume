@@ -288,7 +288,7 @@ impl Solver {
                 *e = plies_left;
             }
         } else {
-            if self.fail_memo.len() >= 500_000 {
+            if self.fail_memo.len() >= 180_000 {
                 self.fail_memo.clear();
                 self.cache_stats.cache_clears += 1;
             }
@@ -321,7 +321,7 @@ impl Solver {
             if cur_len <= pv.len() {
                 return;
             }
-        } else if self.mate_memo.len() >= 500_000 {
+        } else if self.mate_memo.len() >= 180_000 {
             self.mate_memo.clear();
             self.cache_stats.cache_clears += 1;
         }
@@ -873,7 +873,7 @@ impl Solver {
             return;
         }
         let key = (node_key, move_pack(d));
-        if self.futile_cache.len() >= 250_000 && !self.futile_cache.contains_key(&key) {
+        if self.futile_cache.len() >= 80_000 && !self.futile_cache.contains_key(&key) {
             self.futile_cache.clear();
             self.cache_stats.cache_clears += 1;
         }

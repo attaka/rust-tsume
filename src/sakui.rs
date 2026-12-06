@@ -161,6 +161,8 @@ pub struct SakuiReport {
     /// Cache reuse telemetry from the persistent nominal `Solver` shared across
     /// alternative checks in this verification pass.
     pub cache_stats: crate::solver::SolverCacheStats,
+    /// Per-stage decision contribution telemetry from the Phase 2 decider cascade.
+    pub cascade_stats: CascadeStats,
 }
 
 struct Ctx {
@@ -283,28 +285,280 @@ const DECIDER_BUDGET_MULTIPLIER: u64 = 64;
 /// otherwise. The search draws nodes from the alternative's shared
 /// decider pool (`pool`); an empty pool is `Unknown`, never a
 /// verdict.
-fn decide_mate_within_nominal(
-    solver: &mut Solver,
-    board: &Board,
-    nominal_plies: usize,
-    attacker_to_move: bool,
-    pool: &mut u64,
-) -> Verdict {
-    if *pool == 0 {
-        return Verdict::Unknown;
+/// Decider execution mode for REQ-008 Phase 2 comparative benchmarking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeciderMode {
+    /// Persistent nominal `Solver` only (Phase 1 baseline).
+    SolverOnly,
+    /// Stage 1 (KH bounded strict mate) + Stage 3 (persistent nominal `Solver`).
+    KhPlusSolver,
+    /// Stage 2 (`ShRust` unbounded disproof & verified mate) + Stage 3.
+    ShPlusSolver,
+    /// Stage 2 (`Cooperative` unbounded disproof & verified mate) + Stage 3.
+    CooperativePlusSolver,
+    /// Full 3-stage cascade: KH -> `ShRust` -> persistent nominal `Solver`.
+    #[default]
+    ThreeStageCascade,
+}
+
+impl DeciderMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeciderMode::SolverOnly => "solver",
+            DeciderMode::KhPlusSolver => "kh+solver",
+            DeciderMode::ShPlusSolver => "sh+solver",
+            DeciderMode::CooperativePlusSolver => "coop+solver",
+            DeciderMode::ThreeStageCascade => "cascade",
+        }
     }
-    let result = if attacker_to_move {
-        solver.solve_persistent(board, nominal_plies, *pool)
-    } else {
-        solver.solve_defender_persistent(board, nominal_plies, *pool)
-    };
-    let (verdict, used) = match result {
-        SolveResult::Mate { nodes, .. } => (Verdict::Yes, nodes),
-        SolveResult::NoMateWithinDepth { nodes } => (Verdict::No, nodes),
-        SolveResult::Unknown { nodes } => (Verdict::Unknown, nodes),
-    };
-    *pool = pool.saturating_sub(used);
-    verdict
+
+    pub fn parse_mode(s: &str) -> Option<Self> {
+        match s {
+            "solver" => Some(DeciderMode::SolverOnly),
+            "kh+solver" => Some(DeciderMode::KhPlusSolver),
+            "sh+solver" => Some(DeciderMode::ShPlusSolver),
+            "coop+solver" => Some(DeciderMode::CooperativePlusSolver),
+            "cascade" => Some(DeciderMode::ThreeStageCascade),
+            _ => None,
+        }
+    }
+
+    fn uses_stage1(self) -> bool {
+        matches!(
+            self,
+            DeciderMode::KhPlusSolver | DeciderMode::ThreeStageCascade
+        )
+    }
+
+    fn stage2_engine(self) -> Option<crate::engine::EngineKind> {
+        match self {
+            DeciderMode::ShPlusSolver | DeciderMode::ThreeStageCascade => {
+                Some(crate::engine::EngineKind::ShRust)
+            }
+            DeciderMode::CooperativePlusSolver => Some(crate::engine::EngineKind::Cooperative),
+            DeciderMode::SolverOnly | DeciderMode::KhPlusSolver => None,
+        }
+    }
+}
+
+/// Configurable budget and resource policy for the Phase 2 3-stage decider cascade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeciderCascadeConfig {
+    pub mode: DeciderMode,
+    /// Percentage of the remaining alternative pool allocated to Stage 1 (KH).
+    pub stage1_pct: u64,
+    /// Hard visit cap per Stage 1 probe.
+    pub stage1_max_nodes: u64,
+    /// Cluster count for the reusable Stage 1 `BoundedTt` (power of two; 1<<13 ~= 3 MiB).
+    pub stage1_tt_clusters: usize,
+    /// Percentage of the remaining alternative pool allocated to Stage 2 (SH/Cooperative).
+    pub stage2_pct: u64,
+    /// Hard visit cap per Stage 2 probe.
+    pub stage2_max_nodes: u64,
+    /// TT size in MiB for Stage 2 (`ShRust` / `Cooperative`).
+    pub stage2_tt_mb: usize,
+    /// Minimum remaining nominal plies before engaging Stage 1 / Stage 2.
+    pub min_plies_for_cascade: usize,
+    /// Minimum remaining pool nodes before engaging Stage 1 / Stage 2.
+    pub min_pool_for_cascade: u64,
+}
+
+impl Default for DeciderCascadeConfig {
+    fn default() -> Self {
+        Self {
+            mode: DeciderMode::ThreeStageCascade,
+            stage1_pct: 10,
+            stage1_max_nodes: 100_000,
+            stage1_tt_clusters: 1 << 13,
+            stage2_pct: 25,
+            stage2_max_nodes: 400_000,
+            stage2_tt_mb: 16,
+            min_plies_for_cascade: 5,
+            min_pool_for_cascade: 8_000,
+        }
+    }
+}
+
+/// Per-stage decision contribution telemetry for the Phase 2 decider cascade.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CascadeStats {
+    pub stage1_calls: u64,
+    pub stage1_mate_hits: u64,
+    pub stage1_disproven_fallthroughs: u64,
+    pub stage1_nodes: u64,
+    pub stage2_calls: u64,
+    pub stage2_nomate_hits: u64,
+    pub stage2_mate_hits: u64,
+    pub stage2_fallthroughs: u64,
+    pub stage2_nodes: u64,
+    pub stage3_calls: u64,
+    pub stage3_decided: u64,
+    pub stage3_unknown: u64,
+    pub stage3_nodes: u64,
+}
+
+impl CascadeStats {
+    pub fn total_decided(&self) -> u64 {
+        self.stage1_mate_hits
+            + self.stage2_nomate_hits
+            + self.stage2_mate_hits
+            + self.stage3_decided
+    }
+}
+
+struct DeciderCascade {
+    cfg: DeciderCascadeConfig,
+    stage1: Option<crate::shortest::BoundedStrictProver>,
+    stage3: Solver,
+    stats: CascadeStats,
+}
+
+impl DeciderCascade {
+    fn new(cfg: DeciderCascadeConfig) -> Self {
+        let stage1 = if cfg.mode.uses_stage1() {
+            Some(crate::shortest::BoundedStrictProver::new(
+                cfg.stage1_tt_clusters,
+            ))
+        } else {
+            None
+        };
+        Self {
+            cfg,
+            stage1,
+            stage3: Solver::new(0),
+            stats: CascadeStats::default(),
+        }
+    }
+
+    fn decide_mate_within_nominal(
+        &mut self,
+        board: &Board,
+        nominal_plies: usize,
+        attacker_to_move: bool,
+        pool: &mut u64,
+    ) -> Verdict {
+        if *pool == 0 {
+            return Verdict::Unknown;
+        }
+
+        // Stage 1: KH bounded strict mate prover (attacker-to-move only).
+        // Predicate proved: StrictMate(board, nominal_plies) with verified ProofDag.
+        // Soundness: StrictMate => NominalMate (Yes). Bounded strict disproof
+        // (`DisprovenWithin`) is STRICTLY NEVER converted to nominal `No`.
+        if attacker_to_move
+            && nominal_plies >= self.cfg.min_plies_for_cascade
+            && *pool >= self.cfg.min_pool_for_cascade
+        {
+            if let Some(ref mut prover) = self.stage1 {
+                let s1_budget = (*pool * self.cfg.stage1_pct / 100)
+                    .clamp(2_000, self.cfg.stage1_max_nodes)
+                    .min(*pool);
+                if s1_budget > 0 {
+                    self.stats.stage1_calls += 1;
+                    let mut ctl = Control::new(None, None, Some(s1_budget));
+                    let (v, visits) =
+                        prover.prove_within(board, board.turn, nominal_plies, &mut ctl);
+                    let charged = visits.min(s1_budget);
+                    *pool = pool.saturating_sub(charged);
+                    self.stats.stage1_nodes += visits;
+                    match v {
+                        crate::shortest::StrictBoundedVerdict::Proven { strict_plies }
+                            if strict_plies <= nominal_plies =>
+                        {
+                            self.stats.stage1_mate_hits += 1;
+                            return Verdict::Yes;
+                        }
+                        crate::shortest::StrictBoundedVerdict::DisprovenWithin => {
+                            // Soundness invariant: never convert bounded strict
+                            // disproof into nominal disproof.
+                            self.stats.stage1_disproven_fallthroughs += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Stage 2: SH / Cooperative unbounded disproof & verified mate prover
+        // (attacker-to-move only, `verify_independently = true`).
+        // - Theorem 1: verified unbounded NoMate => NominalMate == No.
+        // - Theorem 2: verified Mate with ProofDag `proven_bound <= nominal_plies` => Yes.
+        // - Mate with `proven_bound > nominal_plies` or Unknown => fall through to Stage 3.
+        if attacker_to_move
+            && nominal_plies >= self.cfg.min_plies_for_cascade
+            && *pool >= self.cfg.min_pool_for_cascade
+        {
+            if let Some(engine_kind) = self.cfg.mode.stage2_engine() {
+                let s2_budget = (*pool * self.cfg.stage2_pct / 100)
+                    .clamp(4_000, self.cfg.stage2_max_nodes)
+                    .min(*pool);
+                if s2_budget > 0 {
+                    self.stats.stage2_calls += 1;
+                    let ecfg = crate::engine::EngineConfig {
+                        kind: engine_kind,
+                        tt_mb: self.cfg.stage2_tt_mb,
+                        visit_budget: s2_budget,
+                        timeout_ms: None,
+                        search_level: 0,
+                        proof_only: false,
+                        verify_independently: true,
+                        stop: None,
+                    };
+                    let res = crate::engine::solve_with_engine(board, &ecfg);
+                    let charged = res.nodes.min(s2_budget);
+                    *pool = pool.saturating_sub(charged);
+                    self.stats.stage2_nodes += res.nodes;
+                    match res.verdict {
+                        crate::engine::EngineVerdict::NoMate if res.verified => {
+                            self.stats.stage2_nomate_hits += 1;
+                            return Verdict::No;
+                        }
+                        crate::engine::EngineVerdict::Mate
+                            if res.verified
+                                && res.proof_dag.is_some()
+                                && res.proven_bound.is_some_and(|b| b <= nominal_plies) =>
+                        {
+                            self.stats.stage2_mate_hits += 1;
+                            return Verdict::Yes;
+                        }
+                        _ => {
+                            self.stats.stage2_fallthroughs += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if *pool == 0 {
+            return Verdict::Unknown;
+        }
+
+        // Stage 3: Persistent nominal `Solver` (exact nominal predicate).
+        self.stats.stage3_calls += 1;
+        let result = if attacker_to_move {
+            self.stage3.solve_persistent(board, nominal_plies, *pool)
+        } else {
+            self.stage3
+                .solve_defender_persistent(board, nominal_plies, *pool)
+        };
+        let (verdict, used) = match result {
+            SolveResult::Mate { nodes, .. } => {
+                self.stats.stage3_decided += 1;
+                (Verdict::Yes, nodes)
+            }
+            SolveResult::NoMateWithinDepth { nodes } => {
+                self.stats.stage3_decided += 1;
+                (Verdict::No, nodes)
+            }
+            SolveResult::Unknown { nodes } => {
+                self.stats.stage3_unknown += 1;
+                (Verdict::Unknown, nodes)
+            }
+        };
+        self.stats.stage3_nodes += used;
+        *pool = pool.saturating_sub(used);
+        verdict
+    }
 }
 
 /// Decide one alternative defence `alt` at the defender node
@@ -317,7 +571,7 @@ fn decide_mate_within_nominal(
 /// under REQ-002 (leaving a defender node proven to mate within
 /// `nominal_at_parent`).
 fn decide_defence_alternative(
-    solver: &mut Solver,
+    cascade: &mut DeciderCascade,
     parent: &Board,
     alt: Move,
     nominal_at_parent: usize,
@@ -325,27 +579,17 @@ fn decide_defence_alternative(
 ) -> (Verdict, bool) {
     let child = parent.apply(alt);
     if !crate::mudaai::is_interposition(parent, alt) {
-        // A real defence consumes one nominal ply; the rest is the
-        // attacker-node predicate at the child. (The caller passes
-        // nominal_at_parent = remaining_after + 1, so this is the
-        // same bound the fast prover used.)
         return (
-            decide_mate_within_nominal(solver, &child, nominal_at_parent - 1, true, pool),
+            cascade.decide_mate_within_nominal(&child, nominal_at_parent - 1, true, pool),
             false,
         );
     }
-    // Interposition: the pair collapses if some capture of the
-    // interposed piece leaves a defender node that mates within
-    // the full nominal remaining (the pair costs 0). Otherwise the
-    // interposition counts in full: any checking answer (capture
-    // included, now at full price) must leave a defender node
-    // mating within two fewer plies.
     let mut saw_unknown = false;
     for cap in checking_moves(&child) {
         if cap.from.is_none() || cap.to != alt.to {
             continue;
         }
-        match decide_mate_within_nominal(solver, &child.apply(cap), nominal_at_parent, false, pool)
+        match cascade.decide_mate_within_nominal(&child.apply(cap), nominal_at_parent, false, pool)
         {
             Verdict::Yes => return (Verdict::Yes, true),
             Verdict::No => {}
@@ -354,8 +598,7 @@ fn decide_defence_alternative(
     }
     if nominal_at_parent >= 2 {
         for mv in checking_moves(&child) {
-            match decide_mate_within_nominal(
-                solver,
+            match cascade.decide_mate_within_nominal(
                 &child.apply(mv),
                 nominal_at_parent - 2,
                 false,
@@ -380,7 +623,7 @@ fn decide_defence_alternative(
 /// line to hold). One proven escape decides the node `No`; the node
 /// is `Yes` only when every defence is proven to mate.
 fn decide_defender_node(
-    solver: &mut Solver,
+    cascade: &mut DeciderCascade,
     board: &Board,
     nominal_at_parent: usize,
     fast_budget: u64,
@@ -393,8 +636,6 @@ fn decide_defender_node(
     match is_mate_modulo_checked(board) {
         Some(true) => return Verdict::Yes,
         Some(false) => {}
-        // The modulo check itself ran out of budget: stay honest,
-        // as in the fast prover's defender node.
         None => return Verdict::Unknown,
     }
     if nominal_at_parent == 0 {
@@ -408,7 +649,7 @@ fn decide_defender_node(
         *fast_used += ctx.nodes;
         let decided = match fast_verdict {
             Verdict::Yes => Verdict::Yes,
-            _ => decide_defence_alternative(solver, board, d, nominal_at_parent, pool).0,
+            _ => decide_defence_alternative(cascade, board, d, nominal_at_parent, pool).0,
         };
         match decided {
             Verdict::Yes => {}
@@ -481,6 +722,8 @@ pub struct AltBudgetPlan {
     /// Overrides for individual plies (1-based). Later entries win
     /// if a ply appears twice.
     pub per_ply: Vec<(usize, PlyBudget)>,
+    /// Phase 2 decider cascade configuration (defaults to `ThreeStageCascade`).
+    pub cascade: DeciderCascadeConfig,
 }
 
 impl AltBudgetPlan {
@@ -493,6 +736,7 @@ impl AltBudgetPlan {
                 decider_multiplier: DECIDER_BUDGET_MULTIPLIER,
             },
             per_ply: Vec::new(),
+            cascade: DeciderCascadeConfig::default(),
         }
     }
 
@@ -619,6 +863,8 @@ pub struct BudgetedSakuiReport {
     /// Cache reuse telemetry from the persistent nominal `Solver` shared across
     /// alternative checks in this verification pass.
     pub cache_stats: crate::solver::SolverCacheStats,
+    /// Per-stage decision contribution telemetry from the Phase 2 decider cascade.
+    pub cascade_stats: CascadeStats,
 }
 
 impl BudgetedSakuiReport {
@@ -666,6 +912,7 @@ pub fn verify_sakui_budgeted(
         plies,
         undecided_plies,
         cache_stats: report.cache_stats,
+        cascade_stats: report.cascade_stats,
     }
 }
 
@@ -698,15 +945,12 @@ fn verify_sakui_impl(
                     outcome: SakuiOutcome::Incomplete,
                     counterexample: None,
                     cache_stats: crate::solver::SolverCacheStats::default(),
+                    cascade_stats: CascadeStats::default(),
                 },
                 Vec::new(),
             );
         }
         Err(_) => {
-            // Verification exhausted its budget before deciding the
-            // line either way: nothing is proven in either
-            // direction, and the line's legality is not fully
-            // established, so do not build positions from it.
             return (
                 SakuiReport {
                     line_valid: false,
@@ -716,15 +960,14 @@ fn verify_sakui_impl(
                     outcome: SakuiOutcome::Unknown,
                     counterexample: None,
                     cache_stats: crate::solver::SolverCacheStats::default(),
+                    cascade_stats: CascadeStats::default(),
                 },
                 Vec::new(),
             );
         }
     }
     let line_valid = true;
-    // Persistent nominal Solver shared across all alternative checks in this
-    // verification pass (ExactBoardKey-keyed caches + S5 futile_guard).
-    let mut shared_solver = Solver::new(0);
+    let mut cascade = DeciderCascade::new(plan.cascade);
     let mut positions: Vec<Board> = vec![board.clone()];
     for mv in line {
         let next = positions.last().unwrap().apply(*mv);
@@ -768,7 +1011,7 @@ fn verify_sakui_impl(
                     _ => {
                         let mut pool = ply_budget.decider_pool();
                         let (v, collapsed_as_futile) = decide_defence_alternative(
-                            &mut shared_solver,
+                            &mut cascade,
                             pos,
                             *alt,
                             remaining_after + 1,
@@ -854,7 +1097,7 @@ fn verify_sakui_impl(
                     _ => {
                         let mut pool = ply_budget.decider_pool();
                         let v = decide_defender_node(
-                            &mut shared_solver,
+                            &mut cascade,
                             &child,
                             remaining_after,
                             budget,
@@ -947,7 +1190,8 @@ fn verify_sakui_impl(
             holds,
             outcome,
             counterexample,
-            cache_stats: shared_solver.cache_stats(),
+            cache_stats: cascade.stage3.cache_stats(),
+            cascade_stats: cascade.stats,
         },
         records,
     )

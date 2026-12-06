@@ -84,11 +84,52 @@ impl CausalFactorKind {
     }
 }
 
-/// One structured causal claim with explicit epistemic status and evidence.
+/// Scope of causal verification: explicitly separates a local single-position
+/// counterfactual flip from a global necessity/sufficiency proof or a
+/// multi-factor interaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationScope {
+    /// Descriptive observation or untested hypothesis.
+    Observation,
+    /// Single-position counterfactual intervention flipped the mate/escape verdict.
+    LocalCounterfactualFlip,
+    /// Verified necessary condition along the composed line.
+    GlobalNecessity,
+    /// Verified sufficient condition within the evaluated bound.
+    GlobalSufficiency,
+    /// Multiple factors jointly required (single factors insufficient alone).
+    MultiFactorInteraction,
+}
+
+impl VerificationScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VerificationScope::Observation => "observation",
+            VerificationScope::LocalCounterfactualFlip => "local_counterfactual_flip",
+            VerificationScope::GlobalNecessity => "global_necessity",
+            VerificationScope::GlobalSufficiency => "global_sufficiency",
+            VerificationScope::MultiFactorInteraction => "multi_factor_interaction",
+        }
+    }
+
+    pub fn label_ja(self) -> &'static str {
+        match self {
+            VerificationScope::Observation => "観測・仮説",
+            VerificationScope::LocalCounterfactualFlip => "局所反実仮想反転",
+            VerificationScope::GlobalNecessity => "作意全体での必要条件",
+            VerificationScope::GlobalSufficiency => "十分条件",
+            VerificationScope::MultiFactorInteraction => "複数要因の相互作用",
+        }
+    }
+}
+
+/// One structured causal claim with explicit epistemic status, verification
+/// scope, and evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CausalFinding {
     pub factor: CausalFactorKind,
     pub status: ClaimStatus,
+    pub scope: VerificationScope,
     /// Human-readable statement of the fact, hypothesis, or verified causal link.
     pub statement: String,
     /// Deterministic evidence or counterfactual test summary.
@@ -145,9 +186,10 @@ impl AlternativeComparison {
             .iter()
             .map(|f| {
                 format!(
-                    "{{\"factor\": {}, \"status\": {}, \"statement\": {}, \"evidence\": {}}}",
+                    "{{\"factor\": {}, \"status\": {}, \"scope\": {}, \"statement\": {}, \"evidence\": {}}}",
                     json_str(f.factor.as_str()),
                     json_str(f.status.as_str()),
+                    json_str(f.scope.as_str()),
                     json_str(&f.statement),
                     json_str(&f.evidence)
                 )
@@ -510,6 +552,7 @@ pub fn compare_alternative(
         findings.push(CausalFinding {
             factor: CausalFactorKind::InterpositionSquareAndKind,
             status: ClaimStatus::ObservedFact,
+            scope: VerificationScope::Observation,
             statement: stmt,
             evidence: format!("ply={ply}, sakui_inter={sakui_is_inter}, alt_inter={alt_is_inter}"),
         });
@@ -546,6 +589,7 @@ pub fn compare_alternative(
         findings.push(CausalFinding {
             factor: CausalFactorKind::PiecePositionAndRays,
             status: ClaimStatus::ObservedFact,
+            scope: VerificationScope::Observation,
             statement: format!(
                 "{}の位置が {}（作意）と {}（代替）で異なり（{}）、代替側で新たに利く升 [{}]・失われる升 [{}] が生じる",
                 kind_ja(rd.kind),
@@ -619,6 +663,7 @@ pub fn compare_alternative(
         findings.push(CausalFinding {
             factor: CausalFactorKind::HandAcquisitionAndReuse,
             status: ClaimStatus::ObservedFact,
+            scope: VerificationScope::Observation,
             statement: format!("攻方持駒に差分がある（代替−作意: {}）", desc.join("・")),
             evidence: if reuse_notes.is_empty() {
                 "後続手順での再投入差分なし".to_string()
@@ -637,6 +682,7 @@ pub fn compare_alternative(
         findings.push(CausalFinding {
             factor: CausalFactorKind::KingMovement,
             status: ClaimStatus::ObservedFact,
+            scope: VerificationScope::Observation,
             statement: format!(
                 "玉位置が異なる（玉方玉: {} vs {} / 攻方玉: {} vs {}）",
                 s_dk.map(sq_to_usi).unwrap_or_else(|| "-".to_string()),
@@ -671,6 +717,7 @@ pub fn compare_alternative(
             findings.push(CausalFinding {
                 factor: CausalFactorKind::KingMovement,
                 status: ClaimStatus::ObservedFact,
+                scope: VerificationScope::Observation,
                 statement: format!(
                     "作意側局面では攻方玉（{}）が自駒の遠距離利き（{}）を遮断している",
                     sq_to_usi(ak_sq),
@@ -698,6 +745,7 @@ pub fn compare_alternative(
                 findings.push(CausalFinding {
                     factor: CausalFactorKind::AttackLinePivot,
                     status: ClaimStatus::ObservedFact,
+                    scope: VerificationScope::Observation,
                     statement: format!(
                         "後続の攻め筋が分岐する（作意: {} / 代替: {}）",
                         sm.to_usi(),
@@ -753,6 +801,7 @@ pub fn compare_alternative(
                     findings.push(CausalFinding {
                         factor: CausalFactorKind::NecessaryOrSufficientCondition,
                         status: ClaimStatus::CausalHypothesis,
+                        scope: VerificationScope::Observation,
                         statement: hyp_stmt,
                         evidence: "反実仮想予算0のため未検証".to_string(),
                     });
@@ -760,6 +809,7 @@ pub fn compare_alternative(
                     findings.push(CausalFinding {
                         factor: CausalFactorKind::NecessaryOrSufficientCondition,
                         status: ClaimStatus::Undetermined,
+                        scope: VerificationScope::LocalCounterfactualFlip,
                         statement: hyp_stmt,
                         evidence: "反実仮想局面が非合法のため判定不能".to_string(),
                     });
@@ -808,6 +858,7 @@ pub fn compare_alternative(
                     findings.push(CausalFinding {
                         factor: CausalFactorKind::NecessaryOrSufficientCondition,
                         status,
+                        scope: VerificationScope::LocalCounterfactualFlip,
                         statement: hyp_stmt,
                         evidence: ev,
                     });
@@ -829,6 +880,7 @@ pub fn compare_alternative(
                     findings.push(CausalFinding {
                         factor: CausalFactorKind::NecessaryOrSufficientCondition,
                         status: ClaimStatus::CausalHypothesis,
+                        scope: VerificationScope::Observation,
                         statement: hyp_stmt,
                         evidence: "反実仮想予算0のため未検証".to_string(),
                     });
@@ -836,6 +888,7 @@ pub fn compare_alternative(
                     findings.push(CausalFinding {
                         factor: CausalFactorKind::NecessaryOrSufficientCondition,
                         status: ClaimStatus::Undetermined,
+                        scope: VerificationScope::LocalCounterfactualFlip,
                         statement: hyp_stmt,
                         evidence: "反実仮想局面が非合法のため判定不能".to_string(),
                     });
@@ -881,6 +934,7 @@ pub fn compare_alternative(
                     findings.push(CausalFinding {
                         factor: CausalFactorKind::NecessaryOrSufficientCondition,
                         status,
+                        scope: VerificationScope::LocalCounterfactualFlip,
                         statement: hyp_stmt,
                         evidence: ev,
                     });
@@ -895,6 +949,7 @@ pub fn compare_alternative(
                 findings.push(CausalFinding {
                     factor: CausalFactorKind::PiecePositionAndRays,
                     status: ClaimStatus::CausalHypothesis,
+            scope: VerificationScope::Observation,
                     statement: format!(
                         "{}の位置差（{}→{}）と他要因（持駒/玉位置）の複合が手数差（{}手 vs {}手）に寄与している可能性",
                         kind_ja(rd.kind),
@@ -913,6 +968,7 @@ pub fn compare_alternative(
             findings.push(CausalFinding {
                 factor: CausalFactorKind::PiecePositionAndRays,
                 status: ClaimStatus::CausalHypothesis,
+            scope: VerificationScope::Observation,
                 statement: format!(
                     "{}の位置差（作意: {} / 代替: {}）が攻め筋と詰み手数差（{}手 vs {}手）に影響している仮説",
                     kind_ja(rd.kind),
@@ -962,6 +1018,7 @@ pub fn verify_piece_relocation_counterfactual(
         return CausalFinding {
             factor: CausalFactorKind::NecessaryOrSufficientCondition,
             status: ClaimStatus::Undetermined,
+            scope: VerificationScope::LocalCounterfactualFlip,
             statement: format!(
                 "{}に駒が存在しないため移動反実仮想を適用不可",
                 sq_to_usi(from_sq)
@@ -973,6 +1030,7 @@ pub fn verify_piece_relocation_counterfactual(
         return CausalFinding {
             factor: CausalFactorKind::NecessaryOrSufficientCondition,
             status: ClaimStatus::Undetermined,
+            scope: VerificationScope::LocalCounterfactualFlip,
             statement: format!(
                 "{}が占有されているため{}の移動反実仮想を適用不可",
                 sq_to_usi(to_sq),
@@ -996,6 +1054,7 @@ pub fn verify_piece_relocation_counterfactual(
         return CausalFinding {
             factor: CausalFactorKind::NecessaryOrSufficientCondition,
             status: ClaimStatus::Undetermined,
+            scope: VerificationScope::LocalCounterfactualFlip,
             statement: stmt,
             evidence: "counterfactual_board_illegal".to_string(),
         };
@@ -1012,6 +1071,7 @@ pub fn verify_piece_relocation_counterfactual(
         ) => CausalFinding {
             factor: CausalFactorKind::NecessaryOrSufficientCondition,
             status: ClaimStatus::Verified,
+            scope: VerificationScope::LocalCounterfactualFlip,
             statement: stmt,
             evidence: format!(
                 "元局面は{bound}手以内不詰(nodes={bn})、{}→{}移動局面は{}手詰(nodes={cn})",
@@ -1028,6 +1088,7 @@ pub fn verify_piece_relocation_counterfactual(
         ) => CausalFinding {
             factor: CausalFactorKind::NecessaryOrSufficientCondition,
             status: ClaimStatus::Verified,
+            scope: VerificationScope::LocalCounterfactualFlip,
             statement: stmt,
             evidence: format!(
                 "元局面は{}手詰(nodes={bn})、{}→{}移動局面は{bound}手以内不詰(nodes={cn})",
@@ -1040,16 +1101,449 @@ pub fn verify_piece_relocation_counterfactual(
         | (SolveResult::Mate { .. }, SolveResult::Mate { .. }) => CausalFinding {
             factor: CausalFactorKind::NecessaryOrSufficientCondition,
             status: ClaimStatus::Refuted,
+            scope: VerificationScope::LocalCounterfactualFlip,
             statement: stmt,
             evidence: format!("成否反転せず（base={base_res:?}, cf={cf_res:?}）"),
         },
         _ => CausalFinding {
             factor: CausalFactorKind::NecessaryOrSufficientCondition,
             status: ClaimStatus::Undetermined,
+            scope: VerificationScope::LocalCounterfactualFlip,
             statement: stmt,
             evidence: format!("予算内で未決定（base={base_res:?}, cf={cf_res:?}）"),
         },
     }
+}
+
+/// Test multi-factor interaction between sliding-piece position (`from_sq -> to_sq`)
+/// and hand state (`alt_board`'s hands) on `base_board` at `bound` plies.
+///
+/// Explicitly separates:
+/// 1. Factor A alone (piece relocation only)
+/// 2. Factor B alone (hand substitution only)
+/// 3. Joint A + B (both applied simultaneously)
+///
+/// This distinguishes single-factor sufficiency from true multi-factor
+/// interaction (`VerificationScope::MultiFactorInteraction`).
+pub fn verify_multi_factor_interaction(
+    base_board: &Board,
+    alt_board: &Board,
+    attacker: Color,
+    from_sq: Square,
+    to_sq: Square,
+    bound: usize,
+    node_limit: u64,
+) -> Vec<CausalFinding> {
+    let mut out = Vec::new();
+    let Some(piece) = base_board.squares[from_sq as usize] else {
+        return out;
+    };
+    let mut solver = Solver::new(node_limit);
+    let base_res = query_nominal(&mut solver, base_board, attacker, bound, node_limit);
+
+    // Factor A alone: relocate piece only
+    let mut raw_a = base_board.clone();
+    raw_a.squares[from_sq as usize] = None;
+    raw_a.squares[to_sq as usize] = Some(piece);
+    let cf_a = rebuild_board(&raw_a).unwrap_or(raw_a);
+    let res_a = if is_counterfactual_board_legal(&cf_a, attacker) {
+        Some(query_nominal(
+            &mut solver,
+            &cf_a,
+            attacker,
+            bound,
+            node_limit,
+        ))
+    } else {
+        None
+    };
+
+    // Factor B alone: copy hands only
+    let mut raw_b = base_board.clone();
+    raw_b.hand_black = alt_board.hand_black;
+    raw_b.hand_white = alt_board.hand_white;
+    let cf_b = rebuild_board(&raw_b).unwrap_or(raw_b);
+    let res_b = if is_counterfactual_board_legal(&cf_b, attacker) {
+        Some(query_nominal(
+            &mut solver,
+            &cf_b,
+            attacker,
+            bound,
+            node_limit,
+        ))
+    } else {
+        None
+    };
+
+    // Joint A + B
+    let mut raw_ab = cf_a.clone();
+    raw_ab.hand_black = alt_board.hand_black;
+    raw_ab.hand_white = alt_board.hand_white;
+    let cf_ab = rebuild_board(&raw_ab).unwrap_or(raw_ab);
+    let res_ab = if is_counterfactual_board_legal(&cf_ab, attacker) {
+        Some(query_nominal(
+            &mut solver,
+            &cf_ab,
+            attacker,
+            bound,
+            node_limit,
+        ))
+    } else {
+        None
+    };
+
+    let base_no = matches!(base_res, SolveResult::NoMateWithinDepth { .. });
+    let a_mate = matches!(res_a, Some(SolveResult::Mate { .. }));
+    let b_mate = matches!(res_b, Some(SolveResult::Mate { .. }));
+    let ab_mate = matches!(res_ab, Some(SolveResult::Mate { .. }));
+
+    let (status, scope, stmt) = if base_no && !a_mate && !b_mate && ab_mate {
+        (
+            ClaimStatus::Verified,
+            VerificationScope::MultiFactorInteraction,
+            format!(
+                "{}位置（{}→{}）単独・持駒単独では{bound}手以内不詰のままだが、両要因の複合で詰みへ反転する（相互作用）",
+                kind_ja(piece.kind),
+                sq_to_usi(from_sq),
+                sq_to_usi(to_sq)
+            ),
+        )
+    } else if base_no && (a_mate || b_mate) {
+        (
+            ClaimStatus::Verified,
+            VerificationScope::LocalCounterfactualFlip,
+            format!(
+                "単独要因介入で{bound}手以内詰みへ反転（位置単独={a_mate}, 持駒単独={b_mate}, 複合={ab_mate}）"
+            ),
+        )
+    } else if base_no
+        && matches!(res_a, Some(SolveResult::NoMateWithinDepth { .. }))
+        && matches!(res_b, Some(SolveResult::NoMateWithinDepth { .. }))
+        && matches!(res_ab, Some(SolveResult::NoMateWithinDepth { .. }))
+    {
+        (
+            ClaimStatus::Refuted,
+            VerificationScope::MultiFactorInteraction,
+            format!(
+                "{}位置（{}→{}）・持駒・両複合のいずれでも{bound}手以内不詰のまま（別要因が必要）",
+                kind_ja(piece.kind),
+                sq_to_usi(from_sq),
+                sq_to_usi(to_sq)
+            ),
+        )
+    } else {
+        (
+            ClaimStatus::Undetermined,
+            VerificationScope::MultiFactorInteraction,
+            format!(
+                "{}位置（{}→{}）と持駒の相互作用検証は予算内未確定",
+                kind_ja(piece.kind),
+                sq_to_usi(from_sq),
+                sq_to_usi(to_sq)
+            ),
+        )
+    };
+    out.push(CausalFinding {
+        factor: CausalFactorKind::NecessaryOrSufficientCondition,
+        status,
+        scope,
+        statement: stmt,
+        evidence: format!("base={base_res:?}, A_only={res_a:?}, B_only={res_b:?}, AB={res_ab:?}"),
+    });
+    out
+}
+
+/// Generic counterfactual necessity analysis for a detected [`crate::structure::SwitchbackMotif`]:
+/// tests whether leaving the origin (`ply_start`) and returning to the origin (`ply_end`)
+/// are necessary within the remaining sakui length (作意手数).
+pub fn analyze_switchback_necessity(
+    root: &Board,
+    sakui: &[Move],
+    sb: &crate::structure::SwitchbackMotif,
+    node_limit: u64,
+) -> Vec<CausalFinding> {
+    let mut out = Vec::new();
+    let mut positions = Vec::with_capacity(sakui.len() + 1);
+    let mut cur = root.clone();
+    positions.push(cur.clone());
+    for &mv in sakui {
+        let Some(next) = cur.try_apply(mv) else {
+            return out;
+        };
+        cur = next;
+        positions.push(cur.clone());
+    }
+    let attacker = root.turn;
+    let mut solver = Solver::new(node_limit);
+
+    // Check return-ply necessity (`sb.ply_end`).
+    if sb.ply_end >= 1 && sb.ply_end <= sakui.len() {
+        let idx = sb.ply_end - 1;
+        let pos = &positions[idx];
+        let chosen = sakui[idx];
+        let (filtered, _) = filter_pv(pos, &sakui[idx..]);
+        let rem = filtered.len();
+
+        if sb.ply_end % 2 == 1 {
+            // Attacker return move: check if any OTHER checking move (not returning
+            // to `origin`) mates within `rem` plies.
+            let checks = crate::movegen::checking_moves(pos);
+            let mut other_mating = 0usize;
+            let mut other_unknown = 0usize;
+            let mut other_tested = 0usize;
+            for mv in checks {
+                if mv == chosen {
+                    continue;
+                }
+                other_tested += 1;
+                if node_limit == 0 {
+                    other_unknown += 1;
+                    continue;
+                }
+                let child = pos.apply(mv);
+                match solver.solve_defender_persistent(&child, rem.saturating_sub(1), node_limit) {
+                    SolveResult::Mate { .. } => other_mating += 1,
+                    SolveResult::NoMateWithinDepth { .. } => {}
+                    SolveResult::Unknown { .. } => other_unknown += 1,
+                }
+            }
+            let (status, scope, stmt) = if node_limit == 0 {
+                (
+                    ClaimStatus::CausalHypothesis,
+                    VerificationScope::Observation,
+                    format!(
+                        "{}手目の帰還手 {}（{}へ帰還）が作意手数維持に必要である仮説",
+                        sb.ply_end,
+                        chosen.to_usi(),
+                        sb.origin
+                    ),
+                )
+            } else if other_unknown == 0 && other_mating == 0 {
+                (
+                    ClaimStatus::Verified,
+                    VerificationScope::GlobalNecessity,
+                    format!(
+                        "{}手目の帰還手 {}（{}へのスイッチバック帰還）は残り{}手以内で詰む唯一の王手である（他{}手はすべて不詰）",
+                        sb.ply_end,
+                        chosen.to_usi(),
+                        sb.origin,
+                        rem,
+                        other_tested
+                    ),
+                )
+            } else if other_mating > 0 {
+                (
+                    ClaimStatus::Refuted,
+                    VerificationScope::GlobalNecessity,
+                    format!(
+                        "{}手目の帰還手 {} 以外にも残り{}手以内で詰む王手が{}手存在する",
+                        sb.ply_end,
+                        chosen.to_usi(),
+                        rem,
+                        other_mating
+                    ),
+                )
+            } else {
+                (
+                    ClaimStatus::Undetermined,
+                    VerificationScope::GlobalNecessity,
+                    format!(
+                        "{}手目の帰還手 {} の唯一性は予算内未確定（未決定={}手）",
+                        sb.ply_end,
+                        chosen.to_usi(),
+                        other_unknown
+                    ),
+                )
+            };
+            out.push(CausalFinding {
+                factor: CausalFactorKind::KingMovement,
+                status,
+                scope,
+                statement: stmt,
+                evidence: format!(
+                    "ply={}, role={}, tested={}, mating={}, unknown={}",
+                    sb.ply_end,
+                    sb.role.as_str(),
+                    other_tested,
+                    other_mating,
+                    other_unknown
+                ),
+            });
+        } else if idx >= 1 {
+            // Defender return move: verify whether returning to `origin` is the
+            // unique non-futile longest defence (all other evasions are futile
+            // interpositions or shorter mates).
+            let (detail, _) = crate::analysis_gen::measure_defence_branches(
+                &positions[idx - 1],
+                &sakui[idx - 1..],
+                node_limit.max(10_000),
+                6,
+            );
+            let (status, scope, stmt) = if detail.equal_length == Some(0) {
+                (
+                    ClaimStatus::Verified,
+                    VerificationScope::GlobalNecessity,
+                    format!(
+                        "{}手目の帰還手 {}（{}への玉方帰還）は実質的な最長応手として一意である（他{}手はすべて早詰みまたはREQ-002無駄合 {}手）",
+                        sb.ply_end,
+                        chosen.to_usi(),
+                        sb.origin,
+                        detail.branches.len(),
+                        detail.futile_interpositions
+                    ),
+                )
+            } else if let Some(elv) = detail.equal_length {
+                (
+                    ClaimStatus::Refuted,
+                    VerificationScope::GlobalNecessity,
+                    format!(
+                        "{}手目の帰還手 {} には同手数の本質的変化が{}手存在する",
+                        sb.ply_end,
+                        chosen.to_usi(),
+                        elv
+                    ),
+                )
+            } else {
+                (
+                    ClaimStatus::Undetermined,
+                    VerificationScope::GlobalNecessity,
+                    format!(
+                        "{}手目の帰還手 {} の最長一意性は予算内未確定",
+                        sb.ply_end,
+                        chosen.to_usi()
+                    ),
+                )
+            };
+            out.push(CausalFinding {
+                factor: CausalFactorKind::KingMovement,
+                status,
+                scope,
+                statement: stmt,
+                evidence: format!(
+                    "ply={}, role={}, chosen_total={}, elv={:?}, futile={}",
+                    sb.ply_end,
+                    sb.role.as_str(),
+                    detail.chosen_total,
+                    detail.equal_length,
+                    detail.futile_interpositions
+                ),
+            });
+        }
+    }
+    let _ = attacker;
+    out
+}
+
+/// Render a human-readable Japanese explanation strictly separating observed facts,
+/// verified causal links (with verification scope), refuted hypotheses, unverified
+/// hypotheses, and undetermined items. Uses the unified term 「作意手数」.
+pub fn render_japanese_explanation(
+    work_id: &str,
+    sakui: &[Move],
+    structure: Option<&crate::structure::LineStructure>,
+    comparisons: &[AlternativeComparison],
+    extra_findings: &[CausalFinding],
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "# 作品解説レポート: {work_id}（作意手数 {}手）",
+        sakui.len()
+    );
+    let _ = writeln!(
+        out,
+        "- 作意手順（USI）: `{}`",
+        sakui
+            .iter()
+            .map(|m| m.to_usi())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+
+    if let Some(st) = structure {
+        let _ = writeln!(out, "\n## 1. 構造・モチーフ（観測事実）");
+        if st.dual_king_switchback {
+            let _ = writeln!(
+                out,
+                "- **双玉スイッチバック**を検出（攻方玉・玉方玉の双方が初期位置へ帰還）"
+            );
+        }
+        for sb in &st.switchbacks {
+            let _ = writeln!(out, "- {}", sb.observation);
+        }
+        for t in &st.tesuji {
+            let _ = writeln!(out, "- [{}] {}", t.name, t.observation);
+        }
+    }
+
+    let mut verified = Vec::new();
+    let mut observed = Vec::new();
+    let mut hypotheses = Vec::new();
+    let mut refuted = Vec::new();
+    let mut undetermined = Vec::new();
+
+    for cmp in comparisons {
+        let prefix = format!(
+            "{}手目（作意 {} [{}手] vs 代替 {} [{}手]）",
+            cmp.ply,
+            cmp.sakui_move,
+            cmp.sakui_nominal_plies,
+            cmp.alt_move,
+            cmp.alt_nominal_plies
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "未計測".to_string())
+        );
+        for f in &cmp.findings {
+            let entry = format!(
+                "{prefix}: [{} / {}] {}（根拠: {}）",
+                f.factor.as_str(),
+                f.scope.label_ja(),
+                f.statement,
+                f.evidence
+            );
+            match f.status {
+                ClaimStatus::Verified => verified.push(entry),
+                ClaimStatus::ObservedFact => observed.push(entry),
+                ClaimStatus::CausalHypothesis => hypotheses.push(entry),
+                ClaimStatus::Refuted => refuted.push(entry),
+                ClaimStatus::Undetermined => undetermined.push(entry),
+            }
+        }
+    }
+    for f in extra_findings {
+        let entry = format!(
+            "[{} / {}] {}（根拠: {}）",
+            f.factor.as_str(),
+            f.scope.label_ja(),
+            f.statement,
+            f.evidence
+        );
+        match f.status {
+            ClaimStatus::Verified => verified.push(entry),
+            ClaimStatus::ObservedFact => observed.push(entry),
+            ClaimStatus::CausalHypothesis => hypotheses.push(entry),
+            ClaimStatus::Refuted => refuted.push(entry),
+            ClaimStatus::Undetermined => undetermined.push(entry),
+        }
+    }
+
+    let sections = [
+        ("## 2. 検証済みの因果関係（Verified）", &verified),
+        ("## 3. 観測事実（ObservedFact）", &observed),
+        ("## 4. 反証された仮説（Refuted）", &refuted),
+        ("## 5. 仮説（CausalHypothesis・未検証）", &hypotheses),
+        ("## 6. 未確定事項（Undetermined）", &undetermined),
+    ];
+    for (title, items) in sections {
+        if !items.is_empty() {
+            let _ = writeln!(out, "\n{title}");
+            for item in items {
+                let _ = writeln!(out, "- {item}");
+            }
+        }
+    }
+    out
 }
 
 fn json_str(s: &str) -> String {

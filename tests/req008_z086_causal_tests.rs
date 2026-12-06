@@ -270,4 +270,170 @@ fn phase3_counterfactual_verifies_3g_vs_3h_rook_blocking_after_5_16king() {
         ClaimStatus::Verified,
         "relocating Rook 3g -> 3h must be causally Verified to flip 1-ply mate: {finding:?}"
     );
+    assert_eq!(
+        finding.scope,
+        rust_tsume::causal::VerificationScope::LocalCounterfactualFlip,
+        "single-position relocation must be tagged LocalCounterfactualFlip, not GlobalNecessity"
+    );
+}
+
+#[test]
+fn phase2_cascade_soundness_audit_and_double_king_exact_invariant() {
+    use rust_tsume::control::Control;
+    use rust_tsume::sakui::DeciderMode;
+    use rust_tsume::shortest::{BoundedStrictProver, StrictBoundedVerdict};
+
+    let (b, line) = z086();
+
+    // 1. Double-king exact-hand invariant in Stage 1 BoundedStrictProver:
+    // z086 has Black King -> use_dominance MUST be false.
+    let mut prover = BoundedStrictProver::new(1 << 10);
+    let mut ctl = Control::new(None, None, Some(10_000));
+    let _ = prover.prove_within(&b, Color::Black, 3, &mut ctl);
+    assert!(
+        !prover.use_dominance(),
+        "double-king position (z086) must disable hand dominance (exact constraint)"
+    );
+    // Single-king position (z076) enables hand dominance safely.
+    let z076_b = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let mut ctl2 = Control::new(None, None, Some(10_000));
+    let (v76, _) = prover.prove_within(&z076_b, Color::Black, 9, &mut ctl2);
+    assert!(prover.use_dominance());
+    assert!(matches!(v76, StrictBoundedVerdict::Proven { .. }));
+
+    // 2. Stage 1 bounded strict disproof MUST NEVER be converted to nominal No:
+    // On z086 ply 14, all 18 interpositions are futile (strict 4p, nominal 2p).
+    // Every DeciderMode must prove all 18 alternatives mate within nominal 2p!
+    for mode in [
+        DeciderMode::SolverOnly,
+        DeciderMode::KhPlusSolver,
+        DeciderMode::ShPlusSolver,
+        DeciderMode::CooperativePlusSolver,
+        DeciderMode::ThreeStageCascade,
+    ] {
+        let mut plan = AltBudgetPlan::uniform(0);
+        plan.cascade.mode = mode;
+        plan.per_ply.push((
+            14,
+            rust_tsume::sakui::PlyBudget {
+                fast_nodes: 2_000,
+                decider_multiplier: 64,
+            },
+        ));
+        let report = verify_sakui_budgeted(&b, &line, &plan);
+        let ply14 = &report.plies[13];
+        assert_eq!(
+            ply14.mating_alternatives, 18,
+            "mode {mode:?} must prove all 18 futile interpositions mate nominally"
+        );
+        assert_eq!(ply14.unknown_alternatives, 0);
+    }
+}
+
+#[test]
+fn phase3_z086_switchback_necessity_and_japanese_explanation() {
+    use rust_tsume::causal::{
+        analyze_switchback_necessity, render_japanese_explanation, VerificationScope,
+    };
+
+    let (b, line) = z086();
+    let st = analyze_structure(&b, &line);
+    assert!(st.dual_king_switchback);
+
+    let mut sb_findings = Vec::new();
+    for sb in &st.switchbacks {
+        sb_findings.extend(analyze_switchback_necessity(&b, &line, sb, 200_000));
+    }
+    let verified_global: Vec<_> = sb_findings
+        .iter()
+        .filter(|f| {
+            f.status == ClaimStatus::Verified && f.scope == VerificationScope::GlobalNecessity
+        })
+        .collect();
+    assert_eq!(
+        verified_global.len(),
+        2,
+        "both attacker-king (ply 13) and defender-king (ply 14) switchback returns must be Verified GlobalNecessity: {sb_findings:?}"
+    );
+
+    let alt_3f = Move::from_usi("N*3f").unwrap();
+    let pv_3f = usi_line("3h3f 3d2d 2f1f N*2f 3f2f 2d3d 2f2c+ 3d3e 2c2f 3e3d 2f2d");
+    let cmp_3f = compare_alternative(&b, &line, 2, alt_3f, Some(&pv_3f), 0).unwrap();
+
+    let report_ja = render_japanese_explanation("z086", &line, Some(&st), &[cmp_3f], &sb_findings);
+    assert!(
+        report_ja.contains("作意手数"),
+        "Japanese report must use unified term 作意手数"
+    );
+    assert!(
+        !report_ja.contains("公称手数"),
+        "Japanese report must not use deprecated term 公称手数"
+    );
+    assert!(report_ja.contains("双玉スイッチバック"));
+    assert!(report_ja.contains("検証済みの因果関係（Verified）"));
+    assert!(report_ja.contains("観測事実（ObservedFact）"));
+}
+
+#[test]
+fn phase3_generality_across_z010_z123_and_z076() {
+    use rust_tsume::causal::render_japanese_explanation;
+
+    // 1. z010 (19p: sacrifice, clearance, meaningful interposition, single-king)
+    let z010_b =
+        Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1").unwrap();
+    let z010_line = usi_line(
+        "3h4g 4f4g 6i5h 4g4f 5g6e S*5g 6h5g 5f5g+ S*4g 5g4g 5h5e 4f5e 5i7g 7h7g R*5f 5e6e 8i7g 6e7e G*7f",
+    );
+    let z010_st = analyze_structure(&z010_b, &z010_line);
+    assert!(
+        !z010_st.dual_king_switchback,
+        "z010 is single-king, must not claim dual_king_switchback"
+    );
+    assert!(
+        z010_st
+            .switchbacks
+            .iter()
+            .any(|s| s.role == SwitchbackRole::DefenderKing && s.origin == "4f"),
+        "z010 must detect defender king switchback 4f->4g->4f"
+    );
+    let mut z010_p5 = z010_b.clone();
+    for &mv in &z010_line[..5] {
+        z010_p5 = z010_p5.apply(mv);
+    }
+    let z010_alt6 = rust_tsume::movegen::legal_moves(&z010_p5)
+        .into_iter()
+        .find(|&m| m != z010_line[5])
+        .unwrap();
+    let z010_cmp = compare_alternative(&z010_b, &z010_line, 6, z010_alt6, None, 0).unwrap();
+    assert_eq!(z010_cmp.count_by_status(ClaimStatus::Verified), 0);
+    assert!(z010_cmp.count_by_status(ClaimStatus::ObservedFact) >= 1);
+    let z010_ja = render_japanese_explanation("z010", &z010_line, Some(&z010_st), &[z010_cmp], &[]);
+    assert!(z010_ja.contains("作意手数 19手"));
+
+    // 2. z123 (9p: meaningful Gold interposition G*8e at ply 2)
+    let z123_b =
+        Board::from_sfen("9/9/1R7/4+r4/2+B2+p3/9/3knN3/5p3/1LP+p2N2 b BG3g4sn3l14p 1").unwrap();
+    let z123_line = usi_line("B*9d G*8e G*5h 6g7g 7e7f 8e7f 8c8f+ 7f8f 5h6g");
+    let z123_st = analyze_structure(&z123_b, &z123_line);
+    assert!(!z123_st.dual_king_switchback);
+    let z123_alt2 = Move::from_usi("S*8e").unwrap();
+    let z123_cmp = compare_alternative(&z123_b, &z123_line, 2, z123_alt2, None, 0).unwrap();
+    assert!(z123_cmp
+        .findings
+        .iter()
+        .any(|f| f.factor == CausalFactorKind::InterpositionSquareAndKind));
+    assert_eq!(z123_cmp.count_by_status(ClaimStatus::Verified), 0);
+
+    // 3. z076 (3p: short control work)
+    let z076_b = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let z076_line = usi_line("7e7b+ 9d9g 7f7c");
+    let z076_st = analyze_structure(&z076_b, &z076_line);
+    assert!(!z076_st.dual_king_switchback);
+    let z076_p1 = z076_b.apply(z076_line[0]);
+    let z076_alt2 = rust_tsume::movegen::legal_moves(&z076_p1)
+        .into_iter()
+        .find(|&m| m != z076_line[1])
+        .unwrap();
+    let z076_cmp = compare_alternative(&z076_b, &z076_line, 2, z076_alt2, None, 0).unwrap();
+    assert!(z076_cmp.count_by_status(ClaimStatus::ObservedFact) >= 1);
 }

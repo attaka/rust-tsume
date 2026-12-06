@@ -216,6 +216,7 @@ fn record_from_early_terminated_report_validates() {
             plies: Vec::new(),
             undecided_plies: Vec::new(),
             cache_stats: Default::default(),
+            cascade_stats: Default::default(),
         };
         let record = AnalysisRecord::from_budgeted("z076", &line, &report);
         assert_eq!(record.plies.len(), line.len());
@@ -258,6 +259,7 @@ fn record_from_partial_report_validates() {
         plies: vec![rec1],
         undecided_plies: Vec::new(),
         cache_stats: Default::default(),
+        cascade_stats: Default::default(),
     };
     let record = AnalysisRecord::from_budgeted("z076", &line, &report);
     record.validate().expect("partial record must validate");
