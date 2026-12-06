@@ -1062,6 +1062,66 @@ fn agg_maxcount_value(live_max: u32, live_cnt: u32) -> u32 {
     }
 }
 
+/// Design 1 (Codex 6.1 Terra): Budgeted OR sequential disproof + budgeted AND
+/// evasion focus. Default OFF (`focus_rem == MateLen::ZERO`); enabled via
+/// `RT_MIN_FOCUS_REM=<plies>`. Strictly alters search scheduling/budget slicing
+/// only — never promotes local-budget cutoffs to terminal values and never
+/// bypasses global `Control`.
+#[derive(Clone, Copy, Debug)]
+struct DisproofFocusConfig {
+    focus_rem: MateLen,
+    and_base_budget: u64,
+    or_base_budget: u64,
+    growth_shift: u32,
+}
+
+impl DisproofFocusConfig {
+    fn from_env() -> Self {
+        let rem_plies = std::env::var("RT_MIN_FOCUS_REM")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let and_base = std::env::var("RT_MIN_AND_FOCUS_BASE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(256)
+            .max(1);
+        let or_base = std::env::var("RT_MIN_OR_FOCUS_BASE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(8_192)
+            .max(1);
+        let growth_shift = std::env::var("RT_MIN_FOCUS_GROWTH_SHIFT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(2)
+            .clamp(1, 4);
+        Self {
+            focus_rem: MateLen::from_plies(rem_plies),
+            and_base_budget: and_base,
+            or_base_budget: or_base,
+            growth_shift,
+        }
+    }
+
+    #[inline(always)]
+    fn enabled(self) -> bool {
+        self.focus_rem >= MateLen::from_plies(5)
+    }
+}
+
+#[derive(Default)]
+struct FocusDiagStats {
+    enabled: bool,
+    and_dn0_cnt: u64,
+    and_dn0_tried_sum: u64,
+    and_dn0_first_rank_hist: [u64; 5], // [rank0, rank1, rank2, rank3, rank4+]
+    and_dn0_total_vis: u64,
+    and_dn0_wasted_vis: u64,
+    and_switches: u64,
+    or_switches: u64,
+}
+
 pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     tt: &'a mut BoundedTt,
     pub(super) bounds: &'a mut SharedBounds,
@@ -1083,6 +1143,10 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     or_nodrop_first: bool,
     use_m3_escape_filter: bool,
     use_m3_ply3_atk_widen: bool,
+    focus: DisproofFocusConfig,
+    local_visit_limit: Option<u64>,
+    local_budget_hit: bool,
+    focus_diag: FocusDiagStats,
     pub(super) aborted: bool,
     pub(super) stop_reason: Option<StopReason>,
     path: Vec<u64>,
@@ -1108,6 +1172,9 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
     ) -> Self {
         let attacker_color = bounds.attacker();
         let use_dominance = bounds.use_dominance();
+        let focus_diag_on = std::env::var("RT_FOCUS_DIAG")
+            .map(|v| v == "1")
+            .unwrap_or(false);
         Self {
             tt,
             bounds,
@@ -1129,6 +1196,13 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             or_nodrop_first: env_flag_default_on("RT_MIN_OR_NODROP"),
             use_m3_escape_filter: env_flag_default_on("RT_M3_ESCAPE_FILTER"),
             use_m3_ply3_atk_widen: env_flag_default_on("RT_M3_PLY3_ATK_WIDEN"),
+            focus: DisproofFocusConfig::from_env(),
+            local_visit_limit: None,
+            local_budget_hit: false,
+            focus_diag: FocusDiagStats {
+                enabled: focus_diag_on,
+                ..FocusDiagStats::default()
+            },
             aborted: false,
             stop_reason: None,
             path: Vec::with_capacity(256),
@@ -1156,8 +1230,44 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         root_is_attacker: bool,
         rem: MateLen,
     ) -> BoundedSearchResult {
+        let t0 = Instant::now();
+        self.local_visit_limit = None;
+        self.local_budget_hit = false;
         let mut work = board.clone();
         let out = self.search_node(&mut work, root_is_attacker, rem, INF, INF, None);
+        if self.focus_diag.enabled {
+            let d = &self.focus_diag;
+            let avg_tried = if d.and_dn0_cnt > 0 {
+                d.and_dn0_tried_sum as f64 / d.and_dn0_cnt as f64
+            } else {
+                0.0
+            };
+            let waste_pct = if d.and_dn0_total_vis > 0 {
+                (d.and_dn0_wasted_vis as f64 / d.and_dn0_total_vis as f64) * 100.0
+            } else {
+                0.0
+            };
+            eprintln!(
+                "FOCUS_DIAG rem={} ms={} vis={} pn={} dn={} hd={} d_hit={} p_hit={} and_dn0={} avg_tried={:.3} rank_hist={:?} and_sw={} or_sw={} waste_pct={:.1}% ({}/{}) stop={:?}",
+                rem.plies().unwrap_or(99),
+                t0.elapsed().as_millis(),
+                self.visits,
+                out.pn,
+                out.dn,
+                out.hd,
+                self.disproof_reuse_hits,
+                self.proof_reuse_hits,
+                d.and_dn0_cnt,
+                avg_tried,
+                d.and_dn0_first_rank_hist,
+                d.and_switches,
+                d.or_switches,
+                waste_pct,
+                d.and_dn0_wasted_vis,
+                d.and_dn0_total_vis,
+                self.stop_reason,
+            );
+        }
         BoundedSearchResult {
             pn: out.pn,
             dn: out.dn,
@@ -1169,7 +1279,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
 
     #[inline]
     fn step_budget(&mut self) -> bool {
-        if self.aborted {
+        if self.aborted || self.local_budget_hit {
             return false;
         }
         self.visits += 1;
@@ -1177,6 +1287,12 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             self.aborted = true;
             self.stop_reason = Some(reason);
             return false;
+        }
+        if let Some(lim) = self.local_visit_limit {
+            if self.visits >= lim {
+                self.local_budget_hit = true;
+                return false;
+            }
         }
         true
     }
@@ -2382,9 +2498,15 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         let mut expanded_any = false;
         let mut last_best_mv: Option<Move> = hint_mv;
         let mut child_len = self.child_arena.len() - child_start;
+        let mut focus_round: u32 = 0;
+        let mut tried_in_round: u64 = 0;
+        let mut diag_tried_mask: u64 = 0;
+        let mut diag_tried_cnt: u32 = 0;
+        let mut diag_child_vis: [u64; 64] = [0; 64];
+        let mut diag_total_child_vis: u64 = 0;
 
         loop {
-            if self.aborted {
+            if self.aborted || self.local_budget_hit {
                 return NodeOut {
                     pn: 1,
                     dn: 1,
@@ -2395,10 +2517,17 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 };
             }
 
+            let focus_active = self.focus.enabled()
+                && reprove_avoid.is_none()
+                && rem >= MateLen::from_plies(5)
+                && rem <= self.focus.focus_rem
+                && child_len <= 64;
+
             let deferred_remaining = total_moves - child_len;
             let children = &self.child_arena[child_start..child_start + child_len];
 
             let mut any_child_hd = false;
+            let mut any_live_child = false;
             let mut best_i: Option<usize> = None;
             let mut best_k = INF;
             let mut m1 = INF;
@@ -2447,10 +2576,14 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     {
                         has_old_child = true;
                     }
-                    if c.pn != 0 && c.dn != 0 && !c.reprove_blocked && k < best_k {
-                        debug_assert!(!self.path.contains(&c.hash));
-                        best_k = k;
-                        best_i = Some(i);
+                    if c.pn != 0 && c.dn != 0 && !c.reprove_blocked {
+                        any_live_child = true;
+                        let skip_round = focus_active && ((tried_in_round & (1u64 << i)) != 0);
+                        if !skip_round && k < best_k {
+                            debug_assert!(!self.path.contains(&c.hash));
+                            best_k = k;
+                            best_i = Some(i);
+                        }
                     }
                 }
                 // With max+count aggregation the dn side is
@@ -2515,10 +2648,14 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     {
                         has_old_child = true;
                     }
-                    if c.pn != 0 && c.dn != 0 && !c.reprove_blocked && k < best_k {
-                        debug_assert!(!self.path.contains(&c.hash));
-                        best_k = k;
-                        best_i = Some(i);
+                    if c.pn != 0 && c.dn != 0 && !c.reprove_blocked {
+                        any_live_child = true;
+                        let skip_round = focus_active && ((tried_in_round & (1u64 << i)) != 0);
+                        if !skip_round && k < best_k {
+                            debug_assert!(!self.path.contains(&c.hash));
+                            best_k = k;
+                            best_i = Some(i);
+                        }
                     }
                 }
                 if deferred_remaining > 0 && dn_min == INF {
@@ -2719,6 +2856,16 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 } else {
                     let ri = settled_idx.expect("AND dn==0 must have refuting child");
                     let c = &children[ri];
+                    if self.focus_diag.enabled && expanded_any && rem >= MateLen::from_plies(5) {
+                        self.focus_diag.and_dn0_cnt += 1;
+                        self.focus_diag.and_dn0_tried_sum += u64::from(diag_tried_cnt);
+                        let rbin = ri.min(4);
+                        self.focus_diag.and_dn0_first_rank_hist[rbin] += 1;
+                        let ref_vis = if ri < 64 { diag_child_vis[ri] } else { 0 };
+                        self.focus_diag.and_dn0_total_vis += diag_total_child_vis;
+                        self.focus_diag.and_dn0_wasted_vis +=
+                            diag_total_child_vis.saturating_sub(ref_vis);
+                    }
                     if !c.hd {
                         if let Some((c_cap, c_need)) = c.bound_pair() {
                             let def_need = adjust_def_hand_back_and(c.mv, c.captured, c_need);
@@ -2826,6 +2973,11 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             }
 
             if best_i.is_none() {
+                if focus_active && any_live_child && tried_in_round != 0 {
+                    tried_in_round = 0;
+                    focus_round = focus_round.saturating_add(1);
+                    continue;
+                }
                 if !is_or && deferred_remaining > 0 {
                     let next_mv = self.move_arena[move_start + child_len];
                     let child = self.init_child(
@@ -2877,7 +3029,9 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 } else {
                     sat_add(thdn.saturating_sub(dn_n), bdn)
                 };
-                let thpn_child = if self.seq_or_rem > MateLen::ZERO && rem <= self.seq_or_rem {
+                let thpn_child = if focus_active
+                    || (self.seq_or_rem > MateLen::ZERO && rem <= self.seq_or_rem)
+                {
                     thpn
                 } else {
                     thpn.min(min_bound)
@@ -2894,7 +3048,12 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 } else {
                     sat_add(thpn.saturating_sub(pn_n), bpn)
                 };
-                (thpn_child, thdn.min(min_bound))
+                let thdn_child = if focus_active {
+                    thdn
+                } else {
+                    thdn.min(min_bound)
+                };
+                (thpn_child, thdn_child)
             };
 
             if bpn >= thpn_c || bdn >= thdn_c {
@@ -2924,12 +3083,47 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             }
 
             expanded_any = true;
+            if self.focus_diag.enabled && !is_or {
+                if best_i < 64 {
+                    let bit = 1u64 << best_i;
+                    if (diag_tried_mask & bit) == 0 {
+                        diag_tried_mask |= bit;
+                        diag_tried_cnt += 1;
+                    }
+                } else {
+                    diag_tried_cnt += 1;
+                }
+            }
             let mv = self.child_arena[child_start + best_i].mv;
             last_best_mv = Some(mv);
             let prev = (bpn, bdn);
+            let prev_limit = self.local_visit_limit;
+            if focus_active {
+                let base = if is_or {
+                    self.focus.or_base_budget
+                } else {
+                    self.focus.and_base_budget
+                };
+                let shift = focus_round.saturating_mul(self.focus.growth_shift).min(24);
+                let slice = base.saturating_mul(1u64 << shift).max(1);
+                let my_limit = self.visits.saturating_add(slice);
+                self.local_visit_limit = Some(match prev_limit {
+                    Some(pl) => pl.min(my_limit),
+                    None => my_limit,
+                });
+            }
+            let child_v0 = self.visits;
             let undo = board.make_move(mv);
             let cres = self.search_node(board, !is_or, rem_c, thpn_c, thdn_c, reprove_avoid);
             board.unmake_move(mv, undo);
+            self.local_visit_limit = prev_limit;
+            let child_dv = self.visits.saturating_sub(child_v0);
+            if self.focus_diag.enabled && !is_or {
+                diag_total_child_vis += child_dv;
+                if best_i < 64 {
+                    diag_child_vis[best_i] += child_dv;
+                }
+            }
 
             if self.aborted {
                 return NodeOut {
@@ -2940,6 +3134,75 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     proven_len: MateLen::UNBOUNDED_PLUS_1,
                     disproven_len: MateLen::MINUS_1,
                 };
+            }
+
+            let hit_local = self.local_budget_hit;
+            if hit_local {
+                let ancestor_expired = prev_limit.is_some_and(|pl| self.visits >= pl);
+                if ancestor_expired {
+                    // Propagate ancestor's local-budget unwind as strictly undecided,
+                    // preserving undecided pn/dn & best_mv in TT so the next round resumes cleanly.
+                    let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                    let up_pn = pn_n.clamp(1, EST_CLAMP);
+                    let up_dn = dn_n.clamp(1, EST_CLAMP);
+                    if reprove_avoid.is_none() {
+                        self.tt.store_with_dist(
+                            board.board_hash,
+                            board.board_hash2,
+                            is_or,
+                            cur_atk_bits,
+                            cur_def_bits,
+                            up_pn,
+                            up_dn,
+                            MateLen::MINUS_1,
+                            MateLen::UNBOUNDED_PLUS_1,
+                            rem,
+                            amount,
+                            cur_depth,
+                            last_best_mv,
+                            self.use_dominance,
+                        );
+                    }
+                    return NodeOut {
+                        pn: up_pn,
+                        dn: up_dn,
+                        hd: loop_hd || any_child_hd,
+                        bound: None,
+                        proven_len: MateLen::UNBOUNDED_PLUS_1,
+                        disproven_len: MateLen::MINUS_1,
+                    };
+                }
+                // Only this node's own slice expired: consume the flag and switch candidate.
+                self.local_budget_hit = false;
+                if self.focus_diag.enabled {
+                    if is_or {
+                        self.focus_diag.or_switches += 1;
+                    } else {
+                        self.focus_diag.and_switches += 1;
+                    }
+                }
+                if focus_active {
+                    tried_in_round |= 1u64 << best_i;
+                }
+                let c_slot = &mut self.child_arena[child_start + best_i];
+                if cres.pn == 0 || cres.dn == 0 {
+                    c_slot.pn = cres.pn;
+                    c_slot.dn = cres.dn;
+                    c_slot.hd = cres.hd;
+                    c_slot.proven_len = cres.proven_len;
+                    c_slot.disproven_len = cres.disproven_len;
+                    if let Some((ba, bd)) = cres.bound {
+                        c_slot.has_bound = true;
+                        c_slot.bound_atk = ba;
+                        c_slot.bound_def = bd;
+                    } else {
+                        c_slot.has_bound = false;
+                    }
+                } else if child_dv > 1 {
+                    c_slot.pn = cres.pn;
+                    c_slot.dn = cres.dn;
+                }
+                continue;
             }
 
             let c_slot = &mut self.child_arena[child_start + best_i];
@@ -2958,6 +3221,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             if cres.pn == prev.0 && cres.dn == prev.1 {
                 c_slot.reprove_blocked = true;
                 loop_hd = true;
+            } else if focus_active && cres.pn > 0 && cres.dn > 0 {
+                tried_in_round |= 1u64 << best_i;
             }
 
             if self.use_dominance && !is_or && cres.pn == 0 {
@@ -4190,5 +4455,188 @@ mod s2a_tests {
             false_count > 100,
             "expected >100 proven-safe hand-kind checks, got {false_count}"
         );
+    }
+
+    #[test]
+    fn design1_budgeted_focus_soundness_parity_and_termination() {
+        use crate::proof::{check_proof_dag_for, verify_proof_dag_covering};
+
+        // 1. Differential parity (Design 1 OFF vs Design 1 ON with aggressive tiny
+        //    local budgets that force heavy OR/AND switching) across short/mid works
+        //    and all odd rem in [1, 11], verifying every Mate via ProofDag.
+        let cases: &[(&str, &str, usize, Option<usize>)] = &[
+            ("mate_1ply", "3lkl3/9/4P4/9/9/9/9/9/9 b G 1", 5, Some(1)),
+            (
+                "toybox_01_3ply",
+                "3sks3/9/4+P4/9/9/+B8/9/9/9 b S2rb4gs4n4l17p 1",
+                5,
+                Some(3),
+            ),
+            (
+                "uchifuzume_illegal",
+                "3lkl3/9/4P4/9/9/9/9/9/9 b P 1",
+                5,
+                None,
+            ),
+            (
+                "z076_strict_9ply",
+                "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+                9,
+                Some(9),
+            ),
+            (
+                "z027_strict_11ply",
+                "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+                11,
+                Some(11),
+            ),
+        ];
+
+        let aggressive_focus = DisproofFocusConfig {
+            focus_rem: MateLen::from_plies(19),
+            and_base_budget: 128,
+            or_base_budget: 1024,
+            growth_shift: 2,
+        };
+
+        for &(name, sfen, max_rem, expected_min) in cases {
+            let board = Board::from_sfen(sfen).unwrap();
+            let mut rem_plies = 1usize;
+            while rem_plies <= max_rem {
+                let rem = MateLen::from_plies(rem_plies);
+                // Baseline (Design 1 OFF)
+                let mut tt0 = BoundedTt::with_clusters_op(256, None);
+                let mut b0 = SharedBounds::new(Color::Black, true);
+                let mut ctl0 = Control::new(None, None, Some(500_000));
+                let mut s0 = BoundedTtDfpn::new(&mut tt0, &mut b0, false, &mut ctl0);
+                s0.focus.focus_rem = MateLen::ZERO;
+                let r0 = s0.solve(&board, true, rem);
+
+                // Design 1 ON (aggressive tiny slices forcing repeated round switches)
+                let mut tt1 = BoundedTt::with_clusters_op(256, None);
+                let mut b1 = SharedBounds::new(Color::Black, true);
+                let mut ctl1 = Control::new(None, None, Some(500_000));
+                let mut s1 = BoundedTtDfpn::new(&mut tt1, &mut b1, false, &mut ctl1);
+                s1.focus = aggressive_focus;
+                let r1 = s1.solve(&board, true, rem);
+
+                assert!(
+                    r0.stop_reason.is_none(),
+                    "{name} rem={rem_plies}: base stopped"
+                );
+                assert!(
+                    r1.stop_reason.is_none(),
+                    "{name} rem={rem_plies}: focus stopped"
+                );
+                assert_eq!(
+                    r0.pn == 0,
+                    r1.pn == 0,
+                    "{name} rem={rem_plies}: Mate verdict mismatch (base pn={} vs focus pn={})",
+                    r0.pn,
+                    r1.pn
+                );
+                assert_eq!(
+                    r0.dn == 0,
+                    r1.dn == 0,
+                    "{name} rem={rem_plies}: Disproof verdict mismatch (base dn={} vs focus dn={})",
+                    r0.dn,
+                    r1.dn
+                );
+                if let Some(m) = expected_min {
+                    assert_eq!(r1.pn == 0, rem_plies >= m, "{name} rem={rem_plies}");
+                } else {
+                    assert_eq!(r1.dn, 0, "{name} rem={rem_plies}: must remain disproven");
+                }
+                if r1.pn == 0 {
+                    let dag = s1
+                        .extract_proof_dag(&board, rem)
+                        .expect("extract must not abort")
+                        .expect("proven mate under Design 1 must extract ProofDag");
+                    assert!(
+                        check_proof_dag_for(&board, &dag, Color::Black),
+                        "{name} rem={rem_plies}: ProofDag failed exact check"
+                    );
+                    let vp = verify_proof_dag_covering(
+                        &board,
+                        &dag,
+                        Color::Black,
+                        &mut Control::unlimited(),
+                    )
+                    .expect("verify must not abort")
+                    .expect("ProofDag must pass covering verification");
+                    assert!(vp.upper_bound <= rem_plies);
+                }
+                rem_plies += 2;
+            }
+        }
+
+        // 2. Shared-TT cross-hand dominance & repetition safety under Design 1:
+        //    Disprove z076 at rem=7 with current hand, then solve with +1 Gold in
+        //    attacker hand (still must agree with fresh baseline, never false disproof).
+        let z076_base =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let mut z076_plus_gold = z076_base.clone();
+        z076_plus_gold.hand_black[HandKind::Gold as usize] += 1;
+        let mut shared_tt = BoundedTt::with_clusters_op(512, None);
+        let mut shared_b = SharedBounds::new(Color::Black, true);
+        let mut ctl_a = Control::new(None, None, Some(500_000));
+        let mut sa = BoundedTtDfpn::new(&mut shared_tt, &mut shared_b, false, &mut ctl_a);
+        sa.focus = aggressive_focus;
+        let ra = sa.solve(&z076_base, true, MateLen::from_plies(7));
+        assert_eq!(ra.dn, 0, "z076 must be disproven at rem=7");
+        shared_tt.next_generation();
+        let mut ctl_b = Control::new(None, None, Some(500_000));
+        let mut sb = BoundedTtDfpn::new(&mut shared_tt, &mut shared_b, false, &mut ctl_b);
+        sb.focus = aggressive_focus;
+        let rb = sb.solve(&z076_plus_gold, true, MateLen::from_plies(7));
+        // Compare against fresh baseline on z076_plus_gold at rem=7
+        let mut fresh_tt = BoundedTt::with_clusters_op(512, None);
+        let mut fresh_b = SharedBounds::new(Color::Black, true);
+        let mut ctl_f = Control::new(None, None, Some(500_000));
+        let mut sf = BoundedTtDfpn::new(&mut fresh_tt, &mut fresh_b, false, &mut ctl_f);
+        sf.focus.focus_rem = MateLen::ZERO;
+        let rf = sf.solve(&z076_plus_gold, true, MateLen::from_plies(7));
+        assert_eq!(rb.pn == 0, rf.pn == 0, "cross-hand parity mismatch");
+        assert_eq!(
+            rb.dn == 0,
+            rf.dn == 0,
+            "cross-hand disproof parity mismatch"
+        );
+
+        // 3. Tight global budget termination & no false promotion on local-budget cutoff:
+        //    Even with tiny local slices (1 / 2) and growth_shift=4, global `Control`
+        //    must stop cleanly with `NodeBudget` and strictly undecided (pn > 0 && dn > 0).
+        let z144 =
+            Board::from_sfen("9/9/3n5/2+bl+P1p2/1spk1S3/n4N3/2r2+r3/1+B7/P2N5 b 3G2S2Lgl14p 1")
+                .unwrap();
+        for global_budget in [5u64, 25, 100, 500] {
+            let mut tt = BoundedTt::with_clusters_op(256, None);
+            let mut b = SharedBounds::new(Color::Black, true);
+            let mut ctl = Control::new(None, None, Some(global_budget));
+            let mut s = BoundedTtDfpn::new(&mut tt, &mut b, false, &mut ctl);
+            s.focus = DisproofFocusConfig {
+                focus_rem: MateLen::from_plies(19),
+                and_base_budget: 1,
+                or_base_budget: 2,
+                growth_shift: 4,
+            };
+            let res = s.solve(&z144, true, MateLen::from_plies(15));
+            assert_eq!(
+                res.stop_reason,
+                Some(StopReason::NodeBudget),
+                "budget={global_budget}: must terminate via global Control"
+            );
+            assert!(
+                res.pn > 0 && res.dn > 0,
+                "budget={global_budget}: aborted focus search must stay strictly undecided (pn={}, dn={})",
+                res.pn,
+                res.dn
+            );
+            assert!(
+                s.visits <= global_budget + 2,
+                "budget={global_budget}: must not spin past global budget (visits={})",
+                s.visits
+            );
+        }
     }
 }
