@@ -1,5 +1,7 @@
 use super::*;
+#[cfg(test)]
 use crate::movegen::evasion_needed_hand;
+use crate::movegen::evasion_needed_hand_mut;
 
 use crate::dfpn::order_checking_moves;
 use crate::movegen::{any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind};
@@ -1015,7 +1017,7 @@ struct NodeOut {
 
 enum ThreePlyOutcome {
     Proven(Move, usize),
-    Disproven([u8; 7]),
+    Disproven([u8; 7], [u8; 7]),
     PathTainted,
     Aborted,
 }
@@ -1078,6 +1080,8 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     /// historical sum aggregation.
     agg_maxcount: bool,
     use_tca: bool,
+    seq_or_rem: MateLen,
+    or_nodrop_first: bool,
     pub(super) aborted: bool,
     pub(super) stop_reason: Option<StopReason>,
     path: Vec<u64>,
@@ -1115,6 +1119,13 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             disproof_reuse_hits: 0,
             agg_maxcount: probe_agg_maxcount(),
             use_tca: env_flag_default_on("RT_TCA"),
+            seq_or_rem: MateLen::from_plies(
+                std::env::var("RT_MIN_SEQ_OR_REM")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(7),
+            ),
+            or_nodrop_first: env_flag_default_on("RT_MIN_OR_NODROP"),
             aborted: false,
             stop_reason: None,
             path: Vec::with_capacity(256),
@@ -1172,7 +1183,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         let mut def_need = [0u8; 7];
         for &mv in moves.as_slice() {
             let undo = board.make_move(mv);
-            let needed = evasion_needed_hand(board);
+            let needed = evasion_needed_hand_mut(board);
             board.unmake_move(mv, undo);
             match needed {
                 None => return Ok(mv),
@@ -1208,12 +1219,46 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 return ThreePlyOutcome::Proven(mv, 1);
             }
         }
+        // Exact 3-ply attacker hand-cap widening masks:
+        // - `cur_atk[k] >= 2`: attacker can drop at most 2 pieces across ply 1 & 3 -> MAX_HAND[k].
+        // - `cur_atk[k] == 1 && !can_drop_check_of_kind(root, hk)`: at most 1 drop (ply 3) -> MAX_HAND[k].
+        // - `cur_atk[k] == 1 && can_drop_check_of_kind(root, hk)`: widens to MAX_HAND[k] iff every
+        //   ply-1 drop of `hk` is refuted by a ply-2 board where `!can_drop_check_of_kind(post_ev, hk)`.
+        // - `cur_atk[k] == 0 && !can_drop_check_of_kind(root, hk)`: widens to MAX_HAND[k] iff every
+        //   refuting ply-2 board satisfies `!can_drop_check_of_kind(post_ev, hk)`.
+        let cur_atk = *board.hand(self.attacker_color);
+        let mut widen_mask: u8 = 0;
+        let mut need_ply3_all: u8 = 0;
+        let mut need_ply3_on_drop: u8 = 0;
+        if self.use_dominance {
+            for (k, &hk) in HandKind::ALL.iter().enumerate() {
+                if cur_atk[k] >= 2 {
+                    widen_mask |= 1u8 << k;
+                } else if cur_atk[k] == 1 {
+                    if !can_drop_check_of_kind(board, hk) {
+                        widen_mask |= 1u8 << k;
+                    } else {
+                        need_ply3_on_drop |= 1u8 << k;
+                    }
+                } else if !can_drop_check_of_kind(board, hk) {
+                    need_ply3_all |= 1u8 << k;
+                }
+            }
+        }
+
         let mut hit_path = false;
         let mut total_def_need = [0u8; 7];
         for &mv in moves {
             if !self.step_budget() {
                 return ThreePlyOutcome::Aborted;
             }
+            let mv_drop_k: Option<usize> = if mv.from.is_none() {
+                mv.drop_kind
+                    .and_then(|pk| pk.as_hand_kind())
+                    .map(|hk| hk as usize)
+            } else {
+                None
+            };
             let undo1 = board.make_move(mv);
             if self.is_on_path(board.hash) {
                 board.unmake_move(mv, undo1);
@@ -1245,7 +1290,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 let mut p3_def_need = [0u8; 7];
                 for &cmv in &self.m3_ply1 {
                     let undo3 = board.make_move(cmv);
-                    let needed = evasion_needed_hand(board);
+                    let needed = evasion_needed_hand_mut(board);
                     board.unmake_move(cmv, undo3);
                     match needed {
                         None => {
@@ -1256,12 +1301,28 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         Some(None) => {}
                     }
                 }
-                board.unmake_move(ev, undo2);
                 if !ev_mated {
+                    let mut m = need_ply3_all;
+                    while m != 0 {
+                        let k = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if can_drop_check_of_kind(board, HandKind::ALL[k]) {
+                            need_ply3_all &= !(1u8 << k);
+                        }
+                    }
+                    if let Some(dk) = mv_drop_k {
+                        if (need_ply3_on_drop & (1u8 << dk)) != 0
+                            && can_drop_check_of_kind(board, HandKind::ALL[dk])
+                        {
+                            need_ply3_on_drop &= !(1u8 << dk);
+                        }
+                    }
+                    board.unmake_move(ev, undo2);
                     refute_def_need = adjust_def_hand_back_and(ev, ev_cap, p3_def_need);
                     all_mated = false;
                     break;
                 }
+                board.unmake_move(ev, undo2);
             }
             if all_mated {
                 for i in 0..n_inter {
@@ -1283,7 +1344,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     let mut p3_def_need = [0u8; 7];
                     for &cmv in &self.m3_ply1 {
                         let undo3 = board.make_move(cmv);
-                        let needed = evasion_needed_hand(board);
+                        let needed = evasion_needed_hand_mut(board);
                         board.unmake_move(cmv, undo3);
                         match needed {
                             None => {
@@ -1294,12 +1355,28 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             Some(None) => {}
                         }
                     }
-                    board.unmake_move(ev, undo2);
                     if !ev_mated {
+                        let mut m = need_ply3_all;
+                        while m != 0 {
+                            let k = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if can_drop_check_of_kind(board, HandKind::ALL[k]) {
+                                need_ply3_all &= !(1u8 << k);
+                            }
+                        }
+                        if let Some(dk) = mv_drop_k {
+                            if (need_ply3_on_drop & (1u8 << dk)) != 0
+                                && can_drop_check_of_kind(board, HandKind::ALL[dk])
+                            {
+                                need_ply3_on_drop &= !(1u8 << dk);
+                            }
+                        }
+                        board.unmake_move(ev, undo2);
                         refute_def_need = adjust_def_hand_back_and(ev, ev_cap, p3_def_need);
                         all_mated = false;
                         break;
                     }
+                    board.unmake_move(ev, undo2);
                 }
             }
             board.unmake_move(mv, undo1);
@@ -1315,7 +1392,16 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         if hit_path {
             ThreePlyOutcome::PathTainted
         } else {
-            ThreePlyOutcome::Disproven(total_def_need)
+            let final_widen = widen_mask | need_ply3_all | need_ply3_on_drop;
+            let mut atk_cap = cur_atk;
+            if self.use_dominance {
+                for (k, cap) in atk_cap.iter_mut().enumerate() {
+                    if (final_widen & (1u8 << k)) != 0 {
+                        *cap = MAX_HAND[k];
+                    }
+                }
+            }
+            ThreePlyOutcome::Disproven(atk_cap, total_def_need)
         }
     }
 
@@ -1563,7 +1649,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
 
         if !child_is_or && rem_c <= MateLen::from_plies(1) {
             let (ba, bd) = if self.use_dominance {
-                match evasion_needed_hand(board) {
+                match evasion_needed_hand_mut(board) {
                     Some(None) => (pack_hand(&MAX_HAND), 0u32),
                     Some(Some(hk)) => {
                         let mut dn_hand = [0u8; 7];
@@ -1795,7 +1881,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 self.bounds.record_disproof(board, MateLen::from_plies(1));
             }
             let (ba, bd) = if self.use_dominance {
-                match evasion_needed_hand(board) {
+                match evasion_needed_hand_mut(board) {
                     Some(None) => (pack_hand(&MAX_HAND), 0u32),
                     Some(Some(hk)) => {
                         let mut dn_hand = [0u8; 7];
@@ -1989,14 +2075,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             disproven_len: MateLen::MINUS_1,
                         };
                     }
-                    ThreePlyOutcome::Disproven(def_need) => {
+                    ThreePlyOutcome::Disproven(atk_cap, def_need) => {
                         let (ha, hd) = if self.use_dominance {
-                            let mut atk_cap = cur_atk;
-                            for k in 0..7 {
-                                if cur_atk[k] >= 2 {
-                                    atk_cap[k] = MAX_HAND[k];
-                                }
-                            }
                             (pack_hand(&atk_cap), pack_hand(&def_need))
                         } else {
                             (cur_atk_bits, cur_def_bits)
@@ -2082,6 +2162,11 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             )
         };
 
+        if self.or_nodrop_first && is_or && rem >= MateLen::from_plies(5) {
+            self.scratch_moves
+                .as_mut_slice()
+                .sort_by_key(|m| usize::from(m.from.is_none()));
+        }
         if let Some(hmv) = hint_mv {
             let lim = defer_start.min(self.scratch_moves.len());
             let slice = &mut self.scratch_moves.as_mut_slice()[..lim];
@@ -2673,7 +2758,12 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 } else {
                     sat_add(thdn.saturating_sub(dn_n), bdn)
                 };
-                (thpn.min(min_bound), thdn_child)
+                let thpn_child = if self.seq_or_rem > MateLen::ZERO && rem <= self.seq_or_rem {
+                    thpn
+                } else {
+                    thpn.min(min_bound)
+                };
+                (thpn_child, thdn_child)
             } else {
                 let thpn_child = if self.agg_maxcount {
                     if thpn >= INF {
