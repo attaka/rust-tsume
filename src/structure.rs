@@ -99,6 +99,49 @@ pub struct TesujiHit {
     pub observation: String,
 }
 
+/// Entity role for a detected switchback motif (leaving an origin square
+/// and returning to it after at least 2 moves).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SwitchbackRole {
+    AttackerKing,
+    DefenderKing,
+    Piece,
+}
+
+impl SwitchbackRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SwitchbackRole::AttackerKing => "attacker_king",
+            SwitchbackRole::DefenderKing => "defender_king",
+            SwitchbackRole::Piece => "piece",
+        }
+    }
+}
+
+/// One detected switchback motif: a tracked entity (attacker king, defender
+/// king, or an individual board piece) leaves `origin` and returns to `origin`
+/// after at least two moves (`steps >= 2`, `max_chebyshev_dist >= 1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchbackMotif {
+    pub role: SwitchbackRole,
+    /// Piece kind at return (e.g. `King`, `Rook`, `Knight`).
+    pub piece_kind: String,
+    /// 1-based ply when the entity left `origin`.
+    pub ply_start: usize,
+    /// 1-based ply when the entity returned to `origin`.
+    pub ply_end: usize,
+    /// Origin square in USI (e.g. `"3f"`, `"3d"`).
+    pub origin: String,
+    /// Sequence of squares visited, starting and ending at `origin`.
+    pub visited: Vec<String>,
+    /// Number of moves made by this entity in the excursion (`>= 2`).
+    pub steps: usize,
+    /// Maximum Chebyshev distance from `origin` reached during the excursion.
+    pub max_chebyshev_dist: i32,
+    /// Deterministic fact-layer observation.
+    pub observation: String,
+}
+
 /// Top-level structural abstraction attached to an analysis record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineStructure {
@@ -106,6 +149,12 @@ pub struct LineStructure {
     pub repetitions: Vec<RepetitionMotif>,
     pub segments: Vec<SubstructureSegment>,
     pub tesuji: Vec<TesujiHit>,
+    /// Switchback motifs detected for attacker king, defender king, and
+    /// individual board pieces.
+    pub switchbacks: Vec<SwitchbackMotif>,
+    /// Composite motif: true iff both attacker king and defender king
+    /// exhibit a verified switchback in this line.
+    pub dual_king_switchback: bool,
 }
 
 /// Replay `line` from `board` using checked legality (`Board::try_apply`),
@@ -776,6 +825,186 @@ fn build_segments(
     segments
 }
 
+fn piece_kind_label(kind: PieceKind) -> &'static str {
+    match kind {
+        PieceKind::Pawn => "歩",
+        PieceKind::Lance => "香",
+        PieceKind::Knight => "桂",
+        PieceKind::Silver => "銀",
+        PieceKind::Gold => "金",
+        PieceKind::Bishop => "角",
+        PieceKind::Rook => "飛",
+        PieceKind::King => "玉",
+        PieceKind::Tokin => "と金",
+        PieceKind::PromotedLance => "成香",
+        PieceKind::PromotedKnight => "成桂",
+        PieceKind::PromotedSilver => "成銀",
+        PieceKind::Horse => "龍馬",
+        PieceKind::Dragon => "龍王",
+    }
+}
+
+fn chebyshev_sq(a: Square, b: Square) -> i32 {
+    (file_of(a) - file_of(b))
+        .abs()
+        .max((rank_of(a) - rank_of(b)).abs())
+}
+
+/// Detect switchback motifs for the attacker king, defender king, and
+/// individual tracked board pieces (by piece identity from `scan_line`).
+fn detect_switchbacks(
+    board: &Board,
+    positions: &[Board],
+    line: &[Move],
+    attacker: Color,
+) -> Vec<SwitchbackMotif> {
+    use std::collections::HashMap;
+
+    let defender = attacker.opp();
+    let scans = scan_line(board, line);
+
+    struct Track {
+        role: SwitchbackRole,
+        kind: PieceKind,
+        /// `(square, ply)` where initial placement is `ply = 0` and each
+        /// subsequent move appends `(mv.to, ply)`.
+        path: Vec<(Square, usize)>,
+    }
+
+    let mut tracks: HashMap<u32, Track> = HashMap::new();
+    // Seed initial board pieces with the exact same id numbering as `scan_line`.
+    let mut next_id: u32 = 1;
+    for (sq, cell) in board.squares.iter().enumerate() {
+        if let Some(p) = *cell {
+            let role = if p.kind == PieceKind::King {
+                if p.color == attacker {
+                    SwitchbackRole::AttackerKing
+                } else if p.color == defender {
+                    SwitchbackRole::DefenderKing
+                } else {
+                    SwitchbackRole::Piece
+                }
+            } else {
+                SwitchbackRole::Piece
+            };
+            tracks.insert(
+                next_id,
+                Track {
+                    role,
+                    kind: p.kind,
+                    path: vec![(sq as Square, 0)],
+                },
+            );
+            next_id += 1;
+        }
+    }
+    let _ = next_id;
+
+    for scan in &scans {
+        let pid = scan.moved_piece_id;
+        let mover = positions[scan.ply - 1].turn;
+        let kind_after = scan.moved_kind_after;
+        if let Some(tr) = tracks.get_mut(&pid) {
+            tr.kind = kind_after;
+            tr.path.push((scan.mv.to, scan.ply));
+        } else {
+            let role = if kind_after == PieceKind::King {
+                if mover == attacker {
+                    SwitchbackRole::AttackerKing
+                } else {
+                    SwitchbackRole::DefenderKing
+                }
+            } else {
+                SwitchbackRole::Piece
+            };
+            tracks.insert(
+                pid,
+                Track {
+                    role,
+                    kind: kind_after,
+                    path: vec![(scan.mv.to, scan.ply)],
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<SwitchbackMotif> = Vec::new();
+    for tr in tracks.values() {
+        if tr.path.len() < 3 {
+            continue;
+        }
+        // Scan non-overlapping excursions: starting at index `i`, find the
+        // first later index `j >= i + 2` that returns to `tr.path[i].0`.
+        let mut i = 0usize;
+        while i + 2 < tr.path.len() {
+            let origin = tr.path[i].0;
+            let mut ret_idx: Option<usize> = None;
+            for (j, &(sq, _)) in tr.path.iter().enumerate().skip(i + 2) {
+                if sq == origin {
+                    ret_idx = Some(j);
+                    break;
+                }
+            }
+            if let Some(j) = ret_idx {
+                let steps = j - i;
+                let max_dist = tr.path[i..=j]
+                    .iter()
+                    .map(|(sq, _)| chebyshev_sq(origin, *sq))
+                    .max()
+                    .unwrap_or(0);
+                if steps >= 2 && max_dist > 0 {
+                    let ply_start = tr.path[i + 1].1;
+                    let ply_end = tr.path[j].1;
+                    let visited: Vec<String> = tr.path[i..=j]
+                        .iter()
+                        .map(|(sq, _)| sq_to_usi(*sq))
+                        .collect();
+                    let origin_str = sq_to_usi(origin);
+                    let role_ja = match tr.role {
+                        SwitchbackRole::AttackerKing => "攻方玉",
+                        SwitchbackRole::DefenderKing => "玉方玉",
+                        SwitchbackRole::Piece => piece_kind_label(tr.kind),
+                    };
+                    let observation = format!(
+                        "{}が{}手目に{}を離れ、{}（{}手移動・最大距離{}）を経て{}手目に{}へ帰還した（スイッチバック）",
+                        role_ja,
+                        ply_start,
+                        origin_str,
+                        visited.join("→"),
+                        steps,
+                        max_dist,
+                        ply_end,
+                        origin_str
+                    );
+                    out.push(SwitchbackMotif {
+                        role: tr.role,
+                        piece_kind: piece_kind_label(tr.kind).to_string(),
+                        ply_start,
+                        ply_end,
+                        origin: origin_str,
+                        visited,
+                        steps,
+                        max_chebyshev_dist: max_dist,
+                        observation,
+                    });
+                    i = j;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    out.sort_by(|a, b| {
+        (a.ply_start, a.ply_end, a.role, &a.origin).cmp(&(
+            b.ply_start,
+            b.ply_end,
+            b.role,
+            &b.origin,
+        ))
+    });
+    out
+}
+
 /// Checked structural abstraction: returns `None` if `line` is empty
 /// or contains any move that is not legal from `board`.
 pub fn try_analyze_structure(board: &Board, line: &[Move]) -> Option<LineStructure> {
@@ -786,11 +1015,20 @@ pub fn try_analyze_structure(board: &Board, line: &[Move]) -> Option<LineStructu
     let repetitions = detect_repetitions(&positions, line, defender);
     let segments = build_segments(board, &positions, line, &repetitions);
     let tesuji = detect_tesuji(&positions, line, attacker);
+    let switchbacks = detect_switchbacks(board, &positions, line, attacker);
+    let dual_king_switchback = switchbacks
+        .iter()
+        .any(|s| s.role == SwitchbackRole::AttackerKing)
+        && switchbacks
+            .iter()
+            .any(|s| s.role == SwitchbackRole::DefenderKing);
     Some(LineStructure {
         total_transform,
         repetitions,
         segments,
         tesuji,
+        switchbacks,
+        dual_king_switchback,
     })
 }
 
@@ -914,6 +1152,40 @@ impl LineStructure {
                 ));
             }
         }
+        for (i, sb) in self.switchbacks.iter().enumerate() {
+            if sb.ply_start == 0 || sb.ply_end > line_len || sb.ply_start >= sb.ply_end {
+                return Err(format!("structure.switchbacks[{i}] has invalid ply span"));
+            }
+            if sb.steps < 2 || sb.max_chebyshev_dist <= 0 {
+                return Err(format!(
+                    "structure.switchbacks[{i}] needs steps >= 2 and max_chebyshev_dist > 0"
+                ));
+            }
+            if sb.visited.len() < 3
+                || sb.visited.first().map(String::as_str) != Some(sb.origin.as_str())
+                || sb.visited.last().map(String::as_str) != Some(sb.origin.as_str())
+            {
+                return Err(format!(
+                    "structure.switchbacks[{i}] visited path must start and end at origin"
+                ));
+            }
+            if sb.observation.trim().is_empty() {
+                return Err(format!(
+                    "structure.switchbacks[{i}] needs non-empty observation"
+                ));
+            }
+        }
+        let expected_dual = self
+            .switchbacks
+            .iter()
+            .any(|s| s.role == SwitchbackRole::AttackerKing)
+            && self
+                .switchbacks
+                .iter()
+                .any(|s| s.role == SwitchbackRole::DefenderKing);
+        if self.dual_king_switchback != expected_dual {
+            return Err("structure.dual_king_switchback inconsistent with switchbacks".to_string());
+        }
         Ok(())
     }
 
@@ -965,9 +1237,34 @@ impl LineStructure {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let switchbacks = self
+            .switchbacks
+            .iter()
+            .map(|sb| {
+                let visited = sb
+                    .visited
+                    .iter()
+                    .map(|sq| json_str(sq))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{{\"role\": {}, \"piece_kind\": {}, \"ply_start\": {}, \"ply_end\": {}, \"origin\": {}, \"visited\": [{visited}], \"steps\": {}, \"max_chebyshev_dist\": {}, \"observation\": {}}}",
+                    json_str(sb.role.as_str()),
+                    json_str(&sb.piece_kind),
+                    sb.ply_start,
+                    sb.ply_end,
+                    json_str(&sb.origin),
+                    sb.steps,
+                    sb.max_chebyshev_dist,
+                    json_str(&sb.observation)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
-            "{{\"total_transform\": {}, \"repetitions\": [{reps}], \"segments\": [{segs}], \"tesuji\": [{tesuji}]}}",
-            self.total_transform.to_json()
+            "{{\"total_transform\": {}, \"repetitions\": [{reps}], \"segments\": [{segs}], \"tesuji\": [{tesuji}], \"switchbacks\": [{switchbacks}], \"dual_king_switchback\": {}}}",
+            self.total_transform.to_json(),
+            self.dual_king_switchback
         )
     }
 }

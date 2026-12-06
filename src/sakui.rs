@@ -158,6 +158,9 @@ pub struct SakuiReport {
     /// itself was refuted (then `line_valid` is false) and whenever
     /// the outcome is `Complete` or `Unknown`.
     pub counterexample: Option<SakuiCounterexample>,
+    /// Cache reuse telemetry from the persistent nominal `Solver` shared across
+    /// alternative checks in this verification pass.
+    pub cache_stats: crate::solver::SolverCacheStats,
 }
 
 struct Ctx {
@@ -281,6 +284,7 @@ const DECIDER_BUDGET_MULTIPLIER: u64 = 64;
 /// decider pool (`pool`); an empty pool is `Unknown`, never a
 /// verdict.
 fn decide_mate_within_nominal(
+    solver: &mut Solver,
     board: &Board,
     nominal_plies: usize,
     attacker_to_move: bool,
@@ -289,11 +293,10 @@ fn decide_mate_within_nominal(
     if *pool == 0 {
         return Verdict::Unknown;
     }
-    let mut solver = Solver::new(*pool);
     let result = if attacker_to_move {
-        solver.solve(board, nominal_plies)
+        solver.solve_persistent(board, nominal_plies, *pool)
     } else {
-        solver.solve_defender(board, nominal_plies)
+        solver.solve_defender_persistent(board, nominal_plies, *pool)
     };
     let (verdict, used) = match result {
         SolveResult::Mate { nodes, .. } => (Verdict::Yes, nodes),
@@ -309,31 +312,27 @@ fn decide_mate_within_nominal(
 /// remaining counted *from that node* (the chosen defence's
 /// remaining plus the one ply the defence itself occupies).
 ///
-/// The predicate lives at the parent node, not at the child: when
-/// `alt` is an interposition, whether the pair (interposition +
-/// capture) collapses to 0 plies is a property of this edge, and no
-/// query issued at the child alone can express it (the child cannot
-/// distinguish "the move just played was an interposition whose
-/// capture is free" from an ordinary position). The one-node
-/// unfolding below is the reference rule of SEMANTICS.md sec. 7 --
-/// the same rule the game-value oracle in the test suite
-/// implements -- and every recursive predicate it reaches is
-/// delegated to the exclusion search via
-/// [`decide_mate_within_nominal`]; no counting is re-implemented
-/// here.
+/// Returns `(verdict, collapsed_as_futile)`: `collapsed_as_futile` is `true`
+/// iff `alt` is a geometric interposition whose capture collapsed to 0 plies
+/// under REQ-002 (leaving a defender node proven to mate within
+/// `nominal_at_parent`).
 fn decide_defence_alternative(
+    solver: &mut Solver,
     parent: &Board,
     alt: Move,
     nominal_at_parent: usize,
     pool: &mut u64,
-) -> Verdict {
+) -> (Verdict, bool) {
     let child = parent.apply(alt);
     if !crate::mudaai::is_interposition(parent, alt) {
         // A real defence consumes one nominal ply; the rest is the
         // attacker-node predicate at the child. (The caller passes
         // nominal_at_parent = remaining_after + 1, so this is the
         // same bound the fast prover used.)
-        return decide_mate_within_nominal(&child, nominal_at_parent - 1, true, pool);
+        return (
+            decide_mate_within_nominal(solver, &child, nominal_at_parent - 1, true, pool),
+            false,
+        );
     }
     // Interposition: the pair collapses if some capture of the
     // interposed piece leaves a defender node that mates within
@@ -346,25 +345,32 @@ fn decide_defence_alternative(
         if cap.from.is_none() || cap.to != alt.to {
             continue;
         }
-        match decide_mate_within_nominal(&child.apply(cap), nominal_at_parent, false, pool) {
-            Verdict::Yes => return Verdict::Yes,
+        match decide_mate_within_nominal(solver, &child.apply(cap), nominal_at_parent, false, pool)
+        {
+            Verdict::Yes => return (Verdict::Yes, true),
             Verdict::No => {}
             Verdict::Unknown => saw_unknown = true,
         }
     }
     if nominal_at_parent >= 2 {
         for mv in checking_moves(&child) {
-            match decide_mate_within_nominal(&child.apply(mv), nominal_at_parent - 2, false, pool) {
-                Verdict::Yes => return Verdict::Yes,
+            match decide_mate_within_nominal(
+                solver,
+                &child.apply(mv),
+                nominal_at_parent - 2,
+                false,
+                pool,
+            ) {
+                Verdict::Yes => return (Verdict::Yes, false),
                 Verdict::No => {}
                 Verdict::Unknown => saw_unknown = true,
             }
         }
     }
     if saw_unknown {
-        Verdict::Unknown
+        (Verdict::Unknown, false)
     } else {
-        Verdict::No
+        (Verdict::No, false)
     }
 }
 
@@ -373,17 +379,8 @@ fn decide_defence_alternative(
 /// predicate an attacker alternative must *fail* for the composed
 /// line to hold). One proven escape decides the node `No`; the node
 /// is `Yes` only when every defence is proven to mate.
-///
-/// The node is decided defence by defence rather than with one
-/// whole-node exclusion search: a whole-node `NoMateWithinDepth`
-/// search must exhaust the nominal tree, while an escape is usually
-/// witnessed by a single defence -- the same defence the fast
-/// prover's strict search already found escaping -- whose nominal
-/// refutation is one attacker-node query. Defences are tried in
-/// legal-move order (the fast prover's order), the fast prover is
-/// consulted per defence first, and only undecided defences go to
-/// [`decide_defence_alternative`].
 fn decide_defender_node(
+    solver: &mut Solver,
     board: &Board,
     nominal_at_parent: usize,
     fast_budget: u64,
@@ -411,7 +408,7 @@ fn decide_defender_node(
         *fast_used += ctx.nodes;
         let decided = match fast_verdict {
             Verdict::Yes => Verdict::Yes,
-            _ => decide_defence_alternative(board, d, nominal_at_parent, pool),
+            _ => decide_defence_alternative(solver, board, d, nominal_at_parent, pool).0,
         };
         match decided {
             Verdict::Yes => {}
@@ -523,6 +520,28 @@ impl AltBudgetPlan {
 /// budget exhaustion, not a judgement, and a fast `Yes` is a
 /// proof, adopted without a decider query under the two-stage
 /// contract, so neither can disagree observably.
+/// Classification of why the fast strict prover (`No`) disagreed with the
+/// nominal decider (`Yes`) on an alternative move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscrepancyKind {
+    /// Expected semantic difference: the defender alternative is a futile
+    /// interposition whose (interposition + capture) pair collapsed to 0 plies
+    /// under REQ-002, which the strict fast prover cannot see.
+    FutileInterpositionFold,
+    /// Non-trivial overturn: the nominal decider proved mate within the
+    /// nominal bound via interior mudaai folding or deeper nominal structure.
+    NominalOverturn,
+}
+
+impl DiscrepancyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiscrepancyKind::FutileInterpositionFold => "futile_interposition_fold",
+            DiscrepancyKind::NominalOverturn => "nominal_overturn",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AltDiscrepancy {
     /// The alternative move the two stages disagreed on.
@@ -532,6 +551,8 @@ pub struct AltDiscrepancy {
     /// The decider's verdict, which the record adopts (`Yes` for
     /// every recorded entry).
     pub decider: Verdict,
+    /// Semantic classification of the fast-vs-decider discrepancy.
+    pub kind: DiscrepancyKind,
 }
 
 /// Recorded outcome of the alternative checks at one ply, with the
@@ -595,6 +616,9 @@ pub struct BudgetedSakuiReport {
     /// Non-empty exactly when some ply record has
     /// `unknown_alternatives > 0`.
     pub undecided_plies: Vec<usize>,
+    /// Cache reuse telemetry from the persistent nominal `Solver` shared across
+    /// alternative checks in this verification pass.
+    pub cache_stats: crate::solver::SolverCacheStats,
 }
 
 impl BudgetedSakuiReport {
@@ -641,6 +665,7 @@ pub fn verify_sakui_budgeted(
         counterexample: report.counterexample,
         plies,
         undecided_plies,
+        cache_stats: report.cache_stats,
     }
 }
 
@@ -672,6 +697,7 @@ fn verify_sakui_impl(
                     holds: false,
                     outcome: SakuiOutcome::Incomplete,
                     counterexample: None,
+                    cache_stats: crate::solver::SolverCacheStats::default(),
                 },
                 Vec::new(),
             );
@@ -689,12 +715,16 @@ fn verify_sakui_impl(
                     holds: false,
                     outcome: SakuiOutcome::Unknown,
                     counterexample: None,
+                    cache_stats: crate::solver::SolverCacheStats::default(),
                 },
                 Vec::new(),
             );
         }
     }
     let line_valid = true;
+    // Persistent nominal Solver shared across all alternative checks in this
+    // verification pass (ExactBoardKey-keyed caches + S5 futile_guard).
+    let mut shared_solver = Solver::new(0);
     let mut positions: Vec<Board> = vec![board.clone()];
     for mv in line {
         let next = positions.last().unwrap().apply(*mv);
@@ -737,8 +767,13 @@ fn verify_sakui_impl(
                     Verdict::Yes => Verdict::Yes,
                     _ => {
                         let mut pool = ply_budget.decider_pool();
-                        let v =
-                            decide_defence_alternative(pos, *alt, remaining_after + 1, &mut pool);
+                        let (v, collapsed_as_futile) = decide_defence_alternative(
+                            &mut shared_solver,
+                            pos,
+                            *alt,
+                            remaining_after + 1,
+                            &mut pool,
+                        );
                         decider_used += ply_budget.decider_pool() - pool;
                         // The pilot's discrepancy class: the fast
                         // prover said this defence escapes, the
@@ -746,10 +781,16 @@ fn verify_sakui_impl(
                         // decider's verdict is adopted; the
                         // disagreement is recorded (stage 2-1).
                         if fast_verdict == Verdict::No && v == Verdict::Yes {
+                            let kind = if collapsed_as_futile {
+                                DiscrepancyKind::FutileInterpositionFold
+                            } else {
+                                DiscrepancyKind::NominalOverturn
+                            };
                             discrepancies.push(AltDiscrepancy {
                                 mv: *alt,
                                 fast: fast_verdict,
                                 decider: v,
+                                kind,
                             });
                         }
                         v
@@ -813,6 +854,7 @@ fn verify_sakui_impl(
                     _ => {
                         let mut pool = ply_budget.decider_pool();
                         let v = decide_defender_node(
+                            &mut shared_solver,
                             &child,
                             remaining_after,
                             budget,
@@ -830,6 +872,7 @@ fn verify_sakui_impl(
                                 mv: *alt,
                                 fast: fast_verdict,
                                 decider: v,
+                                kind: DiscrepancyKind::NominalOverturn,
                             });
                         }
                         v
@@ -904,6 +947,7 @@ fn verify_sakui_impl(
             holds,
             outcome,
             counterexample,
+            cache_stats: shared_solver.cache_stats(),
         },
         records,
     )

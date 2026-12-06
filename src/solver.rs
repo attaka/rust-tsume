@@ -2,6 +2,7 @@ use crate::board::{Board, Move};
 use crate::control::Control;
 use crate::movegen::{checking_moves, evasion_moves, is_mated, legal_moves};
 use crate::piece::Color;
+use crate::proof::ExactBoardKey;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -63,6 +64,38 @@ enum Inter {
     Aborted,
 }
 
+/// Cache reuse telemetry accumulated across persistent `Solver` calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SolverCacheStats {
+    pub fail_lookups: u64,
+    pub fail_hits: u64,
+    pub mate_lookups: u64,
+    pub mate_hits: u64,
+    pub futile_lookups: u64,
+    pub futile_hits: u64,
+    pub persistent_calls: u64,
+    pub cache_clears: u64,
+}
+
+impl SolverCacheStats {
+    pub fn total_lookups(&self) -> u64 {
+        self.fail_lookups + self.mate_lookups + self.futile_lookups
+    }
+
+    pub fn total_hits(&self) -> u64 {
+        self.fail_hits + self.mate_hits + self.futile_hits
+    }
+
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.total_lookups();
+        if total == 0 {
+            0.0
+        } else {
+            self.total_hits() as f64 / total as f64
+        }
+    }
+}
+
 pub struct Solver {
     pub node_limit: u64,
     nodes: u64,
@@ -78,13 +111,13 @@ pub struct Solver {
     /// the PV. Set to false for the mudaai-allowing search (無駄合許容), whose PV
     /// counts every interposition and its capture.
     exclude_mudaai: bool,
-    /// v2 futility cache: (defender node key, packed interposition)
+    /// v2 futility cache: (exact defender position, packed interposition)
     /// -> the smallest mate length the interposition was proven not
     /// to exceed, with the ambient path it was proven under.
-    /// Reusable whenever a later query's yardstick `l0` is at least
-    /// that value *and* the sennichite guard's path condition holds
-    /// (see `FutileEntry`).
-    futile_cache: std::collections::HashMap<(u64, u32), FutileEntry>,
+    /// Keyed by `ExactBoardKey` (zero hash-collision trust) and reusable
+    /// whenever a later query's yardstick `l0` is at least that value
+    /// *and* the sennichite guard's path condition holds (see `FutileEntry`).
+    futile_cache: std::collections::HashMap<(ExactBoardKey, u32), FutileEntry>,
     /// Sennichite guard for `futile_cache` (Issue #23 S5): when on
     /// (the default), a cached bound is reused only if the current
     /// ambient path is a subset of the path the bound was proven
@@ -95,19 +128,17 @@ pub struct Solver {
     /// Master switch for `futile_cache` (measurement ablation: the
     /// cache-disabled configuration). On by default.
     use_futile_cache: bool,
-    /// Transposition table for the AND/OR search (added with the
-    /// 2026-12-01 optimisation round): proven-mate entries map a
-    /// position key to (PV length, first PV move), enough to rebuild
-    /// the line by walking the table; fail entries map a key to the
-    /// largest `plies_left` for which "no mate within that many
-    /// plies" was fully established. Mate results are concrete lines
-    /// and are cached unconditionally. Fail results are cached only
-    /// when no repetition event occurred anywhere in the subtree
-    /// (tracked by `rep_events`): a fail caused by the current path
-    /// is not a property of the position. Entries are shared across
-    /// the iterative-deepening depths of one `solve` call.
-    mate_memo: std::collections::HashMap<u64, (usize, Option<Move>)>,
-    fail_memo: std::collections::HashMap<u64, usize>,
+    /// Exact-keyed transposition tables for the AND/OR search:
+    /// `mate_memo` stores the tightest proven `(pv.len(), first_move)` per
+    /// `ExactBoardKey`; `fail_memo` stores the largest `plies_left` for which
+    /// "no mate within that many plies" was established with zero repetition
+    /// events and zero undecided mate-modulo events (`rep_events == rep0`,
+    /// `undecided_events == und0`). Bound to `cached_attacker` and invalidated
+    /// automatically on any configuration or attacker-color change.
+    mate_memo: std::collections::HashMap<ExactBoardKey, (usize, Option<Move>)>,
+    fail_memo: std::collections::HashMap<ExactBoardKey, usize>,
+    cached_attacker: Option<Color>,
+    cache_stats: SolverCacheStats,
     rep_events: u64,
     /// Count of defender nodes in the current deepening pass whose
     /// mate-modulo verdict stayed undecided (the funded check ran
@@ -136,14 +167,38 @@ impl Solver {
             use_futile_cache: true,
             mate_memo: std::collections::HashMap::new(),
             fail_memo: std::collections::HashMap::new(),
+            cached_attacker: None,
+            cache_stats: SolverCacheStats::default(),
             rep_events: 0,
             undecided_events: 0,
             use_tt: true,
         }
     }
 
+    pub fn cache_stats(&self) -> SolverCacheStats {
+        self.cache_stats
+    }
+
+    pub fn clear_caches(&mut self) {
+        self.mate_memo.clear();
+        self.fail_memo.clear();
+        self.futile_cache.clear();
+        self.cached_attacker = None;
+        self.cache_stats.cache_clears += 1;
+    }
+
+    fn ensure_cache_attacker(&mut self, attacker: Color) {
+        if self.cached_attacker != Some(attacker) {
+            self.clear_caches();
+            self.cached_attacker = Some(attacker);
+        }
+    }
+
     pub fn set_exclude_mudaai(&mut self, exclude_mudaai: bool) {
-        self.exclude_mudaai = exclude_mudaai;
+        if self.exclude_mudaai != exclude_mudaai {
+            self.exclude_mudaai = exclude_mudaai;
+            self.clear_caches();
+        }
     }
 
     /// Enable/disable the transposition table (diagnostics and
@@ -157,14 +212,20 @@ impl Solver {
     /// restores the pre-guard cross-path reuse and is meant for
     /// measurement and bisection only.
     pub fn set_futile_guard(&mut self, futile_guard: bool) {
-        self.futile_guard = futile_guard;
+        if self.futile_guard != futile_guard {
+            self.futile_guard = futile_guard;
+            self.clear_caches();
+        }
     }
 
     /// Enable/disable the futility cache itself (on by default).
     /// Disabling it is the cache-off ablation configuration for
     /// measurements; every interposition is then judged by search.
     pub fn set_use_futile_cache(&mut self, use_futile_cache: bool) {
-        self.use_futile_cache = use_futile_cache;
+        if self.use_futile_cache != use_futile_cache {
+            self.use_futile_cache = use_futile_cache;
+            self.clear_caches();
+        }
     }
 
     pub fn exclude_mudaai(&self) -> bool {
@@ -193,11 +254,26 @@ impl Solver {
         false
     }
 
-    fn tt_fail_hit(&self, key: u64, plies_left: usize) -> bool {
-        self.use_tt && self.fail_memo.get(&key).is_some_and(|&d| d >= plies_left)
+    fn tt_fail_hit(&mut self, key: &ExactBoardKey, plies_left: usize) -> bool {
+        if !self.use_tt {
+            return false;
+        }
+        self.cache_stats.fail_lookups += 1;
+        if self.fail_memo.get(key).is_some_and(|&d| d >= plies_left) {
+            self.cache_stats.fail_hits += 1;
+            true
+        } else {
+            false
+        }
     }
 
-    fn note_fail(&mut self, key: u64, plies_left: usize, rep_snapshot: u64, und_snapshot: u64) {
+    fn note_fail(
+        &mut self,
+        key: ExactBoardKey,
+        plies_left: usize,
+        rep_snapshot: u64,
+        und_snapshot: u64,
+    ) {
         if !self.use_tt || self.aborted || plies_left == 0 {
             return;
         }
@@ -211,7 +287,11 @@ impl Solver {
             if plies_left > *e {
                 *e = plies_left;
             }
-        } else if self.fail_memo.len() < 2_000_000 {
+        } else {
+            if self.fail_memo.len() >= 500_000 {
+                self.fail_memo.clear();
+                self.cache_stats.cache_clears += 1;
+            }
             self.fail_memo.insert(key, plies_left);
         }
     }
@@ -233,46 +313,99 @@ impl Solver {
         verdict
     }
 
-    fn note_mate(&mut self, key: u64, pv: &[Move]) {
-        if !self.use_tt || self.mate_memo.len() >= 2_000_000 {
+    fn note_mate(&mut self, key: ExactBoardKey, pv: &[Move]) {
+        if !self.use_tt {
             return;
+        }
+        if let Some(&(cur_len, _)) = self.mate_memo.get(&key) {
+            if cur_len <= pv.len() {
+                return;
+            }
+        } else if self.mate_memo.len() >= 500_000 {
+            self.mate_memo.clear();
+            self.cache_stats.cache_clears += 1;
         }
         self.mate_memo.insert(key, (pv.len(), pv.first().copied()));
     }
 
-    /// Rebuild a PV of exactly `len` plies by walking mate entries.
-    fn reconstruct_pv(&self, board: &Board, mut len: usize) -> Option<Vec<Move>> {
+    /// Rebuild a PV of exactly `len` plies by walking mate entries, rejecting
+    /// any line that revisits a position already on `path`.
+    fn reconstruct_pv(
+        &self,
+        board: &Board,
+        mut len: usize,
+        path: &HashSet<u64>,
+    ) -> Option<Vec<Move>> {
         let mut cur = board.clone();
         let mut out = Vec::with_capacity(len);
         while len > 0 {
-            let &(l, mv) = self.mate_memo.get(&cur.key())?;
+            let &(l, mv) = self.mate_memo.get(&ExactBoardKey::from_board(&cur))?;
             if l != len {
                 return None;
             }
             let mv = mv?;
             cur = cur.try_apply(mv)?;
+            if path.contains(&cur.key()) {
+                return None;
+            }
             out.push(mv);
             len -= 1;
         }
         Some(out)
     }
 
-    fn tt_mate_pv(&self, board: &Board, plies_left: usize, attacker: bool) -> Option<Vec<Move>> {
+    fn tt_mate_pv(
+        &mut self,
+        board: &Board,
+        key: &ExactBoardKey,
+        plies_left: usize,
+        attacker: bool,
+        path: &HashSet<u64>,
+    ) -> Option<Vec<Move>> {
         if !self.use_tt {
             return None;
         }
-        let &(len, _) = self.mate_memo.get(&board.key())?;
+        self.cache_stats.mate_lookups += 1;
+        let &(len, _) = self.mate_memo.get(key)?;
         if len == 0 || len > plies_left {
             return None;
         }
         if (len % 2 == 1) != attacker {
             return None;
         }
-        self.reconstruct_pv(board, len)
+        let pv = self.reconstruct_pv(board, len, path)?;
+        self.cache_stats.mate_hits += 1;
+        Some(pv)
     }
 
     pub fn solve(&mut self, board: &Board, max_plies: usize) -> SolveResult {
-        let result = self.run_deepening(board, max_plies);
+        self.solve_with_cache_policy(board, max_plies, true)
+    }
+
+    /// Persistent-cache form of [`Solver::solve`]: reuses `ExactBoardKey`-keyed
+    /// `mate_memo`, `fail_memo`, and S5-guarded `futile_cache` across calls
+    /// sharing the same `(attacker, exclude_mudaai, futile_guard)` contract,
+    /// while resetting per-call `node_limit`, `nodes`, `aborted`, and event
+    /// counters. Any attacker-color or configuration mismatch automatically
+    /// clears all caches before searching.
+    pub fn solve_persistent(
+        &mut self,
+        board: &Board,
+        max_plies: usize,
+        node_limit: u64,
+    ) -> SolveResult {
+        self.node_limit = node_limit;
+        self.cache_stats.persistent_calls += 1;
+        self.solve_with_cache_policy(board, max_plies, false)
+    }
+
+    fn solve_with_cache_policy(
+        &mut self,
+        board: &Board,
+        max_plies: usize,
+        clear_caches: bool,
+    ) -> SolveResult {
+        let result = self.run_deepening(board, max_plies, clear_caches);
         // Safety net: a returned PV is verified independently; if a
         // transposition-table defect ever produced a bad line, redo
         // the search once with the table disabled (preserving `use_tt`).
@@ -288,7 +421,7 @@ impl Solver {
                 }
                 let prev_use_tt = self.use_tt;
                 self.use_tt = false;
-                let retry = self.run_deepening(board, max_plies);
+                let retry = self.run_deepening(board, max_plies, true);
                 self.use_tt = prev_use_tt;
                 if let SolveResult::Mate {
                     pv: pv2,
@@ -312,10 +445,18 @@ impl Solver {
         result
     }
 
-    fn run_deepening(&mut self, board: &Board, max_plies: usize) -> SolveResult {
-        self.mate_memo.clear();
-        self.fail_memo.clear();
-        self.futile_cache.clear();
+    fn run_deepening(
+        &mut self,
+        board: &Board,
+        max_plies: usize,
+        clear_caches: bool,
+    ) -> SolveResult {
+        if clear_caches {
+            self.clear_caches();
+            self.cached_attacker = Some(board.turn);
+        } else {
+            self.ensure_cache_attacker(board.turn);
+        }
         self.rep_events = 0;
         self.undecided_events = 0;
         // One node budget spans all iterative-deepening passes (review P2:
@@ -372,6 +513,27 @@ impl Solver {
     /// predicate to the exclusion search instead of re-implementing
     /// its counting. It adds no semantics of its own.
     pub fn solve_defender(&mut self, board: &Board, max_plies: usize) -> SolveResult {
+        self.solve_defender_with_cache_policy(board, max_plies, true)
+    }
+
+    /// Persistent-cache form of [`Solver::solve_defender`].
+    pub fn solve_defender_persistent(
+        &mut self,
+        board: &Board,
+        max_plies: usize,
+        node_limit: u64,
+    ) -> SolveResult {
+        self.node_limit = node_limit;
+        self.cache_stats.persistent_calls += 1;
+        self.solve_defender_with_cache_policy(board, max_plies, false)
+    }
+
+    fn solve_defender_with_cache_policy(
+        &mut self,
+        board: &Board,
+        max_plies: usize,
+        clear_caches: bool,
+    ) -> SolveResult {
         let exclude_mudaai = self.exclude_mudaai;
         let verify_def = |pv: &[Move]| {
             if exclude_mudaai {
@@ -380,7 +542,7 @@ impl Solver {
                 verify_pv_for(board, pv, board.turn.opp())
             }
         };
-        let result = self.run_defender(board, max_plies);
+        let result = self.run_defender(board, max_plies, clear_caches);
         // Safety net, mirroring `solve`: a returned PV is verified
         // independently; if a transposition-table defect ever
         // produced a bad line, redo the search once with the table
@@ -393,7 +555,7 @@ impl Solver {
                 }
                 let prev_use_tt = self.use_tt;
                 self.use_tt = false;
-                let retry = self.run_defender(board, max_plies);
+                let retry = self.run_defender(board, max_plies, true);
                 self.use_tt = prev_use_tt;
                 if let SolveResult::Mate {
                     pv: pv2,
@@ -411,10 +573,13 @@ impl Solver {
         result
     }
 
-    fn run_defender(&mut self, board: &Board, max_plies: usize) -> SolveResult {
-        self.mate_memo.clear();
-        self.fail_memo.clear();
-        self.futile_cache.clear();
+    fn run_defender(&mut self, board: &Board, max_plies: usize, clear_caches: bool) -> SolveResult {
+        if clear_caches {
+            self.clear_caches();
+            self.cached_attacker = Some(board.turn.opp());
+        } else {
+            self.ensure_cache_attacker(board.turn.opp());
+        }
         self.rep_events = 0;
         self.undecided_events = 0;
         self.nodes = 0;
@@ -466,13 +631,13 @@ impl Solver {
         if plies_left == 0 {
             return None;
         }
-        let key0 = board.key();
+        let key0 = ExactBoardKey::from_board(board);
         let rep0 = self.rep_events;
         let und0 = self.undecided_events;
-        if self.tt_fail_hit(key0, plies_left) {
+        if self.tt_fail_hit(&key0, plies_left) {
             return None;
         }
-        if let Some(pv) = self.tt_mate_pv(board, plies_left, true) {
+        if let Some(pv) = self.tt_mate_pv(board, &key0, plies_left, true, path) {
             return Some(pv);
         }
         for mv in checking_moves(board) {
@@ -533,23 +698,26 @@ impl Solver {
         if !self.count_node() {
             return None;
         }
-        let key0 = board.key();
+        let key0 = ExactBoardKey::from_board(board);
         let rep0 = self.rep_events;
         let und0 = self.undecided_events;
         if is_mated(board) {
             self.note_mate(key0, &[]);
             return Some(Vec::new());
         }
-        if self.tt_fail_hit(key0, plies_left) {
+        if self.tt_fail_hit(&key0, plies_left) {
             return None;
         }
         if self.use_tt {
+            self.cache_stats.mate_lookups += 1;
             if let Some(&(len, _)) = self.mate_memo.get(&key0) {
                 if len == 0 {
+                    self.cache_stats.mate_hits += 1;
                     return Some(Vec::new());
                 }
                 if len <= plies_left && len % 2 == 0 {
-                    if let Some(pv) = self.reconstruct_pv(board, len) {
+                    if let Some(pv) = self.reconstruct_pv(board, len, path) {
+                        self.cache_stats.mate_hits += 1;
                         return Some(pv);
                     }
                 }
@@ -694,13 +862,20 @@ impl Solver {
     /// defender node `node_key`, tagged with the ambient path the
     /// proof ran under (`path_snapshot`, taken at the entry of
     /// `eval_interposition`). No-op when the cache is disabled.
-    fn record_futile(&mut self, node_key: u64, d: &Move, bound: usize, path_snapshot: &[u64]) {
+    fn record_futile(
+        &mut self,
+        node_key: ExactBoardKey,
+        d: &Move,
+        bound: usize,
+        path_snapshot: &[u64],
+    ) {
         if !self.use_futile_cache {
             return;
         }
         let key = (node_key, move_pack(d));
-        if self.futile_cache.len() >= 1_000_000 && !self.futile_cache.contains_key(&key) {
-            return;
+        if self.futile_cache.len() >= 250_000 && !self.futile_cache.contains_key(&key) {
+            self.futile_cache.clear();
+            self.cache_stats.cache_clears += 1;
         }
         self.futile_cache.insert(
             key,
@@ -722,7 +897,7 @@ impl Solver {
     fn eval_interposition(
         &mut self,
         board: &Board,
-        node_key: u64,
+        node_key: ExactBoardKey,
         d: Move,
         plies_left: usize,
         l0: usize,
@@ -741,6 +916,7 @@ impl Solver {
             Vec::new()
         };
         if self.use_futile_cache {
+            self.cache_stats.futile_lookups += 1;
             if let Some(e) = self.futile_cache.get(&(node_key, move_pack(&d))) {
                 // Sennichite guard (Issue #23 S5): reuse the bound
                 // only when it covers the yardstick *and* the
@@ -749,6 +925,7 @@ impl Solver {
                 if e.bound <= l0
                     && (!self.futile_guard || path.iter().all(|k| e.path.binary_search(k).is_ok()))
                 {
+                    self.cache_stats.futile_hits += 1;
                     return Inter::Futile;
                 }
             }
@@ -876,13 +1053,13 @@ impl Solver {
             self.aborted = true;
             return None;
         }
-        let key0 = board.key();
+        let key0 = ExactBoardKey::from_board(board);
         let rep0 = self.rep_events;
         let und0 = self.undecided_events;
-        if self.tt_fail_hit(key0, plies_left) {
+        if self.tt_fail_hit(&key0, plies_left) {
             return None;
         }
-        if let Some(pv) = self.tt_mate_pv(board, plies_left, attacker_turn) {
+        if let Some(pv) = self.tt_mate_pv(board, &key0, plies_left, attacker_turn, path) {
             return Some(pv);
         }
         if attacker_turn {

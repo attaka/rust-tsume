@@ -472,6 +472,19 @@ fn main() {
             }
             println!("sakui outcome: {:?}", report.outcome);
             println!("sakui holds: {}", report.holds());
+            let cs = &report.cache_stats;
+            println!(
+                "solver cache: calls={} clears={} fail={}/{} mate={}/{} futile={}/{} hit_rate={:.2}%",
+                cs.persistent_calls,
+                cs.cache_clears,
+                cs.fail_hits,
+                cs.fail_lookups,
+                cs.mate_hits,
+                cs.mate_lookups,
+                cs.futile_hits,
+                cs.futile_lookups,
+                cs.hit_rate() * 100.0
+            );
             if analyze {
                 let analysis = rust_tsume::sakui::analyze_line(&board, &line, 2_000_000);
                 print!("{}", rust_tsume::sakui::render_analysis(&analysis));
