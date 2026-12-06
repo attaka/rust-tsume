@@ -159,6 +159,101 @@ fn solve_hybrid(board: &Board, cfg: &EngineConfig) -> EngineResult {
     rt
 }
 
+struct CooperativeWatcherGuard<'scope> {
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    internal_stop: Arc<AtomicBool>,
+    handle: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
+}
+
+impl Drop for CooperativeWatcherGuard<'_> {
+    fn drop(&mut self) {
+        self.internal_stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.done;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cvar.notify_one();
+        drop(finished);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct PanicStopGuard(Arc<AtomicBool>);
+
+impl Drop for PanicStopGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn run_cooperative_scoped<R1, R2, F1, F2>(
+    ext_stop: Option<&Arc<AtomicBool>>,
+    internal_stop: &Arc<AtomicBool>,
+    work_a: F1,
+    work_b: F2,
+) -> (R1, R2)
+where
+    R1: Send,
+    R2: Send,
+    F1: FnOnce(Arc<AtomicBool>) -> R1 + Send,
+    F2: FnOnce(Arc<AtomicBool>) -> R2 + Send,
+{
+    std::thread::scope(|s| {
+        let _watcher = ext_stop.map(|ext| {
+            let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let done_bg = Arc::clone(&done);
+            let ext_bg = Arc::clone(ext);
+            let int_bg = Arc::clone(internal_stop);
+            let h_watch = s.spawn(move || {
+                let (lock, cvar) = &*done_bg;
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*finished {
+                    if ext_bg.load(Ordering::Relaxed) {
+                        int_bg.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(finished, Duration::from_millis(1))
+                        .unwrap_or_else(|e| e.into_inner());
+                    finished = guard;
+                }
+            });
+            CooperativeWatcherGuard {
+                done,
+                internal_stop: Arc::clone(internal_stop),
+                handle: Some(h_watch),
+            }
+        });
+
+        let stop_a = Arc::clone(internal_stop);
+        let h_a = s.spawn(move || {
+            let _panic_guard = PanicStopGuard(Arc::clone(&stop_a));
+            work_a(stop_a)
+        });
+        let stop_b = Arc::clone(internal_stop);
+        let h_b = s.spawn(move || {
+            let _panic_guard = PanicStopGuard(Arc::clone(&stop_b));
+            work_b(stop_b)
+        });
+
+        let res_a = h_a.join();
+        if res_a.is_err() {
+            internal_stop.store(true, Ordering::Relaxed);
+        }
+        let res_b = h_b.join();
+        if res_b.is_err() {
+            internal_stop.store(true, Ordering::Relaxed);
+        }
+        (
+            res_a.expect("sh-rust cooperative worker panicked"),
+            res_b.expect("rt-native cooperative worker panicked"),
+        )
+    })
+}
+
 fn solve_cooperative(board: &Board, cfg: &EngineConfig) -> EngineResult {
     let t0 = Instant::now();
     // Use a per-call internal stop flag so normal completion of one worker
@@ -179,57 +274,24 @@ fn solve_cooperative(board: &Board, cfg: &EngineConfig) -> EngineResult {
     rt_cfg.stop = Some(Arc::clone(&internal_stop));
 
     let verify_ind = cfg.verify_independently;
-    let (sh_res, rt_res) = std::thread::scope(|s| {
-        let watcher = cfg.stop.as_ref().map(|ext| {
-            let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-            let done_bg = Arc::clone(&done);
-            let ext_bg = Arc::clone(ext);
-            let int_bg = Arc::clone(&internal_stop);
-            let h_watch = s.spawn(move || {
-                let (lock, cvar) = &*done_bg;
-                let mut finished = lock.lock().unwrap();
-                while !*finished {
-                    if ext_bg.load(Ordering::Relaxed) {
-                        int_bg.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    let (guard, _) = cvar
-                        .wait_timeout(finished, Duration::from_millis(1))
-                        .unwrap();
-                    finished = guard;
-                }
-            });
-            (done, h_watch)
-        });
-
-        let stop_a = Arc::clone(&internal_stop);
-        let h_sh = s.spawn(move || {
+    let (sh_res, rt_res) = run_cooperative_scoped(
+        cfg.stop.as_ref(),
+        &internal_stop,
+        move |stop_a| {
             let r = crate::sh_rust::solve_sh_rust(board, &sh_cfg);
             if is_accepted_definite(&r, verify_ind) {
                 stop_a.store(true, Ordering::Relaxed);
             }
             r
-        });
-        let stop_b = Arc::clone(&internal_stop);
-        let h_rt = s.spawn(move || {
+        },
+        move |stop_b| {
             let r = solve_rt_native(board, &rt_cfg);
             if is_accepted_definite(&r, verify_ind) {
                 stop_b.store(true, Ordering::Relaxed);
             }
             r
-        });
-        let res = (
-            h_sh.join().expect("sh-rust cooperative worker panicked"),
-            h_rt.join().expect("rt-native cooperative worker panicked"),
-        );
-        if let Some((done, h_watch)) = watcher {
-            let (lock, cvar) = &*done;
-            *lock.lock().unwrap() = true;
-            cvar.notify_one();
-            let _ = h_watch.join();
-        }
-        res
-    });
+        },
+    );
 
     let total_elapsed = t0.elapsed().as_micros() as u64;
     let total_nodes = sh_res.nodes.saturating_add(rt_res.nodes);
@@ -566,6 +628,49 @@ mod tests {
         shared_stop.store(true, Ordering::SeqCst);
         let r3 = solve_with_engine(&b2, &cfg);
         assert_eq!(r3.verdict, EngineVerdict::Unknown);
+    }
+
+    #[test]
+    fn cooperative_watcher_exits_and_propagates_panic_without_hanging() {
+        for panic_first in [true, false] {
+            let ext_stop = Arc::new(AtomicBool::new(false));
+            let internal_stop = Arc::new(AtomicBool::new(false));
+            let t0 = Instant::now();
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_cooperative_scoped(
+                    Some(&ext_stop),
+                    &internal_stop,
+                    move |stop_a| {
+                        if panic_first {
+                            panic!("injected cooperative worker A panic");
+                        }
+                        while !stop_a.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    },
+                    move |stop_b| {
+                        if !panic_first {
+                            panic!("injected cooperative worker B panic");
+                        }
+                        while !stop_b.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    },
+                )
+            }));
+            assert!(
+                caught.is_err(),
+                "worker panic must propagate to caller (panic_first={panic_first})"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "watcher and sibling worker must exit promptly without hanging"
+            );
+            assert!(
+                !ext_stop.load(Ordering::SeqCst),
+                "caller external stop flag must remain untouched on worker panic"
+            );
+        }
     }
 
     #[test]
