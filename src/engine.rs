@@ -500,4 +500,73 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn z063_and_z086_certify_exact_minimal_within_budget() {
+        for (name, sfen, expected_strict) in [
+            (
+                "z063",
+                "9/9/9/6+P2/1R5+bn/6P2/4g1B2/6k2/4PL1Ls b R2Gg3s3n2l15p 1",
+                31usize,
+            ),
+            (
+                "z086",
+                "8+B/6l2/5p1p1/6k2/9/5PK2/9/6RLL/9 b Nrb4g4s3nl15p 1",
+                25usize,
+            ),
+        ] {
+            let board = Board::from_sfen(sfen).unwrap();
+            let sr = solve_with_engine(
+                &board,
+                &EngineConfig {
+                    kind: EngineKind::ShRust,
+                    tt_mb: 64,
+                    visit_budget: 20_000_000,
+                    timeout_ms: Some(10_000),
+                    verify_independently: true,
+                    ..EngineConfig::default()
+                },
+            );
+            assert_eq!(sr.verdict, EngineVerdict::Mate, "{name}: must prove mate");
+            assert!(sr.verified, "{name}: must pass independent ProofDag check");
+            let ub = sr.proven_bound.expect("proven_bound");
+            crate::sh_rust::clear_reusable_sh_tt();
+            let mut bounds = crate::shortest::SharedBounds::new(board.turn, true);
+            let mut ctl = Control::new(
+                None,
+                Some(Instant::now() + Duration::from_secs(10)),
+                Some(20_000_000),
+            );
+            match crate::shortest::minimize_strict_mate_with_bounds(
+                &board,
+                board.turn,
+                ub,
+                sr.proof_dag.as_ref(),
+                &mut bounds,
+                crate::shortest::MinimizationPolicy::ProofDagGuided,
+                &mut ctl,
+            ) {
+                crate::shortest::ShortestOutcome::ExactMinimal {
+                    strict_plies,
+                    proof_dag,
+                    ..
+                } => {
+                    assert_eq!(
+                        strict_plies, expected_strict,
+                        "{name}: expected ExactMinimal {expected_strict}p"
+                    );
+                    assert_eq!(
+                        check_proof_dag_for_controlled(
+                            &board,
+                            &proof_dag,
+                            board.turn,
+                            &mut Control::unlimited()
+                        ),
+                        Ok(true)
+                    );
+                }
+                other => panic!("{name}: expected ExactMinimal, got {other:?}"),
+            }
+        }
+    }
 }
