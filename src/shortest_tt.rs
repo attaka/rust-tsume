@@ -1082,6 +1082,7 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     seq_or_rem: MateLen,
     or_nodrop_first: bool,
     use_m3_escape_filter: bool,
+    use_m3_ply3_atk_widen: bool,
     pub(super) aborted: bool,
     pub(super) stop_reason: Option<StopReason>,
     path: Vec<u64>,
@@ -1127,6 +1128,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             ),
             or_nodrop_first: env_flag_default_on("RT_MIN_OR_NODROP"),
             use_m3_escape_filter: env_flag_default_on("RT_M3_ESCAPE_FILTER"),
+            use_m3_ply3_atk_widen: env_flag_default_on("RT_M3_PLY3_ATK_WIDEN"),
             aborted: false,
             stop_reason: None,
             path: Vec::with_capacity(256),
@@ -1324,18 +1326,55 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     }
                 }
                 if !ev_mated {
+                    let need_on_drop_dk =
+                        mv_drop_k.filter(|&dk| (need_ply3_on_drop & (1u8 << dk)) != 0);
+                    let extra_info = if self.use_m3_ply3_atk_widen
+                        && escape_info.is_none()
+                        && (need_ply3_all != 0 || need_on_drop_dk.is_some())
+                    {
+                        KingEscapeInfo::build(board)
+                    } else {
+                        None
+                    };
+                    let ply3_info = if self.use_m3_ply3_atk_widen {
+                        escape_info.as_ref().or(extra_info.as_ref())
+                    } else {
+                        None
+                    };
                     let mut m = need_ply3_all;
                     while m != 0 {
                         let k = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        if can_drop_check_of_kind(board, HandKind::ALL[k]) {
+                        let hk = HandKind::ALL[k];
+                        let can = match ply3_info {
+                            Some(inf) => {
+                                let c = inf.can_drop_mate1_candidate(board, hk);
+                                #[cfg(debug_assertions)]
+                                if !c {
+                                    inf.debug_assert_no_drop_mate1(board, hk);
+                                }
+                                c
+                            }
+                            None => can_drop_check_of_kind(board, hk),
+                        };
+                        if can {
                             need_ply3_all &= !(1u8 << k);
                         }
                     }
-                    if let Some(dk) = mv_drop_k {
-                        if (need_ply3_on_drop & (1u8 << dk)) != 0
-                            && can_drop_check_of_kind(board, HandKind::ALL[dk])
-                        {
+                    if let Some(dk) = need_on_drop_dk {
+                        let hk = HandKind::ALL[dk];
+                        let can = match ply3_info {
+                            Some(inf) => {
+                                let c = inf.can_drop_mate1_candidate(board, hk);
+                                #[cfg(debug_assertions)]
+                                if !c {
+                                    inf.debug_assert_no_drop_mate1(board, hk);
+                                }
+                                c
+                            }
+                            None => can_drop_check_of_kind(board, hk),
+                        };
+                        if can {
                             need_ply3_on_drop &= !(1u8 << dk);
                         }
                     }
@@ -1399,18 +1438,55 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         }
                     }
                     if !ev_mated {
+                        let need_on_drop_dk =
+                            mv_drop_k.filter(|&dk| (need_ply3_on_drop & (1u8 << dk)) != 0);
+                        let extra_info = if self.use_m3_ply3_atk_widen
+                            && escape_info.is_none()
+                            && (need_ply3_all != 0 || need_on_drop_dk.is_some())
+                        {
+                            KingEscapeInfo::build(board)
+                        } else {
+                            None
+                        };
+                        let ply3_info = if self.use_m3_ply3_atk_widen {
+                            escape_info.as_ref().or(extra_info.as_ref())
+                        } else {
+                            None
+                        };
                         let mut m = need_ply3_all;
                         while m != 0 {
                             let k = m.trailing_zeros() as usize;
                             m &= m - 1;
-                            if can_drop_check_of_kind(board, HandKind::ALL[k]) {
+                            let hk = HandKind::ALL[k];
+                            let can = match ply3_info {
+                                Some(inf) => {
+                                    let c = inf.can_drop_mate1_candidate(board, hk);
+                                    #[cfg(debug_assertions)]
+                                    if !c {
+                                        inf.debug_assert_no_drop_mate1(board, hk);
+                                    }
+                                    c
+                                }
+                                None => can_drop_check_of_kind(board, hk),
+                            };
+                            if can {
                                 need_ply3_all &= !(1u8 << k);
                             }
                         }
-                        if let Some(dk) = mv_drop_k {
-                            if (need_ply3_on_drop & (1u8 << dk)) != 0
-                                && can_drop_check_of_kind(board, HandKind::ALL[dk])
-                            {
+                        if let Some(dk) = need_on_drop_dk {
+                            let hk = HandKind::ALL[dk];
+                            let can = match ply3_info {
+                                Some(inf) => {
+                                    let c = inf.can_drop_mate1_candidate(board, hk);
+                                    #[cfg(debug_assertions)]
+                                    if !c {
+                                        inf.debug_assert_no_drop_mate1(board, hk);
+                                    }
+                                    c
+                                }
+                                None => can_drop_check_of_kind(board, hk),
+                            };
+                            if can {
                                 need_ply3_on_drop &= !(1u8 << dk);
                             }
                         }
@@ -4044,6 +4120,75 @@ mod s2a_tests {
         assert!(
             total_skipped > 500,
             "expected substantial skips, got {total_skipped}/{total_checks}"
+        );
+    }
+
+    #[test]
+    fn can_drop_mate1_candidate_soundness_and_rem3_parity() {
+        // 1. Pawn drop is always false (uchifuzume forbids 1-ply pawn-drop mate; step piece
+        //    cannot require interposition), whereas Gold drop on 5b IS a 1-ply mate -> true.
+        let mut head_gold = Board::from_sfen("3lkl3/9/4P4/9/9/9/9/9/9 b - 1").unwrap();
+        let info = KingEscapeInfo::build(&head_gold).unwrap();
+        assert!(!info.can_drop_mate1_candidate(&head_gold, HandKind::Pawn));
+        assert!(info.can_drop_mate1_candidate(&head_gold, HandKind::Gold));
+        #[cfg(debug_assertions)]
+        info.debug_assert_no_drop_mate1(&mut head_gold, HandKind::Pawn);
+
+        // 2. Interposition-only slider drop (king boxed in, defender has Lance in hand):
+        //    Rook drop along file 5 requires defender hand -> MUST return true (never skip!).
+        let inter_only = Board::from_sfen("3lkl3/3p1p3/9/9/9/9/9/9/9 b l 1").unwrap();
+        let info2 = KingEscapeInfo::build(&inter_only).unwrap();
+        assert!(info2.can_drop_mate1_candidate(&inter_only, HandKind::Rook));
+        assert!(info2.can_drop_mate1_candidate(&inter_only, HandKind::Lance));
+
+        // 3. Open king (many safe escapes): non-pawn drop cannot cover all escapes -> false,
+        //    verified exhaustively against evasion_needed_hand_mut.
+        let mut open_king = Board::from_sfen("4k4/9/9/9/9/9/9/9/9 b - 1").unwrap();
+        let info3 = KingEscapeInfo::build(&open_king).unwrap();
+        for hk in HandKind::ALL {
+            assert!(
+                !info3.can_drop_mate1_candidate(&open_king, hk),
+                "open king should have no 1-ply drop mate candidate for {hk:?}"
+            );
+            #[cfg(debug_assertions)]
+            info3.debug_assert_no_drop_mate1(&mut open_king, hk);
+        }
+
+        // 4. Exhaustive 2-ply corpus parity over all 7 HandKinds on z076, z027, z144, z038.
+        let corpus_sfens: &[&str] = &[
+            "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+            "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+            "9/9/3n5/2+bl+P1p2/1spk1S3/n4N3/2r2+r3/1+B7/P2N5 b 3G2S2Lgl14p 1",
+            "5n1n1/5+B1g1/4lS3/3S2P2/4+pkp1B/2R3+p2/7r1/5N3/9 b GSN2gs3l14p 1",
+        ];
+        let mut ply1 = Vec::new();
+        let mut ev_real = Vec::new();
+        let mut ev_inter = Vec::new();
+        let mut false_count = 0usize;
+        for &sfen in corpus_sfens {
+            let mut b = Board::from_sfen(sfen).unwrap();
+            crate::movegen::checking_moves_into(&b, &mut ply1);
+            for &mv in &ply1.clone() {
+                let u1 = b.make_move(mv);
+                crate::movegen::evasion_moves_into(&b, &mut ev_real, &mut ev_inter);
+                for &ev in ev_real.iter().chain(ev_inter.iter()).take(3) {
+                    let u2 = b.make_move(ev);
+                    let inf = KingEscapeInfo::build(&b).unwrap();
+                    for hk in HandKind::ALL {
+                        if !inf.can_drop_mate1_candidate(&b, hk) {
+                            false_count += 1;
+                            #[cfg(debug_assertions)]
+                            inf.debug_assert_no_drop_mate1(&mut b, hk);
+                        }
+                    }
+                    b.unmake_move(ev, u2);
+                }
+                b.unmake_move(mv, u1);
+            }
+        }
+        assert!(
+            false_count > 100,
+            "expected >100 proven-safe hand-kind checks, got {false_count}"
         );
     }
 }

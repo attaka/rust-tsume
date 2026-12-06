@@ -2025,4 +2025,97 @@ impl KingEscapeInfo {
             false
         }
     }
+
+    /// Sound O(1) test for ply-3 `atk_cap` widening: returns `false` ONLY when
+    /// it proves that dropping a piece of kind `hk` on `board` (`board.turn == attacker`)
+    /// can NEVER deliver a legal 1-ply mate AND can NEVER require a defender hand
+    /// piece (`Some(Some(def_hk))`) to evade.
+    ///
+    /// - `HandKind::Pawn`: always `false`. By the uchifuzume (打ち歩詰め) rule, a
+    ///   pawn drop that mates in 1 ply is illegal; and because a pawn is a step
+    ///   piece (non-slider), any legal non-mating pawn drop has a non-drop
+    ///   evasion (`Some(None)`), never an interposition-only evasion.
+    /// - Non-pawn `hk`: returns `false` iff every legal drop-check square `to`
+    ///   for `hk` satisfies [`drop_has_king_escape`], which proves a surviving
+    ///   non-drop king move (`evasion_needed_hand_mut == Some(None)`).
+    #[inline]
+    pub(crate) fn can_drop_mate1_candidate(&self, board: &Board, hk: HandKind) -> bool {
+        if hk == HandKind::Pawn {
+            return false;
+        }
+        let mover = board.turn;
+        let opp = mover.opp();
+        let Some(ksq) = board.king_sq(opp) else {
+            return false;
+        };
+        let kind = hk.to_piece_kind();
+        let (squares, len) = drop_check_squares(board, kind, ksq, mover);
+        for &to in &squares[..len] {
+            if !drop_square_ok(board, mover, hk, to) {
+                continue;
+            }
+            if !self.drop_has_king_escape(kind, to) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Debug-only full parallel verification of `can_drop_mate1_candidate == false`:
+    /// verifies every legal drop-check square of `hk` on `board` cannot mate in
+    /// 1 ply and cannot require a defender hand piece (`Some(Some(_))`).
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_assert_no_drop_mate1(&self, board: &mut Board, hk: HandKind) {
+        let mover = board.turn;
+        let opp = mover.opp();
+        let Some(ksq) = board.king_sq(opp) else {
+            return;
+        };
+        if in_check(board, mover) {
+            return;
+        }
+        let kind = hk.to_piece_kind();
+        let (squares, len) = drop_check_squares(board, kind, ksq, mover);
+        if len == 0 {
+            return;
+        }
+        let hand_mut = match mover {
+            Color::Black => &mut board.hand_black[hk as usize],
+            Color::White => &mut board.hand_white[hk as usize],
+        };
+        *hand_mut += 1;
+        for &to in &squares[..len] {
+            if !drop_square_ok(board, mover, hk, to) {
+                continue;
+            }
+            let mv = Move {
+                from: None,
+                to,
+                promote: false,
+                drop_kind: Some(kind),
+            };
+            let u = board.make_move(mv);
+            let needed = evasion_needed_hand_mut(board);
+            board.unmake_move(mv, u);
+            if hk == HandKind::Pawn {
+                // Pawn drop: either uchifuzume (None -> illegal) or non-drop evasion (Some(None)).
+                // A step piece can NEVER require a drop interposition (Some(Some(_))).
+                debug_assert!(
+                    !matches!(needed, Some(Some(_))),
+                    "Pawn drop unexpectedly required defender hand on {to}"
+                );
+            } else {
+                debug_assert_eq!(
+                    needed,
+                    Some(None),
+                    "can_drop_mate1_candidate false negative for {hk:?} on {to} (needed={needed:?})"
+                );
+            }
+        }
+        let hand_mut = match mover {
+            Color::Black => &mut board.hand_black[hk as usize],
+            Color::White => &mut board.hand_white[hk as usize],
+        };
+        *hand_mut -= 1;
+    }
 }
