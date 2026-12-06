@@ -1821,3 +1821,208 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
         }
     }
 }
+
+/// Precomputed king-escape summary for fast, 100%-sound 1-ply mate
+/// pre-filtering at an attacker-to-move position (`board.turn == attacker`),
+/// such as ply 2 inside `check_three_ply_mate`.
+///
+/// Soundness contract:
+/// - `safe_bb` contains only squares adjacent to the defender's king `ksq`
+///   that are neither occupied by a defender piece nor by the attacker's king,
+///   and are NOT attacked by any attacker piece under `occ_xray = occ_all & !bit(ksq)`
+///   (removing `ksq` so slider X-rays through `ksq` are properly treated as
+///   attacking the far side of the king).
+/// - Both [`drop_has_king_escape`] and [`board_move_has_king_escape`] return
+///   `true` ONLY when they prove that at least one square in `safe_bb` remains
+///   a legal king move after the checking move `cmv`. Therefore, `true` implies
+///   `evasion_needed_hand_mut(after_cmv) == Some(None)` (not a 1-ply mate, and
+///   requires zero defender hand pieces to evade).
+pub(crate) struct KingEscapeInfo {
+    attacker: Color,
+    safe_bb: Bb,
+    occ_xray: Bb,
+    atk_diag: Bb,
+    atk_ortho: Bb,
+    atk_lance: Bb,
+    atk_lance_dir: usize,
+}
+
+impl KingEscapeInfo {
+    /// Build a king-escape summary for `board` (`board.turn` is the attacker).
+    /// Returns `None` if the defender has no king on the board.
+    #[inline]
+    pub(crate) fn build(board: &Board) -> Option<Self> {
+        let attacker = board.turn;
+        let defender = attacker.opp();
+        let ksq = board.king_sq(defender)?;
+        let occ_b = board.occ(Color::Black);
+        let occ_w = board.occ(Color::White);
+        let occ_all = occ_b | occ_w;
+        let mut bb = BbBoard {
+            occ: [occ_b, occ_w],
+            kind: [0; 14],
+        };
+        let mut scan = occ_all;
+        while scan != 0 {
+            let sq = scan.trailing_zeros() as Square;
+            scan &= scan - 1;
+            if let Some(p) = board.squares[sq as usize] {
+                bb.kind[p.kind as usize] |= bb_bit(sq);
+            }
+        }
+        let t = bb_tables();
+        let occ_xray = occ_all & !bb_bit(ksq);
+        let mine = bb.occ[attacker as usize];
+        let atk_king = bb.kind[PieceKind::King as usize] & mine;
+        let neigh = t.step_attack[PieceKind::King as usize][defender as usize][ksq as usize]
+            & !bb.occ[defender as usize]
+            & !atk_king;
+        let mut safe_bb: Bb = 0;
+        let mut rem = neigh;
+        while rem != 0 {
+            let sq = rem.trailing_zeros() as Square;
+            rem &= rem - 1;
+            if !square_attacked_bb(&bb, t, sq, attacker, occ_xray) {
+                safe_bb |= bb_bit(sq);
+            }
+        }
+        let atk_diag =
+            (bb.kind[PieceKind::Bishop as usize] | bb.kind[PieceKind::Horse as usize]) & mine;
+        let atk_ortho =
+            (bb.kind[PieceKind::Rook as usize] | bb.kind[PieceKind::Dragon as usize]) & mine;
+        let atk_lance = bb.kind[PieceKind::Lance as usize] & mine;
+        let atk_lance_dir = if attacker == Color::Black { 7 } else { 6 };
+        Some(Self {
+            attacker,
+            safe_bb,
+            occ_xray,
+            atk_diag,
+            atk_ortho,
+            atk_lance,
+            atk_lance_dir,
+        })
+    }
+
+    /// Sound O(1) sufficient condition proving that dropping `pk` on empty
+    /// square `to` cannot be a 1-ply mate AND leaves a non-drop king evasion
+    /// (`evasion_needed_hand_mut == Some(None)`).
+    ///
+    /// Note: if `to` itself is in `safe_bb`, `to` is not in `drop_atk` (a piece
+    /// does not attack its own square) and no existing attacker piece defends
+    /// `to` under `occ_xray` (adding a piece on `to` can only block rays, never
+    /// open them), so the defender king can legally capture on `to`.
+    #[inline]
+    pub(crate) fn drop_has_king_escape(&self, pk: PieceKind, to: Square) -> bool {
+        if self.safe_bb == 0 {
+            return false;
+        }
+        let t = bb_tables();
+        let occ_after = self.occ_xray | bb_bit(to);
+        let drop_atk = attacks_from(t, pk, self.attacker, to, occ_after);
+        (self.safe_bb & !drop_atk) != 0
+    }
+
+    /// Sound O(1) sufficient condition proving that moving an attacker piece
+    /// from `from_sq` to `to` (resulting in piece kind `new_pk`) cannot be a
+    /// 1-ply mate AND leaves a non-drop king evasion
+    /// (`evasion_needed_hand_mut == Some(None)`).
+    #[inline]
+    pub(crate) fn board_move_has_king_escape(
+        &self,
+        from_sq: Square,
+        to: Square,
+        new_pk: PieceKind,
+    ) -> bool {
+        if self.safe_bb == 0 {
+            return false;
+        }
+        let t = bb_tables();
+        let occ_after = (self.occ_xray & !bb_bit(from_sq)) | bb_bit(to);
+        let moved_atk = attacks_from(t, new_pk, self.attacker, to, occ_after);
+        // Defender king may never capture the attacker's king if it moved into `safe_bb`.
+        let king_mask = if new_pk == PieceKind::King {
+            bb_bit(to)
+        } else {
+            0
+        };
+        let mut cand = self.safe_bb & !moved_atk & !king_mask;
+        if cand == 0 {
+            return false;
+        }
+        let excl = bb_bit(from_sq) | bb_bit(to);
+        let diag = self.atk_diag & !excl;
+        let ortho = self.atk_ortho & !excl;
+        let lance = self.atk_lance & !excl;
+        let (ff, fr) = (file_of(from_sq), rank_of(from_sq));
+        while cand != 0 {
+            let sq = cand.trailing_zeros() as Square;
+            cand &= cand - 1;
+            if sq == from_sq {
+                // `from_sq` was already unattacked by every other attacker piece
+                // (since `from_sq ∈ safe_bb`), and vacating `from_sq` cannot
+                // uncover a slider ray onto `from_sq` itself.
+                return true;
+            }
+            let df = ff - file_of(sq);
+            let dr = fr - rank_of(sq);
+            let dir_opt = if df == 0 {
+                if dr < 0 {
+                    Some(6)
+                } else {
+                    Some(7)
+                }
+            } else if dr == 0 {
+                if df < 0 {
+                    Some(4)
+                } else {
+                    Some(5)
+                }
+            } else if df.abs() == dr.abs() {
+                match (df < 0, dr < 0) {
+                    (true, true) => Some(0),
+                    (false, true) => Some(1),
+                    (true, false) => Some(2),
+                    (false, false) => Some(3),
+                }
+            } else {
+                None
+            };
+            let Some(dir) = dir_opt else {
+                // Not aligned with `from_sq`, so vacating `from_sq` cannot
+                // uncover any sliding attack onto `sq`.
+                return true;
+            };
+            let ray = ray_attacks(t, sq, dir, occ_after);
+            let discovered = if dir < 4 {
+                (ray & diag) != 0
+            } else {
+                (ray & ortho) != 0 || (dir == self.atk_lance_dir && (ray & lance) != 0)
+            };
+            if !discovered {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Unified move check for a legal checking move `cmv` on `board`
+    /// (`board.turn == attacker`).
+    #[inline]
+    pub(crate) fn move_has_king_escape(&self, board: &Board, cmv: Move) -> bool {
+        if let Some(from_sq) = cmv.from {
+            let Some(orig) = board.squares[from_sq as usize] else {
+                return false;
+            };
+            let new_pk = if cmv.promote {
+                orig.kind.promoted().unwrap_or(orig.kind)
+            } else {
+                orig.kind
+            };
+            self.board_move_has_king_escape(from_sq, cmv.to, new_pk)
+        } else if let Some(pk) = cmv.drop_kind {
+            self.drop_has_king_escape(pk, cmv.to)
+        } else {
+            false
+        }
+    }
+}
