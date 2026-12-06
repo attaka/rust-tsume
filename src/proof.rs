@@ -1830,6 +1830,7 @@ fn verify_dag_strict_impl(
     }))
 }
 
+#[allow(dead_code)]
 pub(crate) type DagHintMap = HashMap<ExactBoardKey, DagNodeHint>;
 
 /// Integrated single-pass strict certificate verification, upper-bound
@@ -1847,6 +1848,7 @@ pub fn verify_proof_dag_strict(
 
 /// Integrated single-pass strict certificate verification, upper-bound /
 /// PV extraction, and interior node hint indexing on a [`ProofDag`].
+#[allow(dead_code)]
 pub(crate) fn verify_and_index_proof_dag_strict(
     board: &Board,
     dag: &ProofDag,
@@ -1868,158 +1870,146 @@ pub(crate) struct DagNodeHint {
     pub attack_move: Option<Move>,
 }
 
-/// Traverse a verified [`ProofDag`] once from `board` under [`Control`] and
-/// map every reachable [`ExactBoardKey`] to its forced-mate `exact_plies`,
+/// Traverse a strictly verified [`ProofDag`] from `board` under [`Control`] and
+/// map reachable [`ExactBoardKey`]s to their forced-mate `exact_plies`,
 /// `ProofId`, and (at attacker nodes) `attack_move` hint.
-#[allow(dead_code)]
+///
+/// Algorithm (Phase SH-7 Fix A):
+/// 1. Bottom-up $O(|V| + |E|)$ pass computes `dag_plies[pid]` on the DAG
+///    structure itself (rejecting cycles and out-of-bounds `ProofId`s).
+///    Because callers only pass strictly verified `ProofDag`s (where
+///    `check_proof_dag_for_controlled` proved 1-to-1 legal reply coverage at
+///    every reachable `(pid, b)`, and `StrictHandEnvelope` guarantees identical
+///    legal move sets across all covered hands), `dag_plies[pid]` is invariant
+///    and equals the exact forced-mate plies for every covered hand.
+/// 2. Breadth-first (BFS) traversal from `(dag.root, board)` registers shallow
+///    root-adjacent nodes and all top-level defence branches first, capped at
+///    `MAX_INDEX_HINTS = 32_768` so `StrictHandEnvelope`-compressed DAGs (like
+///    `z147`) never explode RAM while `z063`/`z086` retain full shallow guidance.
 pub(crate) fn index_proof_dag_controlled(
     board: &Board,
     dag: &ProofDag,
     attacker: Color,
     ctl: &mut Control,
 ) -> Result<Option<HashMap<ExactBoardKey, DagNodeHint>>, StopReason> {
-    #[allow(clippy::too_many_arguments)]
-    fn rec(
-        board: &Board,
+    const MAX_INDEX_HINTS: usize = 32_768;
+    const MAX_BFS_VISITED: usize = 65_536;
+
+    fn compute_dag_plies(
         id: ProofId,
         dag: &ProofDag,
-        attacker: Color,
-        visiting: &mut [bool],
-        memo: &mut HashMap<(ProofId, ExactBoardKey), Option<usize>>,
-        hints: &mut HashMap<ExactBoardKey, DagNodeHint>,
-        ctl: &mut Control,
-    ) -> Result<Option<usize>, StopReason> {
-        ctl.step()?;
+        state: &mut [u8],
+        plies: &mut [usize],
+    ) -> Option<usize> {
         let idx = id.0 as usize;
-        if idx >= dag.nodes.len() || visiting[idx] {
-            return Ok(None);
+        if idx >= dag.nodes.len() {
+            return None;
         }
-        let bkey = ExactBoardKey::from_board(board);
-        let mkey = (id, bkey);
-        if let Some(&cached) = memo.get(&mkey) {
-            return Ok(cached);
+        if state[idx] == 2 {
+            return Some(plies[idx]);
         }
-        visiting[idx] = true;
-        let computed: Result<Option<(usize, Option<Move>)>, StopReason> = match &dag.nodes[idx] {
-            ProofDagNode::Mated => {
-                if board.turn == attacker.opp()
-                    && in_check(board, board.turn)
-                    && legal_moves(board).is_empty()
-                {
-                    Ok(Some((0, None)))
-                } else {
-                    Ok(None)
-                }
-            }
-            ProofDagNode::Attack { mv, child } => {
-                if board.turn != attacker || !checking_moves(board).contains(mv) {
-                    Ok(None)
-                } else if let Some(sub) = rec(
-                    &board.apply(*mv),
-                    *child,
-                    dag,
-                    attacker,
-                    visiting,
-                    memo,
-                    hints,
-                    ctl,
-                )? {
-                    Ok(Some((1 + sub, Some(*mv))))
-                } else {
-                    Ok(None)
-                }
-            }
+        if state[idx] == 1 {
+            return None;
+        }
+        state[idx] = 1;
+        let p = match &dag.nodes[idx] {
+            ProofDagNode::Mated => 0,
+            ProofDagNode::Attack { child, .. } => 1 + compute_dag_plies(*child, dag, state, plies)?,
             ProofDagNode::Defend { replies } => {
-                if board.turn != attacker.opp() {
-                    Ok(None)
-                } else {
-                    let legal = legal_moves(board);
-                    if legal.is_empty() {
-                        if in_check(board, board.turn) {
-                            Ok(Some((0, None)))
-                        } else {
-                            Ok(None)
-                        }
-                    } else if replies.len() != legal.len() {
-                        Ok(None)
-                    } else {
-                        let mut max_sub = 0usize;
-                        let mut seen = Vec::with_capacity(replies.len());
-                        let mut ok = true;
-                        for (mv, sub_id) in replies {
-                            if !legal.contains(mv) || seen.contains(mv) {
-                                ok = false;
-                                break;
-                            }
-                            seen.push(*mv);
-                            let Some(sub) = rec(
-                                &board.apply(*mv),
-                                *sub_id,
-                                dag,
-                                attacker,
-                                visiting,
-                                memo,
-                                hints,
-                                ctl,
-                            )?
-                            else {
-                                ok = false;
-                                break;
-                            };
-                            if sub > max_sub {
-                                max_sub = sub;
-                            }
-                        }
-                        if ok {
-                            Ok(Some((1 + max_sub, None)))
-                        } else {
-                            Ok(None)
-                        }
+                if replies.is_empty() {
+                    return None;
+                }
+                let mut max_sub = 0usize;
+                for &(_, sub_id) in replies {
+                    let s = compute_dag_plies(sub_id, dag, state, plies)?;
+                    if s > max_sub {
+                        max_sub = s;
                     }
                 }
+                1 + max_sub
             }
         };
-        visiting[idx] = false;
-        let res = computed?;
-        let exact = res.map(|(p, mv)| {
-            hints
-                .entry(bkey)
-                .and_modify(|cur| {
-                    if p < cur.exact_plies {
-                        *cur = DagNodeHint {
-                            exact_plies: p,
-                            proof_id: id,
-                            attack_move: mv,
-                        };
-                    }
-                })
-                .or_insert(DagNodeHint {
-                    exact_plies: p,
-                    proof_id: id,
-                    attack_move: mv,
-                });
-            p
-        });
-        memo.insert(mkey, exact);
-        Ok(exact)
+        state[idx] = 2;
+        plies[idx] = p;
+        Some(p)
     }
 
-    let mut visiting = vec![false; dag.nodes.len()];
-    let mut memo = HashMap::new();
-    let mut hints = HashMap::new();
-    match rec(
-        board,
-        dag.root,
-        dag,
-        attacker,
-        &mut visiting,
-        &mut memo,
-        &mut hints,
-        ctl,
-    )? {
-        Some(_) => Ok(Some(hints)),
-        None => Ok(None),
+    let mut state = vec![0u8; dag.nodes.len()];
+    let mut dag_plies = vec![0usize; dag.nodes.len()];
+    if compute_dag_plies(dag.root, dag, &mut state, &mut dag_plies).is_none() {
+        return Ok(None);
     }
+
+    let mut hints: HashMap<ExactBoardKey, DagNodeHint> = HashMap::new();
+    let mut visited: HashSet<(ProofId, ExactBoardKey)> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(ProofId, Board)> = std::collections::VecDeque::new();
+    let root_bkey = ExactBoardKey::from_board(board);
+    visited.insert((dag.root, root_bkey));
+    queue.push_back((dag.root, board.clone()));
+
+    while let Some((id, b)) = queue.pop_front() {
+        ctl.step()?;
+        let idx = id.0 as usize;
+        let p = dag_plies[idx];
+        let bkey = ExactBoardKey::from_board(&b);
+        let attack_move = match &dag.nodes[idx] {
+            ProofDagNode::Mated => {
+                if b.turn != attacker.opp() {
+                    return Ok(None);
+                }
+                None
+            }
+            ProofDagNode::Attack { mv, child } => {
+                if b.turn != attacker {
+                    return Ok(None);
+                }
+                if visited.len() < MAX_BFS_VISITED {
+                    let nb = b.apply(*mv);
+                    let nbkey = ExactBoardKey::from_board(&nb);
+                    if visited.insert((*child, nbkey)) {
+                        queue.push_back((*child, nb));
+                    }
+                }
+                Some(*mv)
+            }
+            ProofDagNode::Defend { replies } => {
+                if b.turn != attacker.opp() {
+                    return Ok(None);
+                }
+                for &(mv, sub_id) in replies {
+                    if visited.len() >= MAX_BFS_VISITED {
+                        break;
+                    }
+                    let nb = b.apply(mv);
+                    let nbkey = ExactBoardKey::from_board(&nb);
+                    if visited.insert((sub_id, nbkey)) {
+                        queue.push_back((sub_id, nb));
+                    }
+                }
+                None
+            }
+        };
+        hints
+            .entry(bkey)
+            .and_modify(|cur| {
+                if p < cur.exact_plies {
+                    *cur = DagNodeHint {
+                        exact_plies: p,
+                        proof_id: id,
+                        attack_move,
+                    };
+                }
+            })
+            .or_insert(DagNodeHint {
+                exact_plies: p,
+                proof_id: id,
+                attack_move,
+            });
+        if hints.len() >= MAX_INDEX_HINTS {
+            break;
+        }
+    }
+    Ok(Some(hints))
 }
 
 /// Copy a rooted sub-DAG from `src` (`src_id`) into `out`, preserving node
@@ -2515,6 +2505,84 @@ mod strict_hand_envelope_audit_tests {
         assert_eq!(
             overflow.get(&(id, ExactBoardKey::from_board(&board))),
             Some(&Some((mv, ProofDag::MATED_ID)))
+        );
+    }
+
+    #[test]
+    fn strict_hand_envelope_dag_plies_invariant_matches_independent_covering() {
+        // Verify on a StrictHandEnvelope-compressed ProofDag (z147) that
+        // `index_proof_dag_controlled` (bottom-up `dag_plies` + BFS) agrees
+        // with independent `verify_proof_dag_covering` on every sampled node
+        // including shared ProofIds reached under distinct defender hands.
+        let board = Board::from_sfen("9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1").unwrap();
+        let res = crate::engine::solve_with_engine(
+            &board,
+            &crate::engine::EngineConfig {
+                kind: crate::engine::EngineKind::ShRust,
+                tt_mb: 32,
+                visit_budget: 2_000_000,
+                timeout_ms: Some(10_000),
+                verify_independently: true,
+                ..crate::engine::EngineConfig::default()
+            },
+        );
+        assert_eq!(res.verdict, crate::engine::EngineVerdict::Mate);
+        let dag = res.proof_dag.expect("z147 ProofDag");
+        assert_eq!(
+            check_proof_dag_for_controlled(&board, &dag, board.turn, &mut Control::unlimited()),
+            Ok(true)
+        );
+        let hints = index_proof_dag_controlled(&board, &dag, board.turn, &mut Control::unlimited())
+            .unwrap()
+            .expect("BFS index must succeed");
+        assert!(!hints.is_empty());
+        assert!(hints.len() <= 32_768);
+
+        // Replay BFS up to 64 reachable states and verify `hint.exact_plies`
+        // equals independent `verify_proof_dag_covering` on the sub-DAG rooted
+        // at `hint.proof_id`.
+        let mut q = std::collections::VecDeque::new();
+        let mut seen = HashSet::new();
+        q.push_back((dag.root, board.clone()));
+        seen.insert((dag.root, ExactBoardKey::from_board(&board)));
+        let mut checked = 0usize;
+        while let Some((pid, b)) = q.pop_front() {
+            if checked >= 64 {
+                break;
+            }
+            let bkey = ExactBoardKey::from_board(&b);
+            if let Some(h) = hints.get(&bkey) {
+                let sub = dag.extract_subgraph(h.proof_id).expect("acyclic subgraph");
+                let vp = verify_proof_dag_covering(&b, &sub, board.turn, &mut Control::unlimited())
+                    .unwrap()
+                    .expect("sub-DAG must independently cover board");
+                assert_eq!(
+                    h.exact_plies, vp.upper_bound,
+                    "dag_plies must equal independent covering upper_bound"
+                );
+                checked += 1;
+            }
+            match &dag.nodes[pid.0 as usize] {
+                ProofDagNode::Mated => {}
+                ProofDagNode::Attack { mv, child } => {
+                    let nb = b.apply(*mv);
+                    if seen.insert((*child, ExactBoardKey::from_board(&nb))) {
+                        q.push_back((*child, nb));
+                    }
+                }
+                ProofDagNode::Defend { replies } => {
+                    for &(mv, cid) in replies.iter().take(4) {
+                        let nb = b.apply(mv);
+                        if seen.insert((cid, ExactBoardKey::from_board(&nb))) {
+                            q.push_back((cid, nb));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked >= 32,
+            "must verify at least 32 reachable DAG states"
         );
     }
 }

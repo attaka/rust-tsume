@@ -35,14 +35,17 @@ use crate::proof::{
 };
 use crate::solver::{verify_pv, verify_pv_excl};
 use crate::tt_dfpn::{
-    adjust_atk_hand_back_or, adjust_packed_hand_forward, hand_geq, pack_hand, pack_move,
-    unpack_hand, unpack_move, MAX_HAND,
+    adjust_atk_hand_back_or, adjust_packed_hand_forward, extract_disproof_certificate_guided,
+    hand_geq, pack_hand, pack_move, unpack_hand, unpack_move, verify_disproof_certificate,
+    MAX_HAND,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SH_INF: u16 = i16::MAX as u16; // 32767, matches shtsume INFINATE = SHRT_MAX
+const SH_PRE_DISPROOF_MAX: u16 = 1024; // matches shtsume PRE_DISPROOF_MAX for sound GHI dn-inflation serialization
 const SH_MAX_DEPTH: u16 = 2000;
 const MAX_EXTRACT_DEPTH: usize = 2048;
 
@@ -55,6 +58,12 @@ const FLAG_GEN_MASK: u8 = 0x1F << FLAG_GEN_SHIFT;
 const CLUSTER_WAYS: usize = 8;
 
 static REUSABLE_SH_TT: Mutex<Option<(usize, ShFlatTt)>> = Mutex::new(None);
+
+/// Release the cached `ShFlatTt` buffer (e.g., before allocating Phase S `BoundedTt`).
+pub fn clear_reusable_sh_tt() {
+    let mut pool = REUSABLE_SH_TT.lock().unwrap_or_else(|e| e.into_inner());
+    *pool = None;
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ShTData {
@@ -503,12 +512,44 @@ fn and_child_better(a: &ShChild, b: &ShChild) -> bool {
     a.tdata.sh > b.tdata.sh
 }
 
+/// Sound attacker proof-hand at a checkmated AND leaf (mirrors `shtsume::proof_koma`):
+/// any piece kind the defender currently lacks (`cur_def[k] == 0`) must retain
+/// `cur_atk[k]` in the proof hand so a later `SUPER_TSUMI` lookup with fewer attacker
+/// pieces (and therefore a defender piece available to interpose) cannot falsely hit.
+#[inline]
+fn proof_hand_at_mated(board: &Board, attacker: Color) -> [u8; 7] {
+    let cur_atk = board.hand(attacker);
+    let cur_def = board.hand(attacker.opp());
+    let mut need = [0u8; 7];
+    for k in 0..7 {
+        if cur_def[k] == 0 {
+            need[k] = cur_atk[k];
+        }
+    }
+    need
+}
+
+/// Sound attacker proof-hand clamping at a proven AND node (mirrors `shtsume::proof_koma_and`):
+/// if the defender currently lacks piece kind `k`, require `atk_need[k] = cur_atk[k]` so
+/// `SUPER_TSUMI` never matches a position where the defender gained a new interposition piece.
+#[inline]
+fn clamp_proof_hand_for_def_zero(board: &Board, attacker: Color, atk_need: &mut [u8; 7]) {
+    let cur_atk = board.hand(attacker);
+    let cur_def = board.hand(attacker.opp());
+    for k in 0..7 {
+        if cur_def[k] == 0 {
+            atk_need[k] = cur_atk[k];
+        }
+    }
+}
+
 pub(crate) struct ShRustSolver {
     tt: ShFlatTt,
     attacker: Color,
     nodes: u64,
     visit_budget: u64,
     deadline: Option<Instant>,
+    stop: Option<Arc<AtomicBool>>,
     aborted: bool,
     path: Vec<u64>,
     path_cnt: [u16; 256],
@@ -532,6 +573,7 @@ impl ShRustSolver {
             nodes: 0,
             visit_budget,
             deadline,
+            stop: None,
             aborted: false,
             path: Vec::with_capacity(256),
             path_cnt: [0; 256],
@@ -570,6 +612,12 @@ impl ShRustSolver {
             return true;
         }
         if (self.nodes & 255) == 0 {
+            if let Some(ref flag) = self.stop {
+                if flag.load(Ordering::Relaxed) {
+                    self.aborted = true;
+                    return true;
+                }
+            }
             if let Some(dl) = self.deadline {
                 if Instant::now() >= dl {
                     self.aborted = true;
@@ -885,17 +933,17 @@ impl ShRustSolver {
         let cur_mkey = pack_hand(board.hand(self.attacker));
         evasion_moves_into(board, &mut self.scratch_a, &mut self.scratch_b);
         if self.scratch_a.is_empty() && self.scratch_b.is_empty() {
-            let zero_mk = pack_hand(&[0u8; 7]);
+            let mated_mk = pack_hand(&proof_hand_at_mated(board, self.attacker));
             self.tt.store(
                 board.board_hash,
                 board.board_hash2,
                 false,
-                zero_mk,
+                mated_mk,
                 ShTData::TSUMI,
                 None,
                 depth as i16,
             );
-            return (ShTData::TSUMI, zero_mk, false);
+            return (ShTData::TSUMI, mated_mk, false);
         }
 
         // Phase SH-5b: Sound zero-allocation delayed interposition collapsing.
@@ -985,7 +1033,7 @@ impl ShRustSolver {
                 }
             }
         }
-        let def_end = self.deferred_pool.len();
+        let mut def_end = self.deferred_pool.len();
         let mut def_cursor = def_start;
         let total_moves = (self.child_pool.len() - start) + (def_end - def_start);
 
@@ -1041,6 +1089,34 @@ impl ShRustSolver {
                 continue;
             }
 
+            // Sound GHI dn-inflation serialization (mirrors shtsume's PRE_DISPROOF_MAX
+            // collapsing): when multiple unproven evasions ping-pong and inflate `dn`,
+            // defer the 2nd-best unproven evasion to `deferred_pool` so `best` is driven
+            // to completion first. The deferred evasion is guaranteed to be awakened and
+            // proven before `pn == 0` can ever be returned.
+            if !has_nomate
+                && live_pn >= 2
+                && children[best_i].tdata.pn > 0
+                && children[best_i].tdata.dn > SH_PRE_DISPROOF_MAX
+            {
+                let mut sec_i: Option<usize> = None;
+                for (i, c) in children.iter().enumerate() {
+                    if i != best_i
+                        && c.tdata.pn > 0
+                        && c.tdata.dn > 0
+                        && sec_i.is_none_or(|si| and_child_better(c, &children[si]))
+                    {
+                        sec_i = Some(i);
+                    }
+                }
+                if let Some(si) = sec_i {
+                    let deferred_mv = self.child_pool.swap_remove(start + si).mv;
+                    self.deferred_pool.push(deferred_mv);
+                    def_end = self.deferred_pool.len();
+                    continue;
+                }
+            }
+
             let best = children[best_i];
             let defer_pen: u16 = 0;
             let (pn_agg, pcnt) = if has_nomate {
@@ -1078,6 +1154,7 @@ impl ShRustSolver {
                             }
                         }
                     }
+                    clamp_proof_hand_for_def_zero(board, self.attacker, &mut atk_need);
                     let pk = pack_hand(&atk_need);
                     self.tt
                         .store(bh1, bh2, false, pk, cur_td, None, depth as i16);
@@ -1184,6 +1261,11 @@ impl ShRustSolver {
         for &mv in &checks {
             let undo = board.make_move(mv);
             let mated = is_mated(board);
+            let child_need = if mated {
+                proof_hand_at_mated(board, self.attacker)
+            } else {
+                [0u8; 7]
+            };
             board.unmake_move(mv, undo);
             if mated {
                 let need = adjust_atk_hand_back_or(
@@ -1193,7 +1275,7 @@ impl ShRustSolver {
                     } else {
                         None
                     },
-                    [0u8; 7],
+                    child_need,
                 );
                 let pk = pack_hand(&need);
                 self.tt.store(
@@ -1319,8 +1401,8 @@ impl ShRustSolver {
         let (mut evs, inter) = evasion_moves(board);
         evs.extend(inter);
         if evs.is_empty() {
-            let zero_mk = pack_hand(&[0u8; 7]);
-            return Some((0, zero_mk));
+            let mated_mk = pack_hand(&proof_hand_at_mated(board, self.attacker));
+            return Some((0, mated_mk));
         }
 
         let mut max_sh = 0u16;
@@ -1368,6 +1450,7 @@ impl ShRustSolver {
         }
 
         let total_sh = max_sh.saturating_add(1);
+        clamp_proof_hand_for_def_zero(board, self.attacker, &mut atk_need);
         let pk = pack_hand(&atk_need);
         self.tt.store(
             board.board_hash,
@@ -1723,6 +1806,7 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
         nodes: 0,
         visit_budget: cfg.visit_budget,
         deadline,
+        stop: cfg.stop.clone(),
         aborted: false,
         path: Vec::with_capacity(256),
         path_cnt: [0; 256],
@@ -1766,15 +1850,16 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
     } else {
         match raw_verdict {
             EngineVerdict::Mate => {
-                let mut ext_ctl = Control::new(None, deadline, Some(4_000_000));
+                let stop_ref = cfg.stop.as_deref();
+                let mut ext_ctl = Control::new(stop_ref, deadline, Some(4_000_000));
                 let cert = match solver.extract_proof_dag(board, &mut ext_ctl) {
                     Ok(Some((dag, _))) => {
-                        let mut chk_ctl = Control::new(None, deadline, Some(4_000_000));
+                        let mut chk_ctl = Control::new(stop_ref, deadline, Some(4_000_000));
                         let strict_ok =
                             check_proof_dag_for_controlled(board, &dag, board.turn, &mut chk_ctl)
                                 .unwrap_or(false);
                         let cov = if strict_ok {
-                            let mut cov_ctl = Control::new(None, deadline, Some(4_000_000));
+                            let mut cov_ctl = Control::new(stop_ref, deadline, Some(4_000_000));
                             verify_proof_dag_covering(board, &dag, board.turn, &mut cov_ctl)
                                 .ok()
                                 .flatten()
@@ -1787,7 +1872,10 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
                 };
                 if let Some((dag, vp)) = cert {
                     let extracted_pv = solver.extract_pv(board);
-                    let base_pv = if !extracted_pv.is_empty() && verify_pv(board, &extracted_pv) {
+                    let base_pv = if !extracted_pv.is_empty()
+                        && verify_pv(board, &extracted_pv)
+                        && (vp.pv.is_empty() || extracted_pv.len() <= vp.pv.len())
+                    {
                         extracted_pv
                     } else {
                         vp.pv
@@ -1826,8 +1914,44 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
                     (EngineVerdict::Unknown, false, Vec::new(), None, None)
                 }
             }
-            EngineVerdict::NoMate => (EngineVerdict::Unknown, false, Vec::new(), None, None),
-            EngineVerdict::Unknown => (EngineVerdict::Unknown, false, Vec::new(), None, None),
+            EngineVerdict::NoMate | EngineVerdict::Unknown
+                if !solver.aborted && (td.dn == 0 || td.pn >= SH_INF - 1) =>
+            {
+                // Independent DisproofCertificate extraction + replay verification.
+                // Covers both clean `dn == 0` disproofs and repetition/loop-saturated
+                // `pn >= SH_INF - 1` / `hd == true` candidates (such as `met-nomate-2`):
+                // `verify_disproof_certificate` replays real board transitions with zero TT
+                // reliance and admits only closed defender strategies covering 100% of
+                // legal attacker checks. Any failure degrades cleanly to `Unknown`.
+                let stop_ref = cfg.stop.as_deref();
+                let attacker = solver.attacker;
+                let mut ext_ctl = Control::new(stop_ref, deadline, Some(500_000));
+                let cert_ok = match extract_disproof_certificate_guided(board, &mut ext_ctl, |b| {
+                    let mk = pack_hand(b.hand(attacker));
+                    let (etd, _, _, _) = solver.tt.lookup(b.board_hash, b.board_hash2, true, mk, 0);
+                    if etd.dn == 0 && etd.pn > 0 {
+                        0
+                    } else if etd.pn == 0 {
+                        u32::MAX
+                    } else {
+                        (u32::from(SH_INF.saturating_sub(etd.pn)) << 16) | u32::from(etd.dn)
+                    }
+                }) {
+                    Ok(Some(cert)) => {
+                        let mut ver_ctl = Control::new(stop_ref, deadline, Some(2_000_000));
+                        verify_disproof_certificate(board, &cert, &mut ver_ctl).unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                if cert_ok {
+                    (EngineVerdict::NoMate, true, Vec::new(), None, None)
+                } else {
+                    (EngineVerdict::Unknown, false, Vec::new(), None, None)
+                }
+            }
+            EngineVerdict::NoMate | EngineVerdict::Unknown => {
+                (EngineVerdict::Unknown, false, Vec::new(), None, None)
+            }
         }
     };
 
@@ -1849,5 +1973,69 @@ pub fn solve_sh_rust(board: &Board, cfg: &EngineConfig) -> EngineResult {
         verified,
         proof_dag,
         proven_bound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineKind;
+
+    fn sh_verified_cfg() -> EngineConfig {
+        EngineConfig {
+            kind: EngineKind::ShRust,
+            tt_mb: 32,
+            visit_budget: 20_000_000,
+            timeout_ms: Some(10_000),
+            search_level: 0,
+            proof_only: false,
+            verify_independently: true,
+            stop: None,
+        }
+    }
+
+    #[test]
+    fn sh_rust_certifies_z087_z162_z045_and_nomate_corpus() {
+        let cfg = sh_verified_cfg();
+        for (name, sfen, expected) in [
+            (
+                "z087",
+                "6knl/4+B4/5S1pp/7+b1/7P1/8N/9/9/9 b SL2r4g2s2n2l15p 1",
+                EngineVerdict::Mate,
+            ),
+            (
+                "z162",
+                "3B5/6+P2/4PS3/9/4+B1pnL/3G1Lk2/2p4pS/4S4/4S4 b P2r3g3n2l12p 1",
+                EngineVerdict::Mate,
+            ),
+            (
+                "z045",
+                "b1kgp4/p1p6/n4S3/1+R7/N+pS6/1N7/9/9/9 b Br3g2sn4l14p 1",
+                EngineVerdict::Mate,
+            ),
+            (
+                "met-nomate-1",
+                "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+                EngineVerdict::NoMate,
+            ),
+            (
+                "met-nomate-2",
+                "6R+P1/8k/7sp/9/9/9/9/9/9 b r2b4g3s4n4l16p 1",
+                EngineVerdict::NoMate,
+            ),
+        ] {
+            let board = Board::from_sfen(sfen).unwrap();
+            let res = solve_sh_rust(&board, &cfg);
+            assert_eq!(
+                res.verdict, expected,
+                "{name}: expected {expected:?}, got {:?} (raw={:?}, nodes={})",
+                res.verdict, res.raw_verdict, res.nodes
+            );
+            assert!(res.verified, "{name}: must be independently verified");
+            if expected == EngineVerdict::Mate {
+                assert!(res.proof_dag.is_some(), "{name}: must carry ProofDag");
+                assert!(!res.pv.is_empty(), "{name}: must carry verified PV");
+            }
+        }
     }
 }

@@ -180,11 +180,12 @@ fn main() {
                 ),
             }
         }
-        "sh-rust" | "sh-native" => {
-            let kind = if engine_name == "sh-native" {
-                EngineKind::ShNative
-            } else {
-                EngineKind::ShRust
+        "sh-rust" | "sh-native" | "hybrid" | "cooperative" => {
+            let kind = match engine_name.as_str() {
+                "sh-native" => EngineKind::ShNative,
+                "hybrid" => EngineKind::Hybrid,
+                "cooperative" => EngineKind::Cooperative,
+                _ => EngineKind::ShRust,
             };
             let verify_independently = mode_name != "proof_only";
             let cfg = EngineConfig {
@@ -195,6 +196,7 @@ fn main() {
                 search_level,
                 proof_only: mode_name == "proof_only",
                 verify_independently,
+                stop: None,
             };
             let t0 = Instant::now();
             let res = solve_with_engine(&board, &cfg);
@@ -204,6 +206,7 @@ fn main() {
             let has_dag = res.proof_dag.is_some();
             if mode_name == "full" && res.verdict == EngineVerdict::Mate && res.verified && has_dag
             {
+                rust_tsume::sh_rust::clear_reusable_sh_tt();
                 if let Some(ub) = bound {
                     let mut bounds = SharedBounds::new(board.turn, true);
                     let mut min_ctl = Control::new(None, Some(deadline), Some(visit_budget));

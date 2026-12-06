@@ -10,8 +10,8 @@ use crate::dfpn::{gen_moves, INF};
 use crate::movegen::{checking_moves, in_check, is_mated};
 use crate::piece::{Color, Piece};
 use crate::proof::{
-    check_proof_dag_for_controlled, copy_subdag_into, verify_and_index_proof_dag_strict,
-    verify_proof_dag_strict, ExactBoardKey, Proof, ProofDag, ProofId,
+    check_proof_dag_for_controlled, copy_subdag_into, index_proof_dag_controlled,
+    verify_proof_dag_covering, ExactBoardKey, Proof, ProofDag, ProofId,
 };
 use crate::solver::verify_pv_for;
 use std::collections::{HashMap, HashSet};
@@ -1857,31 +1857,43 @@ pub fn minimize_strict_mate_with_bounds(
     let use_guidance = policy == MinimizationPolicy::ProofDagGuided;
 
     if let Some(cand) = initial_proof {
-        let verified = if use_guidance {
-            verify_and_index_proof_dag_strict(board, cand, attacker, ctl)
-                .map(|opt| opt.map(|(vp, hints)| (vp, Some(hints))))
-        } else {
-            verify_proof_dag_strict(board, cand, attacker, ctl).map(|opt| opt.map(|vp| (vp, None)))
-        };
-        match verified {
-            Ok(Some((vp, hints_opt))) if vp.upper_bound <= norm_ub && vp.upper_bound >= 1 => {
-                best_plies = if vp.upper_bound.is_multiple_of(2) {
-                    vp.upper_bound - 1
-                } else {
-                    vp.upper_bound
-                };
-                best_pv = Some(vp.pv);
-                best_proof = Some(Arc::clone(cand));
-                if let Some(hints) = hints_opt {
-                    for (k, h) in hints {
-                        bounds.record_proven(
-                            k,
-                            MateLen::from_plies(h.exact_plies),
-                            Some((Arc::clone(cand), h.proof_id, h.attack_move)),
-                        );
+        match check_proof_dag_for_controlled(board, cand, attacker, ctl) {
+            Ok(true) => match verify_proof_dag_covering(board, cand, attacker, ctl) {
+                Ok(Some(vp)) if vp.upper_bound <= norm_ub && vp.upper_bound >= 1 => {
+                    best_plies = if vp.upper_bound.is_multiple_of(2) {
+                        vp.upper_bound - 1
+                    } else {
+                        vp.upper_bound
+                    };
+                    best_pv = Some(vp.pv);
+                    best_proof = Some(Arc::clone(cand));
+                    if use_guidance {
+                        if let Ok(Some(hints)) =
+                            index_proof_dag_controlled(board, cand, attacker, ctl)
+                        {
+                            for (k, h) in hints {
+                                bounds.record_proven(
+                                    k,
+                                    MateLen::from_plies(h.exact_plies),
+                                    Some((Arc::clone(cand), h.proof_id, h.attack_move)),
+                                );
+                            }
+                        }
                     }
                 }
-            }
+                Err(r) => {
+                    stats.disproof_entries = bounds.disproof_entries();
+                    stats.proof_entries = bounds.proof_entries();
+                    return ShortestOutcome::Incomplete {
+                        best_plies,
+                        best_pv,
+                        best_proof,
+                        stop_reason: Some(r),
+                        stats,
+                    };
+                }
+                _ => {}
+            },
             Err(r) => {
                 stats.disproof_entries = bounds.disproof_entries();
                 stats.proof_entries = bounds.proof_entries();
@@ -1893,7 +1905,7 @@ pub fn minimize_strict_mate_with_bounds(
                     stats,
                 };
             }
-            _ => {}
+            Ok(false) => {}
         }
     }
 
@@ -2062,34 +2074,57 @@ pub fn minimize_strict_mate_with_bounds(
                     };
                 }
             };
-            let (vp, hints) =
-                match verify_and_index_proof_dag_strict(board, &dag, attacker, solver.ctl) {
-                    Ok(Some((v, h))) if v.upper_bound <= target_plies && v.upper_bound >= 1 => {
-                        (v, h)
-                    }
-                    Err(r) => {
-                        stats.disproof_entries = solver.bounds.disproof_entries();
-                        stats.proof_entries = solver.bounds.proof_entries();
-                        return ShortestOutcome::Incomplete {
-                            best_plies,
-                            best_pv,
-                            best_proof,
-                            stop_reason: Some(r),
-                            stats,
-                        };
-                    }
-                    _ => {
-                        stats.disproof_entries = solver.bounds.disproof_entries();
-                        stats.proof_entries = solver.bounds.proof_entries();
-                        return ShortestOutcome::Incomplete {
-                            best_plies,
-                            best_pv,
-                            best_proof,
-                            stop_reason: None,
-                            stats,
-                        };
-                    }
-                };
+            let checked = check_proof_dag_for_controlled(board, &dag, attacker, solver.ctl);
+            let covered = match checked {
+                Ok(true) => verify_proof_dag_covering(board, &dag, attacker, solver.ctl),
+                Ok(false) => {
+                    stats.disproof_entries = solver.bounds.disproof_entries();
+                    stats.proof_entries = solver.bounds.proof_entries();
+                    return ShortestOutcome::Incomplete {
+                        best_plies,
+                        best_pv,
+                        best_proof,
+                        stop_reason: None,
+                        stats,
+                    };
+                }
+                Err(r) => {
+                    stats.disproof_entries = solver.bounds.disproof_entries();
+                    stats.proof_entries = solver.bounds.proof_entries();
+                    return ShortestOutcome::Incomplete {
+                        best_plies,
+                        best_pv,
+                        best_proof,
+                        stop_reason: Some(r),
+                        stats,
+                    };
+                }
+            };
+            let vp = match covered {
+                Ok(Some(v)) if v.upper_bound <= target_plies && v.upper_bound >= 1 => v,
+                Err(r) => {
+                    stats.disproof_entries = solver.bounds.disproof_entries();
+                    stats.proof_entries = solver.bounds.proof_entries();
+                    return ShortestOutcome::Incomplete {
+                        best_plies,
+                        best_pv,
+                        best_proof,
+                        stop_reason: Some(r),
+                        stats,
+                    };
+                }
+                _ => {
+                    stats.disproof_entries = solver.bounds.disproof_entries();
+                    stats.proof_entries = solver.bounds.proof_entries();
+                    return ShortestOutcome::Incomplete {
+                        best_plies,
+                        best_pv,
+                        best_proof,
+                        stop_reason: None,
+                        stats,
+                    };
+                }
+            };
             best_plies = if vp.upper_bound.is_multiple_of(2) {
                 vp.upper_bound - 1
             } else {
@@ -2100,15 +2135,17 @@ pub fn minimize_strict_mate_with_bounds(
             need_initial_verify = false;
 
             drop(solver);
-            let use_dom = bounds.use_dominance();
-            for (k, h) in hints {
-                bounds.record_proven(
-                    k,
-                    MateLen::from_plies(h.exact_plies),
-                    Some((Arc::clone(&dag), h.proof_id, h.attack_move)),
-                );
-                if use_guidance {
-                    tt.seed_proof_entry(attacker, use_dom, &k, h.exact_plies, h.attack_move);
+            if use_guidance {
+                if let Ok(Some(hints)) = index_proof_dag_controlled(board, &dag, attacker, ctl) {
+                    let use_dom = bounds.use_dominance();
+                    for (k, h) in hints {
+                        bounds.record_proven(
+                            k,
+                            MateLen::from_plies(h.exact_plies),
+                            Some((Arc::clone(&dag), h.proof_id, h.attack_move)),
+                        );
+                        tt.seed_proof_entry(attacker, use_dom, &k, h.exact_plies, h.attack_move);
+                    }
                 }
             }
             if best_plies == 1 {

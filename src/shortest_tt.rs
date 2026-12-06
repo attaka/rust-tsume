@@ -4,6 +4,7 @@ use crate::movegen::evasion_needed_hand;
 use crate::dfpn::order_checking_moves;
 use crate::movegen::{any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind};
 use crate::piece::HandKind;
+use crate::proof::{hands_within_standard_bounds, BoardCoreKey, StrictHandEnvelope};
 use crate::tt_dfpn::{
     adjust_atk_hand_back_or, adjust_def_hand_back_and, adjust_packed_hand_forward,
     env_flag_default_on, hand_geq, pack_hand, pack_move, proof_def_cap_at_mated,
@@ -2828,7 +2829,10 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         rem: MateLen,
     ) -> Result<Option<ProofDag>, StopReason> {
         let mut dag = ProofDag::new();
-        let mut memo: HashMap<ExactBoardKey, (ProofId, usize)> = HashMap::new();
+        let mut memo: HashMap<BoardCoreKey, Vec<(ProofId, usize, StrictHandEnvelope)>> =
+            HashMap::new();
+        let mut exact_memo: HashMap<ExactBoardKey, (ProofId, usize, StrictHandEnvelope)> =
+            HashMap::new();
         let mut subdag_maps: HashMap<usize, HashMap<ProofId, ProofId>> = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
         let mut work = board.clone();
@@ -2838,11 +2842,12 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             rem,
             &mut dag,
             &mut memo,
+            &mut exact_memo,
             &mut subdag_maps,
             &mut on_stack,
         )?;
         match root_opt {
-            Some((root_pid, _)) => {
+            Some((root_pid, _, _)) => {
                 dag.set_root(root_pid);
                 Ok(Some(dag))
             }
@@ -2927,15 +2932,30 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         is_or: bool,
         rem: MateLen,
         dag: &mut ProofDag,
-        memo: &mut HashMap<ExactBoardKey, (ProofId, usize)>,
+        memo: &mut HashMap<BoardCoreKey, Vec<(ProofId, usize, StrictHandEnvelope)>>,
+        exact_memo: &mut HashMap<ExactBoardKey, (ProofId, usize, StrictHandEnvelope)>,
         subdag_maps: &mut HashMap<usize, HashMap<ProofId, ProofId>>,
         on_stack: &mut HashSet<ExactBoardKey>,
-    ) -> Result<Option<(ProofId, usize)>, StopReason> {
+    ) -> Result<Option<(ProofId, usize, StrictHandEnvelope)>, StopReason> {
         self.ctl.step()?;
+        let use_env =
+            hands_within_standard_bounds(board) && board.king_sq(self.attacker_color).is_none();
+        let core_key = BoardCoreKey::from_board(board);
         let key = ExactBoardKey::from_board(board);
-        if let Some(&(pid, plies)) = memo.get(&key) {
+        if use_env {
+            let cur_atk = pack_hand(board.hand(self.attacker_color));
+            let cur_def = pack_hand(board.hand(self.attacker_color.opp()));
+            if let Some(entries) = memo.get(&core_key) {
+                for &(pid, plies, env) in entries {
+                    if MateLen::from_plies(plies) <= rem && env.covers(cur_atk, cur_def) {
+                        return Ok(Some((pid, plies, env)));
+                    }
+                }
+            }
+        }
+        if let Some(&(pid, plies, env)) = exact_memo.get(&key) {
             if MateLen::from_plies(plies) <= rem {
-                return Ok(Some((pid, plies)));
+                return Ok(Some((pid, plies, env)));
             }
         }
         if !on_stack.insert(key) {
@@ -2943,9 +2963,13 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         }
 
         let rem_c = rem.sub_plies(1);
-        let out: Result<Option<(ProofId, usize)>, StopReason> = if !is_or {
+        let out: Result<Option<(ProofId, usize, StrictHandEnvelope)>, StopReason> = if !is_or {
             if is_mated(board) {
-                Ok(Some((ProofDag::MATED_ID, 0)))
+                Ok(Some((
+                    ProofDag::MATED_ID,
+                    0,
+                    StrictHandEnvelope::for_mated(board, self.attacker_color),
+                )))
             } else if rem <= MateLen::ZERO {
                 Ok(None)
             } else {
@@ -2956,22 +2980,42 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     evs.push(mv);
                 }
                 if evs.is_empty() {
-                    Ok(Some((ProofDag::MATED_ID, 0)))
+                    Ok(Some((
+                        ProofDag::MATED_ID,
+                        0,
+                        StrictHandEnvelope::for_mated(board, self.attacker_color),
+                    )))
                 } else {
                     let mut replies = Vec::with_capacity(evs.len());
+                    let mut envs_buf: Vec<(Move, Option<Piece>, StrictHandEnvelope)> =
+                        Vec::with_capacity(evs.len());
                     let mut max_sub = 0usize;
                     let mut all_ok = true;
                     for &mv in evs.as_slice() {
+                        let captured = if mv.from.is_some() {
+                            board.squares[mv.to as usize]
+                        } else {
+                            None
+                        };
                         let undo = board.make_move(mv);
-                        let sub =
-                            self.extract_rec(board, true, rem_c, dag, memo, subdag_maps, on_stack);
+                        let sub = self.extract_rec(
+                            board,
+                            true,
+                            rem_c,
+                            dag,
+                            memo,
+                            exact_memo,
+                            subdag_maps,
+                            on_stack,
+                        );
                         board.unmake_move(mv, undo);
                         match sub? {
-                            Some((cid, cp)) => {
+                            Some((cid, cp, cenv)) => {
                                 if cp > max_sub {
                                     max_sub = cp;
                                 }
                                 replies.push((mv, cid));
+                                envs_buf.push((mv, captured, cenv));
                             }
                             None => {
                                 all_ok = false;
@@ -2980,7 +3024,9 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         }
                     }
                     if all_ok {
-                        Ok(Some((dag.add_defend(replies), 1 + max_sub)))
+                        let env =
+                            StrictHandEnvelope::for_defend(board, self.attacker_color, &envs_buf);
+                        Ok(Some((dag.add_defend(replies), 1 + max_sub, env)))
                     } else {
                         Ok(None)
                     }
@@ -3001,7 +3047,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         if let Some(pid) =
                             copy_subdag_into(&src, src_id, dag, map, &mut lv, self.ctl)?
                         {
-                            found = Some((pid, exact_plies));
+                            let env = StrictHandEnvelope::exact(board, self.attacker_color);
+                            found = Some((pid, exact_plies, env));
                         }
                     }
                 }
@@ -3009,11 +3056,21 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             if found.is_none() {
                 for mv in self.ordered_or_proof_candidates(board, rem) {
                     let undo = board.make_move(mv);
-                    let sub =
-                        self.extract_rec(board, false, rem_c, dag, memo, subdag_maps, on_stack);
+                    let sub = self.extract_rec(
+                        board,
+                        false,
+                        rem_c,
+                        dag,
+                        memo,
+                        exact_memo,
+                        subdag_maps,
+                        on_stack,
+                    );
                     board.unmake_move(mv, undo);
-                    if let Some((cid, cp)) = sub? {
-                        found = Some((dag.add_attack(mv, cid), 1 + cp));
+                    if let Some((cid, cp, cenv)) = sub? {
+                        let env =
+                            StrictHandEnvelope::for_attack(board, self.attacker_color, mv, cenv);
+                        found = Some((dag.add_attack(mv, cid), 1 + cp, env));
                         break;
                     }
                 }
@@ -3033,11 +3090,25 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 if res.pn == 0 {
                     for mv in self.ordered_or_proof_candidates(board, rem) {
                         let undo = board.make_move(mv);
-                        let sub =
-                            self.extract_rec(board, false, rem_c, dag, memo, subdag_maps, on_stack);
+                        let sub = self.extract_rec(
+                            board,
+                            false,
+                            rem_c,
+                            dag,
+                            memo,
+                            exact_memo,
+                            subdag_maps,
+                            on_stack,
+                        );
                         board.unmake_move(mv, undo);
-                        if let Some((cid, cp)) = sub? {
-                            found = Some((dag.add_attack(mv, cid), 1 + cp));
+                        if let Some((cid, cp, cenv)) = sub? {
+                            let env = StrictHandEnvelope::for_attack(
+                                board,
+                                self.attacker_color,
+                                mv,
+                                cenv,
+                            );
+                            found = Some((dag.add_attack(mv, cid), 1 + cp, env));
                             break;
                         }
                     }
@@ -3047,14 +3118,17 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         };
 
         on_stack.remove(&key);
-        if let Ok(Some((pid, plies))) = out {
-            memo.entry(key)
-                .and_modify(|cur| {
-                    if plies < cur.1 {
-                        *cur = (pid, plies);
-                    }
-                })
-                .or_insert((pid, plies));
+        if let Ok(Some(entry)) = out {
+            if use_env {
+                let slot = memo.entry(core_key).or_default();
+                if slot.len() < 16 {
+                    slot.push(entry);
+                } else {
+                    exact_memo.insert(key, entry);
+                }
+            } else {
+                exact_memo.insert(key, entry);
+            }
         }
         out
     }
