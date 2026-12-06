@@ -25,7 +25,8 @@
   ベンチマーク用ファイルに残る局面は研究・評価目的で保持しているもので、
   再配布や商用利用の可否を本プロジェクトが保証するものではない。
 - **KHO（KomoringHeights）fork**: GPLv3。本リポジトリには同梱していない（外部バイナリとして参照）。
-- **shtsume**: MIT（エンジン本体のみ。問題集は同梱されていない）。
+- **shtsume** (`third_party/shtsume/`, `v1.2.7e`, commit `c48a8fa`, <https://github.com/hkijin/shtsume>):
+  MIT License, Copyright (c) 2022-2025 棋人(Hkijin)。ライセンス原文は `third_party/shtsume/LICENSE` に保持。`--features sh-native` 有効時のみリンクされる研究・比較用バックエンドであり、crates.io 配布物には含めない。
 
 ## 削除依頼
 

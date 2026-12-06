@@ -7,6 +7,7 @@ pub mod convention;
 pub mod counterfactual;
 pub mod derive;
 pub mod dfpn;
+pub mod engine;
 pub mod explain;
 pub mod features;
 #[cfg(feature = "research-footprint")]
@@ -23,6 +24,9 @@ pub mod proof_history;
 pub mod proofpieces;
 pub mod pv_clean;
 pub mod sakui;
+#[cfg(feature = "sh-native")]
+pub mod sh_native;
+pub mod sh_rust;
 pub mod shortest;
 pub mod solver;
 pub mod soundness;
