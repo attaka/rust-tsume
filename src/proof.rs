@@ -704,6 +704,10 @@ impl ExactBoardKey {
         }
     }
 
+    pub(crate) fn canonical_from_board(board: &Board) -> Self {
+        Self { hash: board.compute_hash(), ..Self::from_board(board) }
+    }
+
     /// Board-only hash pair of the keyed position (same values as
     /// `Board::compute_board_hashes`); used when seeding the BoundedTtDfpn
     /// transposition table from `SharedBounds`.
@@ -731,7 +735,7 @@ impl Hash for ExactBoardKey {
 }
 
 #[inline]
-fn defend_legal_moves(board: &Board) -> Vec<Move> {
+pub(crate) fn defend_legal_moves(board: &Board) -> Vec<Move> {
     if in_check(board, board.turn) {
         let (mut real, inter) = evasion_moves(board);
         real.extend(inter);
@@ -758,7 +762,7 @@ fn defend_legal_moves(board: &Board) -> Vec<Move> {
 }
 
 #[inline]
-fn is_defend_mated(board: &Board, attacker: Color) -> bool {
+pub(crate) fn is_defend_mated(board: &Board, attacker: Color) -> bool {
     board.turn == attacker.opp() && in_check(board, board.turn) && !any_evasion(board)
 }
 
