@@ -4,9 +4,9 @@ use crate::dfpn::order_checking_moves;
 use crate::movegen::{any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind};
 use crate::piece::HandKind;
 use crate::tt_dfpn::{
-    adjust_atk_hand_back_or, adjust_def_hand_back_and, adjust_packed_hand_forward, hand_geq,
-    pack_hand, pack_move, proof_def_cap_at_mated, static_eval_and_post, static_eval_or_post,
-    unpack_hand, unpack_move, MAX_HAND,
+    adjust_atk_hand_back_or, adjust_def_hand_back_and, adjust_packed_hand_forward,
+    env_flag_default_on, hand_geq, pack_hand, pack_move, proof_def_cap_at_mated,
+    static_eval_and_post, static_eval_or_post, unpack_hand, unpack_move, MAX_HAND,
 };
 
 // ---------------------------------------------------------------------------
@@ -117,6 +117,8 @@ const BMETA_GEN_MASK: u32 = 0xFF << BMETA_GEN_SHIFT;
 /// estimates (see the S2-A section below). Never set unless the
 /// aggregation is enabled for the table.
 const BMETA_AGG: u32 = 1 << 10;
+const BMETA_DIST_SHIFT: u32 = 11;
+const BMETA_DIST_MAX: u16 = 0x7FF;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -161,8 +163,22 @@ impl BTtSlot {
     }
 
     #[inline(always)]
-    fn pack_meta(is_or: bool, generation: u8) -> u32 {
-        BMETA_VALID | (u32::from(is_or) << 1) | (u32::from(generation) << BMETA_GEN_SHIFT)
+    fn min_dist(self) -> u16 {
+        ((self.meta >> BMETA_DIST_SHIFT) & u32::from(BMETA_DIST_MAX)) as u16
+    }
+
+    #[inline(always)]
+    fn is_terminal(self) -> bool {
+        (self.proven_len >= MateLen::ZERO.0 && MateLen(self.proven_len) <= MateLen::UNBOUNDED)
+            || MateLen(self.disproven_len) > MateLen::MINUS_1
+    }
+
+    #[inline(always)]
+    fn pack_meta_dist(is_or: bool, generation: u8, min_dist: u16) -> u32 {
+        BMETA_VALID
+            | (u32::from(is_or) << 1)
+            | (u32::from(generation) << BMETA_GEN_SHIFT)
+            | (u32::from(min_dist.min(BMETA_DIST_MAX)) << BMETA_DIST_SHIFT)
     }
 }
 
@@ -297,6 +313,7 @@ enum BLookupHit {
         pn: u32,
         dn: u32,
         best_mv: Option<Move>,
+        min_dist: u16,
     },
     Hint {
         best_mv: Option<Move>,
@@ -333,6 +350,9 @@ pub(super) struct BoundedTt {
     max_clusters: usize,
     generation: u8,
     stored_entries: usize,
+    use_small_tree_gc: bool,
+    gc_next_trigger: usize,
+    gc_count: u64,
     /// H-S2/S2-A: aggregation operator for this table (`None` =
     /// aggregation disabled, the default). Fixed at construction.
     s2a_op: Option<S2aOp>,
@@ -361,6 +381,9 @@ impl BoundedTt {
             max_clusters: max_n,
             generation: 0,
             stored_entries: 0,
+            use_small_tree_gc: env_flag_default_on("RT_SMALL_TREE_GC"),
+            gc_next_trigger: (max_n * B_CLUSTER_WAYS * 3) / 4,
+            gc_count: 0,
             s2a_op,
             agg_hits: std::cell::Cell::new(0),
             agg_folds: 0,
@@ -388,6 +411,7 @@ impl BoundedTt {
         debug_assert!(old_n.is_power_of_two() && new_n.is_power_of_two());
         if self.clusters.try_reserve_exact(old_n).is_err() {
             self.max_clusters = old_n;
+            self.gc_next_trigger = (old_n * B_CLUSTER_WAYS * 3) / 4;
             return;
         }
         self.clusters.resize(new_n, BCluster::default());
@@ -416,6 +440,52 @@ impl BoundedTt {
             }
             self.clusters[i] = lo;
             self.clusters[i + old_n] = hi;
+        }
+        self.gc_next_trigger = (new_n * B_CLUSTER_WAYS * 3) / 4;
+    }
+
+    /// Small-Tree GC for `BoundedTt`: runs only after the table has reached
+    /// `max_clusters` and occupancy hits `gc_next_trigger`. Sweeps strictly
+    /// non-terminal entries (`!e.is_terminal() && e.amount <= level`), NEVER
+    /// deleting proven/disproven bounds so soundness and shortest-mate bounds
+    /// are 100% preserved.
+    #[cold]
+    fn gc_small_trees(&mut self) {
+        let cap = self.clusters.len() * B_CLUSTER_WAYS;
+        if cap == 0 {
+            return;
+        }
+        let target_free = (cap / 4).max(1);
+        let mut freed = 0usize;
+        let mut level = 1u32;
+        while freed < target_free && level <= 64 {
+            for cluster in &mut self.clusters {
+                for w in 0..B_CLUSTER_WAYS {
+                    let e = cluster.slots[w];
+                    if e.valid() && !e.is_terminal() && e.amount <= level {
+                        cluster.tags[w] = 0;
+                        cluster.slots[w] = BTtSlot::default();
+                        self.stored_entries = self.stored_entries.saturating_sub(1);
+                        freed += 1;
+                    }
+                }
+            }
+            level <<= 1;
+        }
+        self.gc_count += 1;
+        let min_step = (cap / 8).max(1);
+        if freed >= (cap / 16).max(1) {
+            self.gc_next_trigger = self
+                .stored_entries
+                .saturating_add(cap / 4)
+                .clamp((cap * 3) / 4, (cap * 7) / 8)
+                .max(self.stored_entries.saturating_add(min_step))
+                .min(cap.saturating_add(1));
+        } else {
+            self.gc_next_trigger = self
+                .stored_entries
+                .saturating_add(min_step)
+                .min(cap.saturating_add(1));
         }
     }
 
@@ -597,6 +667,7 @@ impl BoundedTt {
                     pn: e.pn,
                     dn: e.dn,
                     best_mv: e.best_mv(),
+                    min_dist: e.min_dist(),
                 };
             }
         }
@@ -609,6 +680,7 @@ impl BoundedTt {
                     pn: e.pn,
                     dn: e.dn,
                     best_mv: e.best_mv(),
+                    min_dist: e.min_dist(),
                 };
             }
         }
@@ -646,10 +718,51 @@ impl BoundedTt {
         best_mv: Option<Move>,
         use_dominance: bool,
     ) {
+        self.store_with_dist(
+            key_lo,
+            key_hi,
+            is_or,
+            hand_atk,
+            hand_def,
+            pn,
+            dn,
+            disproven_len,
+            proven_len,
+            est_rem,
+            amount,
+            BMETA_DIST_MAX,
+            best_mv,
+            use_dominance,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn store_with_dist(
+        &mut self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+        pn: u32,
+        dn: u32,
+        disproven_len: MateLen,
+        proven_len: MateLen,
+        est_rem: MateLen,
+        amount: u32,
+        min_dist: u16,
+        best_mv: Option<Move>,
+        use_dominance: bool,
+    ) {
         if self.clusters.len() < self.max_clusters
             && self.stored_entries.saturating_mul(4) >= self.clusters.len() * B_CLUSTER_WAYS
         {
             self.grow_in_place();
+        } else if self.use_small_tree_gc
+            && self.clusters.len() >= self.max_clusters
+            && self.stored_entries >= self.gc_next_trigger
+        {
+            self.gc_small_trees();
         }
         let idx = self.cluster_idx(key_lo);
         let gen = self.generation;
@@ -722,7 +835,7 @@ impl BoundedTt {
                     } else {
                         amount
                     };
-                    e.meta = BTtSlot::pack_meta(is_or, gen);
+                    e.meta = BTtSlot::pack_meta_dist(is_or, gen, e.min_dist().min(min_dist));
                     return;
                 }
                 if use_dominance {
@@ -792,7 +905,8 @@ impl BoundedTt {
                     hand_def,
                     pack_move(best_mv),
                 );
-                e.meta = BTtSlot::pack_meta(is_or, gen) | BMETA_AGG;
+                e.meta =
+                    BTtSlot::pack_meta_dist(is_or, gen, e.min_dist().min(min_dist)) | BMETA_AGG;
                 self.agg_folds += 1;
                 return;
             }
@@ -808,7 +922,8 @@ impl BoundedTt {
                     hand_def,
                     pack_move(best_mv),
                 );
-                e.meta = BTtSlot::pack_meta(is_or, gen) | BMETA_AGG;
+                e.meta =
+                    BTtSlot::pack_meta_dist(is_or, gen, e.min_dist().min(min_dist)) | BMETA_AGG;
                 self.agg_converts += 1;
                 return;
             }
@@ -837,7 +952,7 @@ impl BoundedTt {
             proven_len: norm_plen.0,
             est_rem: est_rem.0,
             best_mv: pack_move(best_mv),
-            meta: BTtSlot::pack_meta(is_or, gen),
+            meta: BTtSlot::pack_meta_dist(is_or, gen, min_dist),
         };
     }
 }
@@ -859,6 +974,7 @@ struct BChildState {
     captured: Option<Piece>,
     hd: bool,
     has_bound: bool,
+    min_dist: u16,
     reprove_blocked: bool,
 }
 
@@ -959,6 +1075,7 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     /// [`probe_agg_maxcount`]); `RT_MIN_AGG_MAXCOUNT=0` restores the
     /// historical sum aggregation.
     agg_maxcount: bool,
+    use_tca: bool,
     pub(super) aborted: bool,
     pub(super) stop_reason: Option<StopReason>,
     path: Vec<u64>,
@@ -995,6 +1112,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             proof_reuse_hits: 0,
             disproof_reuse_hits: 0,
             agg_maxcount: probe_agg_maxcount(),
+            use_tca: env_flag_default_on("RT_TCA"),
             aborted: false,
             stop_reason: None,
             path: Vec::with_capacity(256),
@@ -1222,6 +1340,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 captured: parent_captured,
                 hd: true,
                 has_bound: false,
+                min_dist: BMETA_DIST_MAX,
                 reprove_blocked,
             };
         }
@@ -1261,6 +1380,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     captured: parent_captured,
                     hd: false,
                     has_bound: true,
+                    min_dist: BMETA_DIST_MAX,
                     reprove_blocked,
                 };
             }
@@ -1290,10 +1410,13 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     captured: parent_captured,
                     hd: false,
                     has_bound: true,
+                    min_dist: BMETA_DIST_MAX,
                     reprove_blocked,
                 };
             }
-            BLookupHit::Exact { pn, dn, .. } => {
+            BLookupHit::Exact {
+                pn, dn, min_dist, ..
+            } => {
                 if let Some(undo) = undo_opt {
                     board.unmake_move(mv, undo);
                 }
@@ -1313,6 +1436,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     captured: parent_captured,
                     hd: false,
                     has_bound: false,
+                    min_dist,
                     reprove_blocked,
                 };
             }
@@ -1370,6 +1494,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 captured: parent_captured,
                 hd: false,
                 has_bound: true,
+                min_dist: BMETA_DIST_MAX,
                 reprove_blocked,
             };
         }
@@ -1392,6 +1517,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 captured: parent_captured,
                 hd: false,
                 has_bound: true,
+                min_dist: BMETA_DIST_MAX,
                 reprove_blocked,
             };
         }
@@ -1414,6 +1540,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 captured: parent_captured,
                 hd: false,
                 has_bound: true,
+                min_dist: BMETA_DIST_MAX,
                 reprove_blocked,
             };
         }
@@ -1441,6 +1568,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             captured: parent_captured,
             hd: false,
             has_bound: false,
+            min_dist: BMETA_DIST_MAX,
             reprove_blocked,
         }
     }
@@ -1928,8 +2056,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         is_root: bool,
         rem: MateLen,
         rem_c: MateLen,
-        thpn: u32,
-        thdn: u32,
+        mut thpn: u32,
+        mut thdn: u32,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
         visits_at_entry: u64,
         cur_atk: [u8; 7],
@@ -1941,7 +2069,9 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         total_moves: usize,
         child_start: usize,
     ) -> NodeOut {
+        let cur_depth = (self.path.len().min(usize::from(BMETA_DIST_MAX))) as u16;
         let mut loop_hd = false;
+        let mut expanded_any = false;
         let mut last_best_mv: Option<Move> = hint_mv;
         let mut child_len = self.child_arena.len() - child_start;
 
@@ -1966,6 +2096,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             let mut m1 = INF;
             let mut m1_idx = usize::MAX;
             let mut m2 = INF;
+            let mut has_old_child = false;
 
             let (pn_n, dn_n, settled_idx, agg_live_cnt, and_defer_pen) = if is_or {
                 let mut pn_min = INF;
@@ -1999,6 +2130,14 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         m1_idx = i;
                     } else if k < m2 {
                         m2 = k;
+                    }
+                    if c.pn != 0
+                        && c.dn != 0
+                        && !c.reprove_blocked
+                        && c.min_dist < BMETA_DIST_MAX
+                        && c.min_dist <= cur_depth
+                    {
+                        has_old_child = true;
                     }
                     if c.pn != 0 && c.dn != 0 && !c.reprove_blocked && k < best_k {
                         debug_assert!(!self.path.contains(&c.hash));
@@ -2059,6 +2198,14 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         m1_idx = i;
                     } else if k < m2 {
                         m2 = k;
+                    }
+                    if c.pn != 0
+                        && c.dn != 0
+                        && !c.reprove_blocked
+                        && c.min_dist < BMETA_DIST_MAX
+                        && c.min_dist <= cur_depth
+                    {
+                        has_old_child = true;
                     }
                     if c.pn != 0 && c.dn != 0 && !c.reprove_blocked && k < best_k {
                         debug_assert!(!self.path.contains(&c.hash));
@@ -2318,32 +2465,52 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             }
 
             if pn_n >= thpn || dn_n >= thdn {
-                let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
-                if reprove_avoid.is_none() {
-                    self.tt.store(
-                        board.board_hash,
-                        board.board_hash2,
-                        is_or,
-                        cur_atk_bits,
-                        cur_def_bits,
-                        pn_n.min(EST_CLAMP),
-                        dn_n.min(EST_CLAMP),
-                        MateLen::MINUS_1,
-                        MateLen::UNBOUNDED_PLUS_1,
-                        rem,
-                        amount,
-                        last_best_mv,
-                        self.use_dominance,
-                    );
+                let mut tca_raised = false;
+                if self.use_tca
+                    && !expanded_any
+                    && has_old_child
+                    && best_i.is_some()
+                    && pn_n < INF
+                    && dn_n < INF
+                {
+                    if pn_n >= thpn && thpn < INF {
+                        thpn = sat_add(pn_n, 1);
+                        tca_raised = true;
+                    }
+                    if dn_n >= thdn && thdn < INF {
+                        thdn = sat_add(dn_n, 1);
+                        tca_raised = true;
+                    }
                 }
-                return NodeOut {
-                    pn: pn_n,
-                    dn: dn_n,
-                    hd: loop_hd || any_child_hd,
-                    bound: None,
-                    proven_len: MateLen::UNBOUNDED_PLUS_1,
-                    disproven_len: MateLen::MINUS_1,
-                };
+                if !tca_raised {
+                    let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                    if reprove_avoid.is_none() {
+                        self.tt.store_with_dist(
+                            board.board_hash,
+                            board.board_hash2,
+                            is_or,
+                            cur_atk_bits,
+                            cur_def_bits,
+                            pn_n.min(EST_CLAMP),
+                            dn_n.min(EST_CLAMP),
+                            MateLen::MINUS_1,
+                            MateLen::UNBOUNDED_PLUS_1,
+                            rem,
+                            amount,
+                            cur_depth,
+                            last_best_mv,
+                            self.use_dominance,
+                        );
+                    }
+                    return NodeOut {
+                        pn: pn_n,
+                        dn: dn_n,
+                        hd: loop_hd || any_child_hd,
+                        bound: None,
+                        proven_len: MateLen::UNBOUNDED_PLUS_1,
+                        disproven_len: MateLen::MINUS_1,
+                    };
+                }
             }
 
             if best_i.is_none() {
@@ -2439,6 +2606,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 };
             }
 
+            expanded_any = true;
             let mv = self.child_arena[child_start + best_i].mv;
             last_best_mv = Some(mv);
             let prev = (bpn, bdn);
@@ -3369,5 +3537,90 @@ mod s2a_tests {
             BLookupHit::Exact { pn, dn, .. } => assert_eq!((pn, dn), (3, 7)),
             _ => panic!("expected aggregate exact hit after terminal store"),
         }
+    }
+
+    #[test]
+    fn bounded_tt_small_tree_gc_never_evicts_terminal_bounds() {
+        let mut tt = BoundedTt::with_clusters_op(64, None);
+        tt.use_small_tree_gc = true;
+        // 64 clusters * 8 ways = 512 slots; 75% trigger = 384.
+        for k in 0..8u64 {
+            tt.store_with_dist(
+                k,
+                1000 + k,
+                true,
+                1,
+                0,
+                0,
+                INF,
+                MateLen::MINUS_1,
+                MateLen::from_plies(5),
+                MateLen::from_plies(5),
+                1,
+                3,
+                None,
+                false,
+            );
+            tt.store_with_dist(
+                100 + k,
+                2000 + k,
+                false,
+                1,
+                0,
+                INF,
+                0,
+                MateLen::from_plies(7),
+                MateLen::UNBOUNDED_PLUS_1,
+                MateLen::from_plies(7),
+                1,
+                4,
+                None,
+                false,
+            );
+        }
+        for k in 1000..1400u64 {
+            tt.store_with_dist(
+                k,
+                3000 + k,
+                true,
+                1,
+                0,
+                5,
+                9,
+                MateLen::MINUS_1,
+                MateLen::UNBOUNDED_PLUS_1,
+                MateLen::from_plies(11),
+                1,
+                1525,
+                None,
+                false,
+            );
+        }
+        assert!(tt.gc_count >= 1, "BoundedTt Small-Tree GC must trigger");
+        for k in 0..8u64 {
+            assert!(matches!(
+                tt.lookup_keys(k, 1000 + k, 1, 0, true, MateLen::from_plies(5), false),
+                BLookupHit::Proven { .. }
+            ));
+            assert!(matches!(
+                tt.lookup_keys(
+                    100 + k,
+                    2000 + k,
+                    1,
+                    0,
+                    false,
+                    MateLen::from_plies(7),
+                    false
+                ),
+                BLookupHit::Disproven { .. }
+            ));
+        }
+        let actual_valid: usize = tt
+            .clusters
+            .iter()
+            .flat_map(|c| c.slots.iter())
+            .filter(|e| e.valid())
+            .count();
+        assert_eq!(tt.stored_entries(), actual_valid);
     }
 }
