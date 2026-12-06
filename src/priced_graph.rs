@@ -775,6 +775,47 @@ mod tests {
     }
 
     #[test]
+    fn alternating_queries_keep_candidate_history_and_budget_separate() {
+        let (board, prior, candidate) = fixture("03", 30);
+        let (_, _, other) = fixture("03", 32);
+        let mut repeated = prior.clone();
+        repeated.push(board.apply(candidate.drop));
+        let original = StrictQuery {
+            board: &board,
+            attacker: board.turn.opp(),
+            prior: &prior,
+        };
+        let with_revisit = StrictQuery {
+            prior: &repeated,
+            ..original
+        };
+        let short = Limits {
+            plies: 2,
+            ..Limits::default()
+        };
+        let tiny = Limits {
+            states: NonZeroUsize::MIN,
+            ..short
+        };
+        let expected = evaluate(&original, candidate, short, &mut Control::unlimited()).unwrap();
+        let mut control = Control::unlimited();
+        assert_eq!(
+            evaluate(&with_revisit, candidate, short, &mut control),
+            Err(InvalidCandidate)
+        );
+        assert!(
+            evaluate(&original, other, tiny, &mut control)
+                .unwrap()
+                .baseline
+                .state_limit
+        );
+        assert_eq!(
+            evaluate(&original, candidate, short, &mut control),
+            Ok(expected)
+        );
+    }
+
+    #[test]
     #[ignore = "boundary corpus measurement across 12 candidates"]
     fn boundary_candidate_observations() {
         for (id, indexes, plies) in [
@@ -808,19 +849,32 @@ mod tests {
                     "{id}/{index} {:.3}s {actual:?}",
                     start.elapsed().as_secs_f64()
                 );
-                assert!(
-                    matches!(
-                        actual.classification,
-                        Classification::Unknown | Classification::Included
-                    ),
-                    "{id}/{index}"
+                let prior: Vec<_> = query.prior.iter().collect();
+                let graph = build(
+                    query.board,
+                    query.attacker,
+                    &prior,
+                    Mode::Unit,
+                    Limits {
+                        plies,
+                        ..Limits::default()
+                    },
+                    &mut Control::unlimited(),
                 );
-                if (id, index) != ("03", 30) {
-                    assert_eq!(
-                        actual.classification,
-                        Classification::Unknown,
-                        "{id}/{index}"
-                    );
+                assert_eq!(
+                    actual.baseline.bounds.lower,
+                    reference(&graph.nodes, true)[0]
+                );
+                assert_eq!(
+                    actual.baseline.bounds.upper,
+                    reference(&graph.nodes, false)[0]
+                );
+                if actual.baseline.bounds.lower != actual.baseline.bounds.upper {
+                    assert_eq!(actual.classification, Classification::Unknown);
+                    assert!(actual.single_discount.is_none());
+                } else if actual.baseline.bounds.lower.is_none() {
+                    assert_eq!(actual.classification, Classification::Excluded);
+                    assert!(actual.single_discount.is_none());
                 }
             }
         }
