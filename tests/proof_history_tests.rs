@@ -18,7 +18,11 @@ use rust_tsume::proof::{
     build_proof_dag_for_with_control, check_proof_dag_for, verify_proof_dag_covering, ProofDag,
     ProofDagNode, ProofId,
 };
-use rust_tsume::proof_history::{check_proof_dag_history_for, HistoryContract, HistoryVerdict};
+use rust_tsume::proof_history::{
+    check_proof_dag_history_for, check_proof_dag_with_initial_history_for_controlled,
+    HistoryContract, HistoryPositionKey, HistoryVerdict,
+};
+use std::collections::HashSet;
 
 /// Synthetic experiment position (not a composed problem): forced
 /// mate in 5 with a 4-ply round trip back to itself.
@@ -187,6 +191,95 @@ fn contract_a_rejects_return_to_root_but_accepts_fresh_suffix() {
     assert_eq!(
         check_proof_dag_history_for(&suffix, &dag, Color::Black, HistoryContract::ContractA),
         HistoryVerdict::Accepted { upper_bound: 8 }
+    );
+}
+
+#[test]
+fn explicit_history_distinguishes_fresh_and_continuation_queries() {
+    let (b0, mut dag, d1) = round_trip_certificate();
+    let path = ["5e4d", "5c5d", "4d5e", "5d5c"].map(|usi| Move::from_usi(usi).unwrap());
+    let board = b0.apply(path[0]);
+    dag.set_root(d1);
+    let check = |contract, prior: &HashSet<_>| {
+        check_proof_dag_with_initial_history_for_controlled(
+            &board,
+            &dag,
+            Color::Black,
+            contract,
+            prior,
+            &mut Control::unlimited(),
+        )
+        .unwrap()
+    };
+    let unrelated = Board::from_sfen(MATE1).unwrap();
+    let unrelated = HistoryPositionKey::from_board(&unrelated);
+    assert_eq!(
+        check(HistoryContract::ContractA, &HashSet::new()),
+        HistoryVerdict::Accepted { upper_bound: 8 }
+    );
+    assert_eq!(
+        check(
+            HistoryContract::ContractB,
+            &HashSet::from([unrelated, unrelated])
+        ),
+        HistoryVerdict::Accepted { upper_bound: 8 }
+    );
+    let initial = HistoryPositionKey::from_board(&b0);
+    assert_eq!(
+        check(
+            HistoryContract::ContractB,
+            &HashSet::from([initial, initial, unrelated])
+        ),
+        HistoryVerdict::Revisit {
+            contract: HistoryContract::ContractB,
+            path: path[1..].to_vec(),
+            repeated_ply: 3,
+        }
+    );
+}
+
+#[test]
+fn explicit_history_checks_mate_arrival_before_leaf_processing() {
+    let board = Board::from_sfen(MATE1).unwrap();
+    let dag = build_dag(&board, Color::Black, 1);
+    let ProofDagNode::Attack { mv, .. } = dag.nodes[dag.root.0 as usize] else {
+        panic!("expected one-ply proof");
+    };
+    let mut leaf = board.apply(mv);
+    let key = HistoryPositionKey::from_board(&leaf);
+    leaf.hash ^= 1;
+    let prior = HashSet::from([HistoryPositionKey::from_board(&leaf)]);
+    assert!(prior.contains(&key));
+    let contract = HistoryContract::ContractB;
+    assert_eq!(
+        check_proof_dag_with_initial_history_for_controlled(
+            &board,
+            &dag,
+            Color::Black,
+            contract,
+            &prior,
+            &mut Control::unlimited(),
+        ),
+        Ok(HistoryVerdict::Revisit {
+            contract,
+            path: vec![mv],
+            repeated_ply: 1
+        })
+    );
+    assert_eq!(
+        check_proof_dag_with_initial_history_for_controlled(
+            &leaf,
+            &ProofDag::new(),
+            Color::Black,
+            contract,
+            &prior,
+            &mut Control::unlimited(),
+        ),
+        Ok(HistoryVerdict::Revisit {
+            contract,
+            path: vec![],
+            repeated_ply: 0
+        })
     );
 }
 

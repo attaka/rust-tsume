@@ -34,11 +34,24 @@
 
 use crate::board::{Board, Move};
 use crate::control::{Control, StopReason};
+use crate::movegen::checking_moves;
 use crate::piece::Color;
 use crate::proof::{
-    check_proof_dag_for_controlled, ExactBoardKey, ProofDag, ProofDagNode, ProofId,
+    check_proof_dag_for_controlled, defend_legal_moves, is_defend_mated, ExactBoardKey, ProofDag,
+    ProofDagNode, ProofId,
 };
 use std::collections::{HashMap, HashSet};
+
+/// The complete position used by the history rule, independent of the
+/// board's stored hash. Equality includes squares, both hands and side to move.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HistoryPositionKey(ExactBoardKey);
+
+impl HistoryPositionKey {
+    pub fn from_board(board: &Board) -> Self {
+        Self(ExactBoardKey::canonical_from_board(board))
+    }
+}
 
 /// Which history contract a [`ProofDag`] certificate is checked
 /// against. Both convenience wrappers start at a fresh root.
@@ -98,10 +111,11 @@ enum Flow {
 
 /// One successful subtree result: the recorded set at entry and
 /// the longest path in plies below the entry node.
-type MemoEntry = (HashSet<ExactBoardKey>, usize);
+type MemoEntry = (HashSet<HistoryPositionKey>, usize);
 
 struct HistoryChecker<'a> {
     dag: &'a ProofDag,
+    validate_for: Option<Color>,
     /// Successful subtree results. For each `(node, board)` a list
     /// of `(recorded set at entry, longest path)` pairs. A stored
     /// entry whose recorded set is a superset of the current one
@@ -110,7 +124,7 @@ struct HistoryChecker<'a> {
     /// against the smaller current set as well. (Success is monotone
     /// in the recorded set; failure needs no memo because the first
     /// revisit aborts the whole check.)
-    ok_memo: HashMap<(ProofId, ExactBoardKey), Vec<MemoEntry>>,
+    ok_memo: HashMap<(ProofId, HistoryPositionKey), Vec<MemoEntry>>,
 }
 
 impl<'a> HistoryChecker<'a> {
@@ -121,7 +135,7 @@ impl<'a> HistoryChecker<'a> {
         &mut self,
         board: &Board,
         id: ProofId,
-        recorded: &mut HashSet<ExactBoardKey>,
+        recorded: &mut HashSet<HistoryPositionKey>,
         on_path: &mut HashSet<ProofId>,
         ctl: &mut Control,
     ) -> Result<Flow, StopReason> {
@@ -130,7 +144,7 @@ impl<'a> HistoryChecker<'a> {
         if idx >= self.dag.nodes.len() || !on_path.insert(id) {
             return Ok(Flow::Structural);
         }
-        let memo_key = (id, ExactBoardKey::from_board(board));
+        let memo_key = (id, HistoryPositionKey::from_board(board));
         if let Some(entries) = self.ok_memo.get(&memo_key) {
             for (stored_set, bound) in entries {
                 if recorded.iter().all(|k| stored_set.contains(k)) {
@@ -140,7 +154,14 @@ impl<'a> HistoryChecker<'a> {
                 }
             }
         }
-        let flow = match &self.dag.nodes[idx] {
+        let node = &self.dag.nodes[idx];
+        if let Some(attacker) = self.validate_for {
+            if !valid_position_node(board, node, attacker) {
+                on_path.remove(&id);
+                return Ok(Flow::Structural);
+            }
+        }
+        let flow = match node {
             ProofDagNode::Mated => Flow::Ok(0),
             ProofDagNode::Attack { mv, child } => {
                 self.arrive(board, *mv, *child, recorded, on_path, ctl)?
@@ -184,12 +205,12 @@ impl<'a> HistoryChecker<'a> {
         board: &Board,
         mv: Move,
         child: ProofId,
-        recorded: &mut HashSet<ExactBoardKey>,
+        recorded: &mut HashSet<HistoryPositionKey>,
         on_path: &mut HashSet<ProofId>,
         ctl: &mut Control,
     ) -> Result<Flow, StopReason> {
         let next = board.apply(mv);
-        let key = ExactBoardKey::from_board(&next);
+        let key = HistoryPositionKey::from_board(&next);
         if recorded.contains(&key) {
             return Ok(Flow::Revisit(vec![mv]));
         }
@@ -204,6 +225,28 @@ impl<'a> HistoryChecker<'a> {
             }
             Flow::Structural => Flow::Structural,
         })
+    }
+}
+
+fn valid_position_node(board: &Board, node: &ProofDagNode, attacker: Color) -> bool {
+    match node {
+        ProofDagNode::Mated => is_defend_mated(board, attacker),
+        ProofDagNode::Attack { mv, .. } => {
+            board.turn == attacker && checking_moves(board).contains(mv)
+        }
+        ProofDagNode::Defend { replies } => {
+            if board.turn != attacker.opp() {
+                return false;
+            }
+            let legal = defend_legal_moves(board);
+            if legal.is_empty() || replies.len() != legal.len() {
+                return false;
+            }
+            let mut seen = HashSet::with_capacity(replies.len());
+            replies
+                .iter()
+                .all(|(mv, _)| legal.contains(mv) && seen.insert(*mv))
+        }
     }
 }
 
@@ -223,7 +266,7 @@ pub fn check_proof_dag_history_for_controlled(
     contract: HistoryContract,
     ctl: &mut Control,
 ) -> Result<HistoryVerdict, StopReason> {
-    check_from_history(board, dag, attacker, contract, HashSet::new(), ctl)
+    check_from_history(board, dag, attacker, contract, HashSet::new(), true, ctl)
 }
 
 fn check_from_history(
@@ -231,21 +274,23 @@ fn check_from_history(
     dag: &ProofDag,
     attacker: Color,
     contract: HistoryContract,
-    mut recorded: HashSet<ExactBoardKey>,
+    mut recorded: HashSet<HistoryPositionKey>,
+    positional_precheck: bool,
     ctl: &mut Control,
 ) -> Result<HistoryVerdict, StopReason> {
-    if !recorded.insert(ExactBoardKey::from_board(board)) {
+    if !recorded.insert(HistoryPositionKey::from_board(board)) {
         return Ok(HistoryVerdict::Revisit {
             contract,
             path: Vec::new(),
             repeated_ply: 0,
         });
     }
-    if !check_proof_dag_for_controlled(board, dag, attacker, ctl)? {
+    if positional_precheck && !check_proof_dag_for_controlled(board, dag, attacker, ctl)? {
         return Ok(HistoryVerdict::PositionallyInvalid);
     }
     let mut checker = HistoryChecker {
         dag,
+        validate_for: (!positional_precheck).then_some(attacker),
         ok_memo: HashMap::new(),
     };
     let mut on_path = HashSet::new();
@@ -258,6 +303,23 @@ fn check_from_history(
         }),
         Flow::Structural => Ok(HistoryVerdict::PositionallyInvalid),
     }
+}
+
+/// Checks a certificate from an explicitly supplied set of positions visited
+/// before arrival at the root. Each arrival checks the complete position key
+/// before inspecting the certificate node, including a mated leaf.
+/// An empty set gives the position-only Contract A query. For Contract B pass
+/// the actual prior history. The contract argument labels revisit diagnostics.
+/// Interruption returns [`StopReason`].
+pub fn check_proof_dag_with_initial_history_for_controlled(
+    board: &Board,
+    dag: &ProofDag,
+    attacker: Color,
+    contract: HistoryContract,
+    prior: &HashSet<HistoryPositionKey>,
+    ctl: &mut Control,
+) -> Result<HistoryVerdict, StopReason> {
+    check_from_history(board, dag, attacker, contract, prior.clone(), false, ctl)
 }
 
 /// History-aware certificate verification for [`ProofDag`] with an
@@ -287,7 +349,7 @@ mod tests {
             check_proof_dag_history_for(&board, &dag, Color::Black, contract),
             HistoryVerdict::Accepted { upper_bound: 0 },
         );
-        let recorded = HashSet::from([ExactBoardKey::from_board(&board)]);
+        let recorded = HashSet::from([HistoryPositionKey::from_board(&board)]);
         assert_eq!(
             check_from_history(
                 &board,
@@ -295,6 +357,7 @@ mod tests {
                 Color::Black,
                 contract,
                 recorded,
+                true,
                 &mut Control::unlimited(),
             ),
             Ok(HistoryVerdict::Revisit {
