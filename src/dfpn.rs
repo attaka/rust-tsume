@@ -2274,6 +2274,7 @@ impl DfpnSolver {
                                     is_or: fact.is_or,
                                     hand_atk: fact.hand_atk,
                                     hand_def: fact.hand_def,
+                                    best_mv: fact.best_mv,
                                 },
                             );
                         }

@@ -1196,6 +1196,9 @@ pub struct TtDisproofFact {
     /// Certified subtree size recorded on the entry; used only to
     /// prioritize which facts are transferred under a count cap.
     pub amount: u32,
+    /// Refuting defence move recorded on AND disproof entries (guidance
+    /// hint for bounded disproof certificate extraction).
+    pub best_mv: Option<Move>,
 }
 
 pub struct TtSolver {
@@ -1391,6 +1394,7 @@ impl TtSolver {
                         hand_atk: e.hand_atk,
                         hand_def: e.hand_def,
                         amount: e.amount_val(),
+                        best_mv: e.best_mv(),
                     });
                 }
             }

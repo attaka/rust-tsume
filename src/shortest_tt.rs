@@ -312,6 +312,7 @@ enum BLookupHit {
         dlen: MateLen,
         atk_cap: u32,
         def_need: u32,
+        best_mv: Option<Move>,
     },
     Exact {
         pn: u32,
@@ -648,6 +649,7 @@ impl BoundedTt {
                     dlen,
                     atk_cap: e.hand_atk,
                     def_need: e.hand_def,
+                    best_mv: e.best_mv(),
                 };
             }
             if e.hand_atk == cur_atk && e.hand_def == cur_def {
@@ -703,6 +705,64 @@ impl BoundedTt {
             }
         }
         BLookupHit::Miss
+    }
+
+    /// Record a non-terminal move-ordering hint without altering any terminal
+    /// bound or undecided estimate. Used to preserve refutation move hints
+    /// across history-dependent (`c.hd`) AND disproofs for certificate
+    /// extraction; never influences soundness.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn store_move_hint(
+        &mut self,
+        key_lo: u64,
+        key_hi: u64,
+        is_or: bool,
+        hand_atk: u32,
+        hand_def: u32,
+        mv: Move,
+    ) {
+        let idx = self.cluster_idx(key_lo);
+        let gen = self.generation;
+        let cluster = &mut self.clusters[idx];
+        let mut empty_slot: Option<usize> = None;
+        for i in 0..B_CLUSTER_WAYS {
+            let e = &mut cluster.slots[i];
+            if !e.valid() {
+                if empty_slot.is_none() {
+                    empty_slot = Some(i);
+                }
+                continue;
+            }
+            if cluster.tags[i] == key_lo
+                && e.key_hi == key_hi
+                && e.is_or() == is_or
+                && !e.is_agg()
+                && e.hand_atk == hand_atk
+                && e.hand_def == hand_def
+            {
+                if e.best_mv == 0 {
+                    e.best_mv = pack_move(Some(mv));
+                }
+                return;
+            }
+        }
+        if let Some(target) = empty_slot {
+            self.stored_entries += 1;
+            cluster.tags[target] = key_lo;
+            cluster.slots[target] = BTtSlot {
+                key_hi,
+                hand_atk,
+                hand_def,
+                pn: 1,
+                dn: 1,
+                amount: 1,
+                disproven_len: MateLen::MINUS_1.0,
+                proven_len: MateLen::UNBOUNDED_PLUS_1.0,
+                est_rem: MateLen::MINUS_1.0,
+                best_mv: pack_move(Some(mv)),
+                meta: BTtSlot::pack_meta_dist(is_or, gen, BMETA_DIST_MAX),
+            };
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2762,6 +2822,16 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             };
                         }
                     }
+                    if reprove_avoid.is_none() {
+                        self.tt.store_move_hint(
+                            board.board_hash,
+                            board.board_hash2,
+                            false,
+                            cur_atk_bits,
+                            cur_def_bits,
+                            c.mv,
+                        );
+                    }
                     let root_cycle_disproof = is_root && reprove_avoid.is_none();
                     if root_cycle_disproof {
                         self.bounds.record_disproof(board, rem);
@@ -3344,6 +3414,625 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
     }
 }
 
+impl BoundedTt {
+    /// Extract a finite-horizon [`BoundedDisproofCertificate`] certifying
+    /// `¬StrictMate(root, max_plies)` using this TT as move-ordering guidance
+    /// only. Extraction success proves nothing by itself: callers MUST pass
+    /// the returned certificate through [`verify_bounded_disproof_certificate`]
+    /// before promoting a result to [`ShortestOutcome::ExactMinimal`].
+    pub(super) fn extract_bounded_disproof_certificate(
+        &mut self,
+        root: &Board,
+        attacker: Color,
+        bounds: &mut SharedBounds,
+        max_plies: usize,
+        ctl: &mut Control,
+    ) -> Result<Option<BoundedDisproofCertificate>, StopReason> {
+        if root.turn != attacker || max_plies > MAX_BOUNDED_CERT_DEPTH {
+            return Ok(None);
+        }
+        if max_plies == 0 {
+            return Ok(Some(BoundedDisproofCertificate {
+                attacker,
+                max_plies: 0,
+                choices: HashMap::new(),
+            }));
+        }
+        let mut choices: HashMap<BoardCoreKey, Vec<(u16, u32, u32, Move)>> = HashMap::new();
+        let mut or_ok: HashMap<BoardCoreKey, Vec<(u16, DisproofHandEnvelope)>> = HashMap::new();
+        let mut and_ok: HashMap<BoardCoreKey, Vec<(u16, DisproofHandEnvelope)>> = HashMap::new();
+        let mut or_ok_exact: HashMap<ExactBoardKey, u16> = HashMap::new();
+        let mut and_ok_exact: HashMap<ExactBoardKey, u16> = HashMap::new();
+        let mut or_fail: HashMap<ExactBoardKey, u16> = HashMap::new();
+        let mut and_fail: HashMap<ExactBoardKey, u16> = HashMap::new();
+        let mut work = root.clone();
+        let env_opt = self.extract_disproof_cert_rec(
+            &mut work,
+            true,
+            max_plies as u16,
+            attacker,
+            bounds,
+            &mut choices,
+            &mut or_ok,
+            &mut and_ok,
+            &mut or_ok_exact,
+            &mut and_ok_exact,
+            &mut or_fail,
+            &mut and_fail,
+            ctl,
+        )?;
+        if env_opt.is_some() {
+            Ok(Some(BoundedDisproofCertificate {
+                attacker,
+                max_plies,
+                choices,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[inline]
+    fn record_choice(
+        choices: &mut HashMap<BoardCoreKey, Vec<(u16, u32, u32, Move)>>,
+        core_key: BoardCoreKey,
+        rem: u16,
+        env: DisproofHandEnvelope,
+        mv: Move,
+        use_env: bool,
+    ) {
+        let slot = choices.entry(core_key).or_default();
+        if use_env {
+            for &(r, h_atk, h_def, m) in slot.iter() {
+                if m == mv
+                    && r >= rem
+                    && hand_geq(h_atk, env.atk_cap)
+                    && hand_geq(env.def_need, h_def)
+                {
+                    return;
+                }
+            }
+            slot.retain(|&(r, h_atk, h_def, m)| {
+                !(m == mv
+                    && rem >= r
+                    && hand_geq(env.atk_cap, h_atk)
+                    && hand_geq(h_def, env.def_need))
+            });
+            slot.push((rem, env.atk_cap, env.def_need, mv));
+        } else {
+            if let Some(existing) = slot
+                .iter_mut()
+                .find(|&&mut (_, h_atk, h_def, _)| h_atk == env.atk_cap && h_def == env.def_need)
+            {
+                if rem >= existing.0 {
+                    *existing = (rem, env.atk_cap, env.def_need, mv);
+                }
+                return;
+            }
+            slot.push((rem, env.atk_cap, env.def_need, mv));
+        }
+    }
+
+    /// Direct 1-ply OR disproof check (no hash-map allocation/storage).
+    fn check_rem1_or_disproof(board: &mut Board, attacker: Color) -> Option<DisproofHandEnvelope> {
+        let checks = checking_moves(board);
+        let mut envs_buf: Vec<(Move, Option<Piece>, DisproofHandEnvelope)> =
+            Vec::with_capacity(checks.len());
+        for mv in checks {
+            let captured = if mv.from.is_some() {
+                board.squares[mv.to as usize]
+            } else {
+                None
+            };
+            let undo = board.make_move(mv);
+            let (real, inter) = crate::movegen::evasion_moves(board);
+            if real.is_empty() && inter.is_empty() {
+                board.unmake_move(mv, undo);
+                return None;
+            }
+            let cenv = DisproofHandEnvelope::for_and_leaf(board, attacker, &real, &inter);
+            board.unmake_move(mv, undo);
+            envs_buf.push((mv, captured, cenv));
+        }
+        Some(DisproofHandEnvelope::for_or(board, attacker, &envs_buf))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_disproof_cert_rec(
+        &mut self,
+        board: &mut Board,
+        is_or: bool,
+        rem: u16,
+        attacker: Color,
+        bounds: &mut SharedBounds,
+        choices: &mut HashMap<BoardCoreKey, Vec<(u16, u32, u32, Move)>>,
+        or_ok: &mut HashMap<BoardCoreKey, Vec<(u16, DisproofHandEnvelope)>>,
+        and_ok: &mut HashMap<BoardCoreKey, Vec<(u16, DisproofHandEnvelope)>>,
+        or_ok_exact: &mut HashMap<ExactBoardKey, u16>,
+        and_ok_exact: &mut HashMap<ExactBoardKey, u16>,
+        or_fail: &mut HashMap<ExactBoardKey, u16>,
+        and_fail: &mut HashMap<ExactBoardKey, u16>,
+        ctl: &mut Control,
+    ) -> Result<Option<DisproofHandEnvelope>, StopReason> {
+        ctl.step()?;
+        let core_sz = std::mem::size_of::<BoardCoreKey>() + 64;
+        let exact_sz = std::mem::size_of::<ExactBoardKey>() + std::mem::size_of::<u16>();
+        let mem_bytes = (choices.len() + or_ok.len() + and_ok.len())
+            .saturating_mul(core_sz)
+            .saturating_add(
+                (or_ok_exact.len() + and_ok_exact.len() + or_fail.len() + and_fail.len())
+                    .saturating_mul(exact_sz),
+            );
+        ctl.check_memory(mem_bytes)?;
+
+        let use_dominance = bounds.use_dominance();
+        let use_env = hands_within_standard_bounds(board) && board.king_sq(attacker).is_none();
+
+        if is_or {
+            if rem == 0 {
+                return Ok(Some(DisproofHandEnvelope::for_rem_zero(board, attacker)));
+            }
+            if board.turn != attacker {
+                return Ok(None);
+            }
+            if rem == 1 {
+                return Ok(Self::check_rem1_or_disproof(board, attacker));
+            }
+            let core_key = BoardCoreKey::from_board(board);
+            let exact_key = ExactBoardKey::from_board(board);
+            let cur_atk = pack_hand(board.hand(attacker));
+            let cur_def = pack_hand(board.hand(attacker.opp()));
+            if let Some(env) = disproof_env_lookup(
+                &core_key,
+                &exact_key,
+                cur_atk,
+                cur_def,
+                rem,
+                use_env,
+                or_ok,
+                or_ok_exact,
+            ) {
+                return Ok(Some(env));
+            }
+            if or_fail.get(&exact_key).is_some_and(|&r| r <= rem) {
+                return Ok(None);
+            }
+            let mut checks = checking_moves(board);
+            // Move ordering at OR nodes (guidance only): try any TT-proven
+            // checking move first so wrong defender choices fail fast instead
+            // of expanding large disproven subtrees before discovering a mate.
+            if rem >= 3 && checks.len() > 1 {
+                let mut proven_idx: Option<usize> = None;
+                if let BLookupHit::Proven {
+                    best_mv: Some(pmv), ..
+                } = self.lookup_keys(
+                    board.board_hash,
+                    board.board_hash2,
+                    cur_atk,
+                    cur_def,
+                    true,
+                    MateLen::from_plies(usize::from(rem)),
+                    use_dominance,
+                ) {
+                    proven_idx = checks.iter().position(|&m| m == pmv);
+                }
+                if proven_idx.is_none() {
+                    let rem_c_ml = MateLen::from_plies(usize::from(rem - 1));
+                    for (idx, &mv) in checks.iter().enumerate() {
+                        let undo = board.make_move(mv);
+                        let ca = pack_hand(board.hand(attacker));
+                        let cd = pack_hand(board.hand(attacker.opp()));
+                        let is_proven = matches!(
+                            self.lookup_keys(
+                                board.board_hash,
+                                board.board_hash2,
+                                ca,
+                                cd,
+                                false,
+                                rem_c_ml,
+                                use_dominance,
+                            ),
+                            BLookupHit::Proven { .. }
+                        );
+                        board.unmake_move(mv, undo);
+                        if is_proven {
+                            proven_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if let Some(idx) = proven_idx {
+                    if idx != 0 {
+                        checks.swap(0, idx);
+                    }
+                }
+            }
+            let mut envs_buf: Vec<(Move, Option<Piece>, DisproofHandEnvelope)> =
+                Vec::with_capacity(checks.len());
+            for mv in checks {
+                let captured = if mv.from.is_some() {
+                    board.squares[mv.to as usize]
+                } else {
+                    None
+                };
+                let undo = board.make_move(mv);
+                let sub = self.extract_disproof_cert_rec(
+                    board,
+                    false,
+                    rem - 1,
+                    attacker,
+                    bounds,
+                    choices,
+                    or_ok,
+                    and_ok,
+                    or_ok_exact,
+                    and_ok_exact,
+                    or_fail,
+                    and_fail,
+                    ctl,
+                );
+                board.unmake_move(mv, undo);
+                match sub? {
+                    Some(cenv) => envs_buf.push((mv, captured, cenv)),
+                    None => {
+                        or_fail
+                            .entry(exact_key)
+                            .and_modify(|r| *r = (*r).min(rem))
+                            .or_insert(rem);
+                        return Ok(None);
+                    }
+                }
+            }
+            let env = DisproofHandEnvelope::for_or(board, attacker, &envs_buf);
+            disproof_env_store(core_key, exact_key, rem, env, use_env, or_ok, or_ok_exact);
+            Ok(Some(env))
+        } else {
+            if board.turn == attacker {
+                return Ok(None);
+            }
+            let (real, inter) = crate::movegen::evasion_moves(board);
+            if rem <= 1 {
+                if real.is_empty() && inter.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(DisproofHandEnvelope::for_and_leaf(
+                    board, attacker, &real, &inter,
+                )));
+            }
+            let core_key = BoardCoreKey::from_board(board);
+            let exact_key = ExactBoardKey::from_board(board);
+            let cur_atk = pack_hand(board.hand(attacker));
+            let cur_def = pack_hand(board.hand(attacker.opp()));
+            if let Some(env) = disproof_env_lookup(
+                &core_key,
+                &exact_key,
+                cur_atk,
+                cur_def,
+                rem,
+                use_env,
+                and_ok,
+                and_ok_exact,
+            ) {
+                return Ok(Some(env));
+            }
+            if and_fail.get(&exact_key).is_some_and(|&r| r <= rem) {
+                return Ok(None);
+            }
+            if real.is_empty() && inter.is_empty() {
+                and_fail
+                    .entry(exact_key)
+                    .and_modify(|r| *r = (*r).min(rem))
+                    .or_insert(rem);
+                return Ok(None);
+            }
+
+            // Fast path for rem == 2 AND leaf (child of check_three_ply_mate):
+            // verify directly without bloating `choices` or `and_ok`, matching
+            // `verify_bounded_disproof_rec`'s 2-ply leaf rule.
+            if rem == 2 {
+                for &mv in real.iter().chain(inter.iter()) {
+                    let captured = if mv.from.is_some() {
+                        board.squares[mv.to as usize]
+                    } else {
+                        None
+                    };
+                    let undo = board.make_move(mv);
+                    let cenv_opt = verify_rem1_or_disproof(board, attacker);
+                    board.unmake_move(mv, undo);
+                    if let Some(cenv) = cenv_opt {
+                        return Ok(Some(DisproofHandEnvelope::for_and_choice(
+                            board, attacker, mv, captured, cenv,
+                        )));
+                    }
+                }
+                return Ok(None);
+            }
+
+            // Tier 0 fast path: try TT-recorded refutation move immediately.
+            let and_hit = self.lookup_keys(
+                board.board_hash,
+                board.board_hash2,
+                cur_atk,
+                cur_def,
+                false,
+                MateLen::from_plies(usize::from(rem)),
+                use_dominance,
+            );
+            let and_already_disproven = matches!(and_hit, BLookupHit::Disproven { .. });
+            let mut tt_hint_mv = match and_hit {
+                BLookupHit::Disproven { best_mv, .. }
+                | BLookupHit::Exact { best_mv, .. }
+                | BLookupHit::Hint { best_mv } => best_mv,
+                _ => None,
+            };
+
+            // If TT has no refutation move hint and no disproof entry at this
+            // deep AND node (e.g. evicted or unexplored subtree), run a small
+            // bounded df-pn probe to populate a refutation hint or fail fast.
+            // Soundness is unaffected because the final certificate is
+            // independently verified without consulting the TT.
+            if tt_hint_mv.is_none() && !and_already_disproven {
+                let mut sub_ctl = ctl.sub_budget(50_000);
+                let res = {
+                    let mut solver = BoundedTtDfpn::new(self, bounds, false, &mut sub_ctl);
+                    solver.solve(board, false, MateLen::from_plies(usize::from(rem)))
+                };
+                ctl.absorb_child(&sub_ctl);
+                if let Some(r) = ctl.stop_reason() {
+                    return Err(r);
+                }
+                if res.pn == 0 {
+                    and_fail
+                        .entry(exact_key)
+                        .and_modify(|r| *r = (*r).min(rem))
+                        .or_insert(rem);
+                    return Ok(None);
+                }
+                if res.dn == 0 {
+                    tt_hint_mv = match self.lookup_keys(
+                        board.board_hash,
+                        board.board_hash2,
+                        cur_atk,
+                        cur_def,
+                        false,
+                        MateLen::from_plies(usize::from(rem)),
+                        use_dominance,
+                    ) {
+                        BLookupHit::Disproven { best_mv, .. }
+                        | BLookupHit::Exact { best_mv, .. }
+                        | BLookupHit::Hint { best_mv } => best_mv,
+                        _ => None,
+                    };
+                }
+            }
+
+            let rem_c = rem - 1;
+            if let Some(hmv) = tt_hint_mv {
+                if real.contains(&hmv) || inter.contains(&hmv) {
+                    let captured = if hmv.from.is_some() {
+                        board.squares[hmv.to as usize]
+                    } else {
+                        None
+                    };
+                    let undo = board.make_move(hmv);
+                    let sub = self.extract_disproof_cert_rec(
+                        board,
+                        true,
+                        rem_c,
+                        attacker,
+                        bounds,
+                        choices,
+                        or_ok,
+                        and_ok,
+                        or_ok_exact,
+                        and_ok_exact,
+                        or_fail,
+                        and_fail,
+                        ctl,
+                    );
+                    board.unmake_move(hmv, undo);
+                    if let Some(cenv) = sub? {
+                        let env = DisproofHandEnvelope::for_and_choice(
+                            board, attacker, hmv, captured, cenv,
+                        );
+                        Self::record_choice(choices, core_key, rem, env, hmv, use_env);
+                        disproof_env_store(
+                            core_key,
+                            exact_key,
+                            rem,
+                            env,
+                            use_env,
+                            and_ok,
+                            and_ok_exact,
+                        );
+                        return Ok(Some(env));
+                    }
+                }
+            }
+
+            // Score remaining evasions using memo + TT guidance only.
+            let rem_c_ml = MateLen::from_plies(usize::from(rem_c));
+            let mut scored: Vec<(u8, Move)> = Vec::with_capacity(real.len() + inter.len());
+            for &mv in real.iter().chain(inter.iter()) {
+                if tt_hint_mv == Some(mv) {
+                    continue;
+                }
+                let captured = if mv.from.is_some() {
+                    board.squares[mv.to as usize]
+                } else {
+                    None
+                };
+                let undo = board.make_move(mv);
+                let c_core = BoardCoreKey::from_board(board);
+                let c_exact = ExactBoardKey::from_board(board);
+                let ca = pack_hand(board.hand(attacker));
+                let cd = pack_hand(board.hand(attacker.opp()));
+                let c_use_env =
+                    hands_within_standard_bounds(board) && board.king_sq(attacker).is_none();
+                if let Some(cenv) = disproof_env_lookup(
+                    &c_core,
+                    &c_exact,
+                    ca,
+                    cd,
+                    rem_c,
+                    c_use_env,
+                    or_ok,
+                    or_ok_exact,
+                ) {
+                    board.unmake_move(mv, undo);
+                    let env =
+                        DisproofHandEnvelope::for_and_choice(board, attacker, mv, captured, cenv);
+                    Self::record_choice(choices, core_key, rem, env, mv, use_env);
+                    disproof_env_store(
+                        core_key,
+                        exact_key,
+                        rem,
+                        env,
+                        use_env,
+                        and_ok,
+                        and_ok_exact,
+                    );
+                    return Ok(Some(env));
+                }
+                let skip = or_fail.get(&c_exact).is_some_and(|&r| r <= rem_c);
+                let tier = if skip {
+                    u8::MAX
+                } else {
+                    match self.lookup_keys(
+                        board.board_hash,
+                        board.board_hash2,
+                        ca,
+                        cd,
+                        true,
+                        rem_c_ml,
+                        use_dominance,
+                    ) {
+                        BLookupHit::Disproven { .. } => 1u8,
+                        BLookupHit::Proven { .. } => 4u8,
+                        _ if mv.from.is_some() => 2u8,
+                        _ => 3u8,
+                    }
+                };
+                board.unmake_move(mv, undo);
+                if tier != u8::MAX {
+                    scored.push((tier, mv));
+                }
+            }
+            scored.sort_by_key(|&(tier, _)| tier);
+            let mut deferred: Vec<Move> = Vec::new();
+            for (tier, mv) in scored {
+                let captured = if mv.from.is_some() {
+                    board.squares[mv.to as usize]
+                } else {
+                    None
+                };
+                let undo = board.make_move(mv);
+                if tier >= 2 {
+                    let c_exact = ExactBoardKey::from_board(board);
+                    let mut sub_ctl = ctl.sub_budget(50_000);
+                    let res = {
+                        let mut solver = BoundedTtDfpn::new(self, bounds, false, &mut sub_ctl);
+                        solver.solve(board, true, rem_c_ml)
+                    };
+                    ctl.absorb_child(&sub_ctl);
+                    if let Some(r) = ctl.stop_reason() {
+                        board.unmake_move(mv, undo);
+                        return Err(r);
+                    }
+                    if res.pn == 0 {
+                        or_fail
+                            .entry(c_exact)
+                            .and_modify(|r| *r = (*r).min(rem_c))
+                            .or_insert(rem_c);
+                        board.unmake_move(mv, undo);
+                        continue;
+                    }
+                    if res.dn != 0 {
+                        board.unmake_move(mv, undo);
+                        deferred.push(mv);
+                        continue;
+                    }
+                }
+                let sub = self.extract_disproof_cert_rec(
+                    board,
+                    true,
+                    rem_c,
+                    attacker,
+                    bounds,
+                    choices,
+                    or_ok,
+                    and_ok,
+                    or_ok_exact,
+                    and_ok_exact,
+                    or_fail,
+                    and_fail,
+                    ctl,
+                );
+                board.unmake_move(mv, undo);
+                if let Some(cenv) = sub? {
+                    let env =
+                        DisproofHandEnvelope::for_and_choice(board, attacker, mv, captured, cenv);
+                    Self::record_choice(choices, core_key, rem, env, mv, use_env);
+                    disproof_env_store(
+                        core_key,
+                        exact_key,
+                        rem,
+                        env,
+                        use_env,
+                        and_ok,
+                        and_ok_exact,
+                    );
+                    return Ok(Some(env));
+                }
+            }
+            for mv in deferred {
+                let captured = if mv.from.is_some() {
+                    board.squares[mv.to as usize]
+                } else {
+                    None
+                };
+                let undo = board.make_move(mv);
+                let sub = self.extract_disproof_cert_rec(
+                    board,
+                    true,
+                    rem_c,
+                    attacker,
+                    bounds,
+                    choices,
+                    or_ok,
+                    and_ok,
+                    or_ok_exact,
+                    and_ok_exact,
+                    or_fail,
+                    and_fail,
+                    ctl,
+                );
+                board.unmake_move(mv, undo);
+                if let Some(cenv) = sub? {
+                    let env =
+                        DisproofHandEnvelope::for_and_choice(board, attacker, mv, captured, cenv);
+                    Self::record_choice(choices, core_key, rem, env, mv, use_env);
+                    disproof_env_store(
+                        core_key,
+                        exact_key,
+                        rem,
+                        env,
+                        use_env,
+                        and_ok,
+                        and_ok_exact,
+                    );
+                    return Ok(Some(env));
+                }
+            }
+            and_fail
+                .entry(exact_key)
+                .and_modify(|r| *r = (*r).min(rem))
+                .or_insert(rem);
+            Ok(None)
+        }
+    }
+}
+
 pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use_guidance: bool) {
     let attacker = bounds.attacker();
     let use_dom = bounds.use_dominance();
@@ -3394,7 +4083,7 @@ pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use
             MateLen::UNBOUNDED_PLUS_1,
             MateLen::MINUS_1,
             1,
-            None,
+            f.best_mv,
             use_dom,
         );
     }
