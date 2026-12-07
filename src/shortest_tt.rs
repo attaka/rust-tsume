@@ -324,6 +324,16 @@ enum BLookupHit {
     Miss,
 }
 
+/// Result of probing the parent `BoundedTt` for a root-child AND node
+/// before launching root-parallel disproof workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RootChildProbe {
+    /// Already covered by a path-independent disproof (`dlen >= rem_c`).
+    Disproven,
+    /// Not yet disproven; carries parent TT `amount` and `pn` hint.
+    Undecided { amount: u32, pn: u32 },
+}
+
 /// Upper bound on the cluster count honored by [`BoundedTt::with_clusters`].
 /// `RT_MIN_TT_CLUSTERS` is a power-of-two cluster count for capacity
 /// experiments; requests above this bound (≈1.5 GiB of clusters) are clamped
@@ -541,6 +551,52 @@ impl BoundedTt {
             attack_move,
             use_dom,
         );
+    }
+
+    /// Probe the parent TT for a root-child AND node to guide LPT / proof-first
+    /// scheduling in root-parallel disproof.
+    pub(super) fn probe_root_child(
+        &self,
+        child_board: &Board,
+        attacker: Color,
+        rem_c: MateLen,
+        use_dominance: bool,
+    ) -> RootChildProbe {
+        let cur_atk = pack_hand(child_board.hand(attacker));
+        let cur_def = pack_hand(child_board.hand(attacker.opp()));
+        let key_lo = child_board.board_hash;
+        let key_hi = child_board.board_hash2;
+        let cluster = &self.clusters[self.cluster_idx(key_lo)];
+        let mut exact_amount = 0u32;
+        let mut exact_pn = INF;
+        for i in 0..B_CLUSTER_WAYS {
+            if cluster.tags[i] != key_lo {
+                continue;
+            }
+            let e = cluster.slots[i];
+            if !e.valid() || e.key_hi != key_hi || e.is_or() || e.is_agg() {
+                continue;
+            }
+            let dlen = MateLen(e.disproven_len);
+            if dlen >= rem_c
+                && ((e.hand_atk == cur_atk && e.hand_def == cur_def)
+                    || (use_dominance
+                        && hand_geq(e.hand_atk, cur_atk)
+                        && hand_geq(cur_def, e.hand_def)))
+            {
+                return RootChildProbe::Disproven;
+            }
+            if e.hand_atk == cur_atk && e.hand_def == cur_def {
+                exact_amount = exact_amount.max(e.amount);
+                if e.pn > 0 {
+                    exact_pn = exact_pn.min(e.pn);
+                }
+            }
+        }
+        RootChildProbe::Undecided {
+            amount: exact_amount,
+            pn: exact_pn,
+        }
     }
 
     /// Whether S2-A aggregation is active for this table. Kept as
@@ -1150,6 +1206,13 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         self.tt.stored_entries()
     }
 
+    /// Override `seq_or_rem` for this solver instance (used by root-parallel
+    /// workers so Worker 0 runs proof-oriented `seq=7` while disproof workers
+    /// run `seq=rem`).
+    pub(super) fn set_seq_or_rem(&mut self, rem: MateLen) {
+        self.seq_or_rem = rem;
+    }
+
     pub(super) fn solve(
         &mut self,
         board: &Board,
@@ -1158,6 +1221,36 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
     ) -> BoundedSearchResult {
         let mut work = board.clone();
         let out = self.search_node(&mut work, root_is_attacker, rem, INF, INF, None);
+        BoundedSearchResult {
+            pn: out.pn,
+            dn: out.dn,
+            hd: out.hd,
+            disproven_len: out.disproven_len,
+            stop_reason: self.stop_reason,
+        }
+    }
+
+    /// Solve a child node under a root ancestor `root_hash` on the active path.
+    ///
+    /// Pushing `root_hash` onto `self.path` before descending guarantees two
+    /// soundness invariants for root-parallel child workers:
+    /// 1. Any cycle returning to the root position is detected immediately as
+    ///    an on-path repetition (`hd = true`).
+    /// 2. `self.path.len() >= 2` (`is_root == false`), so the root-only
+    ///    `root_cycle_disproof` relaxation never clears `hd` on a child branch.
+    pub(super) fn solve_with_root_ancestor(
+        &mut self,
+        root_hash: u64,
+        board: &Board,
+        child_is_attacker: bool,
+        rem: MateLen,
+    ) -> BoundedSearchResult {
+        self.path.push(root_hash);
+        self.path_counts[(root_hash & 255) as usize] += 1;
+        let mut work = board.clone();
+        let out = self.search_node(&mut work, child_is_attacker, rem, INF, INF, None);
+        self.path.pop();
+        self.path_counts[(root_hash & 255) as usize] -= 1;
         BoundedSearchResult {
             pn: out.pn,
             dn: out.dn,
@@ -3070,6 +3163,41 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         )?;
         match root_opt {
             Some((root_pid, _)) => {
+                dag.set_root(root_pid);
+                Ok(Some(dag))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Extract a root `ProofDag` from a proven root-child AND node (`child_board`
+    /// reached via `root_mv`) using this worker's TT, wrapping the extracted
+    /// child proof under `Attack(root_mv, child_pid)`.
+    pub(super) fn extract_child_and_proof_dag(
+        &mut self,
+        root_board: &Board,
+        root_mv: Move,
+        child_board: &Board,
+        rem_c: MateLen,
+    ) -> Result<Option<ProofDag>, StopReason> {
+        let mut dag = ProofDag::new();
+        let mut memo: HashMap<ExactBoardKey, (ProofId, usize)> = HashMap::new();
+        let mut subdag_maps: HashMap<usize, HashMap<ProofId, ProofId>> = HashMap::new();
+        let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+        on_stack.insert(ExactBoardKey::from_board(root_board));
+        let mut work = child_board.clone();
+        let child_opt = self.extract_rec(
+            &mut work,
+            false,
+            rem_c,
+            &mut dag,
+            &mut memo,
+            &mut subdag_maps,
+            &mut on_stack,
+        )?;
+        match child_opt {
+            Some((child_pid, _)) => {
+                let root_pid = dag.add_attack(root_mv, child_pid);
                 dag.set_root(root_pid);
                 Ok(Some(dag))
             }

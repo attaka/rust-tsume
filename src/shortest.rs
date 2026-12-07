@@ -6,7 +6,7 @@
 use crate::board::{Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
 use crate::dfpn::frontier_witness::FrontierHints;
-use crate::dfpn::{gen_moves, INF};
+use crate::dfpn::{gen_moves, order_checking_moves, INF};
 use crate::movegen::{checking_moves, in_check, is_mated};
 use crate::piece::{Color, Piece};
 use crate::proof::{
@@ -15,7 +15,8 @@ use crate::proof::{
 };
 use crate::solver::verify_pv_for;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[path = "shortest_tt.rs"]
@@ -530,6 +531,26 @@ impl SharedBounds {
 
     pub fn proof_entries(&self) -> usize {
         self.proofs.len()
+    }
+
+    /// Lightweight per-worker `SharedBounds` clone: carries `attacker`,
+    /// `use_dominance`, and (when `include_proofs` is true) shallow `Arc`
+    /// clones of indexed proofs, while leaving `entries`/`dom`/`transferred`
+    /// empty because worker `BoundedTt` tables are seeded directly from the
+    /// parent `SharedBounds`.
+    pub(super) fn clone_for_worker(&self, include_proofs: bool) -> Self {
+        Self {
+            attacker: self.attacker,
+            entries: HashMap::new(),
+            dom: HashMap::new(),
+            proofs: if include_proofs {
+                self.proofs.clone()
+            } else {
+                HashMap::new()
+            },
+            use_dominance: self.use_dominance,
+            transferred: Vec::new(),
+        }
     }
 }
 
@@ -1789,6 +1810,443 @@ fn min_tt_clusters() -> usize {
     })
 }
 
+/// Default worker thread count for root-parallel bounded disproof (`W = 4`).
+/// Setting `RT_MIN_PAR_THREADS=1` restores the single-thread path identically.
+const DEFAULT_MIN_PAR_THREADS: usize = 4;
+
+/// Default per-worker TT cluster count for root-parallel disproof (`32,768`,
+/// ~12 MiB/worker; 4 workers ≈ 48 MiB, keeping full-pipeline peak RSS well
+/// within 512 MiB).
+const DEFAULT_MIN_PAR_CLUSTERS: usize = 1 << 15;
+
+/// Minimum target ply depth at which root-parallel disproof may activate
+/// after a single-thread `seq=7` + guidance stall probe fails to decide.
+const DEFAULT_MIN_PAR_MIN_PLIES: usize = 15;
+
+/// Single-thread `seq=7` + guidance stall probe budget run before launching
+/// root-parallel workers (Defense Layer 1 against proof-rich deep targets
+/// such as `rem=23`).
+const PAR_STALL_PROBE_BUDGET: u64 = 2_000_000;
+
+fn resolve_min_par_threads(raw: Option<&str>) -> usize {
+    match raw.and_then(|s| s.parse::<usize>().ok()) {
+        Some(n) => n.clamp(1, 64),
+        None => DEFAULT_MIN_PAR_THREADS,
+    }
+}
+
+fn resolve_min_par_clusters(raw: Option<&str>) -> usize {
+    match raw.and_then(|s| s.parse::<usize>().ok()) {
+        Some(n) => shortest_tt::clamp_cluster_count(n),
+        None => DEFAULT_MIN_PAR_CLUSTERS,
+    }
+}
+
+fn min_par_threads() -> usize {
+    use std::sync::OnceLock;
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let raw = std::env::var("RT_MIN_PAR_THREADS").ok();
+        resolve_min_par_threads(raw.as_deref())
+    })
+}
+
+fn min_par_clusters() -> usize {
+    use std::sync::OnceLock;
+    static CLUSTERS: OnceLock<usize> = OnceLock::new();
+    *CLUSTERS.get_or_init(|| {
+        let raw = std::env::var("RT_MIN_PAR_CLUSTERS").ok();
+        resolve_min_par_clusters(raw.as_deref())
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ParConfig {
+    threads: usize,
+    clusters_per_worker: usize,
+    min_plies: usize,
+    stall_probe_budget: u64,
+    #[cfg(test)]
+    inject_panic_worker: Option<usize>,
+    #[cfg(test)]
+    observed_cancel: Option<&'static AtomicBool>,
+}
+
+impl ParConfig {
+    fn from_env() -> Self {
+        Self {
+            threads: min_par_threads(),
+            clusters_per_worker: min_par_clusters(),
+            min_plies: DEFAULT_MIN_PAR_MIN_PLIES,
+            stall_probe_budget: PAR_STALL_PROBE_BUDGET,
+            #[cfg(test)]
+            inject_panic_worker: None,
+            #[cfg(test)]
+            observed_cancel: None,
+        }
+    }
+}
+
+enum ParallelOutcome {
+    /// At least one root move proved a mate within `rem` and extracted a
+    /// candidate `ProofDag` (must still pass independent strict verification
+    /// on the main thread before updating the upper bound).
+    Proven(ProofDag),
+    /// Every legal root checking move was path-independently disproven
+    /// (`dn == 0 && !hd && stop_reason.is_none()`) with zero worker panics.
+    DisprovenClean,
+    /// Did not certify either outcome (resource/deadline/cancel stop, `hd`,
+    /// proof extraction miss, or worker panic caught via `catch_unwind`).
+    Incomplete(Option<StopReason>),
+}
+
+struct WorkerSummary {
+    visits: u64,
+    max_nodes: usize,
+    proof_reuse_hits: u64,
+    disproof_reuse_hits: u64,
+    ctl_nodes: u64,
+    ctl_stop: Option<StopReason>,
+    clean_disproven: usize,
+    saw_unclean: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_root_parallel_disproof(
+    board: &Board,
+    attacker: Color,
+    rem: MateLen,
+    parent_tt: &shortest_tt::BoundedTt,
+    bounds: &SharedBounds,
+    use_guidance: bool,
+    par_cfg: ParConfig,
+    ctl: &mut Control,
+    stats: &mut ShortestStats,
+) -> ParallelOutcome {
+    let mut root_moves = checking_moves(board);
+    if root_moves.is_empty() {
+        return ParallelOutcome::DisprovenClean;
+    }
+    order_checking_moves(board, &mut root_moves);
+    let total_root_moves = root_moves.len();
+    let rem_c = rem.sub_plies(1);
+    let use_dom = bounds.use_dominance();
+    let root_hint_mv = if use_guidance {
+        bounds
+            .proofs
+            .get(&ExactBoardKey::from_board(board))
+            .and_then(|ip| ip.attack_move)
+    } else {
+        None
+    };
+
+    struct PendingMove {
+        mv: Move,
+        child_board: Board,
+        amount: u32,
+        pn: u32,
+        is_hint: bool,
+        base_rank: usize,
+    }
+
+    let mut already_disproven = 0usize;
+    let mut pending: Vec<PendingMove> = Vec::with_capacity(total_root_moves);
+    for (rank, &mv) in root_moves.iter().enumerate() {
+        let child_board = board.apply(mv);
+        match parent_tt.probe_root_child(&child_board, attacker, rem_c, use_dom) {
+            shortest_tt::RootChildProbe::Disproven => {
+                already_disproven += 1;
+            }
+            shortest_tt::RootChildProbe::Undecided { amount, pn } => {
+                pending.push(PendingMove {
+                    mv,
+                    child_board,
+                    amount,
+                    pn,
+                    is_hint: root_hint_mv == Some(mv),
+                    base_rank: rank,
+                });
+            }
+        }
+    }
+
+    if pending.is_empty() {
+        return ParallelOutcome::DisprovenClean;
+    }
+
+    // LPT order (heaviest branches first by parent TT `amount`) for disproof
+    // workers (Worker 1..W-1) so critical branches launch at t=0.
+    let mut lpt_order: Vec<usize> = (0..pending.len()).collect();
+    lpt_order.sort_by(|&a, &b| {
+        pending[b]
+            .amount
+            .cmp(&pending[a].amount)
+            .then_with(|| pending[a].base_rank.cmp(&pending[b].base_rank))
+    });
+
+    // Proof-oriented order (guidance hint first, then smallest `pn`) for
+    // Worker 0 (Defense Layer 2: `seq=7` + guidance).
+    let mut proof_order: Vec<usize> = (0..pending.len()).collect();
+    proof_order.sort_by(|&a, &b| {
+        pending[b]
+            .is_hint
+            .cmp(&pending[a].is_hint)
+            .then_with(|| pending[a].pn.cmp(&pending[b].pn))
+            .then_with(|| pending[a].base_rank.cmp(&pending[b].base_rank))
+    });
+
+    let effective_workers = par_cfg.threads.min(pending.len()).max(1);
+    let claimed: Vec<AtomicBool> = (0..pending.len()).map(|_| AtomicBool::new(false)).collect();
+    let cancel = AtomicBool::new(false);
+    let panicked = AtomicBool::new(false);
+    let proven_dag: Mutex<Option<ProofDag>> = Mutex::new(None);
+    let root_hash = board.hash;
+    let par_profile = std::env::var("RT_MIN_PAR_PROFILE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let summaries: Vec<Option<WorkerSummary>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(effective_workers);
+        for worker_id in 0..effective_workers {
+            let worker_ctl_seed = ctl.sub_parallel(&cancel);
+            let extract_ctl_seed = ctl.sub_without_secondary();
+            let pending_ref = &pending;
+            let lpt_ref = &lpt_order;
+            let proof_ref = &proof_order;
+            let claimed_ref = &claimed;
+            let cancel_ref = &cancel;
+            let panicked_ref = &panicked;
+            let proven_ref = &proven_dag;
+            handles.push(scope.spawn(move || {
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    if par_cfg.inject_panic_worker == Some(worker_id) {
+                        panic!("injected root-parallel worker panic for regression test");
+                    }
+                    // Worker 0 is proof-oriented (`seq=7` + guidance) as
+                    // Defense Layer 2; Workers 1..W-1 are disproof-oriented
+                    // (`seq=rem`, LPT order).
+                    let is_proof_worker = worker_id == 0;
+                    let worker_guidance = is_proof_worker && use_guidance;
+                    let worker_seq = if is_proof_worker {
+                        MateLen::from_plies(7)
+                    } else {
+                        rem
+                    };
+                    let order = if is_proof_worker { proof_ref } else { lpt_ref };
+
+                    let mut worker_tt =
+                        shortest_tt::BoundedTt::with_clusters(par_cfg.clusters_per_worker);
+                    shortest_tt::seed_bounds_into_tt(bounds, &mut worker_tt, worker_guidance);
+                    let mut worker_bounds = bounds.clone_for_worker(worker_guidance);
+                    let mut worker_ctl = worker_ctl_seed;
+
+                    let mut visits = 0u64;
+                    let mut max_nodes = 0usize;
+                    let mut proof_reuse_hits = 0u64;
+                    let mut disproof_reuse_hits = 0u64;
+                    let mut clean_disproven = 0usize;
+                    let mut saw_unclean = false;
+
+                    for &idx in order {
+                        if cancel_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if claimed_ref[idx].swap(true, Ordering::AcqRel) {
+                            continue;
+                        }
+                        let item = &pending_ref[idx];
+                        const PROOF_WORKER_SEQ7_SLICE: u64 = 500_000;
+                        let t_mv = Instant::now();
+                        let res = if is_proof_worker && rem > MateLen::from_plies(7) {
+                            let mut slice_ctl = worker_ctl.sub_budget(PROOF_WORKER_SEQ7_SLICE);
+                            let r1 = {
+                                let mut solver = shortest_tt::BoundedTtDfpn::new(
+                                    &mut worker_tt,
+                                    &mut worker_bounds,
+                                    worker_guidance,
+                                    &mut slice_ctl,
+                                );
+                                solver.set_seq_or_rem(MateLen::from_plies(7));
+                                let r = solver.solve_with_root_ancestor(
+                                    root_hash,
+                                    &item.child_board,
+                                    false,
+                                    rem_c,
+                                );
+                                visits += solver.visits;
+                                max_nodes = max_nodes.max(solver.stored_entries());
+                                proof_reuse_hits += solver.proof_reuse_hits;
+                                disproof_reuse_hits += solver.disproof_reuse_hits;
+                                r
+                            };
+                            worker_ctl.absorb_child(&slice_ctl);
+                            if r1.stop_reason == Some(StopReason::NodeBudget)
+                                && worker_ctl.check_now().is_ok()
+                            {
+                                let mut solver = shortest_tt::BoundedTtDfpn::new(
+                                    &mut worker_tt,
+                                    &mut worker_bounds,
+                                    false,
+                                    &mut worker_ctl,
+                                );
+                                solver.set_seq_or_rem(rem);
+                                let r2 = solver.solve_with_root_ancestor(
+                                    root_hash,
+                                    &item.child_board,
+                                    false,
+                                    rem_c,
+                                );
+                                visits += solver.visits;
+                                max_nodes = max_nodes.max(solver.stored_entries());
+                                proof_reuse_hits += solver.proof_reuse_hits;
+                                disproof_reuse_hits += solver.disproof_reuse_hits;
+                                r2
+                            } else {
+                                r1
+                            }
+                        } else {
+                            let mut solver = shortest_tt::BoundedTtDfpn::new(
+                                &mut worker_tt,
+                                &mut worker_bounds,
+                                worker_guidance,
+                                &mut worker_ctl,
+                            );
+                            solver.set_seq_or_rem(worker_seq);
+                            let r = solver.solve_with_root_ancestor(
+                                root_hash,
+                                &item.child_board,
+                                false,
+                                rem_c,
+                            );
+                            visits += solver.visits;
+                            max_nodes = max_nodes.max(solver.stored_entries());
+                            proof_reuse_hits += solver.proof_reuse_hits;
+                            disproof_reuse_hits += solver.disproof_reuse_hits;
+                            r
+                        };
+                        if par_profile {
+                            eprintln!(
+                                "[PAR] w={} seq={:?} mv={} ms={} vis={} pn={} dn={} hd={} stop={:?} amt={} pn_hint={}",
+                                worker_id,
+                                worker_seq.plies(),
+                                item.mv.to_usi(),
+                                t_mv.elapsed().as_millis(),
+                                visits,
+                                res.pn,
+                                res.dn,
+                                res.hd,
+                                res.stop_reason,
+                                item.amount,
+                                item.pn,
+                            );
+                        }
+
+                        if res.pn == 0 && res.stop_reason.is_none() {
+                            // Early mate cancellation: halt all sibling workers
+                            // immediately, then extract ProofDag using a Control
+                            // without `secondary_stop`.
+                            cancel_ref.store(true, Ordering::Release);
+                            let mut extract_ctl = extract_ctl_seed;
+                            let mut extractor = shortest_tt::BoundedTtDfpn::new(
+                                &mut worker_tt,
+                                &mut worker_bounds,
+                                worker_guidance,
+                                &mut extract_ctl,
+                            );
+                            if let Ok(Some(dag)) = extractor.extract_child_and_proof_dag(
+                                board,
+                                item.mv,
+                                &item.child_board,
+                                rem_c,
+                            ) {
+                                if let Ok(mut guard) = proven_ref.lock() {
+                                    if guard.is_none() {
+                                        *guard = Some(dag);
+                                    }
+                                }
+                            } else {
+                                saw_unclean = true;
+                            }
+                            break;
+                        } else if res.dn == 0 && res.stop_reason.is_none() {
+                            // With `root_hash` as the sole ancestor above `child_board`,
+                            // any `on_path` repetition cut inside this branch closes at or
+                            // below the root OR node (continuous-check sennichite), matching
+                            // the single-thread root OR's `root_cycle_disproof` invariant.
+                            clean_disproven += 1;
+                        } else {
+                            saw_unclean = true;
+                            cancel_ref.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+
+                    WorkerSummary {
+                        visits,
+                        max_nodes,
+                        proof_reuse_hits,
+                        disproof_reuse_hits,
+                        ctl_nodes: worker_ctl.nodes_used(),
+                        ctl_stop: worker_ctl.stop_reason(),
+                        clean_disproven,
+                        saw_unclean,
+                    }
+                }));
+                match caught {
+                    Ok(summary) => Some(summary),
+                    Err(_) => {
+                        panicked_ref.store(true, Ordering::Release);
+                        cancel_ref.store(true, Ordering::Release);
+                        None
+                    }
+                }
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(v) => v,
+                Err(_) => {
+                    panicked.store(true, Ordering::Release);
+                    cancel.store(true, Ordering::Release);
+                    None
+                }
+            })
+            .collect()
+    });
+
+    let mut total_clean_disproven = already_disproven;
+    let mut saw_unclean = false;
+    for s in summaries.into_iter().flatten() {
+        stats.bounded_visits += s.visits;
+        stats.bounded_nodes = stats.bounded_nodes.max(s.max_nodes);
+        stats.proof_reuse_hits += s.proof_reuse_hits;
+        stats.disproof_reuse_hits += s.disproof_reuse_hits;
+        ctl.absorb_parallel_worker(s.ctl_nodes, s.ctl_stop);
+        total_clean_disproven += s.clean_disproven;
+        saw_unclean |= s.saw_unclean;
+    }
+
+    #[cfg(test)]
+    if let Some(obs) = par_cfg.observed_cancel {
+        obs.store(cancel.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    if panicked.load(Ordering::Acquire) {
+        return ParallelOutcome::Incomplete(None);
+    }
+    if let Ok(mut guard) = proven_dag.lock() {
+        if let Some(dag) = guard.take() {
+            return ParallelOutcome::Proven(dag);
+        }
+    }
+    if !saw_unclean && total_clean_disproven == total_root_moves && ctl.check_now().is_ok() {
+        return ParallelOutcome::DisprovenClean;
+    }
+    ParallelOutcome::Incomplete(ctl.stop_reason())
+}
+
 /// Convenience wrapper creating a fresh [`SharedBounds`] with dominance enabled.
 pub fn minimize_strict_mate_controlled(
     board: &Board,
@@ -1820,6 +2278,29 @@ pub fn minimize_strict_mate_with_bounds(
     bounds: &mut SharedBounds,
     policy: MinimizationPolicy,
     ctl: &mut Control,
+) -> ShortestOutcome {
+    minimize_strict_mate_with_bounds_par(
+        board,
+        attacker,
+        initial_upper_bound,
+        initial_proof,
+        bounds,
+        policy,
+        ctl,
+        ParConfig::from_env(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn minimize_strict_mate_with_bounds_par(
+    board: &Board,
+    attacker: Color,
+    initial_upper_bound: usize,
+    initial_proof: Option<&Arc<ProofDag>>,
+    bounds: &mut SharedBounds,
+    policy: MinimizationPolicy,
+    ctl: &mut Control,
+    par_cfg: ParConfig,
 ) -> ShortestOutcome {
     let mut stats = ShortestStats::default();
     if board.turn != attacker || initial_upper_bound == 0 || bounds.attacker() != attacker {
@@ -1940,6 +2421,8 @@ pub fn minimize_strict_mate_with_bounds(
         .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
         .unwrap_or(true);
     let mut bottom_up_done = false;
+    let mut last_stalled_target: Option<usize> = None;
+    let mut last_probed_target: Option<usize> = None;
 
     loop {
         if let Err(r) = ctl.check_now() {
@@ -2001,7 +2484,9 @@ pub fn minimize_strict_mate_with_bounds(
             stats.bounded_nodes = stats.bounded_nodes.max(probe_nodes);
             stats.proof_reuse_hits += probe_ph;
             stats.disproof_reuse_hits += probe_dh;
+            last_probed_target = Some(target_plies);
             if probe_stop == Some(StopReason::NodeBudget) && ctl.check_now().is_ok() {
+                last_stalled_target = Some(target_plies);
                 bottom_up_done = true;
                 let mut last_clean_disproven: Option<usize> = None;
                 let mut w = 5usize;
@@ -2107,6 +2592,174 @@ pub fn minimize_strict_mate_with_bounds(
                 continue;
             }
         }
+
+        // Root-parallel disproof (Candidate 1, active only when `par_cfg.threads > 1`).
+        // When `par_cfg.threads == 1`, this entire block is bypassed so behavior is
+        // identical to the single-thread baseline.
+        if par_cfg.threads > 1 && !need_initial_verify && target_plies >= par_cfg.min_plies {
+            // Defense Layer 1: ensure a single-thread `seq=7` + guidance stall
+            // probe has run for this `target_plies` before spawning workers.
+            if last_probed_target != Some(target_plies) && par_cfg.stall_probe_budget > 0 {
+                if stats.iterations > 0 {
+                    tt.next_generation();
+                }
+                let mut probe_ctl = ctl.sub_budget(par_cfg.stall_probe_budget);
+                let (probe_stop, probe_visits, probe_nodes, probe_ph, probe_dh) = {
+                    let mut solver = shortest_tt::BoundedTtDfpn::new(
+                        &mut tt,
+                        bounds,
+                        use_guidance,
+                        &mut probe_ctl,
+                    );
+                    let res = solver.solve(board, true, rem);
+                    (
+                        res.stop_reason,
+                        solver.visits,
+                        solver.stored_entries(),
+                        solver.proof_reuse_hits,
+                        solver.disproof_reuse_hits,
+                    )
+                };
+                ctl.absorb_child(&probe_ctl);
+                stats.bounded_visits += probe_visits;
+                stats.bounded_nodes = stats.bounded_nodes.max(probe_nodes);
+                stats.proof_reuse_hits += probe_ph;
+                stats.disproof_reuse_hits += probe_dh;
+                last_probed_target = Some(target_plies);
+                if probe_stop == Some(StopReason::NodeBudget) && ctl.check_now().is_ok() {
+                    last_stalled_target = Some(target_plies);
+                }
+            } else if par_cfg.stall_probe_budget == 0 && ctl.check_now().is_ok() {
+                last_stalled_target = Some(target_plies);
+            }
+
+            if last_stalled_target == Some(target_plies) && ctl.check_now().is_ok() {
+                stats.iterations += 1;
+                match run_root_parallel_disproof(
+                    board,
+                    attacker,
+                    rem,
+                    &tt,
+                    bounds,
+                    use_guidance,
+                    par_cfg,
+                    ctl,
+                    &mut stats,
+                ) {
+                    ParallelOutcome::Proven(d) => {
+                        let dag = Arc::new(d);
+                        let (vp, hints) =
+                            match verify_and_index_proof_dag_strict(board, &dag, attacker, ctl) {
+                                Ok(Some((v, h)))
+                                    if v.upper_bound <= target_plies && v.upper_bound >= 1 =>
+                                {
+                                    (v, h)
+                                }
+                                Err(r) => {
+                                    stats.disproof_entries = bounds.disproof_entries();
+                                    stats.proof_entries = bounds.proof_entries();
+                                    return ShortestOutcome::Incomplete {
+                                        best_plies,
+                                        best_pv,
+                                        best_proof,
+                                        stop_reason: Some(r),
+                                        stats,
+                                    };
+                                }
+                                _ => {
+                                    stats.disproof_entries = bounds.disproof_entries();
+                                    stats.proof_entries = bounds.proof_entries();
+                                    return ShortestOutcome::Incomplete {
+                                        best_plies,
+                                        best_pv,
+                                        best_proof,
+                                        stop_reason: None,
+                                        stats,
+                                    };
+                                }
+                            };
+                        best_plies = if vp.upper_bound.is_multiple_of(2) {
+                            vp.upper_bound - 1
+                        } else {
+                            vp.upper_bound
+                        };
+                        best_pv = Some(vp.pv);
+                        best_proof = Some(Arc::clone(&dag));
+                        need_initial_verify = false;
+                        let use_dom = bounds.use_dominance();
+                        for (k, h) in hints {
+                            bounds.record_proven(
+                                k,
+                                MateLen::from_plies(h.exact_plies),
+                                Some((Arc::clone(&dag), h.proof_id, h.attack_move)),
+                            );
+                            if use_guidance {
+                                tt.seed_proof_entry(
+                                    attacker,
+                                    use_dom,
+                                    &k,
+                                    h.exact_plies,
+                                    h.attack_move,
+                                );
+                            }
+                        }
+                        if best_plies == 1 {
+                            if let (Some(pv), Some(proof_dag)) =
+                                (best_pv.clone(), best_proof.clone())
+                            {
+                                if verify_pv_for(board, &pv, attacker) {
+                                    stats.disproof_entries = bounds.disproof_entries();
+                                    stats.proof_entries = bounds.proof_entries();
+                                    return ShortestOutcome::ExactMinimal {
+                                        strict_plies: 1,
+                                        pv,
+                                        proof_dag,
+                                        stats,
+                                    };
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    ParallelOutcome::DisprovenClean => {
+                        bounds.record_disproof(board, rem);
+                        if let (Some(pv), Some(proof_dag)) = (best_pv.clone(), best_proof.clone()) {
+                            if verify_pv_for(board, &pv, attacker) {
+                                stats.disproof_entries = bounds.disproof_entries();
+                                stats.proof_entries = bounds.proof_entries();
+                                return ShortestOutcome::ExactMinimal {
+                                    strict_plies: best_plies,
+                                    pv,
+                                    proof_dag,
+                                    stats,
+                                };
+                            }
+                        }
+                        stats.disproof_entries = bounds.disproof_entries();
+                        stats.proof_entries = bounds.proof_entries();
+                        return ShortestOutcome::Incomplete {
+                            best_plies,
+                            best_pv,
+                            best_proof,
+                            stop_reason: None,
+                            stats,
+                        };
+                    }
+                    ParallelOutcome::Incomplete(stop_reason) => {
+                        stats.disproof_entries = bounds.disproof_entries();
+                        stats.proof_entries = bounds.proof_entries();
+                        return ShortestOutcome::Incomplete {
+                            best_plies,
+                            best_pv,
+                            best_proof,
+                            stop_reason,
+                            stats,
+                        };
+                    }
+                }
+            }
+        }
+
         if stats.iterations > 0 {
             tt.next_generation();
         }
@@ -3166,5 +3819,224 @@ mod tests {
         let (effective, warning) = resolve_min_tt_clusters_with_large(Some("not-a-number"), true);
         assert_eq!(effective, DEFAULT_MIN_TT_CLUSTERS);
         assert!(warning.is_some());
+    }
+
+    #[test]
+    fn resolve_min_par_knobs_honor_defaults_and_bounds() {
+        assert_eq!(resolve_min_par_threads(None), DEFAULT_MIN_PAR_THREADS);
+        assert_eq!(resolve_min_par_threads(Some("1")), 1);
+        assert_eq!(resolve_min_par_threads(Some("0")), 1);
+        assert_eq!(resolve_min_par_threads(Some("4")), 4);
+        assert_eq!(resolve_min_par_threads(Some("1000")), 64);
+        assert_eq!(
+            resolve_min_par_threads(Some("bad")),
+            DEFAULT_MIN_PAR_THREADS
+        );
+
+        assert_eq!(resolve_min_par_clusters(None), DEFAULT_MIN_PAR_CLUSTERS);
+        assert_eq!(resolve_min_par_clusters(Some("32768")), 32_768);
+        assert_eq!(resolve_min_par_clusters(Some("16")), 64);
+        assert_eq!(
+            resolve_min_par_clusters(Some("bad")),
+            DEFAULT_MIN_PAR_CLUSTERS
+        );
+    }
+
+    #[test]
+    fn root_parallel_disproof_matches_single_thread_on_z076_and_shorter_mate() {
+        // z076: exact minimal 9-ply mate. Give an initial 11-ply proof bound
+        // so parallel disproof exercises both shortening (if needed) and
+        // exact minimal disproof at rem=7.
+        let z076 =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let mut tt_init = shortest_tt::BoundedTt::with_clusters(256);
+        let mut b_init = SharedBounds::new(Color::Black, true);
+        let mut c_init = Control::new(None, None, Some(200_000));
+        let init_dag = {
+            let mut s =
+                shortest_tt::BoundedTtDfpn::new(&mut tt_init, &mut b_init, false, &mut c_init);
+            let r = s.solve(&z076, true, MateLen::from_plies(11));
+            assert_eq!(r.pn, 0);
+            Arc::new(
+                s.extract_proof_dag(&z076, MateLen::from_plies(11))
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+
+        let mut b1 = SharedBounds::new(Color::Black, true);
+        let mut c1 = Control::new(None, None, Some(2_000_000));
+        let single = minimize_strict_mate_with_bounds_par(
+            &z076,
+            Color::Black,
+            11,
+            Some(&init_dag),
+            &mut b1,
+            MinimizationPolicy::ProofDagGuided,
+            &mut c1,
+            ParConfig {
+                threads: 1,
+                clusters_per_worker: 256,
+                min_plies: 5,
+                stall_probe_budget: 0,
+                inject_panic_worker: None,
+                observed_cancel: None,
+            },
+        );
+
+        let mut b4 = SharedBounds::new(Color::Black, true);
+        let mut c4 = Control::new(None, None, Some(2_000_000));
+        let parallel = minimize_strict_mate_with_bounds_par(
+            &z076,
+            Color::Black,
+            11,
+            Some(&init_dag),
+            &mut b4,
+            MinimizationPolicy::ProofDagGuided,
+            &mut c4,
+            ParConfig {
+                threads: 4,
+                clusters_per_worker: 256,
+                min_plies: 5,
+                stall_probe_budget: 0,
+                inject_panic_worker: None,
+                observed_cancel: None,
+            },
+        );
+
+        match (single, parallel) {
+            (
+                ShortestOutcome::ExactMinimal {
+                    strict_plies: p1, ..
+                },
+                ShortestOutcome::ExactMinimal {
+                    strict_plies: p4,
+                    pv: pv4,
+                    ..
+                },
+            ) => {
+                assert_eq!(p1, 9);
+                assert_eq!(p4, 9);
+                assert!(verify_pv_for(&z076, &pv4, Color::Black));
+            }
+            (s, p) => panic!("expected ExactMinimal parity, got single={s:?} parallel={p:?}"),
+        }
+    }
+
+    #[test]
+    fn root_parallel_early_mate_cancellation_shortens_and_certifies() {
+        let z076 =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let mut tt_init = shortest_tt::BoundedTt::with_clusters(256);
+        let mut b_init = SharedBounds::new(Color::Black, true);
+        let mut c_init = Control::new(None, None, Some(200_000));
+        let init_dag = {
+            let mut s =
+                shortest_tt::BoundedTtDfpn::new(&mut tt_init, &mut b_init, false, &mut c_init);
+            let r = s.solve(&z076, true, MateLen::from_plies(13));
+            assert_eq!(r.pn, 0);
+            Arc::new(
+                s.extract_proof_dag(&z076, MateLen::from_plies(13))
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+
+        let mut bounds = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(2_000_000));
+        let out = minimize_strict_mate_with_bounds_par(
+            &z076,
+            Color::Black,
+            13,
+            Some(&init_dag),
+            &mut bounds,
+            MinimizationPolicy::ProofDagGuided,
+            &mut ctl,
+            ParConfig {
+                threads: 4,
+                clusters_per_worker: 256,
+                min_plies: 5,
+                stall_probe_budget: 0,
+                inject_panic_worker: None,
+                observed_cancel: None,
+            },
+        );
+        match out {
+            ShortestOutcome::ExactMinimal {
+                strict_plies, pv, ..
+            } => {
+                assert_eq!(strict_plies, 9);
+                assert!(verify_pv_for(&z076, &pv, Color::Black));
+            }
+            other => panic!("expected ExactMinimal(9), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn root_parallel_worker_panic_cancels_siblings_and_demotes_to_incomplete() {
+        static OBSERVED_CANCEL: AtomicBool = AtomicBool::new(false);
+        OBSERVED_CANCEL.store(false, Ordering::SeqCst);
+
+        let z076 =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let mut tt_init = shortest_tt::BoundedTt::with_clusters(256);
+        let mut b_init = SharedBounds::new(Color::Black, true);
+        let mut c_init = Control::new(None, None, Some(200_000));
+        let init_dag = {
+            let mut s =
+                shortest_tt::BoundedTtDfpn::new(&mut tt_init, &mut b_init, false, &mut c_init);
+            let r = s.solve(&z076, true, MateLen::from_plies(9));
+            assert_eq!(r.pn, 0);
+            Arc::new(
+                s.extract_proof_dag(&z076, MateLen::from_plies(9))
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+
+        let mut bounds = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(2_000_000));
+        let outcome = minimize_strict_mate_with_bounds_par(
+            &z076,
+            Color::Black,
+            9,
+            Some(&init_dag),
+            &mut bounds,
+            MinimizationPolicy::ProofDagGuided,
+            &mut ctl,
+            ParConfig {
+                threads: 4,
+                clusters_per_worker: 256,
+                min_plies: 5,
+                stall_probe_budget: 0,
+                inject_panic_worker: Some(1),
+                observed_cancel: Some(&OBSERVED_CANCEL),
+            },
+        );
+
+        assert!(
+            OBSERVED_CANCEL.load(Ordering::Acquire),
+            "worker panic must immediately raise the shared sibling cancel flag"
+        );
+        match outcome {
+            ShortestOutcome::Incomplete {
+                best_plies,
+                best_pv,
+                best_proof,
+                stop_reason,
+                ..
+            } => {
+                assert_eq!(best_plies, 9, "must preserve best verified upper bound");
+                assert!(best_pv.is_some(), "must preserve verified best_pv");
+                assert!(best_proof.is_some(), "must preserve verified best_proof");
+                assert_eq!(
+                    stop_reason, None,
+                    "worker panic demotes cleanly to Incomplete without forging external stop"
+                );
+            }
+            ShortestOutcome::ExactMinimal { .. } => {
+                panic!("worker panic must NEVER promote to ExactMinimal");
+            }
+        }
     }
 }

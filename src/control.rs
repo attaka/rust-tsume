@@ -26,6 +26,7 @@ pub enum StopReason {
 /// negative verdict (`NoMate` or invalid proof).
 pub struct Control<'a> {
     stop: Option<&'a AtomicBool>,
+    secondary_stop: Option<&'a AtomicBool>,
     deadline: Option<Instant>,
     node_budget: Option<u64>,
     memory_budget_bytes: Option<usize>,
@@ -41,6 +42,7 @@ impl<'a> Control<'a> {
     ) -> Control<'a> {
         Control {
             stop,
+            secondary_stop: None,
             deadline,
             node_budget,
             memory_budget_bytes: None,
@@ -52,6 +54,7 @@ impl<'a> Control<'a> {
     pub fn unlimited() -> Control<'static> {
         Control {
             stop: None,
+            secondary_stop: None,
             deadline: None,
             node_budget: None,
             memory_budget_bytes: None,
@@ -85,6 +88,12 @@ impl<'a> Control<'a> {
                     return Err(StopReason::Cancelled);
                 }
             }
+            if let Some(s) = self.secondary_stop {
+                if s.load(Ordering::Relaxed) {
+                    self.stopped = Some(StopReason::Cancelled);
+                    return Err(StopReason::Cancelled);
+                }
+            }
         }
         if self.nodes_used == 1 || self.nodes_used.is_multiple_of(256) {
             if let Some(d) = self.deadline {
@@ -104,6 +113,12 @@ impl<'a> Control<'a> {
             return Err(reason);
         }
         if let Some(s) = self.stop {
+            if s.load(Ordering::Relaxed) {
+                self.stopped = Some(StopReason::Cancelled);
+                return Err(StopReason::Cancelled);
+            }
+        }
+        if let Some(s) = self.secondary_stop {
             if s.load(Ordering::Relaxed) {
                 self.stopped = Some(StopReason::Cancelled);
                 return Err(StopReason::Cancelled);
@@ -167,11 +182,71 @@ impl<'a> Control<'a> {
         };
         Control {
             stop: self.stop,
+            secondary_stop: self.secondary_stop,
             deadline: self.deadline,
             node_budget: sub_limit,
             memory_budget_bytes: self.memory_budget_bytes,
             nodes_used: 0,
             stopped: self.stopped,
+        }
+    }
+
+    /// Derive a worker control sharing the parent's stop flag, deadline,
+    /// remaining budget, and memory budget, plus an additional cooperative
+    /// `secondary_stop` flag (e.g., sibling cancellation in parallel search).
+    pub(crate) fn sub_parallel<'b>(&'b self, secondary_stop: &'b AtomicBool) -> Control<'b> {
+        Control {
+            stop: self.stop,
+            secondary_stop: Some(secondary_stop),
+            deadline: self.deadline,
+            node_budget: self.remaining_budget(),
+            memory_budget_bytes: self.memory_budget_bytes,
+            nodes_used: 0,
+            stopped: self.stopped,
+        }
+    }
+
+    /// Derive a child control sharing the parent's external `stop`, `deadline`,
+    /// remaining budget, and memory budget WITHOUT any sibling `secondary_stop`
+    /// flag (used by the winning worker to extract its `ProofDag` after
+    /// signalling sibling cancellation).
+    pub(crate) fn sub_without_secondary(&self) -> Control<'a> {
+        Control {
+            stop: self.stop,
+            secondary_stop: None,
+            deadline: self.deadline,
+            node_budget: self.remaining_budget(),
+            memory_budget_bytes: self.memory_budget_bytes,
+            nodes_used: 0,
+            stopped: self.stopped,
+        }
+    }
+
+    /// Charge a finished parallel worker's consumption back to `self`.
+    /// Unlike [`Self::absorb_child`], a worker `Cancelled` stop caused solely
+    /// by the sibling `secondary_stop` flag does not poison `self` when
+    /// `self`'s own external `stop` flag is still unset.
+    pub(crate) fn absorb_parallel_worker(
+        &mut self,
+        child_nodes: u64,
+        child_stop: Option<StopReason>,
+    ) {
+        self.nodes_used = self.nodes_used.saturating_add(child_nodes);
+        match child_stop {
+            Some(r @ (StopReason::Deadline | StopReason::MemoryBudget)) => {
+                self.stopped = Some(r);
+            }
+            Some(StopReason::Cancelled) if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) => {
+                self.stopped = Some(StopReason::Cancelled);
+            }
+            _ => {}
+        }
+        if self.stopped.is_none() {
+            if let Some(limit) = self.node_budget {
+                if self.nodes_used > limit {
+                    self.stopped = Some(StopReason::NodeBudget);
+                }
+            }
         }
     }
 

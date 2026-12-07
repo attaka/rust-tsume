@@ -146,7 +146,7 @@ const WORKS: &[Work] = &[
         id: "z144",
         pv_len: 21,
         bound: 21,
-        minimal: false,
+        minimal: true,
         clean: true,
         limit_s: 120,
     },
