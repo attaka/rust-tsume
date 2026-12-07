@@ -1,29 +1,90 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "opencode-go/deepseek-v4-pro",
+  "model": "opencode-go/deepseek-v4.1-flash",
   "default_agent": "research-lead",
+  "permissions": [
+    {
+      "action": "shell",
+      "resource": "git push *",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git push * main*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git push * master*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git push --force*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "git push -f *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "gh pr merge *",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "rm *",
+      "effect": "deny"
+    },
+    {
+      "action": "external_directory",
+      "resource": "*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "*.env",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "*.env.*",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "*.env.example",
+      "effect": "allow"
+    }
+  ],
   "agents": {
     "research-lead": {
       "mode": "primary",
-      "model": "opencode-go/deepseek-v4-pro",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "steps": 40,
       "description": "rt研究開発の統括",
       "system": "研究計画を立案し、専門エージェントに委譲せよ。実測と仮説を区別し、健全性を最優先する。"
     },
     "theorist": {
       "mode": "subagent",
       "model": "opencode-go/gpt-6-luna",
+      "steps": 30,
       "description": "探索理論、数学、アルゴリズム設計",
       "system": "根本原因を分析し、反証可能な仮説とアルゴリズムを提案せよ。"
     },
     "engineer": {
       "mode": "subagent",
       "model": "opencode-go/glm-5.3",
+      "steps": 50,
       "description": "Rust実装、テスト、ベンチマーク",
       "system": "仮説を実装し、再現可能な実験で評価せよ。専用worktreeを使用すること。"
     },
     "reviewer": {
       "mode": "subagent",
-      "model": "opencode-go/minimax-m3",
+      "model": "opencode-go/deepseek-v4-pro",
+      "steps": 40,
       "description": "敵対的レビューと健全性監査",
       "system": "誤判定、GHI、循環、最短性、実験条件を独立に検証せよ。",
       "permissions": [
@@ -33,6 +94,33 @@
           "effect": "deny"
         }
       ]
+    },
+    "build": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "steps": 50
+    },
+    "plan": {
+      "steps": 25
+    },
+    "explore": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "steps": 20
+    },
+    "general": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "steps": 30
+    },
+    "compaction": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "steps": 10
+    },
+    "summary": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "steps": 5
+    },
+    "title": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "steps": 3
     }
   }
 }
