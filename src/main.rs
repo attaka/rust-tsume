@@ -2,7 +2,7 @@ use rust_tsume::board::Board;
 use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
 
 const USAGE: &str = "\
-usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--analysis-json] [--work-id ID] [--cf OP] [--sakui \"<USI moves>\"] [--alt-budget N] [--alt-budget-ply PLY:N] [--max-plies N] [--node-limit N]
+usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--analysis-json] [--work-id ID] [--cf OP] [--sakui \"<USI moves>\"] [--alt-budget N] [--alt-budget-ply PLY:N] [--decider-mode MODE] [--max-plies N] [--node-limit N]
        rust-tsume --kif-to-usi <KIF file>
        rust-tsume [usi|--usi]";
 
@@ -178,6 +178,7 @@ fn main() {
     let mut sakui_line: Option<String> = None;
     let mut alt_budget: Option<u64> = None;
     let mut alt_budget_ply: Vec<(usize, u64)> = Vec::new();
+    let mut decider_mode: Option<rust_tsume::sakui::DeciderMode> = None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -241,6 +242,16 @@ fn main() {
                     die("--alt-budget-ply ply is 1-based");
                 }
                 alt_budget_ply.push((ply, fast));
+            }
+            "--decider-mode" => {
+                let raw = take_value(&args, &mut i, "--decider-mode");
+                decider_mode = Some(
+                    rust_tsume::sakui::DeciderMode::parse_mode(raw).unwrap_or_else(|| {
+                        die(&format!(
+                            "invalid --decider-mode: {raw} (expected solver|kh+solver|sh+solver|coop+solver|cascade)"
+                        ))
+                    }),
+                );
             }
             "--max-plies" => {
                 max_plies = parse_value(&args, &mut i, "--max-plies");
@@ -401,6 +412,9 @@ fn main() {
                 });
             }
             let mut plan = AltBudgetPlan::uniform(alt_budget.unwrap_or(2_000_000));
+            if let Some(m) = decider_mode {
+                plan.cascade.mode = m;
+            }
             for (ply, fast) in &alt_budget_ply {
                 plan.per_ply.push((
                     *ply,
@@ -431,6 +445,9 @@ fn main() {
             // the tool version stamp (stage 0-2).
             use rust_tsume::sakui::{verify_sakui_budgeted, AltBudgetPlan, PlyBudget};
             let mut plan = AltBudgetPlan::uniform(alt_budget.unwrap_or(2_000_000));
+            if let Some(m) = decider_mode {
+                plan.cascade.mode = m;
+            }
             for (ply, fast) in &alt_budget_ply {
                 plan.per_ply.push((
                     *ply,
@@ -472,6 +489,38 @@ fn main() {
             }
             println!("sakui outcome: {:?}", report.outcome);
             println!("sakui holds: {}", report.holds());
+            let cs = &report.cache_stats;
+            println!(
+                "solver cache: calls={} clears={} fail={}/{} mate={}/{} futile={}/{} hit_rate={:.2}%",
+                cs.persistent_calls,
+                cs.cache_clears,
+                cs.fail_hits,
+                cs.fail_lookups,
+                cs.mate_hits,
+                cs.mate_lookups,
+                cs.futile_hits,
+                cs.futile_lookups,
+                cs.hit_rate() * 100.0
+            );
+            let ks = &report.cascade_stats;
+            println!(
+                "cascade ({}): s1={}/{} (disproven_ft={}, nodes={}) s2={}(nomate={},mate={})/{} (ft={}, nodes={}) s3={}/{} (unk={}, nodes={})",
+                plan.cascade.mode.as_str(),
+                ks.stage1_mate_hits,
+                ks.stage1_calls,
+                ks.stage1_disproven_fallthroughs,
+                ks.stage1_nodes,
+                ks.stage2_nomate_hits + ks.stage2_mate_hits,
+                ks.stage2_nomate_hits,
+                ks.stage2_mate_hits,
+                ks.stage2_calls,
+                ks.stage2_fallthroughs,
+                ks.stage2_nodes,
+                ks.stage3_decided,
+                ks.stage3_calls,
+                ks.stage3_unknown,
+                ks.stage3_nodes
+            );
             if analyze {
                 let analysis = rust_tsume::sakui::analyze_line(&board, &line, 2_000_000);
                 print!("{}", rust_tsume::sakui::render_analysis(&analysis));

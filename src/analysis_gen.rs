@@ -333,6 +333,9 @@ pub struct BranchDetail {
     /// nominal length exists, so the branch's value is at most
     /// the recorded total).
     pub method: String,
+    /// True iff this mating alternative defence was classified as a
+    /// REQ-002 futile interposition (excluded from `equal_length`).
+    pub is_futile_interposition: bool,
 }
 
 /// Branch measurements at one defender ply.
@@ -343,10 +346,14 @@ pub struct DefenceDetail {
     /// the filtered remainder of the line).
     pub chosen_total: usize,
     pub branches: Vec<BranchDetail>,
-    /// Number of alternatives mating in exactly `chosen_total`,
-    /// when every alternative was measured as mating; `None`
-    /// when some alternative was longer, escaping or undecided.
+    /// Number of genuine (non-futile) alternatives mating in
+    /// exactly `chosen_total`, when every alternative was measured
+    /// as mating; `None` when some alternative was longer,
+    /// escaping or undecided.
     pub equal_length: Option<usize>,
+    /// Number of alternative defences classified as REQ-002 futile
+    /// interpositions (excluded from `equal_length`).
+    pub futile_interpositions: usize,
 }
 
 /// Leaf budget (composed-line evaluations) for the exact branch
@@ -570,6 +577,51 @@ fn measure_branch_exact(
 /// `measure_branch_exact`), or the solver's PV passing the same
 /// composed replay check (the variation lines stored in the
 /// record come from these verified lines).
+/// REQ-002 futile-interposition classification for an alternative defence `alt`
+/// at `def_pos = attacker_pos.apply(atk_mv)` with verified continuation `pv`:
+/// `alt` is a futile interposition iff (1) `is_interposition(&def_pos, alt)`,
+/// (2) `pv` starts with an immediate board capture `cap` on `alt.to`, and
+/// (3) removing `(alt, cap)` yields a non-empty shortened line `[atk_mv, pv[1..]]`
+/// that still verifies modulo mate under REQ-002 (`verify_line_modulo_controlled`
+/// == `Ok(true)`) with unchanged nominal length `total`.
+fn is_req002_futile_defence_branch(
+    attacker_pos: &Board,
+    def_pos: &Board,
+    atk_mv: Move,
+    alt: Move,
+    pv: &[Move],
+    total: usize,
+) -> bool {
+    if !is_interposition(def_pos, alt) {
+        return false;
+    }
+    let Some(&cap) = pv.first() else {
+        return false;
+    };
+    if cap.from.is_none() || cap.to != alt.to {
+        return false;
+    }
+    let mut shortened = Vec::with_capacity(pv.len());
+    shortened.push(atk_mv);
+    shortened.extend_from_slice(&pv[1..]);
+    let mut ctl = crate::control::Control::unlimited();
+    match crate::mudaai::verify_line_modulo_controlled(
+        attacker_pos,
+        &shortened,
+        attacker_pos.turn,
+        &mut ctl,
+    ) {
+        Ok(true) => {
+            filter_pv(attacker_pos, &shortened)
+                .0
+                .len()
+                .saturating_sub(1)
+                == total
+        }
+        _ => false,
+    }
+}
+
 pub fn measure_defence_branches(
     attacker_pos: &Board,
     suffix: &[Move],
@@ -586,6 +638,7 @@ pub fn measure_defence_branches(
     let mut equal_pvs: Vec<(Move, Vec<Move>)> = Vec::new();
     let mut all_mate = true;
     let mut elv = 0usize;
+    let mut futile_count = 0usize;
     for a in real.iter().chain(inters.iter()) {
         if *a == chosen {
             continue;
@@ -598,7 +651,11 @@ pub fn measure_defence_branches(
             if let Some((total, pv)) =
                 measure_branch_exact(attacker_pos, atk_mv, *a, chosen_total + slack)
             {
-                if total == chosen_total {
+                let is_futile =
+                    is_req002_futile_defence_branch(attacker_pos, &def_pos, atk_mv, *a, &pv, total);
+                if is_futile {
+                    futile_count += 1;
+                } else if total == chosen_total {
                     elv += 1;
                     equal_pvs.push((*a, pv));
                 }
@@ -607,6 +664,7 @@ pub fn measure_defence_branches(
                     outcome: "mate".to_string(),
                     total: Some(total),
                     method: "exact".to_string(),
+                    is_futile_interposition: is_futile,
                 });
                 continue;
             }
@@ -621,7 +679,17 @@ pub fn measure_defence_branches(
                 let verified = verify_line_modulo(attacker_pos, &full)
                     && filter_pv(attacker_pos, &full).0.len() - 1 == total;
                 if verified {
-                    if total == chosen_total {
+                    let is_futile = is_req002_futile_defence_branch(
+                        attacker_pos,
+                        &def_pos,
+                        atk_mv,
+                        *a,
+                        &pv,
+                        total,
+                    );
+                    if is_futile {
+                        futile_count += 1;
+                    } else if total == chosen_total {
                         elv += 1;
                         equal_pvs.push((*a, pv));
                     }
@@ -630,6 +698,7 @@ pub fn measure_defence_branches(
                         outcome: "mate".to_string(),
                         total: Some(total),
                         method: "solver".to_string(),
+                        is_futile_interposition: is_futile,
                     });
                 } else {
                     all_mate = false;
@@ -638,6 +707,7 @@ pub fn measure_defence_branches(
                         outcome: "unknown".to_string(),
                         total: None,
                         method: "solver".to_string(),
+                        is_futile_interposition: false,
                     });
                 }
             }
@@ -648,6 +718,7 @@ pub fn measure_defence_branches(
                     outcome: "longer_or_escape".to_string(),
                     total: None,
                     method: "solver".to_string(),
+                    is_futile_interposition: false,
                 });
             }
             SolveResult::Unknown { .. } => {
@@ -657,6 +728,7 @@ pub fn measure_defence_branches(
                     outcome: "unknown".to_string(),
                     total: None,
                     method: "solver".to_string(),
+                    is_futile_interposition: false,
                 });
             }
         }
@@ -667,6 +739,7 @@ pub fn measure_defence_branches(
             chosen_total,
             branches,
             equal_length: if all_mate { Some(elv) } else { None },
+            futile_interpositions: futile_count,
         },
         equal_pvs,
     )
@@ -1057,6 +1130,10 @@ pub fn generate_record(
                         .iter()
                         .any(|b| b.total.is_some_and(|t| t > detail.chosen_total));
                     record.plies[idx].facts.equal_length_variations = Some(elv);
+                    if detail.futile_interpositions > 0 {
+                        record.plies[idx].facts.futile_interpositions =
+                            Some(detail.futile_interpositions);
+                    }
                     if !any_longer {
                         codes.push("R-D1".to_string());
                         for (alt_mv, pv) in pvs {

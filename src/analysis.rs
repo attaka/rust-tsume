@@ -96,6 +96,9 @@ pub struct AltDiscrepancySummary {
     pub fast: String,
     /// The decider's verdict, which the record adopts.
     pub decider: String,
+    /// Semantic classification of the discrepancy: `futile_interposition_fold`
+    /// or `nominal_overturn` (optional for backward compatibility).
+    pub kind: Option<String>,
 }
 
 /// Summary of the alternative checks at one ply, as recorded in the
@@ -136,6 +139,7 @@ impl From<&PlyAltRecord> for AltSummary {
                     alternative: d.mv.to_usi(),
                     fast: d.fast.as_str().to_string(),
                     decider: d.decider.as_str().to_string(),
+                    kind: Some(d.kind.as_str().to_string()),
                 })
                 .collect(),
         }
@@ -181,12 +185,15 @@ pub struct PlyFacts {
     /// sec. 5). May be empty when no classification has been
     /// assigned yet.
     pub codes: Vec<String>,
-    /// Number of alternative defences that mate in the same number
-    /// of plies as the composed defence. **Required** when `codes`
-    /// contains `R-D1` (longest defence): the pilot found the
-    /// composed defence is not always the unique longest, so an
+    /// Number of genuine (non-futile) alternative defences that mate
+    /// in the same number of plies as the composed defence. **Required**
+    /// when `codes` contains `R-D1` (longest defence): the pilot found
+    /// the composed defence is not always the unique longest, so an
     /// R-D1 claim without this count is invalid.
     pub equal_length_variations: Option<usize>,
+    /// Number of alternative defences at this ply classified as REQ-002
+    /// futile interpositions (excluded from `equal_length_variations`).
+    pub futile_interpositions: Option<usize>,
     /// Alternative-check summary for this ply, when run.
     pub alt: Option<AltSummary>,
     /// Verified concrete variation lines at this ply (stage-1
@@ -313,6 +320,7 @@ impl AnalysisRecord {
                     defender: ply % 2 == 0,
                     codes: Vec::new(),
                     equal_length_variations: None,
+                    futile_interpositions: None,
                     alt,
                     variations: Vec::new(),
                 },
@@ -448,6 +456,13 @@ impl AnalysisRecord {
                         return Err(format!(
                             "plies[{idx}] alt.discrepancies[{didx}] is not a disagreement (fast == decider)"
                         ));
+                    }
+                    if let Some(ref k) = d.kind {
+                        if !matches!(k.as_str(), "futile_interposition_fold" | "nominal_overturn") {
+                            return Err(format!(
+                                "plies[{idx}] alt.discrepancies[{didx}] has unknown kind {k}"
+                            ));
+                        }
                     }
                 }
             }
@@ -615,6 +630,12 @@ impl AnalysisRecord {
                 }
                 None => s.push_str("      \"equal_length_variations\": null,\n"),
             }
+            if let Some(n) = f.futile_interpositions {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut s,
+                    format_args!("      \"futile_interpositions\": {n},\n"),
+                );
+            }
             match &f.alt {
                 Some(a) => {
                     s.push_str("      \"alt\": {");
@@ -651,13 +672,20 @@ impl AnalysisRecord {
                         s.push_str(
                             &a.discrepancies
                                 .iter()
-                                .map(|d| {
-                                    format!(
+                                .map(|d| match &d.kind {
+                                    Some(k) => format!(
+                                        "{{\"alternative\": {}, \"fast\": {}, \"decider\": {}, \"kind\": {}}}",
+                                        json_str(&d.alternative),
+                                        json_str(&d.fast),
+                                        json_str(&d.decider),
+                                        json_str(k)
+                                    ),
+                                    None => format!(
                                         "{{\"alternative\": {}, \"fast\": {}, \"decider\": {}}}",
                                         json_str(&d.alternative),
                                         json_str(&d.fast),
                                         json_str(&d.decider)
-                                    )
+                                    ),
                                 })
                                 .collect::<Vec<_>>()
                                 .join(", "),

@@ -2377,6 +2377,122 @@ pub fn minimize_strict_mate_with_bounds(
     }
 }
 
+/// Outcome of a single bounded strict-mate probe ([`BoundedStrictProver::prove_within`]).
+///
+/// **Soundness boundary (REQ-008 Phase 2)**:
+/// - `Proven { strict_plies }` certifies `StrictMate(board, max_plies)` with an
+///   independently verified `ProofDag` (`upper_bound <= max_plies`). Because
+///   mudaai folding never increases mate length, this soundly implies
+///   `NominalMate(board, max_plies) == Yes`.
+/// - `DisprovenWithin` certifies ONLY `¬StrictMate(board, max_plies)` (bounded
+///   strict disproof). Callers MUST NEVER convert `DisprovenWithin` into a
+///   nominal disproof (`¬NominalMate(board, max_plies)`), because a futile
+///   interposition can push the strict length above `max_plies` while the
+///   nominal length remains `<= max_plies`.
+/// - `Unknown` means budget/deadline exhaustion or GHI/verification ambiguity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrictBoundedVerdict {
+    Proven { strict_plies: usize },
+    DisprovenWithin,
+    Unknown,
+}
+
+/// Reusable KH-style bounded strict-mate prover for Stage 1 of the REQ-008
+/// Phase 2 decider cascade.
+///
+/// Enforces the double-king exact-hand invariant: whenever
+/// `board.king_sq(attacker).is_some()`, hand dominance is disabled (`exact`
+/// matching only) and the internal table is cleared if the `(attacker,
+/// use_dominance)` contract changes.
+pub struct BoundedStrictProver {
+    tt: shortest_tt::BoundedTt,
+    bounds: SharedBounds,
+    attacker: Option<Color>,
+    use_dominance: bool,
+    clusters: usize,
+}
+
+impl BoundedStrictProver {
+    pub fn new(clusters: usize) -> Self {
+        let clamped = shortest_tt::clamp_cluster_count(clusters);
+        Self {
+            tt: shortest_tt::BoundedTt::with_clusters(clamped),
+            bounds: SharedBounds::new(Color::Black, false),
+            attacker: None,
+            use_dominance: false,
+            clusters: clamped,
+        }
+    }
+
+    pub fn use_dominance(&self) -> bool {
+        self.use_dominance
+    }
+
+    fn ensure_contract(&mut self, attacker: Color, use_dominance: bool) {
+        if self.attacker != Some(attacker) || self.use_dominance != use_dominance {
+            self.tt = shortest_tt::BoundedTt::with_clusters(self.clusters);
+            self.bounds = SharedBounds::new(attacker, use_dominance);
+            self.attacker = Some(attacker);
+            self.use_dominance = use_dominance;
+        } else {
+            // Age out stale undecided estimates while preserving verified
+            // finite/unbounded terminal bounds.
+            self.tt.next_generation();
+        }
+    }
+
+    /// Probe whether `board` (attacker-to-move) has a strict forced mate within
+    /// `max_plies`. Returns `(verdict, visits_used)`.
+    pub fn prove_within(
+        &mut self,
+        board: &Board,
+        attacker: Color,
+        max_plies: usize,
+        ctl: &mut Control,
+    ) -> (StrictBoundedVerdict, u64) {
+        if board.turn != attacker || max_plies == 0 {
+            return (StrictBoundedVerdict::Unknown, 0);
+        }
+        // Double-king exact-hand invariant: never enable hand dominance when
+        // the attacker's king is on the board.
+        let use_dom = board.king_sq(attacker).is_none();
+        self.ensure_contract(attacker, use_dom);
+
+        let rem = MateLen::from_plies(max_plies);
+        let mut solver =
+            shortest_tt::BoundedTtDfpn::new(&mut self.tt, &mut self.bounds, false, ctl);
+        let res = solver.solve(board, true, rem);
+        let visits = solver.visits;
+        if res.stop_reason.is_some() {
+            return (StrictBoundedVerdict::Unknown, visits);
+        }
+        if res.pn == 0 {
+            let Ok(Some(dag)) = solver.extract_proof_dag(board, rem) else {
+                return (StrictBoundedVerdict::Unknown, visits);
+            };
+            let checked = check_proof_dag_for_controlled(board, &dag, attacker, solver.ctl);
+            if checked != Ok(true) {
+                return (StrictBoundedVerdict::Unknown, visits);
+            }
+            match verify_proof_dag_covering(board, &dag, attacker, solver.ctl) {
+                Ok(Some(vp)) if vp.upper_bound >= 1 && vp.upper_bound <= max_plies => {
+                    return (
+                        StrictBoundedVerdict::Proven {
+                            strict_plies: vp.upper_bound,
+                        },
+                        visits,
+                    );
+                }
+                _ => return (StrictBoundedVerdict::Unknown, visits),
+            }
+        }
+        if res.dn == 0 && !res.hd {
+            return (StrictBoundedVerdict::DisprovenWithin, visits);
+        }
+        (StrictBoundedVerdict::Unknown, visits)
+    }
+}
+
 fn run_legacy_andor_ablation(
     board: &Board,
     attacker: Color,

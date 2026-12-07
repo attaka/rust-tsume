@@ -54,6 +54,7 @@ pub struct SakuiDerivation {
     pub analysis: LineAnalysis,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum SakuiOutcome {
     Derived(SakuiDerivation),

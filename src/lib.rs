@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod analysis_gen;
 pub mod board;
+pub mod causal;
 pub mod check;
 pub mod control;
 pub mod convention;
