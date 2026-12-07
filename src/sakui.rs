@@ -92,7 +92,7 @@ fn same_solution_r0_among_checks(board: &Board, checks: &[Move], m1: Move, m2: M
     let b2 = board.apply(m2);
     is_mated(&b1) && is_mated(&b2) && b1.hand(attacker) == b2.hand(attacker)
 }
-use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo, verify_line_modulo_controlled};
+use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo_controlled};
 use crate::solver::{SolveResult, Solver};
 use std::collections::HashMap;
 
@@ -1313,8 +1313,15 @@ pub struct AlternativeVerdict {
     pub mv: Move,
     pub verdict: Verdict,
     /// Further plies until mate when `verdict == Yes` (the alternative move
-    /// itself is not counted). `None` for No/Unknown and for an unbounded Yes.
+    /// itself is not counted; for `futile_interposition == true`, this is the
+    /// nominal continuation length after the collapsing capture). `None` for
+    /// `No`/`Unknown` or when continuation-length measurement ran out of budget.
     pub mate_in: Option<usize>,
+    /// True when this is a defender-ply geometric interposition whose
+    /// `(interposition + capture)` pair collapsed to 0 plies under REQ-002.
+    /// Futile interpositions are excluded from equal-length variation
+    /// classification ([`equal_length_variations`] / [`defender_uniqueness`]).
+    pub futile_interposition: bool,
 }
 
 /// Per-ply explanation of a composed line: the chosen move and the bounded
@@ -1337,24 +1344,6 @@ pub struct LineAnalysis {
     pub plies: Vec<PlyAnalysis>,
 }
 
-/// Analyze every ply of `line` with the nominal (mudaai-filtered) remaining
-/// length. `Yes` alternatives are mate/escape alternatives, so a `Yes` at an
-/// attacker ply is evidence of non-uniqueness (余詰); `No` is the reason the
-/// alternative is rejected. Unknown stays unknown.
-///
-/// **Fast prover only (REQ-008 stage 2-1 rule).** This analysis
-/// runs the fast prover (`attacker_mates` / `defender_fails`)
-/// without the decider stage, so its `No` is *not* an authoritative
-/// judgement about the nominal predicate: at a defender ply whose
-/// alternative is an interposition, the strict search cannot see
-/// the pair collapse and reports `No` for defences the decider
-/// proves still mate (the REQ-008 pilot found five such cases on
-/// one work). Treat this function's verdicts as candidate
-/// suggestions; the authoritative alternative judgement is the
-/// decider's, in [`verify_sakui`] / [`verify_sakui_budgeted`],
-/// whose per-ply records also keep the disagreements
-/// ([`AltDiscrepancy`]). Structured analysis records (REQ-008)
-/// must never rest a claim on this function's `No`.
 fn min_mate_after_attacker(board: &Board, max_plies: usize, budget: u64) -> Option<usize> {
     for k in 0..=max_plies {
         let mut ctx = Ctx::new(budget);
@@ -1375,13 +1364,114 @@ fn min_mate_after_defender(board: &Board, max_plies: usize, budget: u64) -> Opti
     None
 }
 
-pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
-    if !verify_line_modulo(board, line) {
-        return LineAnalysis {
-            line_valid: false,
-            plies: Vec::new(),
-        };
+fn nominal_min_mate_after_attacker(
+    cascade: &mut DeciderCascade,
+    board: &Board,
+    max_plies: usize,
+    pool: &mut u64,
+) -> Option<usize> {
+    let mut k = 0;
+    while k <= max_plies {
+        if *pool == 0 {
+            return None;
+        }
+        match cascade.stage3.solve_defender_persistent(board, k, *pool) {
+            SolveResult::Mate { plies, nodes, .. } => {
+                *pool = pool.saturating_sub(nodes);
+                return Some(plies);
+            }
+            SolveResult::NoMateWithinDepth { nodes } => {
+                *pool = pool.saturating_sub(nodes);
+            }
+            SolveResult::Unknown { nodes } => {
+                *pool = pool.saturating_sub(nodes);
+                return None;
+            }
+        }
+        k += 2;
     }
+    None
+}
+
+fn nominal_min_mate_after_defender(
+    cascade: &mut DeciderCascade,
+    board: &Board,
+    max_plies: usize,
+    pool: &mut u64,
+) -> Option<usize> {
+    if max_plies == 0 || *pool == 0 {
+        return None;
+    }
+    match cascade.stage3.solve_persistent(board, max_plies, *pool) {
+        SolveResult::Mate { plies, nodes, .. } => {
+            *pool = pool.saturating_sub(nodes);
+            Some(plies)
+        }
+        SolveResult::NoMateWithinDepth { nodes } | SolveResult::Unknown { nodes } => {
+            *pool = pool.saturating_sub(nodes);
+            None
+        }
+    }
+}
+
+fn nominal_min_mate_after_futile_interposition(
+    cascade: &mut DeciderCascade,
+    after_inter: &Board,
+    inter_to: crate::board::Square,
+    nominal_at_parent: usize,
+    pool: &mut u64,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for cap in checking_moves(after_inter) {
+        if cap.from.is_none() || cap.to != inter_to {
+            continue;
+        }
+        let limit = best.unwrap_or(nominal_at_parent);
+        if let Some(len) =
+            nominal_min_mate_after_attacker(cascade, &after_inter.apply(cap), limit, pool)
+        {
+            best = Some(best.map_or(len, |cur| cur.min(len)));
+            if best == Some(0) {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Analyze every ply of `line` with the nominal (mudaai-filtered) remaining
+/// length using the same two-stage decider contract as [`verify_sakui`]
+/// (`AltBudgetPlan::uniform(budget)`, including `DECIDER_BUDGET_MULTIPLIER`).
+///
+/// The fast strict prover runs first; its `Yes` is adopted immediately, while
+/// `No` and `Unknown` are delegated to the nominal decider cascade so that
+/// `analyze_line` and `verify_sakui` produce identical authoritative verdicts.
+/// Callers requiring per-ply budget control can use [`analyze_line_budgeted`].
+pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
+    analyze_line_budgeted(board, line, &AltBudgetPlan::uniform(budget))
+}
+
+/// [`analyze_line`] with an explicit per-ply [`AltBudgetPlan`].
+///
+/// Every alternative is decided under the same two-stage contract as
+/// [`verify_sakui_budgeted`]: fast strict prover first, then the nominal
+/// decider cascade on `No`/`Unknown`. Continuation lengths (`chosen_mate_in`
+/// and `mate_in` for `Verdict::Yes` alternatives) fall back to nominal
+/// measurement via the decider when the strict fast prover does not determine
+/// them; budget exhaustion leaves `mate_in` as `None` (so downstream
+/// [`defender_uniqueness`] stays `Undetermined`).
+pub fn analyze_line_budgeted(board: &Board, line: &[Move], plan: &AltBudgetPlan) -> LineAnalysis {
+    let mut ctl = Control::unlimited();
+    match verify_line_modulo_controlled(board, line, board.turn, &mut ctl) {
+        Ok(true) => {}
+        Ok(false) | Err(_) => {
+            return LineAnalysis {
+                line_valid: false,
+                plies: Vec::new(),
+            };
+        }
+    }
+    let mut cascade = DeciderCascade::new(plan.cascade);
     let mut positions = vec![board.clone()];
     for mv in line {
         let next = positions.last().expect("root board").apply(*mv);
@@ -1392,11 +1482,19 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
         let pos = &positions[i];
         let attacker = i.is_multiple_of(2);
         let remaining = nominal_remaining(&positions, line, i);
+        let ply_budget = plan.budget_for(i + 1);
+        let budget = ply_budget.fast_nodes;
         let chosen_child = pos.apply(line[i]);
         let chosen_mate_in = if attacker {
-            min_mate_after_attacker(&chosen_child, remaining, budget)
+            min_mate_after_attacker(&chosen_child, remaining, budget).or_else(|| {
+                let mut pool = ply_budget.decider_pool();
+                nominal_min_mate_after_attacker(&mut cascade, &chosen_child, remaining, &mut pool)
+            })
         } else {
-            min_mate_after_defender(&chosen_child, remaining, budget)
+            min_mate_after_defender(&chosen_child, remaining, budget).or_else(|| {
+                let mut pool = ply_budget.decider_pool();
+                nominal_min_mate_after_defender(&mut cascade, &chosen_child, remaining, &mut pool)
+            })
         };
         let mut alternatives = Vec::new();
         if attacker {
@@ -1407,9 +1505,33 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                 }
                 let child = pos.apply(mv);
                 let mut ctx = Ctx::new(budget);
-                let verdict = defender_fails(&child, remaining, &mut ctx);
+                let fast_verdict = defender_fails(&child, remaining, &mut ctx);
+                let mut fast_used = ctx.nodes;
+                let mut pool = ply_budget.decider_pool();
+                let verdict = match fast_verdict {
+                    Verdict::Yes => Verdict::Yes,
+                    _ => decide_defender_node(
+                        &mut cascade,
+                        &child,
+                        remaining,
+                        budget,
+                        &mut pool,
+                        &mut fast_used,
+                    ),
+                };
                 let mate_in = if verdict == Verdict::Yes {
-                    min_mate_after_attacker(&child, remaining, budget)
+                    if fast_verdict == Verdict::Yes {
+                        min_mate_after_attacker(&child, remaining, budget).or_else(|| {
+                            nominal_min_mate_after_attacker(
+                                &mut cascade,
+                                &child,
+                                remaining,
+                                &mut pool,
+                            )
+                        })
+                    } else {
+                        nominal_min_mate_after_attacker(&mut cascade, &child, remaining, &mut pool)
+                    }
                 } else {
                     None
                 };
@@ -1417,6 +1539,7 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                     mv,
                     verdict,
                     mate_in,
+                    futile_interposition: false,
                 });
             }
         } else {
@@ -1426,9 +1549,35 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                 }
                 let child = pos.apply(mv);
                 let mut ctx = Ctx::new(budget);
-                let verdict = attacker_mates(&child, remaining, &mut ctx);
+                let fast_verdict = attacker_mates(&child, remaining, &mut ctx);
+                let mut pool = ply_budget.decider_pool();
+                let (verdict, futile_interposition) = match fast_verdict {
+                    Verdict::Yes => (Verdict::Yes, false),
+                    _ => {
+                        decide_defence_alternative(&mut cascade, pos, mv, remaining + 1, &mut pool)
+                    }
+                };
                 let mate_in = if verdict == Verdict::Yes {
-                    min_mate_after_defender(&child, remaining, budget)
+                    if fast_verdict == Verdict::Yes {
+                        min_mate_after_defender(&child, remaining, budget).or_else(|| {
+                            nominal_min_mate_after_defender(
+                                &mut cascade,
+                                &child,
+                                remaining,
+                                &mut pool,
+                            )
+                        })
+                    } else if futile_interposition {
+                        nominal_min_mate_after_futile_interposition(
+                            &mut cascade,
+                            &child,
+                            mv.to,
+                            remaining + 1,
+                            &mut pool,
+                        )
+                    } else {
+                        nominal_min_mate_after_defender(&mut cascade, &child, remaining, &mut pool)
+                    }
                 } else {
                     None
                 };
@@ -1436,6 +1585,7 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                     mv,
                     verdict,
                     mate_in,
+                    futile_interposition,
                 });
             }
         }
@@ -1456,6 +1606,7 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
 /// Equal-length defender variations: alternative defences whose continuation
 /// mate length equals the chosen defence's continuation. `(ply, move)`.
 ///
+/// Futile interpositions (`futile_interposition == true`) are excluded.
 /// This lists only *proven* equal-length variations. An empty list does
 /// **not** by itself prove defender uniqueness: a defender ply whose
 /// chosen continuation length is `None` was never measured, so no
@@ -1471,6 +1622,9 @@ pub fn equal_length_variations(analysis: &LineAnalysis) -> Vec<(usize, Move)> {
             continue;
         };
         for a in &p.alternatives {
+            if a.futile_interposition {
+                continue;
+            }
             if a.verdict == Verdict::Yes && a.mate_in == Some(chosen_len) {
                 out.push((p.ply, a.mv));
             }
@@ -1562,11 +1716,16 @@ pub fn defender_uniqueness(analysis: &LineAnalysis) -> DefenderUniqueness {
         };
         for a in &p.alternatives {
             match a.verdict {
-                Verdict::Yes => match a.mate_in {
-                    Some(n) if n == chosen_len => return DefenderUniqueness::NotUnique,
-                    Some(_) => {}
-                    None => saw_undetermined = true,
-                },
+                Verdict::Yes => {
+                    if a.futile_interposition {
+                        continue;
+                    }
+                    match a.mate_in {
+                        Some(n) if n == chosen_len => return DefenderUniqueness::NotUnique,
+                        Some(_) => {}
+                        None => saw_undetermined = true,
+                    }
+                }
                 Verdict::No => {}
                 Verdict::Unknown => saw_undetermined = true,
             }
@@ -1598,6 +1757,12 @@ pub fn render_analysis(analysis: &LineAnalysis) -> String {
             let desc = match (a.verdict, a.mate_in) {
                 (Verdict::Yes, Some(n)) if p.attacker => {
                     format!("also mates in {n} plies -- non-unique (余詰)")
+                }
+                (Verdict::Yes, Some(n)) if a.futile_interposition => {
+                    format!("futile interposition (mates in {n} plies after capture)")
+                }
+                (Verdict::Yes, None) if a.futile_interposition => {
+                    "futile interposition (collapsed to 0 plies)".to_string()
                 }
                 (Verdict::Yes, Some(n)) => format!("also mates in {n} plies -- variation (変化)"),
                 (Verdict::Yes, None) => "also mates -- non-unique/variation".to_string(),
