@@ -38,10 +38,12 @@ research-footprint = []
 # certified verdicts (`TtSolver::solve_verified`); see finding F5 in
 # docs/tt_adversarial_review.md.
 research-tt-raw = []
-# Test-only fault injection into the verified TT boundary
-# (`TtSolver::solve_verified_with_injected_raw_verdict`, exercised by
-# tests/tt_fault_injection_tests.rs). Never enable in production
-# builds; the injection entry point does not exist without it.
+# Test-only fault injection and unsafe GHI toggle
+# (`TtSolver::solve_verified_with_injected_raw_verdict` in
+# tests/tt_fault_injection_tests.rs, and
+# `DfpnSolver::set_ghi_unsafe_for_testing` in
+# tests/ghi_counterexample_family_tests.rs / examples/hunt_ghi.rs).
+# Never enable in production builds; neither entry point exists without it.
 fault-injection = []
 # Optional C FFI backend wrapping vendored shtsume v1.2.7e (MIT License).
 # Used for Phase SH-2/SH-3 apples-to-apples benchmarking and hybrid research;
@@ -53,3 +55,9 @@ sh-native = []
 [[example]]
 name = "tt_cert_perf"
 required-features = ["research-tt-raw"]
+
+# The GHI counterexample hunter toggles the unsafe pre-stopgap sharing path,
+# so it only builds with the test-only `fault-injection` feature.
+[[example]]
+name = "hunt_ghi"
+required-features = ["fault-injection"]

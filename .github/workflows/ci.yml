@@ -162,6 +162,8 @@ jobs:
           fi
           if grep -q '^fault-injection[[:space:]]*=' Cargo.toml; then
             cargo test --release --features fault-injection --test tt_fault_injection_tests -- --test-threads=1
+            cargo test --release --features fault-injection --test ghi_counterexample_family_tests -- --test-threads=1
+            cargo check --release --features fault-injection --example hunt_ghi
           fi
           if grep -q '^research-tt-raw[[:space:]]*=' Cargo.toml; then
             cargo check --release --features research-tt-raw --example tt_cert_perf

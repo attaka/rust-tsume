@@ -1195,6 +1195,12 @@ impl DfpnSolver {
         self.strict_tt_disproof_blocked
     }
 
+    /// Test-only escape hatch that disables the legacy GHI stopgap so
+    /// adversarial tests (`tests/ghi_counterexample_family_tests.rs`) and
+    /// `examples/hunt_ghi.rs` can reproduce pre-stopgap sharing. Excluded
+    /// from normal builds (Issue #164): only compiled under the
+    /// `fault-injection` feature.
+    #[cfg(feature = "fault-injection")]
     pub fn set_ghi_unsafe_for_testing(&mut self, on: bool) {
         self.ghi_unsafe = on;
     }
