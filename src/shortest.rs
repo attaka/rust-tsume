@@ -7,14 +7,17 @@ use crate::board::{Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
 use crate::dfpn::frontier_witness::FrontierHints;
 use crate::dfpn::{gen_moves, INF};
-use crate::movegen::{checking_moves, in_check, is_mated};
-use crate::piece::{Color, Piece};
+use crate::movegen::{can_drop_check_of_kind, checking_moves, in_check, is_mated};
+use crate::piece::{Color, HandKind, Piece};
 use crate::proof::{
-    check_proof_dag_for_controlled, copy_subdag_into, index_proof_dag_controlled,
-    verify_and_index_proof_dag_strict, verify_proof_dag_covering, ExactBoardKey, Proof, ProofDag,
-    ProofId,
+    check_proof_dag_for_controlled, copy_subdag_into, hands_within_standard_bounds,
+    index_proof_dag_controlled, verify_and_index_proof_dag_strict, verify_proof_dag_covering,
+    BoardCoreKey, ExactBoardKey, Proof, ProofDag, ProofId,
 };
 use crate::solver::verify_pv_for;
+use crate::tt_dfpn::{
+    adjust_atk_hand_back_or, adjust_def_hand_back_and, hand_geq, pack_hand, unpack_hand, MAX_HAND,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -148,6 +151,614 @@ pub struct ShortestStats {
     pub ghi_aborts: u64,
     pub ghi_repairs: u64,
     pub seeded_disproofs: usize,
+    /// True iff the `ExactMinimal` lower-bound disproof (or `best_plies == 1`
+    /// trivial minimality) passed independent certificate verification.
+    pub disproof_cert_verified: bool,
+    /// Number of times an `ExactMinimal` promotion was downgraded to
+    /// `Incomplete` because bounded disproof certificate extraction or
+    /// independent replay verification did not succeed.
+    pub disproof_cert_downgrades: u64,
+    /// Number of recorded AND-node choices in the verified
+    /// [`BoundedDisproofCertificate`] (0 for `best_plies == 1` or unverified).
+    pub disproof_cert_nodes: usize,
+}
+
+/// Maximum depth (in plies) accepted by [`verify_bounded_disproof_certificate`].
+/// Covers 1525-ply Mikrokosmos-class problems with margin while bounding
+/// recursion stack depth.
+pub const MAX_BOUNDED_CERT_DEPTH: usize = 2048;
+
+/// Step cap for bounded disproof certificate extraction + independent replay
+/// verification at the `ExactMinimal` promotion gate.
+const DISPROOF_CERT_STEP_CAP: u64 = 4_000_000;
+
+/// Memory cap (bytes) for bounded disproof certificate extraction +
+/// independent replay verification at the `ExactMinimal` promotion gate.
+const DISPROOF_CERT_MEM_CAP: usize = 256 * 1024 * 1024;
+
+/// A finite-horizon defender strategy certifying `¬StrictMate(root, max_plies)`.
+///
+/// Soundness property: if legal evasion `mv` defends AND position `b` at
+/// horizon `r_max` (`¬StrictMate(b.apply(mv), r_max - 1)`), then `mv` also
+/// defends `b` at every smaller horizon `r <= r_max`. Consequently a single
+/// chosen legal evasion per AND position (`choices: HashMap<ExactBoardKey, Move>`)
+/// suffices without indexing by `(board, rem)`.
+///
+/// Verify with [`verify_bounded_disproof_certificate`]: verification replays
+/// real board transitions without consulting any transposition table, hand
+/// dominance, or hash-only identity.
+/// Sound hand-dominance envelope for a bounded disproof (`¬StrictMate(b, rem)`)
+/// at a fixed `(squares, turn)` ([`BoardCoreKey`]), dual to [`crate::proof::StrictHandEnvelope`].
+///
+/// Invariant: any board with the exact same `(squares, turn)` whose attacker
+/// hand is component-wise `<= atk_cap` and whose defender hand is component-wise
+/// `>= def_need` satisfies `¬StrictMate(b', rem)`. Always falls back to exact
+/// hands whenever the attacker king is on the board (double-king) or when
+/// either hand exceeds standard 40-piece bounds (`MAX_HAND`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DisproofHandEnvelope {
+    pub atk_cap: u32,
+    pub def_need: u32,
+}
+
+impl DisproofHandEnvelope {
+    #[inline]
+    pub(crate) fn exact(board: &Board, attacker: Color) -> Self {
+        Self {
+            atk_cap: pack_hand(board.hand(attacker)),
+            def_need: pack_hand(board.hand(attacker.opp())),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn covers(self, cur_atk: u32, cur_def: u32) -> bool {
+        hand_geq(self.atk_cap, cur_atk) && hand_geq(cur_def, self.def_need)
+    }
+
+    #[inline]
+    pub(crate) fn dominates(self, other: Self) -> bool {
+        hand_geq(self.atk_cap, other.atk_cap) && hand_geq(other.def_need, self.def_need)
+    }
+
+    #[inline]
+    pub(crate) fn for_rem_zero(board: &Board, attacker: Color) -> Self {
+        if board.king_sq(attacker).is_some() || !hands_within_standard_bounds(board) {
+            return Self::exact(board, attacker);
+        }
+        Self {
+            atk_cap: pack_hand(&MAX_HAND),
+            def_need: 0,
+        }
+    }
+
+    pub(crate) fn for_and_leaf(
+        board: &Board,
+        attacker: Color,
+        real: &[Move],
+        inter: &[Move],
+    ) -> Self {
+        if board.king_sq(attacker).is_some()
+            || !hands_within_standard_bounds(board)
+            || board.turn != attacker.opp()
+        {
+            return Self::exact(board, attacker);
+        }
+        if !real.is_empty() {
+            return Self {
+                atk_cap: pack_hand(&MAX_HAND),
+                def_need: 0,
+            };
+        }
+        if let Some(mv) = inter.first() {
+            if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
+                let mut def_need = [0u8; 7];
+                def_need[hk as usize] = 1;
+                return Self {
+                    atk_cap: pack_hand(&MAX_HAND),
+                    def_need: pack_hand(&def_need),
+                };
+            }
+        }
+        Self::exact(board, attacker)
+    }
+
+    pub(crate) fn for_and_choice(
+        board: &Board,
+        attacker: Color,
+        mv: Move,
+        captured: Option<Piece>,
+        child_env: Self,
+    ) -> Self {
+        if board.king_sq(attacker).is_some()
+            || !hands_within_standard_bounds(board)
+            || board.turn != attacker.opp()
+        {
+            return Self::exact(board, attacker);
+        }
+        let raw_cdef = unpack_hand(child_env.def_need);
+        if mv.from.is_none() {
+            if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
+                if raw_cdef[hk as usize] >= MAX_HAND[hk as usize] {
+                    return Self::exact(board, attacker);
+                }
+            }
+        }
+        let mut def_need = adjust_def_hand_back_and(mv, captured, raw_cdef);
+        if mv.from.is_none() {
+            if let Some(hk) = mv.drop_kind.and_then(|k| k.as_hand_kind()) {
+                let k = hk as usize;
+                if def_need[k] < 1 {
+                    def_need[k] = 1;
+                }
+            }
+        }
+        let atk_cap = unpack_hand(child_env.atk_cap);
+        let cur_atk = *board.hand(attacker);
+        let cur_def = *board.hand(attacker.opp());
+        for k in 0..7 {
+            if atk_cap[k] < cur_atk[k] || def_need[k] > cur_def[k] {
+                return Self::exact(board, attacker);
+            }
+        }
+        Self {
+            atk_cap: child_env.atk_cap,
+            def_need: pack_hand(&def_need),
+        }
+    }
+
+    pub(crate) fn for_or(
+        board: &Board,
+        attacker: Color,
+        checks_with_envs: &[(Move, Option<Piece>, Self)],
+    ) -> Self {
+        if board.king_sq(attacker).is_some()
+            || !hands_within_standard_bounds(board)
+            || board.turn != attacker
+        {
+            return Self::exact(board, attacker);
+        }
+        let cur_atk = *board.hand(attacker);
+        let cur_def = *board.hand(attacker.opp());
+        let mut atk_cap = MAX_HAND;
+        let mut def_need = [0u8; 7];
+        for &(mv, captured, cenv) in checks_with_envs {
+            let c_cap = unpack_hand(cenv.atk_cap);
+            let c_need = unpack_hand(cenv.def_need);
+            if let Some(p) = captured {
+                if let Some(hk) = p.kind.as_hand_kind() {
+                    // Guard against saturating_sub(1) aliasing 0 -> 0 after capture.
+                    if c_cap[hk as usize] == 0 {
+                        return Self::exact(board, attacker);
+                    }
+                }
+            }
+            let adj = adjust_atk_hand_back_or(mv, captured, c_cap);
+            for k in 0..7 {
+                if adj[k] < atk_cap[k] {
+                    atk_cap[k] = adj[k];
+                }
+                if c_need[k] > def_need[k] {
+                    def_need[k] = c_need[k];
+                }
+            }
+        }
+        for (k, &hk) in HandKind::ALL.iter().enumerate() {
+            if cur_atk[k] == 0 && can_drop_check_of_kind(board, hk) {
+                atk_cap[k] = 0;
+            }
+            if atk_cap[k] < cur_atk[k] || def_need[k] > cur_def[k] {
+                return Self::exact(board, attacker);
+            }
+        }
+        Self {
+            atk_cap: pack_hand(&atk_cap),
+            def_need: pack_hand(&def_need),
+        }
+    }
+}
+
+/// A finite-horizon defender strategy certifying `¬StrictMate(root, max_plies)`.
+///
+/// Soundness property: if legal evasion `mv` defends AND position `b` at
+/// horizon `r_max` (`¬StrictMate(b.apply(mv), r_max - 1)`), then `mv` also
+/// defends `b` at every smaller horizon `r <= r_max`.
+///
+/// Each AND board core (`BoardCoreKey`: exact 81-square array + side to move,
+/// zero hash-only identity) maps to a compact list of `(atk_cap_hint,
+/// def_need_hint, mv)` dispatch entries. The independent verifier
+/// [`verify_bounded_disproof_certificate`] NEVER trusts the stored hand hints
+/// as proof: it only uses them to select a single legal evasion `mv`, then
+/// replays real board transitions and recomputes [`DisproofHandEnvelope`] from
+/// the leaves bottom-up without consulting any transposition table.
+#[derive(Clone)]
+pub struct BoundedDisproofCertificate {
+    pub(crate) attacker: Color,
+    pub(crate) max_plies: usize,
+    /// AND-node board core -> dispatch list `(rem_hint, atk_cap_hint, def_need_hint, mv)`.
+    pub(crate) choices: HashMap<BoardCoreKey, Vec<(u16, u32, u32, Move)>>,
+}
+
+impl BoundedDisproofCertificate {
+    pub fn attacker(&self) -> Color {
+        self.attacker
+    }
+
+    pub fn max_plies(&self) -> usize {
+        self.max_plies
+    }
+
+    /// Total number of recorded AND-node defence choice entries.
+    pub fn len(&self) -> usize {
+        self.choices.values().map(Vec::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.choices.is_empty()
+    }
+}
+
+const MAX_DISPROOF_ENV_PER_CORE: usize = 32;
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn disproof_env_lookup(
+    core_key: &BoardCoreKey,
+    exact_key: &ExactBoardKey,
+    cur_atk: u32,
+    cur_def: u32,
+    rem: u16,
+    use_env: bool,
+    env_memo: &HashMap<BoardCoreKey, Vec<(u16, DisproofHandEnvelope)>>,
+    exact_memo: &HashMap<ExactBoardKey, u16>,
+) -> Option<DisproofHandEnvelope> {
+    if use_env {
+        if let Some(entries) = env_memo.get(core_key) {
+            for &(r, env) in entries {
+                if r >= rem && env.covers(cur_atk, cur_def) {
+                    return Some(env);
+                }
+            }
+        }
+    }
+    if exact_memo.get(exact_key).is_some_and(|&r| r >= rem) {
+        return Some(DisproofHandEnvelope {
+            atk_cap: cur_atk,
+            def_need: cur_def,
+        });
+    }
+    None
+}
+
+#[inline]
+pub(crate) fn disproof_env_store(
+    core_key: BoardCoreKey,
+    exact_key: ExactBoardKey,
+    rem: u16,
+    env: DisproofHandEnvelope,
+    use_env: bool,
+    env_memo: &mut HashMap<BoardCoreKey, Vec<(u16, DisproofHandEnvelope)>>,
+    exact_memo: &mut HashMap<ExactBoardKey, u16>,
+) {
+    if use_env {
+        let slot = env_memo.entry(core_key).or_default();
+        for &(r, e) in slot.iter() {
+            if r >= rem && e.dominates(env) {
+                return;
+            }
+        }
+        slot.retain(|&(r, e)| !(rem >= r && env.dominates(e)));
+        if slot.len() < MAX_DISPROOF_ENV_PER_CORE {
+            slot.push((rem, env));
+            return;
+        }
+    }
+    exact_memo
+        .entry(exact_key)
+        .and_modify(|r| *r = (*r).max(rem))
+        .or_insert(rem);
+}
+
+/// Independently verify a [`BoundedDisproofCertificate`] for `(root, max_plies)`
+/// by replaying real board transitions (`Board::make_move` / `unmake_move`)
+/// keyed by [`BoardCoreKey`] / [`ExactBoardKey`]. Uses no transposition table
+/// and no hash-only identity; hand-dominance envelopes are recomputed
+/// independently from leaves bottom-up and disabled on double-king or
+/// out-of-bounds positions.
+///
+/// Returns `Ok(true)` iff `cert` proves `¬StrictMate(root, max_plies)`.
+pub fn verify_bounded_disproof_certificate(
+    root: &Board,
+    max_plies: usize,
+    cert: &BoundedDisproofCertificate,
+    ctl: &mut Control,
+) -> Result<bool, StopReason> {
+    if cert.attacker != root.turn
+        || cert.max_plies != max_plies
+        || max_plies > MAX_BOUNDED_CERT_DEPTH
+    {
+        return Ok(false);
+    }
+    if max_plies == 0 {
+        return Ok(true);
+    }
+    let mut verified_or: HashMap<BoardCoreKey, Vec<(u16, DisproofHandEnvelope)>> = HashMap::new();
+    let mut verified_and: HashMap<BoardCoreKey, Vec<(u16, DisproofHandEnvelope)>> = HashMap::new();
+    let mut exact_or: HashMap<ExactBoardKey, u16> = HashMap::new();
+    let mut exact_and: HashMap<ExactBoardKey, u16> = HashMap::new();
+    let mut work = root.clone();
+    Ok(verify_bounded_disproof_rec(
+        &mut work,
+        true,
+        max_plies as u16,
+        cert,
+        &mut verified_or,
+        &mut verified_and,
+        &mut exact_or,
+        &mut exact_and,
+        ctl,
+    )?
+    .is_some())
+}
+
+pub(crate) fn verify_rem1_or_disproof(
+    board: &mut Board,
+    attacker: Color,
+) -> Option<DisproofHandEnvelope> {
+    if board.turn != attacker {
+        return None;
+    }
+    let checks = checking_moves(board);
+    let mut envs_buf: Vec<(Move, Option<Piece>, DisproofHandEnvelope)> =
+        Vec::with_capacity(checks.len());
+    for mv in checks {
+        let captured = if mv.from.is_some() {
+            board.squares[mv.to as usize]
+        } else {
+            None
+        };
+        let undo = board.make_move(mv);
+        let (real, inter) = crate::movegen::evasion_moves(board);
+        if real.is_empty() && inter.is_empty() {
+            board.unmake_move(mv, undo);
+            return None;
+        }
+        let cenv = DisproofHandEnvelope::for_and_leaf(board, attacker, &real, &inter);
+        board.unmake_move(mv, undo);
+        envs_buf.push((mv, captured, cenv));
+    }
+    Some(DisproofHandEnvelope::for_or(board, attacker, &envs_buf))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_bounded_disproof_rec(
+    board: &mut Board,
+    is_or: bool,
+    rem: u16,
+    cert: &BoundedDisproofCertificate,
+    verified_or: &mut HashMap<BoardCoreKey, Vec<(u16, DisproofHandEnvelope)>>,
+    verified_and: &mut HashMap<BoardCoreKey, Vec<(u16, DisproofHandEnvelope)>>,
+    exact_or: &mut HashMap<ExactBoardKey, u16>,
+    exact_and: &mut HashMap<ExactBoardKey, u16>,
+    ctl: &mut Control,
+) -> Result<Option<DisproofHandEnvelope>, StopReason> {
+    ctl.step()?;
+    let core_sz = std::mem::size_of::<BoardCoreKey>() + 64;
+    let exact_sz = std::mem::size_of::<ExactBoardKey>() + std::mem::size_of::<u16>();
+    let memo_bytes = (verified_or.len() + verified_and.len())
+        .saturating_mul(core_sz)
+        .saturating_add((exact_or.len() + exact_and.len()).saturating_mul(exact_sz));
+    ctl.check_memory(memo_bytes)?;
+
+    let use_env = hands_within_standard_bounds(board) && board.king_sq(cert.attacker).is_none();
+
+    if is_or {
+        if rem == 0 {
+            return Ok(Some(DisproofHandEnvelope::for_rem_zero(
+                board,
+                cert.attacker,
+            )));
+        }
+        if board.turn != cert.attacker {
+            return Ok(None);
+        }
+        if rem == 1 {
+            // Fast 1-ply leaf: verify directly without bloating `verified_or`.
+            let checks = checking_moves(board);
+            let mut envs_buf: Vec<(Move, Option<Piece>, DisproofHandEnvelope)> =
+                Vec::with_capacity(checks.len());
+            for mv in checks {
+                let captured = if mv.from.is_some() {
+                    board.squares[mv.to as usize]
+                } else {
+                    None
+                };
+                let undo = board.make_move(mv);
+                let (real, inter) = crate::movegen::evasion_moves(board);
+                if real.is_empty() && inter.is_empty() {
+                    board.unmake_move(mv, undo);
+                    return Ok(None);
+                }
+                let cenv = DisproofHandEnvelope::for_and_leaf(board, cert.attacker, &real, &inter);
+                board.unmake_move(mv, undo);
+                envs_buf.push((mv, captured, cenv));
+            }
+            return Ok(Some(DisproofHandEnvelope::for_or(
+                board,
+                cert.attacker,
+                &envs_buf,
+            )));
+        }
+        let core_key = BoardCoreKey::from_board(board);
+        let exact_key = ExactBoardKey::from_board(board);
+        let cur_atk = pack_hand(board.hand(cert.attacker));
+        let cur_def = pack_hand(board.hand(cert.attacker.opp()));
+        if let Some(env) = disproof_env_lookup(
+            &core_key,
+            &exact_key,
+            cur_atk,
+            cur_def,
+            rem,
+            use_env,
+            verified_or,
+            exact_or,
+        ) {
+            return Ok(Some(env));
+        }
+        let checks = checking_moves(board);
+        let mut envs_buf: Vec<(Move, Option<Piece>, DisproofHandEnvelope)> =
+            Vec::with_capacity(checks.len());
+        for mv in checks {
+            let captured = if mv.from.is_some() {
+                board.squares[mv.to as usize]
+            } else {
+                None
+            };
+            let undo = board.make_move(mv);
+            let sub = verify_bounded_disproof_rec(
+                board,
+                false,
+                rem - 1,
+                cert,
+                verified_or,
+                verified_and,
+                exact_or,
+                exact_and,
+                ctl,
+            );
+            board.unmake_move(mv, undo);
+            match sub? {
+                Some(cenv) => envs_buf.push((mv, captured, cenv)),
+                None => return Ok(None),
+            }
+        }
+        let env = DisproofHandEnvelope::for_or(board, cert.attacker, &envs_buf);
+        disproof_env_store(
+            core_key,
+            exact_key,
+            rem,
+            env,
+            use_env,
+            verified_or,
+            exact_or,
+        );
+        Ok(Some(env))
+    } else {
+        if board.turn == cert.attacker {
+            return Ok(None);
+        }
+        let (real, inter) = crate::movegen::evasion_moves(board);
+        if rem <= 1 {
+            if real.is_empty() && inter.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(DisproofHandEnvelope::for_and_leaf(
+                board,
+                cert.attacker,
+                &real,
+                &inter,
+            )));
+        }
+        if rem == 2 {
+            // 2-ply leaf: independently verify there exists a legal evasion
+            // after which the attacker has no 1-ply mate (no `cert.choices`
+            // entry or memo bloat needed for shallow 2-ply leaves).
+            for &mv in real.iter().chain(inter.iter()) {
+                let captured = if mv.from.is_some() {
+                    board.squares[mv.to as usize]
+                } else {
+                    None
+                };
+                let undo = board.make_move(mv);
+                let cenv_opt = verify_rem1_or_disproof(board, cert.attacker);
+                board.unmake_move(mv, undo);
+                if let Some(cenv) = cenv_opt {
+                    return Ok(Some(DisproofHandEnvelope::for_and_choice(
+                        board,
+                        cert.attacker,
+                        mv,
+                        captured,
+                        cenv,
+                    )));
+                }
+            }
+            return Ok(None);
+        }
+        let core_key = BoardCoreKey::from_board(board);
+        let exact_key = ExactBoardKey::from_board(board);
+        let cur_atk = pack_hand(board.hand(cert.attacker));
+        let cur_def = pack_hand(board.hand(cert.attacker.opp()));
+        if let Some(env) = disproof_env_lookup(
+            &core_key,
+            &exact_key,
+            cur_atk,
+            cur_def,
+            rem,
+            use_env,
+            verified_and,
+            exact_and,
+        ) {
+            return Ok(Some(env));
+        }
+        let Some(entries) = cert.choices.get(&core_key) else {
+            return Ok(None);
+        };
+        let mv = if use_env {
+            entries
+                .iter()
+                .find(|&&(r_hint, h_atk, h_def, _)| {
+                    r_hint >= rem && hand_geq(h_atk, cur_atk) && hand_geq(cur_def, h_def)
+                })
+                .map(|&(_, _, _, m)| m)
+        } else {
+            entries
+                .iter()
+                .find(|&&(r_hint, h_atk, h_def, _)| {
+                    r_hint >= rem && h_atk == cur_atk && h_def == cur_def
+                })
+                .map(|&(_, _, _, m)| m)
+        };
+        let Some(mv) = mv else {
+            return Ok(None);
+        };
+        if !real.contains(&mv) && !inter.contains(&mv) {
+            return Ok(None);
+        }
+        let captured = if mv.from.is_some() {
+            board.squares[mv.to as usize]
+        } else {
+            None
+        };
+        let undo = board.make_move(mv);
+        let sub = verify_bounded_disproof_rec(
+            board,
+            true,
+            rem - 1,
+            cert,
+            verified_or,
+            verified_and,
+            exact_or,
+            exact_and,
+            ctl,
+        );
+        board.unmake_move(mv, undo);
+        match sub? {
+            Some(cenv) => {
+                let env =
+                    DisproofHandEnvelope::for_and_choice(board, cert.attacker, mv, captured, cenv);
+                disproof_env_store(
+                    core_key,
+                    exact_key,
+                    rem,
+                    env,
+                    use_env,
+                    verified_and,
+                    exact_and,
+                );
+                Ok(Some(env))
+            }
+            None => Ok(None),
+        }
+    }
 }
 
 /// Outcome of `minimize_strict_mate_*`.
@@ -224,6 +835,7 @@ pub(crate) struct TransferredDisproof {
     pub is_or: bool,
     pub hand_atk: u32,
     pub hand_def: u32,
+    pub best_mv: Option<Move>,
 }
 
 pub struct SharedBounds {
@@ -1914,6 +2526,7 @@ pub fn minimize_strict_mate_with_bounds(
     if best_plies == 1 {
         if let (Some(pv), Some(proof_dag)) = (best_pv.clone(), best_proof.clone()) {
             if verify_pv_for(board, &pv, attacker) {
+                stats.disproof_cert_verified = true;
                 stats.disproof_entries = bounds.disproof_entries();
                 stats.proof_entries = bounds.proof_entries();
                 return ShortestOutcome::ExactMinimal {
@@ -1971,6 +2584,7 @@ pub fn minimize_strict_mate_with_bounds(
         } else {
             if best_plies <= 1 {
                 if let (Some(pv), Some(proof_dag)) = (best_pv.clone(), best_proof.clone()) {
+                    stats.disproof_cert_verified = true;
                     stats.disproof_entries = bounds.disproof_entries();
                     stats.proof_entries = bounds.proof_entries();
                     return ShortestOutcome::ExactMinimal {
@@ -2095,12 +2709,68 @@ pub fn minimize_strict_mate_with_bounds(
                                             (best_pv.clone(), best_proof.clone())
                                         {
                                             if verify_pv_for(board, &pv, attacker) {
+                                                let cert_ok = if best_plies == 1 {
+                                                    stats.disproof_cert_verified = true;
+                                                    true
+                                                } else {
+                                                    let lower_plies = best_plies - 2;
+                                                    let mut cert_ctl = Control::new(
+                                                        ctl.stop_flag(),
+                                                        ctl.deadline(),
+                                                        Some(DISPROOF_CERT_STEP_CAP),
+                                                    )
+                                                    .with_memory_budget(DISPROOF_CERT_MEM_CAP);
+                                                    match tt.extract_bounded_disproof_certificate(
+                                                        board,
+                                                        attacker,
+                                                        bounds,
+                                                        lower_plies,
+                                                        &mut cert_ctl,
+                                                    ) {
+                                                        Ok(Some(cert)) => {
+                                                            let mut verify_ctl = Control::new(
+                                                                ctl.stop_flag(),
+                                                                ctl.deadline(),
+                                                                Some(DISPROOF_CERT_STEP_CAP),
+                                                            )
+                                                            .with_memory_budget(
+                                                                DISPROOF_CERT_MEM_CAP,
+                                                            );
+                                                            match verify_bounded_disproof_certificate(
+                                                                board,
+                                                                lower_plies,
+                                                                &cert,
+                                                                &mut verify_ctl,
+                                                            ) {
+                                                                Ok(true) => {
+                                                                    stats.disproof_cert_verified =
+                                                                        true;
+                                                                    stats.disproof_cert_nodes =
+                                                                        cert.len();
+                                                                    true
+                                                                }
+                                                                _ => false,
+                                                            }
+                                                        }
+                                                        _ => false,
+                                                    }
+                                                };
                                                 stats.disproof_entries = bounds.disproof_entries();
                                                 stats.proof_entries = bounds.proof_entries();
-                                                return ShortestOutcome::ExactMinimal {
-                                                    strict_plies: best_plies,
-                                                    pv,
-                                                    proof_dag,
+                                                if cert_ok {
+                                                    return ShortestOutcome::ExactMinimal {
+                                                        strict_plies: best_plies,
+                                                        pv,
+                                                        proof_dag,
+                                                        stats,
+                                                    };
+                                                }
+                                                stats.disproof_cert_downgrades += 1;
+                                                return ShortestOutcome::Incomplete {
+                                                    best_plies,
+                                                    best_pv,
+                                                    best_proof,
+                                                    stop_reason: None,
                                                     stats,
                                                 };
                                             }
@@ -2297,6 +2967,7 @@ pub fn minimize_strict_mate_with_bounds(
             if best_plies == 1 {
                 if let (Some(pv), Some(proof_dag)) = (best_pv.clone(), best_proof.clone()) {
                     if verify_pv_for(board, &pv, attacker) {
+                        stats.disproof_cert_verified = true;
                         stats.disproof_entries = bounds.disproof_entries();
                         stats.proof_entries = bounds.proof_entries();
                         return ShortestOutcome::ExactMinimal {
@@ -2340,22 +3011,76 @@ pub fn minimize_strict_mate_with_bounds(
                     stats,
                 };
             }
-            // Path-independently disproven at `best_plies - 2` while `best_proof`
-            // is strictly verified at `best_plies` -> exact minimal!
+            // Issue #205: ExactMinimal promotion gate. The bounded search
+            // claimed `¬StrictMate(board, target_plies)` (with `target_plies ==
+            // best_plies - 2`), potentially assisted by TT disproof transfers
+            // (Method A) or hand-dominance lookups. Before certifying
+            // `ExactMinimal`, extract a self-contained
+            // `BoundedDisproofCertificate` and replay-verify it independently
+            // without consulting any TT or hand dominance. If extraction or
+            // verification fails/aborts, preserve the verified upper bound and
+            // downgrade to `Incomplete`.
+            drop(solver);
             if let (Some(pv), Some(proof_dag)) = (best_pv.clone(), best_proof.clone()) {
                 if verify_pv_for(board, &pv, attacker) {
-                    stats.disproof_entries = solver.bounds.disproof_entries();
-                    stats.proof_entries = solver.bounds.proof_entries();
-                    return ShortestOutcome::ExactMinimal {
-                        strict_plies: best_plies,
-                        pv,
-                        proof_dag,
+                    let mut cert_ctl = Control::new(
+                        ctl.stop_flag(),
+                        ctl.deadline(),
+                        Some(DISPROOF_CERT_STEP_CAP),
+                    )
+                    .with_memory_budget(DISPROOF_CERT_MEM_CAP);
+                    let cert_ok = match tt.extract_bounded_disproof_certificate(
+                        board,
+                        attacker,
+                        bounds,
+                        target_plies,
+                        &mut cert_ctl,
+                    ) {
+                        Ok(Some(cert)) => {
+                            let mut verify_ctl = Control::new(
+                                ctl.stop_flag(),
+                                ctl.deadline(),
+                                Some(DISPROOF_CERT_STEP_CAP),
+                            )
+                            .with_memory_budget(DISPROOF_CERT_MEM_CAP);
+                            match verify_bounded_disproof_certificate(
+                                board,
+                                target_plies,
+                                &cert,
+                                &mut verify_ctl,
+                            ) {
+                                Ok(true) => {
+                                    stats.disproof_cert_verified = true;
+                                    stats.disproof_cert_nodes = cert.len();
+                                    true
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    stats.disproof_entries = bounds.disproof_entries();
+                    stats.proof_entries = bounds.proof_entries();
+                    if cert_ok {
+                        return ShortestOutcome::ExactMinimal {
+                            strict_plies: best_plies,
+                            pv,
+                            proof_dag,
+                            stats,
+                        };
+                    }
+                    stats.disproof_cert_downgrades += 1;
+                    return ShortestOutcome::Incomplete {
+                        best_plies,
+                        best_pv,
+                        best_proof,
+                        stop_reason: None,
                         stats,
                     };
                 }
             }
-            stats.disproof_entries = solver.bounds.disproof_entries();
-            stats.proof_entries = solver.bounds.proof_entries();
+            stats.disproof_entries = bounds.disproof_entries();
+            stats.proof_entries = bounds.proof_entries();
             return ShortestOutcome::Incomplete {
                 best_plies,
                 best_pv,
@@ -3320,5 +4045,271 @@ mod tests {
         let (effective, warning) = resolve_min_tt_clusters_with_large(Some("not-a-number"), true);
         assert_eq!(effective, DEFAULT_MIN_TT_CLUSTERS);
         assert!(warning.is_some());
+    }
+
+    #[test]
+    fn bounded_disproof_certificate_extract_verify_and_forgeries() {
+        // z076 has strict shortest mate = 9 plies; therefore at max_plies = 5
+        // a valid BoundedDisproofCertificate must exist and pass independent
+        // replay verification.
+        let root =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let mut tt = shortest_tt::BoundedTt::with_clusters(256);
+        let mut bounds = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(2_000_000));
+        {
+            let mut solver = shortest_tt::BoundedTtDfpn::new(&mut tt, &mut bounds, false, &mut ctl);
+            let res = solver.solve(&root, true, MateLen::from_plies(5));
+            assert_eq!(res.dn, 0, "z076 must be disproven at 5 plies");
+            assert!(!res.hd);
+        }
+        let cert = tt
+            .extract_bounded_disproof_certificate(&root, Color::Black, &mut bounds, 5, &mut ctl)
+            .expect("extraction must not abort")
+            .expect("disproven 5-ply z076 must yield a certificate");
+        assert_eq!(cert.attacker(), Color::Black);
+        assert_eq!(cert.max_plies(), 5);
+        assert!(
+            !cert.is_empty(),
+            "5-ply certificate must record AND choices"
+        );
+
+        // Positive control: valid certificate verifies.
+        assert_eq!(
+            verify_bounded_disproof_certificate(&root, 5, &cert, &mut Control::unlimited()),
+            Ok(true)
+        );
+
+        // Forgery 1: wrong attacker color.
+        let mut bad = cert.clone();
+        bad.attacker = Color::White;
+        assert_eq!(
+            verify_bounded_disproof_certificate(&root, 5, &bad, &mut Control::unlimited()),
+            Ok(false)
+        );
+
+        // Forgery 2: max_plies mismatch.
+        assert_eq!(
+            verify_bounded_disproof_certificate(&root, 7, &cert, &mut Control::unlimited()),
+            Ok(false)
+        );
+        let mut bad_max = cert.clone();
+        bad_max.max_plies = 7;
+        assert_eq!(
+            verify_bounded_disproof_certificate(&root, 7, &bad_max, &mut Control::unlimited()),
+            Ok(false)
+        );
+
+        // Forgery 3: depth cap exceeded.
+        let mut bad_cap = cert.clone();
+        bad_cap.max_plies = MAX_BOUNDED_CERT_DEPTH + 1;
+        assert_eq!(
+            verify_bounded_disproof_certificate(
+                &root,
+                MAX_BOUNDED_CERT_DEPTH + 1,
+                &bad_cap,
+                &mut Control::unlimited()
+            ),
+            Ok(false)
+        );
+
+        // Forgery 4: empty choices at max_plies = 5 (missing AND choices).
+        let empty = BoundedDisproofCertificate {
+            attacker: Color::Black,
+            max_plies: 5,
+            choices: HashMap::new(),
+        };
+        assert_eq!(
+            verify_bounded_disproof_certificate(&root, 5, &empty, &mut Control::unlimited()),
+            Ok(false)
+        );
+
+        // Forgery 5: replace a reachable AND choice with an illegal move (king staying put).
+        let mut bad_move = cert.clone();
+        let first_and = checking_moves(&root)
+            .into_iter()
+            .map(|mv| root.apply(mv))
+            .find(|b| cert.choices.contains_key(&BoardCoreKey::from_board(b)))
+            .expect("at least one ply-1 AND node must be in cert.choices");
+        let first_and_key = BoardCoreKey::from_board(&first_and);
+        let ksq = first_and.king_sq(Color::White).unwrap();
+        bad_move.choices.insert(
+            first_and_key,
+            vec![(
+                5,
+                pack_hand(&MAX_HAND),
+                0,
+                Move {
+                    from: Some(ksq),
+                    to: ksq,
+                    promote: false,
+                    drop_kind: None,
+                },
+            )],
+        );
+        assert_eq!(
+            verify_bounded_disproof_certificate(&root, 5, &bad_move, &mut Control::unlimited()),
+            Ok(false)
+        );
+
+        // Forgery 6: remove a reachable ply-1 AND choice.
+        let mut missing_and = cert.clone();
+        missing_and.choices.remove(&first_and_key);
+        assert_eq!(
+            verify_bounded_disproof_certificate(&root, 5, &missing_and, &mut Control::unlimited()),
+            Ok(false)
+        );
+
+        // Forgery 7: mate-in-3 root cannot be certified disproven at max_plies = 3.
+        let mate3 = Board::from_sfen("3sks3/9/4+P4/9/9/+B8/9/9/9 b S2rb4gs4n4l17p 1").unwrap();
+        let mut tt3 = shortest_tt::BoundedTt::with_clusters(64);
+        let mut bounds3 = SharedBounds::new(Color::Black, true);
+        assert!(
+            matches!(
+                tt3.extract_bounded_disproof_certificate(
+                    &mate3,
+                    Color::Black,
+                    &mut bounds3,
+                    3,
+                    &mut Control::unlimited()
+                ),
+                Ok(None)
+            ),
+            "mate-in-3 position must not extract a 3-ply disproof certificate"
+        );
+        let mut forged_choices: HashMap<BoardCoreKey, Vec<(u16, u32, u32, Move)>> = HashMap::new();
+        for mv in checking_moves(&mate3) {
+            let child = mate3.apply(mv);
+            let (real, inter) = crate::movegen::evasion_moves(&child);
+            if let Some(&ev) = real.first().or_else(|| inter.first()) {
+                forged_choices
+                    .entry(BoardCoreKey::from_board(&child))
+                    .or_default()
+                    .push((2, pack_hand(&MAX_HAND), 0, ev));
+            }
+        }
+        let forged_mate3 = BoundedDisproofCertificate {
+            attacker: Color::Black,
+            max_plies: 3,
+            choices: forged_choices,
+        };
+        assert_eq!(
+            verify_bounded_disproof_certificate(
+                &mate3,
+                3,
+                &forged_mate3,
+                &mut Control::unlimited()
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn exact_minimal_gate_downgrades_poisoned_transferred_disproof() {
+        // Issue #205 fault-injection test:
+        // `pos` has a 1-ply mate (`G*5b`) AND a valid 3-ply mate (`S*5b -> K4b/K6b -> G*4c/G*6c`).
+        // Injecting a poisoned Method A `TransferredDisproof` for `pos` into `SharedBounds`
+        // causes the bounded probe at `target_plies = 1` to hit the poisoned TT entry and
+        // return `dn == 0` immediately. The ExactMinimal promotion gate must reject this
+        // unverified disproof via independent certificate extraction/verification and
+        // downgrade to `Incomplete` while preserving `best_plies = 3` and recording the downgrade.
+        let pos = Board::from_sfen("2llkll2/9/4P4/9/9/9/9/9/9 b SG 1").unwrap();
+        let mv_g5b = Move::from_usi("G*5b").unwrap();
+        assert!(is_mated(&pos.apply(mv_g5b)), "G*5b must be 1-ply mate");
+        let mv_s5b = Move::from_usi("S*5b").unwrap();
+        let after_s5b = pos.apply(mv_s5b);
+        let (real, inter) = crate::movegen::evasion_moves(&after_s5b);
+        assert!(inter.is_empty() && !real.is_empty());
+        let mut dag = ProofDag::new();
+        let mut replies = Vec::new();
+        for ev in real {
+            let after_ev = after_s5b.apply(ev);
+            let mate1 = checking_moves(&after_ev)
+                .into_iter()
+                .find(|&m| is_mated(&after_ev.apply(m)))
+                .expect("every evasion after S*5b must have a 1-ply mate");
+            let atk_id = dag.add_attack(mate1, ProofDag::MATED_ID);
+            replies.push((ev, atk_id));
+        }
+        let def_id = dag.add_defend(replies);
+        let root_id = dag.add_attack(mv_s5b, def_id);
+        dag.set_root(root_id);
+        let dag = Arc::new(dag);
+        assert_eq!(
+            check_proof_dag_for_controlled(&pos, &dag, Color::Black, &mut Control::unlimited()),
+            Ok(true)
+        );
+
+        // Positive control: toybox_01 (strict minimal = 3) cleanly certifies ExactMinimal(3).
+        let toybox = Board::from_sfen("3sks3/9/4+P4/9/9/+B8/9/9/9 b S2rb4gs4n4l17p 1").unwrap();
+        let mut solver = crate::dfpn::DfpnSolver::new(500_000);
+        solver.set_solve_mode(crate::dfpn::SolveMode::ProofDagOnly);
+        let _ = solver.solve(&toybox);
+        let toybox_dag = solver.last_proof_dag().unwrap().clone();
+        let mut clean_bounds = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(500_000));
+        match minimize_strict_mate_with_bounds(
+            &toybox,
+            Color::Black,
+            5,
+            Some(&toybox_dag),
+            &mut clean_bounds,
+            MinimizationPolicy::ProofDagGuided,
+            &mut ctl,
+        ) {
+            ShortestOutcome::ExactMinimal {
+                strict_plies,
+                stats,
+                ..
+            } => {
+                assert_eq!(strict_plies, 3);
+                assert!(stats.disproof_cert_verified);
+                assert_eq!(stats.disproof_cert_downgrades, 0);
+            }
+            other => panic!("expected ExactMinimal(3) on clean run, got {other:?}"),
+        }
+
+        // Poisoned transfer: must downgrade to Incomplete(best_plies = 3).
+        let mut poisoned = SharedBounds::new(Color::Black, true);
+        poisoned.record_transferred_disproof(TransferredDisproof {
+            key_lo: pos.board_hash,
+            key_hi: pos.board_hash2,
+            is_or: true,
+            hand_atk: crate::tt_dfpn::pack_hand(&crate::tt_dfpn::MAX_HAND),
+            hand_def: 0,
+            best_mv: None,
+        });
+        let mut ctl2 = Control::new(None, None, Some(500_000));
+        match minimize_strict_mate_with_bounds(
+            &pos,
+            Color::Black,
+            3,
+            Some(&dag),
+            &mut poisoned,
+            MinimizationPolicy::ProofDagGuided,
+            &mut ctl2,
+        ) {
+            ShortestOutcome::Incomplete {
+                best_plies,
+                best_pv,
+                best_proof,
+                stats,
+                ..
+            } => {
+                assert_eq!(best_plies, 3, "verified upper bound must be preserved");
+                assert!(best_pv.is_some());
+                assert!(best_proof.is_some());
+                assert!(!stats.disproof_cert_verified);
+                assert_eq!(
+                    stats.disproof_cert_downgrades, 1,
+                    "gate must record the downgrade"
+                );
+            }
+            ShortestOutcome::ExactMinimal { strict_plies, .. } => {
+                panic!(
+                    "poisoned TransferredDisproof must NEVER be promoted to ExactMinimal({strict_plies})"
+                );
+            }
+        }
     }
 }
