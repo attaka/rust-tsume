@@ -1917,7 +1917,24 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
 
         if !is_or && !in_check(board, self.attacker_color.opp()) {
             if reprove_avoid.is_none() {
-                self.bounds.record_unbounded_disproof(board);
+                self.tt.store(
+                    board.board_hash,
+                    board.board_hash2,
+                    false,
+                    cur_atk_bits,
+                    cur_def_bits,
+                    INF,
+                    0,
+                    MateLen::UNBOUNDED,
+                    MateLen::UNBOUNDED_PLUS_1,
+                    rem,
+                    1,
+                    None,
+                    self.use_dominance,
+                );
+                if is_root {
+                    self.bounds.record_unbounded_disproof(board);
+                }
             }
             return NodeOut {
                 pn: INF,
@@ -2059,7 +2076,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     None,
                     self.use_dominance,
                 );
-                if reprove_avoid.is_none() {
+                if is_root && reprove_avoid.is_none() {
                     self.bounds.record_unbounded_disproof(board);
                 }
                 return NodeOut {
@@ -4189,6 +4206,74 @@ mod s2a_tests {
         assert!(
             false_count > 100,
             "expected >100 proven-safe hand-kind checks, got {false_count}"
+        );
+    }
+
+    #[test]
+    fn non_root_unbounded_leaf_stays_in_tt_without_bypassing_shared_bounds_cap() {
+        // 1. Root itself has zero legal checks: root UNBOUNDED is still recorded in SharedBounds.
+        let checkless_root = Board::from_sfen("4k4/9/9/9/9/9/9/9/9 b - 1").unwrap();
+        let mut tt = BoundedTt::with_clusters_op(256, None);
+        let mut bounds = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(10_000));
+        let mut solver = BoundedTtDfpn::new(&mut tt, &mut bounds, false, &mut ctl);
+        let res = solver.solve(&checkless_root, true, MateLen::from_plies(5));
+        assert_eq!(res.dn, 0);
+        assert_eq!(res.disproven_len, MateLen::UNBOUNDED);
+        assert_eq!(
+            bounds.final_range(&checkless_root, Color::Black).0,
+            MateLen::UNBOUNDED
+        );
+
+        // 2. Non-root checkless leaf: after 1. P*5b, White captures K5a-5b and
+        //    Black has zero pieces left -> checkless UNBOUNDED leaf. BoundedTt must
+        //    store UNBOUNDED while SharedBounds must NOT accumulate the non-root leaf.
+        let root = Board::from_sfen("3pkp3/3p1p3/9/9/9/9/9/9/9 b P 1").unwrap();
+        let mut tt2 = BoundedTt::with_clusters_op(256, None);
+        let mut bounds2 = SharedBounds::new(Color::Black, true);
+        let mut ctl2 = Control::new(None, None, Some(50_000));
+        let mut solver2 = BoundedTtDfpn::new(&mut tt2, &mut bounds2, false, &mut ctl2);
+        let res2 = solver2.solve(&root, true, MateLen::from_plies(5));
+        assert_eq!(res2.dn, 0);
+        assert_eq!(res2.disproven_len, MateLen::UNBOUNDED);
+        assert_eq!(
+            bounds2.final_range(&root, Color::Black).0,
+            MateLen::UNBOUNDED
+        );
+        let p_drop = crate::movegen::checking_moves(&root)
+            .into_iter()
+            .find(|m| m.from.is_none())
+            .expect("expected a Pawn drop check");
+        let after_drop = root.apply(p_drop);
+        let evs = crate::movegen::legal_moves(&after_drop);
+        let mut found_checkless_in_tt = false;
+        for ev in evs {
+            let child = after_drop.apply(ev);
+            if crate::movegen::checking_moves(&child).is_empty() {
+                let atk = pack_hand(child.hand(Color::Black));
+                let def = pack_hand(child.hand(Color::White));
+                if let BLookupHit::Disproven { dlen, .. } = tt2.lookup_keys(
+                    child.board_hash,
+                    child.board_hash2,
+                    atk,
+                    def,
+                    true,
+                    MateLen::from_plies(19),
+                    true,
+                ) {
+                    assert_eq!(dlen, MateLen::UNBOUNDED);
+                    found_checkless_in_tt = true;
+                    // And SharedBounds did NOT accumulate this non-root checkless leaf.
+                    assert_eq!(
+                        bounds2.final_range(&child, Color::Black).0,
+                        MateLen::MINUS_1
+                    );
+                }
+            }
+        }
+        assert!(
+            found_checkless_in_tt,
+            "non-root checkless leaf must retain UNBOUNDED disproof in BoundedTt"
         );
     }
 }
