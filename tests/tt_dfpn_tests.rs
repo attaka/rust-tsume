@@ -328,3 +328,214 @@ fn dfpn_default_configuration_is_the_verified_tt_engine() {
         other => panic!("expected default Mate on z076, got {other:?}"),
     }
 }
+
+#[test]
+fn tt_search_depth_limit_monotonic_degradation_across_categories() {
+    use rust_tsume::tt_dfpn::{TtVerifiedVerdict, DEFAULT_MAX_SEARCH_DEPTH};
+
+    let cases = [
+        // Short / mid Mate
+        (
+            "z076_mate3",
+            "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+        ),
+        (
+            "z147_mate7",
+            "9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1",
+        ),
+        (
+            "z010_mate19",
+            "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+        ),
+        // NoMate (uchifuzume / bare / rook-chase)
+        ("nomate_pawn", "4k4/9/9/9/9/9/9/9/9 b P 1"),
+        ("nomate_rook_p", "9/9/9/9/4k4/9/9/9/4R4 b p 1"),
+        // Cyclic / open-board deep dive
+        ("cyclic_rook_bare", "9/9/9/9/4k4/9/9/9/4R4 b - 1"),
+        (
+            "open_board_hugehand",
+            "4k4/9/9/9/9/9/9/9/9 b B4G2S9P2rb2s4n4l9p 1",
+        ),
+    ];
+
+    let label = |v: &TtVerifiedVerdict| match v {
+        TtVerifiedVerdict::Mate(_) => "Mate",
+        TtVerifiedVerdict::NoMate(_) => "NoMate",
+        TtVerifiedVerdict::Unknown => "Unknown",
+    };
+
+    for (name, sfen) in cases {
+        let board = Board::from_sfen(sfen).unwrap();
+        let mut base_solver = TtSolver::new(4);
+        base_solver.configure(true, true, 500_000, None, None);
+        base_solver.set_max_search_depth(usize::MAX);
+        let base = base_solver
+            .solve_verified(&board, &mut Control::new(None, None, Some(2_000_000)))
+            .unwrap();
+        let base_lbl = label(&base.verdict);
+
+        for limit in [DEFAULT_MAX_SEARCH_DEPTH, 64, 16, 4] {
+            let mut solver = TtSolver::new(4);
+            solver.configure(true, true, 500_000, None, None);
+            solver.set_max_search_depth(limit);
+            let got = solver
+                .solve_verified(&board, &mut Control::new(None, None, Some(2_000_000)))
+                .unwrap();
+            let got_lbl = label(&got.verdict);
+            assert!(
+                got.raw.max_depth <= limit,
+                "{name} limit={limit}: max_depth={} > limit",
+                got.raw.max_depth
+            );
+            if got.raw.depth_limited {
+                assert_eq!(
+                    got_lbl, "Unknown",
+                    "{name} limit={limit}: depth_limited must yield Unknown"
+                );
+            }
+            // Only allowed transitions from unlimited baseline: identical or Yes/No -> Unknown.
+            assert!(
+                got_lbl == base_lbl || got_lbl == "Unknown",
+                "{name} limit={limit}: illegal verdict change {base_lbl} -> {got_lbl}"
+            );
+        }
+    }
+}
+
+/// Differential audit over bench/corpus/corpus.csv (all SFEN works) +
+/// bench/foundation/corpus.tsv + NoMate / cyclic / open-board stress cases,
+/// comparing unlimited (`usize::MAX`) vs `DEFAULT_MAX_SEARCH_DEPTH` (2048)
+/// and narrow caps (64, 16). Run with:
+/// `cargo test --release --test tt_dfpn_tests tt_search_depth_limit_corpus_differential_audit -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn tt_search_depth_limit_corpus_differential_audit() {
+    use rust_tsume::tt_dfpn::{TtVerifiedVerdict, DEFAULT_MAX_SEARCH_DEPTH};
+    use std::collections::HashSet;
+
+    let mut problems: Vec<(String, String)> = Vec::new();
+    let mut seen_sfens: HashSet<String> = HashSet::new();
+
+    // 1. bench/corpus/corpus.csv (all rows with SFEN)
+    let csv_text = std::fs::read_to_string("bench/corpus/corpus.csv").unwrap();
+    let mut lines = csv_text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split(',').collect();
+    let id_col = header.iter().position(|&h| h == "id").unwrap();
+    let sfen_col = header.iter().position(|&h| h == "sfen").unwrap();
+    for line in lines {
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() <= sfen_col {
+            continue;
+        }
+        let sfen = cols[sfen_col].trim();
+        if !sfen.contains('/') {
+            continue;
+        }
+        if seen_sfens.insert(sfen.to_string()) {
+            problems.push((format!("corpus:{}", cols[id_col].trim()), sfen.to_string()));
+        }
+    }
+
+    // 2. bench/foundation/corpus.tsv (skip defender-in-check root edge_white_incheck)
+    let tsv_text = std::fs::read_to_string("bench/foundation/corpus.tsv").unwrap();
+    for line in tsv_text.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let name = cols[0].trim();
+        let sfen = cols[2].trim();
+        if name == "edge_white_incheck" || !sfen.contains('/') {
+            continue;
+        }
+        if seen_sfens.insert(sfen.to_string()) {
+            problems.push((format!("foundation:{name}"), sfen.to_string()));
+        }
+    }
+
+    // 3. Explicit NoMate / cyclic / open-board stress cases
+    for (name, sfen) in [
+        ("stress:nomate_pawn", "4k4/9/9/9/9/9/9/9/9 b P 1"),
+        ("stress:nomate_rook_p", "9/9/9/9/4k4/9/9/9/4R4 b p 1"),
+        ("stress:cyclic_rook_bare", "9/9/9/9/4k4/9/9/9/4R4 b - 1"),
+        ("stress:open_rook_bishop", "4k4/9/9/9/9/9/9/9/4R3B b - 1"),
+    ] {
+        if seen_sfens.insert(sfen.to_string()) {
+            problems.push((name.to_string(), sfen.to_string()));
+        }
+    }
+
+    let label = |v: &TtVerifiedVerdict| match v {
+        TtVerifiedVerdict::Mate(_) => "Mate",
+        TtVerifiedVerdict::NoMate(_) => "NoMate",
+        TtVerifiedVerdict::Unknown => "Unknown",
+    };
+
+    let visit_budget = 2_000_000u64;
+    let cert_budget = 5_000_000u64;
+    let limits = [DEFAULT_MAX_SEARCH_DEPTH, 64, 16];
+
+    println!(
+        "=== Corpus Differential Audit ({} unique positions) ===",
+        problems.len()
+    );
+    let mut diffs_by_limit: Vec<(usize, Vec<String>)> =
+        limits.iter().map(|&l| (l, Vec::new())).collect();
+    let mut max_depth_unlim = 0usize;
+
+    for (name, sfen) in &problems {
+        let board = Board::from_sfen(sfen)
+            .or_else(|_| Board::from_sfen_unchecked(sfen))
+            .unwrap();
+        let mut s_unlim = TtSolver::new(16);
+        s_unlim.configure(true, true, visit_budget, None, None);
+        s_unlim.set_max_search_depth(usize::MAX);
+        let base = match s_unlim
+            .solve_verified(&board, &mut Control::new(None, None, Some(cert_budget)))
+        {
+            Ok(st) => st,
+            Err(_) => continue,
+        };
+        let base_lbl = label(&base.verdict);
+        max_depth_unlim = max_depth_unlim.max(base.raw.max_depth);
+
+        for (lim, diffs) in &mut diffs_by_limit {
+            let mut s_lim = TtSolver::new(16);
+            s_lim.configure(true, true, visit_budget, None, None);
+            s_lim.set_max_search_depth(*lim);
+            let (got_lbl, got_max_depth, got_depth_limited) = match s_lim
+                .solve_verified(&board, &mut Control::new(None, None, Some(cert_budget)))
+            {
+                Ok(got) => (
+                    label(&got.verdict),
+                    got.raw.max_depth,
+                    got.raw.depth_limited,
+                ),
+                Err(_) => ("Unknown", 0, false),
+            };
+            assert!(
+                got_max_depth <= *lim,
+                "{name} limit={lim}: max_depth={} > limit",
+                got_max_depth
+            );
+            assert!(
+                got_lbl == base_lbl || got_lbl == "Unknown",
+                "ILLEGAL TRANSITION on {name} at limit={lim}: {base_lbl} -> {got_lbl}"
+            );
+            if got_lbl != base_lbl {
+                diffs.push(format!(
+                    "{name}: {base_lbl} -> {got_lbl} (unlim_max_depth={}, depth_limited={})",
+                    base.raw.max_depth, got_depth_limited
+                ));
+            }
+        }
+    }
+
+    println!("Max depth observed (unlimited): {max_depth_unlim}");
+    for (lim, diffs) in &diffs_by_limit {
+        println!("--- limit={lim}: {} verdict change(s) ---", diffs.len());
+        for d in diffs {
+            println!("  {d}");
+        }
+    }
+}

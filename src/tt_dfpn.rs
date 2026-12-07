@@ -46,6 +46,15 @@ pub(crate) const MAX_HAND: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
 /// by the independent verifiers, never by extraction success.
 const MAX_EXTRACT_DEPTH: usize = 2048;
 
+/// Default maximum recursion depth (in AND/OR node levels) for `TtSolver`
+/// search (`search_node`), including combined `(extract_rec + search_node)`
+/// depth during on-demand re-proving. Matches `MAX_EXTRACT_DEPTH` (2048) and
+/// `MIN_DIST_MAX` (2047), covering 1525-ply Mikrokosmos-class proofs with
+/// margin while preventing stack overflow on pathological deep dives.
+/// Reaching this limit unconditionally sets `aborted` (and `depth_limited`)
+/// and unwinds without TT writes so the verdict degrades safely to `Unknown`.
+pub const DEFAULT_MAX_SEARCH_DEPTH: usize = 2048;
+
 // Bit-packed hand layout inside `u32` (values 0..=MAX_HAND[k], separated by 1
 // zero guard bit above each field so subtraction borrow propagation detects any
 // componentwise `<` via `(a.wrapping_sub(b) & HAND_BORROW_MASK) != 0`).
@@ -1005,6 +1014,7 @@ pub struct TtSearchStats {
     pub visits: u64,
     pub tt_entries: usize,
     pub max_depth: usize,
+    pub depth_limited: bool,
     pub dom_proof_hits: u64,
     pub dom_disproof_hits: u64,
     pub proof_ms: u128,
@@ -1218,6 +1228,8 @@ pub struct TtSolver {
     agg_maxcount: bool,
     use_tca: bool,
     visit_budget: u64,
+    max_search_depth: usize,
+    depth_base: usize,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
     visits: u64,
@@ -1225,6 +1237,7 @@ pub struct TtSolver {
     dom_proof_hits: u64,
     dom_disproof_hits: u64,
     aborted: bool,
+    depth_limited: bool,
     profile_est: bool,
     path: Vec<u64>,
     path_counts: [u16; 256],
@@ -1249,6 +1262,8 @@ impl TtSolver {
             agg_maxcount: env_flag_default_on("RT_AGG_MAXCOUNT"),
             use_tca: env_flag_default_on("RT_TCA"),
             visit_budget: 100_000_000,
+            max_search_depth: DEFAULT_MAX_SEARCH_DEPTH,
+            depth_base: 0,
             stop: None,
             deadline: None,
             visits: 0,
@@ -1256,6 +1271,7 @@ impl TtSolver {
             dom_proof_hits: 0,
             dom_disproof_hits: 0,
             aborted: false,
+            depth_limited: false,
             profile_est: std::env::var_os("RT_DFPN_PROFILE").is_some(),
             path: Vec::with_capacity(256),
             path_counts: [0u16; 256],
@@ -1290,6 +1306,17 @@ impl TtSolver {
         self.visit_budget = visit_budget;
         self.stop = stop;
         self.deadline = deadline;
+    }
+
+    /// Set the maximum recursion depth (in AND/OR node levels) for `search_node`
+    /// (and combined `extract_rec + search_node` depth during on-demand
+    /// re-proving). Reaching the limit unconditionally aborts to `Unknown`.
+    pub fn set_max_search_depth(&mut self, limit: usize) {
+        self.max_search_depth = limit;
+    }
+
+    pub fn max_search_depth(&self) -> usize {
+        self.max_search_depth
     }
 
     fn cancelled_with(&self, ext_stop: Option<&AtomicBool>) -> bool {
@@ -1330,9 +1357,11 @@ impl TtSolver {
         self.next_trace = 1_000_000;
         self.start = Instant::now();
         self.max_depth = 0;
+        self.depth_base = 0;
         self.dom_proof_hits = 0;
         self.dom_disproof_hits = 0;
         self.aborted = false;
+        self.depth_limited = false;
         self.path.clear();
         self.path_counts.fill(0);
         self.child_arena.clear();
@@ -1357,6 +1386,7 @@ impl TtSolver {
             visits: self.visits,
             tt_entries: self.tt.stored_entries(),
             max_depth: self.max_depth,
+            depth_limited: self.depth_limited,
             dom_proof_hits: self.dom_proof_hits,
             dom_disproof_hits: self.dom_disproof_hits,
             proof_ms: elapsed.as_millis(),
@@ -1972,6 +2002,11 @@ impl TtSolver {
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
         ext_stop: Option<&AtomicBool>,
     ) -> SearchNodeOut {
+        if self.depth_base.saturating_add(self.path.len()) >= self.max_search_depth {
+            self.aborted = true;
+            self.depth_limited = true;
+            return (1, 1, false, None, None);
+        }
         self.visits += 1;
         if self.visits > self.visit_budget
             || ((self.visits == 1 || self.visits.is_multiple_of(64))
@@ -3013,6 +3048,8 @@ impl TtSolver {
                 let saved_stop = self.stop.clone();
                 let saved_deadline = self.deadline;
                 let saved_aborted = self.aborted;
+                let saved_depth_base = self.depth_base;
+                let saved_depth_limited = self.depth_limited;
                 let saved_visits = self.visits;
                 let saved_path = std::mem::take(&mut self.path);
                 let saved_path_counts = std::mem::replace(&mut self.path_counts, [0u16; 256]);
@@ -3025,6 +3062,8 @@ impl TtSolver {
                 };
                 self.visits = 0;
                 self.aborted = false;
+                self.depth_base = depth;
+                self.depth_limited = false;
                 let (pn, _, _, _, _) =
                     self.search_node(board, true, INF, INF, Some(on_stack), ctl.stop_flag());
                 let reprove_visits = self.visits;
@@ -3036,6 +3075,8 @@ impl TtSolver {
                 self.stop = saved_stop;
                 self.deadline = saved_deadline;
                 self.aborted = saved_aborted;
+                self.depth_base = saved_depth_base;
+                self.depth_limited = saved_depth_limited;
                 self.visits = saved_visits;
                 ctl.charge_nodes(reprove_visits);
 
@@ -3760,5 +3801,146 @@ mod tests {
                 "verified verdict mismatch on {sfen}"
             );
         }
+    }
+
+    #[test]
+    fn search_depth_limit_degrades_to_unknown_without_tt_or_arena_corruption() {
+        let cases = [
+            // Mate in 3 (z076)
+            "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+            // Mate in 19 (z010)
+            "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+            // NoMate (uchifuzume forbidden)
+            "4k4/9/9/9/9/9/9/9/9 b P 1",
+            // NoMate (rook vs king with pawn)
+            "9/9/9/9/4k4/9/9/9/4R4 b p 1",
+        ];
+
+        let mut saw_depth_limited_mate = false;
+        let mut saw_depth_limited_nomate = false;
+
+        for sfen in cases {
+            let board = Board::from_sfen(sfen).unwrap();
+            let mut base_solver = TtSolver::with_clusters_for_test(64);
+            base_solver.configure(true, true, 500_000, None, None);
+            let base = base_solver
+                .solve_verified(&board, &mut Control::unlimited())
+                .unwrap();
+
+            for limit in [0usize, 1, 2, 4, 8] {
+                let mut solver = TtSolver::with_clusters_for_test(64);
+                solver.configure(true, true, 500_000, None, None);
+                solver.set_max_search_depth(limit);
+                let stats = solver
+                    .solve_verified(&board, &mut Control::unlimited())
+                    .unwrap();
+
+                assert!(
+                    stats.raw.max_depth <= limit,
+                    "max_depth {} exceeded limit {} on {sfen}",
+                    stats.raw.max_depth,
+                    limit
+                );
+                assert!(
+                    solver.child_arena.is_empty(),
+                    "child_arena leaked {} entries at limit={limit} on {sfen}",
+                    solver.child_arena.len()
+                );
+                assert!(
+                    solver.path.is_empty(),
+                    "path leaked {} entries at limit={limit} on {sfen}",
+                    solver.path.len()
+                );
+                assert_eq!(solver.depth_base, 0);
+
+                if stats.raw.depth_limited {
+                    assert_eq!(
+                        stats.raw.verdict,
+                        TtRawVerdict::Unknown,
+                        "depth-limited search must return raw Unknown (limit={limit}, sfen={sfen})"
+                    );
+                    assert!(
+                        matches!(stats.verdict, TtVerifiedVerdict::Unknown),
+                        "depth-limited search must return verified Unknown (limit={limit}, sfen={sfen})"
+                    );
+                    match base.verdict {
+                        TtVerifiedVerdict::Mate(_) => saw_depth_limited_mate = true,
+                        TtVerifiedVerdict::NoMate(_) => saw_depth_limited_nomate = true,
+                        TtVerifiedVerdict::Unknown => {}
+                    }
+                } else {
+                    // Without hitting the depth limit, verdict must never flip Mate <-> NoMate.
+                    match (&base.verdict, &stats.verdict) {
+                        (TtVerifiedVerdict::Mate(_), TtVerifiedVerdict::NoMate(_))
+                        | (TtVerifiedVerdict::NoMate(_), TtVerifiedVerdict::Mate(_)) => {
+                            panic!("verdict flipped at limit={limit} on {sfen}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_depth_limited_mate,
+            "expected at least one Mate case to trigger depth_limited"
+        );
+        assert!(
+            saw_depth_limited_nomate,
+            "expected at least one NoMate case to trigger depth_limited"
+        );
+    }
+
+    #[test]
+    fn extract_rec_on_demand_reprove_enforces_combined_depth_limit() {
+        let z010 =
+            Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
+                .unwrap();
+        // Tiny TT forces evictions during solve so extract_proof_dag invokes on-demand re-prove.
+        let mut solver = TtSolver::with_clusters_for_test(16);
+        solver.configure(true, true, 1_000_000, None, None);
+        let raw = solver.solve(&z010);
+        assert_eq!(raw.verdict, TtRawVerdict::Mate);
+
+        // Lower search depth limit so combined `depth_base + path.len()` aborts re-proving.
+        solver.set_max_search_depth(2);
+        let mut ctl = Control::new(None, None, Some(2_000_000));
+        let extracted = solver
+            .extract_proof_dag(&z010, &mut ctl)
+            .expect("depth-limited re-prove must not raise Control StopReason");
+        assert!(
+            extracted.is_none(),
+            "depth-limited on-demand re-prove must safely degrade to None (Unknown)"
+        );
+        assert_eq!(solver.depth_base, 0);
+        assert!(solver.child_arena.is_empty());
+        assert!(solver.path.is_empty());
+    }
+
+    #[test]
+    fn default_max_search_depth_prevents_stack_overflow_on_2mib_thread() {
+        let handle = std::thread::Builder::new()
+            .name("tt_depth_2mib".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                for sfen in [
+                    "9/9/9/9/4k4/9/9/9/4R4 b - 1",
+                    "4k4/9/9/9/9/9/9/9/4R3B b - 1",
+                    "4k4/9/9/9/9/9/9/9/9 b B4G2S9P2rb2s4n4l9p 1",
+                ] {
+                    let board = Board::from_sfen(sfen).unwrap();
+                    let mut solver = TtSolver::new(1);
+                    assert_eq!(solver.max_search_depth(), DEFAULT_MAX_SEARCH_DEPTH);
+                    solver.configure(true, true, 200_000, None, None);
+                    let stats = solver
+                        .solve_verified(&board, &mut Control::unlimited())
+                        .expect("must not abort under unlimited Control");
+                    assert!(stats.raw.max_depth <= DEFAULT_MAX_SEARCH_DEPTH);
+                    if stats.raw.depth_limited {
+                        assert!(matches!(stats.verdict, TtVerifiedVerdict::Unknown));
+                    }
+                }
+            })
+            .expect("spawn 2 MiB stack thread");
+        handle.join().expect("2 MiB stack thread must not overflow");
     }
 }
