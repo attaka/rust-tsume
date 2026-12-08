@@ -13,6 +13,7 @@ jobs:
   fmt-and-clippy:
     name: Format & Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,6 +56,7 @@ jobs:
   msrv:
     name: MSRV (Rust 1.87)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.87.0
@@ -67,19 +69,59 @@ jobs:
   tests-and-soundness:
     name: Unit, Integration, Proof Verification & Fault Injection
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Full unit & integration tests (debug, overflow checks)
-        run: cargo test --all-targets
+      # Scoped debug + overflow-check suite for PR feedback (<60m target).
+      # Full `cargo test --all-targets` (debug, overflow checks) runs nightly
+      # and on-demand in `.github/workflows/ci-nightly.yml` (`debug-overflow-full`).
+      - name: Scoped unit & proof tests (debug, overflow checks)
+        run: |
+          cargo test --lib -- \
+            --skip dfpn::frontier_arena::tests::round_trip_harvested_positions \
+            --skip dfpn::frontier_arena::tests::distinct_positions_have_distinct_encodings \
+            --skip dfpn::frontier_arena::tests::move_round_trip_on_harvested_positions \
+            --skip dfpn::tests::solve_returns_initial_proof_when_refinement_times_out \
+            --skip engine::tests::z063_and_z086_certify_exact_minimal_within_budget \
+            --skip shortest::shortest_tt::s2a_tests::king_escape_info_soundness_edge_cases_and_corpus_parity \
+            --skip shortest::shortest_tt::s2a_tests::can_drop_mate1_candidate_soundness_and_rem3_parity
+          cargo test \
+            --test proof_tests \
+            --test proof_history_tests \
+            --test proofpieces_tests \
+            --test exact_key_containment_tests \
+            --test input_validation_tests \
+            --test board_api_tests \
+            --test movegen_equiv_tests \
+            --test peek_hash_tests
 
-      - name: Full unit & integration tests (default)
-        run: cargo test --release --all-targets
+      # Full release unit & integration suite, excluding the 7 multi-minute
+      # tests separated into `.github/workflows/ci-nightly.yml` (`long-running-tests`):
+      #   - frontier_arena 2M-node harvest round-trip/distinct/move tests (3)
+      #   - analysis_gen_tests z123 full pilot generation tests (2)
+      #   - pv_clean_tests release full-solve audit/opt-out tests (2)
+      - name: Full unit & integration tests (release, excluding nightly long tests)
+        run: |
+          cargo test --release --all-targets -- \
+            --skip dfpn::frontier_arena::tests::round_trip_harvested_positions \
+            --skip dfpn::frontier_arena::tests::distinct_positions_have_distinct_encodings \
+            --skip dfpn::frontier_arena::tests::move_round_trip_on_harvested_positions \
+            --skip generation_z123_matches_pilot \
+            --skip generation_z123_records_pilot_discrepancies \
+            --skip komagomari_audit_works_present_clean_pvs \
+            --skip pv_clean_opt_out_restores_stock_pv
 
-      - name: Full unit & integration tests (research-frontier-witness)
-        run: cargo test --release --all-targets --features research-frontier-witness
+      # Targeted tests for default-OFF `research-frontier-witness` feature
+      # (compilation and lint are also checked in Format & Clippy and MSRV).
+      # Full `--all-targets --features research-frontier-witness` runs nightly
+      # and on-demand in `.github/workflows/ci-nightly.yml` (`frontier-witness-full`).
+      - name: Targeted research-frontier-witness tests (release)
+        run: |
+          cargo test --release --features research-frontier-witness --lib -- frontier_witness
+          cargo test --release --features research-frontier-witness --test dfpn_tests -- frontier_witness
 
       - name: Independent proof verification & representative regressions
         run: |

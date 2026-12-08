@@ -1,0 +1,77 @@
+name: Nightly & Heavy CI
+
+on:
+  schedule:
+    # Daily at 18:00 UTC (03:00 JST)
+    - cron: "0 18 * * *"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Test suite to run (all | long-tests | debug-overflow | frontier-witness)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - long-tests
+          - debug-overflow
+          - frontier-witness
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  long-running-tests:
+    name: Long-Running Release Tests
+    if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'long-tests'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Frontier Arena 2M-node harvested tests (release)
+        run: |
+          cargo test --release --lib -- --exact \
+            dfpn::frontier_arena::tests::round_trip_harvested_positions \
+            dfpn::frontier_arena::tests::distinct_positions_have_distinct_encodings \
+            dfpn::frontier_arena::tests::move_round_trip_on_harvested_positions
+
+      - name: REQ-008 z123 pilot generation tests (release)
+        run: |
+          cargo test --release --test analysis_gen_tests -- --exact \
+            generation_z123_matches_pilot \
+            generation_z123_records_pilot_discrepancies
+
+      - name: PV clean full-solve audit & opt-out tests (release)
+        run: |
+          cargo test --release --test pv_clean_tests -- --exact \
+            komagomari_audit_works_present_clean_pvs \
+            pv_clean_opt_out_restores_stock_pv
+
+  debug-overflow-full:
+    name: Full Suite (debug, overflow checks)
+    if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'debug-overflow'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Full unit & integration tests (debug, overflow checks)
+        run: cargo test --all-targets
+
+  frontier-witness-full:
+    name: Full Suite (research-frontier-witness, release)
+    if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'frontier-witness'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Full unit & integration tests (research-frontier-witness)
+        run: cargo test --release --all-targets --features research-frontier-witness
