@@ -357,6 +357,49 @@ pub(super) fn clamp_cluster_count(requested: usize) -> usize {
 /// up to `max_clusters`.
 const INITIAL_TT_CLUSTERS: usize = 1 << 11;
 
+pub(super) const CLUSTER_BYTES: usize = std::mem::size_of::<BCluster>();
+
+/// Shared byte-budget tracker across parent TT, worker TTs, `SharedBounds`,
+/// and `ProofDag` extraction in root-parallel disproof.
+pub(super) struct SharedMemBudget {
+    pub(super) used_bytes: std::sync::atomic::AtomicUsize,
+    pub(super) limit_bytes: usize,
+}
+
+impl SharedMemBudget {
+    pub(super) fn new(initial_bytes: usize, limit_bytes: usize) -> Self {
+        Self {
+            used_bytes: std::sync::atomic::AtomicUsize::new(initial_bytes),
+            limit_bytes,
+        }
+    }
+
+    #[allow(deprecated)]
+    pub(super) fn try_reserve(&self, add_bytes: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        self.used_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = cur.checked_add(add_bytes)?;
+                (next <= self.limit_bytes).then_some(next)
+            })
+            .is_ok()
+    }
+
+    #[allow(deprecated)]
+    pub(super) fn release(&self, sub_bytes: usize) {
+        use std::sync::atomic::Ordering;
+        let _ = self
+            .used_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(sub_bytes))
+            });
+    }
+
+    pub(super) fn current_bytes(&self) -> usize {
+        self.used_bytes.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 pub(super) struct BoundedTt {
     clusters: Vec<BCluster>,
     mask: usize,
@@ -366,6 +409,7 @@ pub(super) struct BoundedTt {
     use_small_tree_gc: bool,
     gc_next_trigger: usize,
     gc_count: u64,
+    mem_budget: Option<Arc<SharedMemBudget>>,
     /// H-S2/S2-A: aggregation operator for this table (`None` =
     /// aggregation disabled, the default). Fixed at construction.
     s2a_op: Option<S2aOp>,
@@ -378,10 +422,26 @@ pub(super) struct BoundedTt {
 
 impl BoundedTt {
     pub(super) fn with_clusters(num_clusters: usize) -> Self {
-        Self::with_clusters_op(num_clusters, s2a_config())
+        Self::with_clusters_op_and_budget(num_clusters, s2a_config(), None)
     }
 
+    pub(super) fn with_clusters_and_budget(
+        num_clusters: usize,
+        mem_budget: Option<Arc<SharedMemBudget>>,
+    ) -> Self {
+        Self::with_clusters_op_and_budget(num_clusters, s2a_config(), mem_budget)
+    }
+
+    #[cfg(test)]
     fn with_clusters_op(num_clusters: usize, s2a_op: Option<S2aOp>) -> Self {
+        Self::with_clusters_op_and_budget(num_clusters, s2a_op, None)
+    }
+
+    fn with_clusters_op_and_budget(
+        num_clusters: usize,
+        s2a_op: Option<S2aOp>,
+        mem_budget: Option<Arc<SharedMemBudget>>,
+    ) -> Self {
         let max_n = clamp_cluster_count(num_clusters);
         assert!(
             max_n >= 1 && max_n.is_power_of_two(),
@@ -397,11 +457,27 @@ impl BoundedTt {
             use_small_tree_gc: env_flag_default_on("RT_SMALL_TREE_GC"),
             gc_next_trigger: (max_n * B_CLUSTER_WAYS * 3) / 4,
             gc_count: 0,
+            mem_budget,
             s2a_op,
             agg_hits: std::cell::Cell::new(0),
             agg_folds: 0,
             agg_converts: 0,
         }
+    }
+
+    #[inline]
+    pub(super) fn initial_clusters_for(max_clusters: usize) -> usize {
+        clamp_cluster_count(max_clusters).min(INITIAL_TT_CLUSTERS)
+    }
+
+    #[inline]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.clusters.capacity() * CLUSTER_BYTES
+    }
+
+    #[inline]
+    pub(super) fn max_bytes(&self) -> usize {
+        self.max_clusters * CLUSTER_BYTES
     }
 
     /// Lossless in-place power-of-two table doubling.
@@ -410,7 +486,8 @@ impl BoundedTt {
     /// unshifted `key_lo: u64` in `tags[w]` with `(tag as usize) & (old_n - 1) == i`,
     /// so under `new_mask = (old_n * 2) - 1` it maps to either `i` or `i + old_n`.
     /// Splitting each cluster into `i` and the freshly zeroed `i + old_n` loses
-    /// zero entries and degrades gracefully if reservation fails under OOM.
+    /// zero entries and degrades gracefully if reservation fails under OOM or
+    /// when the shared 512 MiB memory budget would be exceeded.
     #[cold]
     fn grow_in_place(&mut self) {
         let old_n = self.clusters.len();
@@ -422,7 +499,18 @@ impl BoundedTt {
             return;
         }
         debug_assert!(old_n.is_power_of_two() && new_n.is_power_of_two());
+        let add_bytes = old_n.saturating_mul(CLUSTER_BYTES);
+        if let Some(ref mb) = self.mem_budget {
+            if !mb.try_reserve(add_bytes) {
+                self.max_clusters = old_n;
+                self.gc_next_trigger = (old_n * B_CLUSTER_WAYS * 3) / 4;
+                return;
+            }
+        }
         if self.clusters.try_reserve_exact(old_n).is_err() {
+            if let Some(ref mb) = self.mem_budget {
+                mb.release(add_bytes);
+            }
             self.max_clusters = old_n;
             self.gc_next_trigger = (old_n * B_CLUSTER_WAYS * 3) / 4;
             return;
@@ -1152,6 +1240,7 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     m3_real: Vec<Move>,
     m3_inter: Vec<Move>,
     m3_ply1: Vec<Move>,
+    mem_budget: Option<Arc<SharedMemBudget>>,
     _marker: std::marker::PhantomData<&'b ()>,
 }
 
@@ -1198,6 +1287,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             m3_real: Vec::with_capacity(32),
             m3_inter: Vec::with_capacity(64),
             m3_ply1: Vec::with_capacity(32),
+            mem_budget: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -1211,6 +1301,10 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
     /// run `seq=rem`).
     pub(super) fn set_seq_or_rem(&mut self, rem: MateLen) {
         self.seq_or_rem = rem;
+    }
+
+    pub(super) fn set_mem_budget(&mut self, mb: Arc<SharedMemBudget>) {
+        self.mem_budget = Some(mb);
     }
 
     pub(super) fn solve(
@@ -3287,6 +3381,11 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         on_stack: &mut HashSet<ExactBoardKey>,
     ) -> Result<Option<(ProofId, usize)>, StopReason> {
         self.ctl.step()?;
+        if let Some(ref mb) = self.mem_budget {
+            if mb.current_bytes().saturating_add(dag.estimated_bytes()) > mb.limit_bytes {
+                return Err(StopReason::MemoryBudget);
+            }
+        }
         let key = ExactBoardKey::from_board(board);
         if let Some(&(pid, plies)) = memo.get(&key) {
             if MateLen::from_plies(plies) <= rem {
@@ -4145,18 +4244,24 @@ mod s2a_tests {
     #[test]
     fn shared_bounds_non_root_cap_preserves_root() {
         let mut bounds = SharedBounds::new(Color::Black, false);
-        // Fill non-root entries up to cap with distinct hand counts.
+        // Fill non-root entries past cap with distinct hand counts.
         let base = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/9 b - 1").unwrap();
         let mut b = base.clone();
         let cap = SharedBounds::max_non_root_disproofs();
-        for i in 0..(cap.min(32) + 8) {
-            b.hand_black[0] = (i % 18) as u8;
-            b.hand_black[1] = ((i / 18) % 4) as u8;
+        for i in 0..(cap + 64) {
+            b.hand_black[0] = (i % 19) as u8;
+            b.hand_black[1] = ((i / 19) % 5) as u8;
+            b.hand_black[2] = ((i / 95) % 5) as u8;
+            b.hand_black[3] = ((i / 475) % 5) as u8;
+            b.hand_black[4] = ((i / 2375) % 5) as u8;
+            b.hand_black[5] = ((i / 11875) % 3) as u8;
             bounds.record_disproof_non_root(&b, MateLen::from_plies(3));
         }
+        assert_eq!(bounds.disproof_entries(), cap);
         // Root record_disproof always succeeds regardless of non-root cap.
         let root_b = Board::from_sfen("3lkl3/9/4P4/9/9/9/9/9/9 b - 1").unwrap();
         bounds.record_disproof(&root_b, MateLen::from_plies(5));
+        assert_eq!(bounds.disproof_entries(), cap + 1);
         let (dlen, _) = bounds.final_range(&root_b, Color::Black);
         assert_eq!(dlen, MateLen::from_plies(5));
     }

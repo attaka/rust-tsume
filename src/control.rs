@@ -29,6 +29,7 @@ pub struct Control<'a> {
     secondary_stop: Option<&'a AtomicBool>,
     deadline: Option<Instant>,
     node_budget: Option<u64>,
+    shared_nodes: Option<(&'a std::sync::atomic::AtomicU64, u64)>,
     memory_budget_bytes: Option<usize>,
     nodes_used: u64,
     stopped: Option<StopReason>,
@@ -45,6 +46,7 @@ impl<'a> Control<'a> {
             secondary_stop: None,
             deadline,
             node_budget,
+            shared_nodes: None,
             memory_budget_bytes: None,
             nodes_used: 0,
             stopped: None,
@@ -57,6 +59,7 @@ impl<'a> Control<'a> {
             secondary_stop: None,
             deadline: None,
             node_budget: None,
+            shared_nodes: None,
             memory_budget_bytes: None,
             nodes_used: 0,
             stopped: None,
@@ -75,6 +78,13 @@ impl<'a> Control<'a> {
             return Err(reason);
         }
         self.nodes_used += 1;
+        if let Some((shared_used, shared_limit)) = self.shared_nodes {
+            let prev = shared_used.fetch_add(1, Ordering::Relaxed);
+            if prev >= shared_limit {
+                self.stopped = Some(StopReason::NodeBudget);
+                return Err(StopReason::NodeBudget);
+            }
+        }
         if let Some(limit) = self.node_budget {
             if self.nodes_used > limit {
                 self.stopped = Some(StopReason::NodeBudget);
@@ -128,6 +138,12 @@ impl<'a> Control<'a> {
             if Instant::now() >= d {
                 self.stopped = Some(StopReason::Deadline);
                 return Err(StopReason::Deadline);
+            }
+        }
+        if let Some((shared_used, shared_limit)) = self.shared_nodes {
+            if shared_used.load(Ordering::Relaxed) >= shared_limit {
+                self.stopped = Some(StopReason::NodeBudget);
+                return Err(StopReason::NodeBudget);
             }
         }
         if let Some(limit) = self.node_budget {
@@ -185,6 +201,7 @@ impl<'a> Control<'a> {
             secondary_stop: self.secondary_stop,
             deadline: self.deadline,
             node_budget: sub_limit,
+            shared_nodes: self.shared_nodes,
             memory_budget_bytes: self.memory_budget_bytes,
             nodes_used: 0,
             stopped: self.stopped,
@@ -192,14 +209,22 @@ impl<'a> Control<'a> {
     }
 
     /// Derive a worker control sharing the parent's stop flag, deadline,
-    /// remaining budget, and memory budget, plus an additional cooperative
-    /// `secondary_stop` flag (e.g., sibling cancellation in parallel search).
-    pub(crate) fn sub_parallel<'b>(&'b self, secondary_stop: &'b AtomicBool) -> Control<'b> {
+    /// remaining budget (atomically enforced via `shared_used` across all
+    /// workers and proof extraction), and memory budget, plus an additional
+    /// cooperative `secondary_stop` flag (e.g., sibling cancellation in
+    /// parallel search).
+    pub(crate) fn sub_parallel<'b>(
+        &'b self,
+        secondary_stop: &'b AtomicBool,
+        shared_used: &'b std::sync::atomic::AtomicU64,
+    ) -> Control<'b> {
+        let rem = self.remaining_budget();
         Control {
             stop: self.stop,
             secondary_stop: Some(secondary_stop),
             deadline: self.deadline,
-            node_budget: self.remaining_budget(),
+            node_budget: rem,
+            shared_nodes: rem.map(|limit| (shared_used, limit)),
             memory_budget_bytes: self.memory_budget_bytes,
             nodes_used: 0,
             stopped: self.stopped,
@@ -207,15 +232,20 @@ impl<'a> Control<'a> {
     }
 
     /// Derive a child control sharing the parent's external `stop`, `deadline`,
-    /// remaining budget, and memory budget WITHOUT any sibling `secondary_stop`
-    /// flag (used by the winning worker to extract its `ProofDag` after
-    /// signalling sibling cancellation).
-    pub(crate) fn sub_without_secondary(&self) -> Control<'a> {
+    /// remaining budget (via `shared_used`), and memory budget WITHOUT any
+    /// sibling `secondary_stop` flag (used by the winning worker to extract its
+    /// `ProofDag` after signalling sibling cancellation).
+    pub(crate) fn sub_without_secondary<'b>(
+        &'b self,
+        shared_used: &'b std::sync::atomic::AtomicU64,
+    ) -> Control<'b> {
+        let rem = self.remaining_budget();
         Control {
             stop: self.stop,
             secondary_stop: None,
             deadline: self.deadline,
-            node_budget: self.remaining_budget(),
+            node_budget: rem,
+            shared_nodes: rem.map(|limit| (shared_used, limit)),
             memory_budget_bytes: self.memory_budget_bytes,
             nodes_used: 0,
             stopped: self.stopped,
@@ -233,7 +263,9 @@ impl<'a> Control<'a> {
     ) {
         self.nodes_used = self.nodes_used.saturating_add(child_nodes);
         match child_stop {
-            Some(r @ (StopReason::Deadline | StopReason::MemoryBudget)) => {
+            Some(
+                r @ (StopReason::Deadline | StopReason::MemoryBudget | StopReason::NodeBudget),
+            ) => {
                 self.stopped = Some(r);
             }
             Some(StopReason::Cancelled) if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) => {

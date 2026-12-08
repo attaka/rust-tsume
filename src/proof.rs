@@ -1436,6 +1436,7 @@ fn verify_dag_strict_rec(
     attacker: Color,
     visiting: &mut [bool],
     ok_memo: &mut StrictVerifyOkMap,
+    pv_steps: &mut HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>>,
     fail_memo: &mut HashSet<(ProofId, ExactBoardKey)>,
     mut hints: Option<&mut HashMap<ExactBoardKey, DagNodeHint>>,
     ctl: &mut Control,
@@ -1491,6 +1492,7 @@ fn verify_dag_strict_rec(
                     attacker,
                     visiting,
                     ok_memo,
+                    pv_steps,
                     fail_memo,
                     hints.as_deref_mut(),
                     ctl,
@@ -1551,6 +1553,7 @@ fn verify_dag_strict_rec(
                                 attacker,
                                 visiting,
                                 ok_memo,
+                                pv_steps,
                                 fail_memo,
                                 hints.as_deref_mut(),
                                 ctl,
@@ -1622,6 +1625,7 @@ fn verify_dag_strict_rec(
     // visits to the same `(ProofId, ExactBoardKey)` are not poisoned.
     match val {
         Some((env, ub, next_step)) => {
+            pv_steps.insert((id, bkey), next_step);
             let slot = ok_memo.entry(core_key).or_default();
             if slot.len() < 16 {
                 slot.push((env, ub, next_step));
@@ -1644,9 +1648,21 @@ fn verify_dag_strict_impl(
     hints: Option<&mut DagHintMap>,
     ctl: &mut Control,
 ) -> Result<Option<VerifiedProof>, StopReason> {
+    let mut ok_memo: StrictVerifyOkMap = HashMap::new();
+    verify_dag_strict_with_ok_memo(board, dag, attacker, hints, &mut ok_memo, ctl)
+}
+
+fn verify_dag_strict_with_ok_memo(
+    board: &Board,
+    dag: &ProofDag,
+    attacker: Color,
+    hints: Option<&mut DagHintMap>,
+    ok_memo: &mut StrictVerifyOkMap,
+    ctl: &mut Control,
+) -> Result<Option<VerifiedProof>, StopReason> {
     let start_nodes = ctl.nodes_used();
     let mut visiting = vec![false; dag.nodes.len()];
-    let mut ok_memo: StrictVerifyOkMap = HashMap::new();
+    let mut pv_steps: HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>> = HashMap::new();
     let mut fail_memo: HashSet<(ProofId, ExactBoardKey)> = HashSet::new();
     let mut work = board.clone();
     let mut depth_capped = false;
@@ -1656,7 +1672,8 @@ fn verify_dag_strict_impl(
         dag,
         attacker,
         &mut visiting,
-        &mut ok_memo,
+        ok_memo,
+        &mut pv_steps,
         &mut fail_memo,
         hints,
         ctl,
@@ -1670,16 +1687,21 @@ fn verify_dag_strict_impl(
     let mut cur_board = board.clone();
     let mut cur_id = dag.root;
     while pv.len() <= upper_bound {
-        let cur_atk = pack_hand(cur_board.hand(attacker));
-        let cur_def = pack_hand(cur_board.hand(attacker.opp()));
-        let next_step = ok_memo
-            .get(&(cur_id, BoardCoreKey::from_board(&cur_board)))
-            .and_then(|entries| {
-                entries
-                    .iter()
-                    .find(|&&(env, _, _)| env.covers(cur_atk, cur_def))
-                    .and_then(|&(_, _, step)| step)
-            });
+        let bkey = ExactBoardKey::from_board(&cur_board);
+        let next_step = if let Some(&step) = pv_steps.get(&(cur_id, bkey)) {
+            step
+        } else {
+            let cur_atk = pack_hand(cur_board.hand(attacker));
+            let cur_def = pack_hand(cur_board.hand(attacker.opp()));
+            ok_memo
+                .get(&(cur_id, BoardCoreKey::from_board(&cur_board)))
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|&&(env, _, _)| env.covers(cur_atk, cur_def))
+                        .and_then(|&(_, _, step)| step)
+                })
+        };
         let Some((mv, next_id)) = next_step else {
             break;
         };
@@ -2265,5 +2287,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn verify_dag_strict_reconstructs_full_pv_even_when_ok_memo_is_saturated_at_16() {
+        // 3-ply strict mate (toybox_01).
+        let board = Board::from_sfen("3sks3/9/4+P4/9/9/+B8/9/9/9 b S2rb4gs4n4l17p 1").unwrap();
+        let mut build_ctl = Control::new(None, None, Some(200_000));
+        let dag = build_proof_dag_for_with_control(&board, Color::Black, 3, &mut build_ctl)
+            .dag
+            .expect("3-ply mate must build ProofDag");
+
+        // Pre-saturate `ok_memo` for `(dag.root, BoardCoreKey)` with 16 distinct
+        // non-covering exact envelopes so the 17th entry cannot be pushed into `ok_memo`.
+        let mut ok_memo: StrictVerifyOkMap = HashMap::new();
+        let core_key = (dag.root, BoardCoreKey::from_board(&board));
+        let mut dummy_entries = Vec::with_capacity(16);
+        for i in 1..=16u8 {
+            let mut b_other = board.clone();
+            b_other.hand_black[0] = i; // distinct pawn count, not covering `board` (0 pawns)
+            b_other.hand_white[0] = i;
+            dummy_entries.push((StrictHandEnvelope::exact(&b_other, Color::Black), 99, None));
+        }
+        ok_memo.insert(core_key, dummy_entries);
+
+        let mut ctl = Control::unlimited();
+        let vp = verify_dag_strict_with_ok_memo(
+            &board,
+            &dag,
+            Color::Black,
+            None,
+            &mut ok_memo,
+            &mut ctl,
+        )
+        .expect("verification must not stop")
+        .expect("proof must verify");
+
+        assert_eq!(vp.upper_bound, 3);
+        assert_eq!(
+            vp.pv.len(),
+            3,
+            "PV reconstruction must not truncate when ok_memo reaches its 16-entry cap"
+        );
     }
 }

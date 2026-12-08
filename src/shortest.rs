@@ -15,7 +15,7 @@ use crate::proof::{
 };
 use crate::solver::verify_pv_for;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -551,6 +551,35 @@ impl SharedBounds {
             use_dominance: self.use_dominance,
             transferred: Vec::new(),
         }
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let entries_bytes =
+            self.entries.capacity() * std::mem::size_of::<(ExactBoardKey, BoundEntry)>();
+        let dom_outer = self.dom.capacity() * std::mem::size_of::<(u64, Vec<BoundedDomEntry>)>();
+        let dom_inner: usize = self
+            .dom
+            .values()
+            .map(|v| v.capacity() * std::mem::size_of::<BoundedDomEntry>())
+            .sum();
+        let proofs_map =
+            self.proofs.capacity() * std::mem::size_of::<(ExactBoardKey, IndexedProof)>();
+        let mut seen_dags: HashSet<usize> = HashSet::new();
+        let mut proofs_dags = 0usize;
+        for ip in self.proofs.values() {
+            let ptr = Arc::as_ptr(&ip.dag) as usize;
+            if seen_dags.insert(ptr) {
+                proofs_dags = proofs_dags.saturating_add(ip.dag.estimated_bytes());
+            }
+        }
+        let transferred_bytes =
+            self.transferred.capacity() * std::mem::size_of::<TransferredDisproof>();
+        entries_bytes
+            .saturating_add(dom_outer)
+            .saturating_add(dom_inner)
+            .saturating_add(proofs_map)
+            .saturating_add(proofs_dags)
+            .saturating_add(transferred_bytes)
     }
 }
 
@@ -1860,12 +1889,15 @@ fn min_par_clusters() -> usize {
     })
 }
 
+const TOTAL_PAR_MEMORY_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug)]
 struct ParConfig {
     threads: usize,
     clusters_per_worker: usize,
     min_plies: usize,
     stall_probe_budget: u64,
+    max_total_bytes: usize,
     #[cfg(test)]
     inject_panic_worker: Option<usize>,
     #[cfg(test)]
@@ -1879,6 +1911,7 @@ impl ParConfig {
             clusters_per_worker: min_par_clusters(),
             min_plies: DEFAULT_MIN_PAR_MIN_PLIES,
             stall_probe_budget: PAR_STALL_PROBE_BUDGET,
+            max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
             #[cfg(test)]
             inject_panic_worker: None,
             #[cfg(test)]
@@ -1895,7 +1928,10 @@ enum ParallelOutcome {
     /// Every legal root checking move was path-independently disproven
     /// (`dn == 0 && !hd && stop_reason.is_none()`) with zero worker panics.
     DisprovenClean,
-    /// Did not certify either outcome (resource/deadline/cancel stop, `hd`,
+    /// At least one branch returned a history-dependent disproof (`hd == true`)
+    /// with no panic or external stop; caller may fall back to single-thread.
+    HistoryDependentFallback,
+    /// Did not certify either outcome (resource/deadline/cancel stop,
     /// proof extraction miss, or worker panic caught via `catch_unwind`).
     Incomplete(Option<StopReason>),
 }
@@ -1907,7 +1943,10 @@ struct WorkerSummary {
     disproof_reuse_hits: u64,
     ctl_nodes: u64,
     ctl_stop: Option<StopReason>,
+    extract_nodes: u64,
+    extract_stop: Option<StopReason>,
     clean_disproven: usize,
+    saw_hd: bool,
     saw_unclean: bool,
 }
 
@@ -1923,9 +1962,16 @@ fn run_root_parallel_disproof(
     ctl: &mut Control,
     stats: &mut ShortestStats,
 ) -> ParallelOutcome {
+    if let Err(reason) = ctl.check_now() {
+        return ParallelOutcome::Incomplete(Some(reason));
+    }
+
     let mut root_moves = checking_moves(board);
     if root_moves.is_empty() {
-        return ParallelOutcome::DisprovenClean;
+        return match ctl.check_now() {
+            Ok(()) => ParallelOutcome::DisprovenClean,
+            Err(reason) => ParallelOutcome::Incomplete(Some(reason)),
+        };
     }
     order_checking_moves(board, &mut root_moves);
     let total_root_moves = root_moves.len();
@@ -1971,7 +2017,10 @@ fn run_root_parallel_disproof(
     }
 
     if pending.is_empty() {
-        return ParallelOutcome::DisprovenClean;
+        return match ctl.check_now() {
+            Ok(()) => ParallelOutcome::DisprovenClean,
+            Err(reason) => ParallelOutcome::Incomplete(Some(reason)),
+        };
     }
 
     // LPT order (heaviest branches first by parent TT `amount`) for disproof
@@ -1995,7 +2044,41 @@ fn run_root_parallel_disproof(
             .then_with(|| pending[a].base_rank.cmp(&pending[b].base_rank))
     });
 
-    let effective_workers = par_cfg.threads.min(pending.len()).max(1);
+    // Enforce the 512 MiB total memory budget across parent TT + SharedBounds +
+    // worker TTs + ProofDag extraction before spawning workers.
+    let parent_max = parent_tt
+        .max_bytes()
+        .saturating_add(bounds.estimated_bytes());
+    let available_for_workers = par_cfg.max_total_bytes.saturating_sub(parent_max);
+    let min_worker_bytes = 64 * shortest_tt::CLUSTER_BYTES;
+    if available_for_workers < min_worker_bytes {
+        return ParallelOutcome::Incomplete(Some(StopReason::MemoryBudget));
+    }
+    let max_workers_by_mem = (available_for_workers / min_worker_bytes).max(1);
+    let effective_workers = par_cfg
+        .threads
+        .min(pending.len())
+        .min(max_workers_by_mem)
+        .max(1);
+    let per_worker_budget = available_for_workers / effective_workers;
+    let max_raw_clusters = per_worker_budget / shortest_tt::CLUSTER_BYTES;
+    let max_clusters_for_budget = if max_raw_clusters < 64 {
+        64
+    } else {
+        1usize << max_raw_clusters.ilog2()
+    };
+    let effective_clusters = par_cfg
+        .clusters_per_worker
+        .min(max_clusters_for_budget)
+        .max(64);
+    let mem_budget = Arc::new(shortest_tt::SharedMemBudget::new(
+        parent_tt
+            .allocated_bytes()
+            .saturating_add(bounds.estimated_bytes()),
+        par_cfg.max_total_bytes,
+    ));
+
+    let shared_used = AtomicU64::new(0);
     let claimed: Vec<AtomicBool> = (0..pending.len()).map(|_| AtomicBool::new(false)).collect();
     let cancel = AtomicBool::new(false);
     let panicked = AtomicBool::new(false);
@@ -2008,8 +2091,9 @@ fn run_root_parallel_disproof(
     let summaries: Vec<Option<WorkerSummary>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(effective_workers);
         for worker_id in 0..effective_workers {
-            let worker_ctl_seed = ctl.sub_parallel(&cancel);
-            let extract_ctl_seed = ctl.sub_without_secondary();
+            let worker_ctl_seed = ctl.sub_parallel(&cancel, &shared_used);
+            let extract_ctl_seed = ctl.sub_without_secondary(&shared_used);
+            let worker_mem = Arc::clone(&mem_budget);
             let pending_ref = &pending;
             let lpt_ref = &lpt_order;
             let proof_ref = &proof_order;
@@ -2035,8 +2119,30 @@ fn run_root_parallel_disproof(
                     };
                     let order = if is_proof_worker { proof_ref } else { lpt_ref };
 
-                    let mut worker_tt =
-                        shortest_tt::BoundedTt::with_clusters(par_cfg.clusters_per_worker);
+                    let initial_worker_clusters =
+                        shortest_tt::BoundedTt::initial_clusters_for(effective_clusters);
+                    let initial_worker_bytes =
+                        initial_worker_clusters.saturating_mul(shortest_tt::CLUSTER_BYTES);
+                    if !worker_mem.try_reserve(initial_worker_bytes) {
+                        cancel_ref.store(true, Ordering::Release);
+                        return WorkerSummary {
+                            visits: 0,
+                            max_nodes: 0,
+                            proof_reuse_hits: 0,
+                            disproof_reuse_hits: 0,
+                            ctl_nodes: 0,
+                            ctl_stop: Some(StopReason::MemoryBudget),
+                            extract_nodes: 0,
+                            extract_stop: None,
+                            clean_disproven: 0,
+                            saw_hd: false,
+                            saw_unclean: true,
+                        };
+                    }
+                    let mut worker_tt = shortest_tt::BoundedTt::with_clusters_and_budget(
+                        effective_clusters,
+                        Some(Arc::clone(&worker_mem)),
+                    );
                     shortest_tt::seed_bounds_into_tt(bounds, &mut worker_tt, worker_guidance);
                     let mut worker_bounds = bounds.clone_for_worker(worker_guidance);
                     let mut worker_ctl = worker_ctl_seed;
@@ -2045,7 +2151,10 @@ fn run_root_parallel_disproof(
                     let mut max_nodes = 0usize;
                     let mut proof_reuse_hits = 0u64;
                     let mut disproof_reuse_hits = 0u64;
+                    let mut extract_nodes = 0u64;
+                    let mut extract_stop: Option<StopReason> = None;
                     let mut clean_disproven = 0usize;
+                    let mut saw_hd = false;
                     let mut saw_unclean = false;
 
                     for &idx in order {
@@ -2154,28 +2263,43 @@ fn run_root_parallel_disproof(
                                 worker_guidance,
                                 &mut extract_ctl,
                             );
-                            if let Ok(Some(dag)) = extractor.extract_child_and_proof_dag(
+                            extractor.set_mem_budget(Arc::clone(&worker_mem));
+                            let extracted = extractor.extract_child_and_proof_dag(
                                 board,
                                 item.mv,
                                 &item.child_board,
                                 rem_c,
-                            ) {
-                                if let Ok(mut guard) = proven_ref.lock() {
-                                    if guard.is_none() {
-                                        *guard = Some(dag);
+                            );
+                            extract_nodes =
+                                extract_nodes.saturating_add(extract_ctl.nodes_used());
+                            if let Some(reason) = extract_ctl.stop_reason() {
+                                extract_stop = Some(reason);
+                            }
+                            match extracted {
+                                Ok(Some(dag)) => {
+                                    if let Ok(mut guard) = proven_ref.lock() {
+                                        if guard.is_none() {
+                                            *guard = Some(dag);
+                                        }
                                     }
                                 }
-                            } else {
-                                saw_unclean = true;
+                                Ok(None) => {
+                                    saw_unclean = true;
+                                }
+                                Err(reason) => {
+                                    extract_stop = Some(reason);
+                                    saw_unclean = true;
+                                }
                             }
                             break;
-                        } else if res.dn == 0 && res.stop_reason.is_none() {
-                            // With `root_hash` as the sole ancestor above `child_board`,
-                            // any `on_path` repetition cut inside this branch closes at or
-                            // below the root OR node (continuous-check sennichite), matching
-                            // the single-thread root OR's `root_cycle_disproof` invariant.
+                        } else if res.dn == 0 && !res.hd && res.stop_reason.is_none() {
+                            // Only path-independent (`!res.hd`) child disproofs
+                            // may contribute to root `DisprovenClean`.
                             clean_disproven += 1;
                         } else {
+                            if res.dn == 0 && res.hd && res.stop_reason.is_none() {
+                                saw_hd = true;
+                            }
                             saw_unclean = true;
                             cancel_ref.store(true, Ordering::Release);
                             break;
@@ -2189,7 +2313,10 @@ fn run_root_parallel_disproof(
                         disproof_reuse_hits,
                         ctl_nodes: worker_ctl.nodes_used(),
                         ctl_stop: worker_ctl.stop_reason(),
+                        extract_nodes,
+                        extract_stop,
                         clean_disproven,
+                        saw_hd,
                         saw_unclean,
                     }
                 }));
@@ -2217,6 +2344,7 @@ fn run_root_parallel_disproof(
     });
 
     let mut total_clean_disproven = already_disproven;
+    let mut saw_hd = false;
     let mut saw_unclean = false;
     for s in summaries.into_iter().flatten() {
         stats.bounded_visits += s.visits;
@@ -2224,7 +2352,9 @@ fn run_root_parallel_disproof(
         stats.proof_reuse_hits += s.proof_reuse_hits;
         stats.disproof_reuse_hits += s.disproof_reuse_hits;
         ctl.absorb_parallel_worker(s.ctl_nodes, s.ctl_stop);
+        ctl.absorb_parallel_worker(s.extract_nodes, s.extract_stop);
         total_clean_disproven += s.clean_disproven;
+        saw_hd |= s.saw_hd;
         saw_unclean |= s.saw_unclean;
     }
 
@@ -2236,13 +2366,19 @@ fn run_root_parallel_disproof(
     if panicked.load(Ordering::Acquire) {
         return ParallelOutcome::Incomplete(None);
     }
+    if let Err(reason) = ctl.check_now() {
+        return ParallelOutcome::Incomplete(Some(reason));
+    }
     if let Ok(mut guard) = proven_dag.lock() {
         if let Some(dag) = guard.take() {
             return ParallelOutcome::Proven(dag);
         }
     }
-    if !saw_unclean && total_clean_disproven == total_root_moves && ctl.check_now().is_ok() {
+    if !saw_unclean && total_clean_disproven == total_root_moves {
         return ParallelOutcome::DisprovenClean;
+    }
+    if ctl.stop_reason().is_none() && saw_hd {
+        return ParallelOutcome::HistoryDependentFallback;
     }
     ParallelOutcome::Incomplete(ctl.stop_reason())
 }
@@ -2722,17 +2858,32 @@ fn minimize_strict_mate_with_bounds_par(
                         continue;
                     }
                     ParallelOutcome::DisprovenClean => {
-                        bounds.record_disproof(board, rem);
-                        if let (Some(pv), Some(proof_dag)) = (best_pv.clone(), best_proof.clone()) {
-                            if verify_pv_for(board, &pv, attacker) {
-                                stats.disproof_entries = bounds.disproof_entries();
-                                stats.proof_entries = bounds.proof_entries();
-                                return ShortestOutcome::ExactMinimal {
-                                    strict_plies: best_plies,
-                                    pv,
-                                    proof_dag,
-                                    stats,
-                                };
+                        if let Err(reason) = ctl.check_now() {
+                            stats.disproof_entries = bounds.disproof_entries();
+                            stats.proof_entries = bounds.proof_entries();
+                            return ShortestOutcome::Incomplete {
+                                best_plies,
+                                best_pv,
+                                best_proof,
+                                stop_reason: Some(reason),
+                                stats,
+                            };
+                        }
+                        if !need_initial_verify {
+                            if let (Some(pv), Some(proof_dag)) =
+                                (best_pv.clone(), best_proof.clone())
+                            {
+                                if verify_pv_for(board, &pv, attacker) {
+                                    bounds.record_disproof(board, rem);
+                                    stats.disproof_entries = bounds.disproof_entries();
+                                    stats.proof_entries = bounds.proof_entries();
+                                    return ShortestOutcome::ExactMinimal {
+                                        strict_plies: best_plies,
+                                        pv,
+                                        proof_dag,
+                                        stats,
+                                    };
+                                }
                             }
                         }
                         stats.disproof_entries = bounds.disproof_entries();
@@ -2745,6 +2896,7 @@ fn minimize_strict_mate_with_bounds_par(
                             stats,
                         };
                     }
+                    ParallelOutcome::HistoryDependentFallback => {}
                     ParallelOutcome::Incomplete(stop_reason) => {
                         stats.disproof_entries = bounds.disproof_entries();
                         stats.proof_entries = bounds.proof_entries();
@@ -3879,6 +4031,7 @@ mod tests {
                 clusters_per_worker: 256,
                 min_plies: 5,
                 stall_probe_budget: 0,
+                max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
             },
@@ -3899,6 +4052,7 @@ mod tests {
                 clusters_per_worker: 256,
                 min_plies: 5,
                 stall_probe_budget: 0,
+                max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
             },
@@ -3912,11 +4066,16 @@ mod tests {
                 ShortestOutcome::ExactMinimal {
                     strict_plies: p4,
                     pv: pv4,
+                    stats: stats4,
                     ..
                 },
             ) => {
                 assert_eq!(p1, 9);
                 assert_eq!(p4, 9);
+                assert!(
+                    stats4.bounded_visits > 0,
+                    "parallel worker path must perform work when stall_probe_budget == 0"
+                );
                 assert!(verify_pv_for(&z076, &pv4, Color::Black));
             }
             (s, p) => panic!("expected ExactMinimal parity, got single={s:?} parallel={p:?}"),
@@ -3957,15 +4116,23 @@ mod tests {
                 clusters_per_worker: 256,
                 min_plies: 5,
                 stall_probe_budget: 0,
+                max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
             },
         );
         match out {
             ShortestOutcome::ExactMinimal {
-                strict_plies, pv, ..
+                strict_plies,
+                pv,
+                stats,
+                ..
             } => {
                 assert_eq!(strict_plies, 9);
+                assert!(
+                    stats.bounded_visits > 0,
+                    "parallel worker path must perform work when stall_probe_budget == 0"
+                );
                 assert!(verify_pv_for(&z076, &pv, Color::Black));
             }
             other => panic!("expected ExactMinimal(9), got {other:?}"),
@@ -4009,6 +4176,7 @@ mod tests {
                 clusters_per_worker: 256,
                 min_plies: 5,
                 stall_probe_budget: 0,
+                max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: Some(1),
                 observed_cancel: Some(&OBSERVED_CANCEL),
             },
@@ -4038,5 +4206,221 @@ mod tests {
                 panic!("worker panic must NEVER promote to ExactMinimal");
             }
         }
+    }
+
+    #[test]
+    fn root_parallel_unknown_branch_demotes_to_incomplete_without_root_disproof() {
+        let z076 =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let parent_tt = shortest_tt::BoundedTt::with_clusters(256);
+        let bounds = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(150));
+        let mut stats = ShortestStats::default();
+        let outcome = run_root_parallel_disproof(
+            &z076,
+            Color::Black,
+            MateLen::from_plies(7),
+            &parent_tt,
+            &bounds,
+            false,
+            ParConfig {
+                threads: 4,
+                clusters_per_worker: 256,
+                min_plies: 5,
+                stall_probe_budget: 0,
+                max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
+                inject_panic_worker: None,
+                observed_cancel: None,
+            },
+            &mut ctl,
+            &mut stats,
+        );
+        match outcome {
+            ParallelOutcome::Incomplete(Some(StopReason::NodeBudget)) => {}
+            ParallelOutcome::Proven(_) => panic!("tight budget must not prove"),
+            ParallelOutcome::DisprovenClean => {
+                panic!("Unknown branch must not certify DisprovenClean")
+            }
+            ParallelOutcome::HistoryDependentFallback => {
+                panic!("tight budget must report NodeBudget, not HistoryDependentFallback")
+            }
+            ParallelOutcome::Incomplete(other) => {
+                panic!("expected Incomplete(Some(NodeBudget)), got Incomplete({other:?})");
+            }
+        }
+        assert_eq!(
+            bounds.final_range(&z076, Color::Black).0,
+            MateLen::MINUS_1,
+            "Incomplete parallel outcome must not record root disproof"
+        );
+    }
+
+    #[test]
+    fn root_parallel_hd_disproof_does_not_record_root_disproof() {
+        // Perpetual check position (outside promotion zone): White King on 5e,
+        // White pawns blocking 6d..3d, 6e, 3e, 6f, 3f; Black Rook on 4f;
+        // Black Knights on 4h/3h protecting 5f/4f.
+        // R4f-5f -> K5e-4e -> R5f-4f -> K4e-5e cycles back to root_hash (`dn==0, hd==true`),
+        // while R4f-4e -> K5e-4e is an UNBOUNDED non-hd disproof (`dn==0, hd==false`).
+        // Mixing `hd==true` with `dn==0` must NEVER return DisprovenClean or record root disproof.
+        let board = Board::from_sfen("9/9/9/3pppp2/3pk1p2/3p1Rp2/9/5NN2/9 b - 1").unwrap();
+        let parent_tt = shortest_tt::BoundedTt::with_clusters(256);
+        let bounds = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(200_000));
+        let mut stats = ShortestStats::default();
+        let outcome = run_root_parallel_disproof(
+            &board,
+            Color::Black,
+            MateLen::from_plies(7),
+            &parent_tt,
+            &bounds,
+            false,
+            ParConfig {
+                threads: 2,
+                clusters_per_worker: 256,
+                min_plies: 5,
+                stall_probe_budget: 0,
+                max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
+                inject_panic_worker: None,
+                observed_cancel: None,
+            },
+            &mut ctl,
+            &mut stats,
+        );
+        assert!(
+            matches!(outcome, ParallelOutcome::HistoryDependentFallback),
+            "hd==true disproof branch must demote to HistoryDependentFallback (never DisprovenClean)"
+        );
+        assert_eq!(
+            bounds.final_range(&board, Color::Black).0,
+            MateLen::MINUS_1,
+            "hd==true disproof must not record root disproof in SharedBounds"
+        );
+    }
+
+    #[test]
+    fn root_parallel_combined_search_and_extraction_respects_node_budget() {
+        let z076 =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let parent_tt = shortest_tt::BoundedTt::with_clusters(256);
+        let bounds = SharedBounds::new(Color::Black, true);
+
+        let mut full_ctl = Control::new(None, None, None);
+        let mut full_stats = ShortestStats::default();
+        let full_out = run_root_parallel_disproof(
+            &z076,
+            Color::Black,
+            MateLen::from_plies(11),
+            &parent_tt,
+            &bounds,
+            false,
+            ParConfig {
+                threads: 4,
+                clusters_per_worker: 256,
+                min_plies: 5,
+                stall_probe_budget: 0,
+                max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
+                inject_panic_worker: None,
+                observed_cancel: None,
+            },
+            &mut full_ctl,
+            &mut full_stats,
+        );
+        assert!(matches!(full_out, ParallelOutcome::Proven(_)));
+        let full_nodes = full_ctl.nodes_used();
+        assert!(full_nodes > 20, "expected > 20 nodes, got {full_nodes}");
+
+        let tight_limit = full_nodes / 2;
+        let mut tight_ctl = Control::new(None, None, Some(tight_limit));
+        let mut tight_stats = ShortestStats::default();
+        let tight_out = run_root_parallel_disproof(
+            &z076,
+            Color::Black,
+            MateLen::from_plies(11),
+            &parent_tt,
+            &bounds,
+            false,
+            ParConfig {
+                threads: 4,
+                clusters_per_worker: 256,
+                min_plies: 5,
+                stall_probe_budget: 0,
+                max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
+                inject_panic_worker: None,
+                observed_cancel: None,
+            },
+            &mut tight_ctl,
+            &mut tight_stats,
+        );
+        assert!(
+            matches!(
+                tight_out,
+                ParallelOutcome::Incomplete(Some(StopReason::NodeBudget))
+            ),
+            "combined search+extraction budget exhaustion must return Incomplete(Some(NodeBudget))"
+        );
+        assert!(
+            tight_ctl.nodes_used() <= tight_limit + 5,
+            "total absorbed nodes ({}) must be bounded by tight_limit ({tight_limit}) + worker overshoot",
+            tight_ctl.nodes_used()
+        );
+        assert_eq!(bounds.final_range(&z076, Color::Black).0, MateLen::MINUS_1);
+    }
+
+    #[test]
+    fn root_parallel_memory_budget_caps_workers_and_rejects_over_budget() {
+        let z076 =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let parent_tt = shortest_tt::BoundedTt::with_clusters(256);
+        let bounds = SharedBounds::new(Color::Black, true);
+
+        let mut ctl = Control::new(None, None, Some(2_000_000));
+        let mut stats = ShortestStats::default();
+        let out = run_root_parallel_disproof(
+            &z076,
+            Color::Black,
+            MateLen::from_plies(11),
+            &parent_tt,
+            &bounds,
+            false,
+            ParConfig {
+                threads: 64,
+                clusters_per_worker: 1 << 20,
+                min_plies: 5,
+                stall_probe_budget: 0,
+                max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
+                inject_panic_worker: None,
+                observed_cancel: None,
+            },
+            &mut ctl,
+            &mut stats,
+        );
+        assert!(matches!(out, ParallelOutcome::Proven(_)));
+
+        let mut tight_ctl = Control::new(None, None, Some(2_000_000));
+        let mut tight_stats = ShortestStats::default();
+        let tight_out = run_root_parallel_disproof(
+            &z076,
+            Color::Black,
+            MateLen::from_plies(11),
+            &parent_tt,
+            &bounds,
+            false,
+            ParConfig {
+                threads: 4,
+                clusters_per_worker: 256,
+                min_plies: 5,
+                stall_probe_budget: 0,
+                max_total_bytes: 1024,
+                inject_panic_worker: None,
+                observed_cancel: None,
+            },
+            &mut tight_ctl,
+            &mut tight_stats,
+        );
+        assert!(matches!(
+            tight_out,
+            ParallelOutcome::Incomplete(Some(StopReason::MemoryBudget))
+        ));
     }
 }
