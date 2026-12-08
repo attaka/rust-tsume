@@ -9,34 +9,103 @@ use crate::board::{Board, Move};
 use crate::control::{Control, StopReason};
 use crate::movegen::{captures_on, checking_moves, evasion_moves, in_check, is_mated, legal_moves};
 use crate::piece::{Color, PieceKind};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 
-/// Cross-call cache of *proven* `mate_modulo` results. An `Ok`
+/// Cross-call thread-local cache of *proven* `mate_modulo` results. An `Ok`
 /// result is a budget-independent fact about the position (budget
 /// or depth exhaustion returns `Err`, never a verdict), so it may be
-/// shared between calls; the exclusion search asks about the same
-/// terminal positions at many search nodes. Capped: once full,
-/// results simply stop being stored.
+/// shared between calls without global mutex contention; the exclusion
+/// search asks about the same terminal positions at many search nodes.
+/// Capped: once full, results simply stop being stored.
 ///
 /// The key is [`Board::position_key`] (~128 bits), not the 64-bit
 /// Zobrist key: this cache is consulted by the independent line
 /// verifier, so a collision would let the filter and the verifier
 /// agree on a wrong verdict for a different position.
-static MATE_MODULO_CACHE: Mutex<Option<HashMap<(u64, u64), bool>>> = Mutex::new(None);
 const MATE_MODULO_CACHE_CAP: usize = 200_000;
 
-fn mate_modulo_cache_get(key: (u64, u64)) -> Option<bool> {
-    let guard = MATE_MODULO_CACHE.lock().unwrap();
-    guard.as_ref().and_then(|m| m.get(&key).copied())
+/// Board-layout key for `mate_modulo`: `(board_hash, board_hash2, defender_is_white)`.
+/// `mate_modulo` never reads the attacker's hand and is monotone in the defender's
+/// hand `H_D`:
+/// - `mate_modulo(B, H_D) == true` implies `mate_modulo(B, H_D') == true` for all `H_D' <= H_D`.
+/// - `mate_modulo(B, H_D) == false` implies `mate_modulo(B, H_D') == false` for all `H_D' >= H_D`.
+type MateModuloBoardKey = (u64, u64, bool);
+
+#[inline]
+fn mate_modulo_board_key(board: &Board) -> MateModuloBoardKey {
+    (
+        board.board_hash,
+        board.board_hash2,
+        board.turn == Color::White,
+    )
 }
 
-fn mate_modulo_cache_put(key: (u64, u64), value: bool) {
-    let mut guard = MATE_MODULO_CACHE.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() < MATE_MODULO_CACHE_CAP {
-        map.insert(key, value);
-    }
+#[inline]
+fn hand_leq(a: &[u8; 7], b: &[u8; 7]) -> bool {
+    a[0] <= b[0]
+        && a[1] <= b[1]
+        && a[2] <= b[2]
+        && a[3] <= b[3]
+        && a[4] <= b[4]
+        && a[5] <= b[5]
+        && a[6] <= b[6]
+}
+
+type MateModuloEntries = Vec<([u8; 7], bool)>;
+
+thread_local! {
+    static MATE_MODULO_CACHE: RefCell<HashMap<MateModuloBoardKey, MateModuloEntries>> =
+        RefCell::new(HashMap::new());
+}
+
+fn mate_modulo_cache_get(bkey: MateModuloBoardKey, def_hand: &[u8; 7]) -> Option<bool> {
+    MATE_MODULO_CACHE.with(|c| {
+        let map = c.borrow();
+        let entries = map.get(&bkey)?;
+        for &(ref h, val) in entries {
+            if val {
+                if hand_leq(def_hand, h) {
+                    return Some(true);
+                }
+            } else if hand_leq(h, def_hand) {
+                return Some(false);
+            }
+        }
+        None
+    })
+}
+
+fn mate_modulo_cache_put(bkey: MateModuloBoardKey, def_hand: [u8; 7], value: bool) {
+    MATE_MODULO_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if let Some(entries) = map.get_mut(&bkey) {
+            // Avoid redundant entries already dominated by an existing one, and
+            // prune weaker entries dominated by the new one.
+            for &(ref h, val) in entries.iter() {
+                if val == value
+                    && ((value && hand_leq(&def_hand, h)) || (!value && hand_leq(h, &def_hand)))
+                {
+                    return;
+                }
+            }
+            entries.retain(|&(ref h, val)| {
+                if val != value {
+                    return true;
+                }
+                if value {
+                    !hand_leq(h, &def_hand)
+                } else {
+                    !hand_leq(&def_hand, h)
+                }
+            });
+            if entries.len() < 16 {
+                entries.push((def_hand, value));
+            }
+        } else if map.len() < MATE_MODULO_CACHE_CAP {
+            map.insert(bkey, vec![(def_hand, value)]);
+        }
+    });
 }
 
 pub const MATE_MODULO_NODE_BUDGET: u64 = 50_000;
@@ -65,68 +134,132 @@ pub fn is_interposition(board: &Board, mv: Move) -> bool {
 /// turns into another mate-modulo position. Budget exhaustion, depth
 /// exhaustion, deadline, or cancellation returns `Err(StopReason)`,
 /// which callers must treat as "not verified", never as mate.
-fn mate_modulo_ctl(
-    board: &Board,
-    depth: usize,
-    memo: &mut HashMap<(u64, u64), bool>,
-    ctl: &mut Control,
-) -> Result<bool, StopReason> {
+fn mate_modulo_ctl(board: &Board, depth: usize, ctl: &mut Control) -> Result<bool, StopReason> {
     ctl.step()?;
-    if is_mated(board) {
-        return Ok(true);
-    }
-    if !in_check(board, board.turn) {
+    if depth == 0 && !in_check(board, board.turn) {
         return Ok(false);
     }
+    let bkey = mate_modulo_board_key(board);
+    let def_hand = *board.hand(board.turn);
+    if let Some(v) = mate_modulo_cache_get(bkey, &def_hand) {
+        return Ok(v);
+    }
     if depth > 40 {
+        if is_mated(board) {
+            return Ok(true);
+        }
         return Err(StopReason::NodeBudget);
-    }
-    let key = board.position_key();
-    if let Some(&v) = memo.get(&key) {
-        return Ok(v);
-    }
-    if let Some(v) = mate_modulo_cache_get(key) {
-        return Ok(v);
     }
     // Defences of an in-check position, generated directly (the
     // union of `evasion_moves` is exactly the legal move set here);
     // filtering the full legal list spent most of its time on drops
     // to irrelevant squares.
     let (real, inters) = evasion_moves(board);
-    if real.is_empty() && inters.is_empty() {
+    if !real.is_empty() {
+        // A real defence (king move or capture of the checking piece) remains.
+        // Regardless of defender's hand, this board layout has a real defence,
+        // so store `[0; 7]` (dominates all `def_hand >= [0; 7]`).
+        mate_modulo_cache_put(bkey, [0u8; 7], false);
+        return Ok(false);
+    }
+    if inters.is_empty() {
+        mate_modulo_cache_put(bkey, def_hand, true);
         return Ok(true);
     }
-    // Every defence is examined, including every piece type of a
-    // drop interposition on the same square.
-    let mut defenses = real;
-    defenses.extend(inters);
+    // Fast pre-pass: if any interposition cannot be captured while maintaining
+    // check, this position is immediately not mate-modulo.
+    let mut work = board.clone();
+    let mut inter_caps: Vec<(Move, Vec<Move>)> = Vec::with_capacity(inters.len());
+    let mut drop_count_on_sq = [0u8; 81];
     let mut result = true;
-    for mv in defenses {
-        if !is_interposition(board, mv) {
-            result = false; // a real defence (king move / capture) remains
-            break;
-        }
-        let next = board.apply(mv);
-        let captures = captures_on(&next, mv.to);
+    for mv in inters {
+        let undo_inter = work.make_move(mv);
+        let captures = captures_on(&work, mv.to);
         if captures.is_empty() {
-            result = false; // cannot be captured: an effective interposition
-            break;
-        }
-        let mut futile = false;
-        for cap in captures {
-            let next2 = next.apply(cap);
-            if in_check(&next2, next2.turn) && mate_modulo_ctl(&next2, depth + 1, memo, ctl)? {
-                futile = true;
-                break;
-            }
-        }
-        if !futile {
+            work.unmake_move(mv, undo_inter);
             result = false;
             break;
         }
+        let mut checking_caps = Vec::with_capacity(captures.len());
+        for cap in captures {
+            let undo_cap = work.make_move(cap);
+            let still_check = in_check(&work, work.turn);
+            work.unmake_move(cap, undo_cap);
+            if still_check {
+                checking_caps.push(cap);
+            }
+        }
+        work.unmake_move(mv, undo_inter);
+        if checking_caps.is_empty() {
+            result = false;
+            break;
+        }
+        if mv.from.is_none() {
+            drop_count_on_sq[mv.to as usize] = drop_count_on_sq[mv.to as usize].saturating_add(1);
+        }
+        inter_caps.push((mv, checking_caps));
     }
-    memo.insert(key, result);
-    mate_modulo_cache_put(key, result);
+    if result {
+        // Track squares where a full-hand dominance probe already proved all
+        // drop interpositions on `sq` futile (`H_D - e_p <= H_D`).
+        let mut drop_sq_proven = [false; 81];
+        let mut drop_sq_probed = [false; 81];
+        for (mv, checking_caps) in inter_caps {
+            if mv.from.is_none() {
+                let sq = mv.to as usize;
+                if drop_sq_proven[sq] {
+                    continue;
+                }
+                // When multiple piece types can drop on the same square `sq`,
+                // probe with the defender's full (undecremented) hand `def_hand`
+                // on the captured board: if `true`, monotonicity in `H_D` proves
+                // every drop piece type on `sq` futile in a single call.
+                if drop_count_on_sq[sq] >= 2 && !drop_sq_probed[sq] && depth < 32 {
+                    drop_sq_probed[sq] = true;
+                    let undo_inter = work.make_move(mv);
+                    let mut all_drops_futile = false;
+                    for &cap in &checking_caps {
+                        let undo_cap = work.make_move(cap);
+                        let mut probe_board = work.clone();
+                        // Restore defender's hand to `def_hand` (strictly >= current hand).
+                        *probe_board.hand_mut(probe_board.turn) = def_hand;
+                        let sub = mate_modulo_ctl(&probe_board, depth + 1, ctl);
+                        work.unmake_move(cap, undo_cap);
+                        if matches!(sub, Ok(true)) {
+                            all_drops_futile = true;
+                            break;
+                        }
+                        if let Err(StopReason::Cancelled | StopReason::Deadline) = sub {
+                            work.unmake_move(mv, undo_inter);
+                            return sub;
+                        }
+                    }
+                    work.unmake_move(mv, undo_inter);
+                    if all_drops_futile {
+                        drop_sq_proven[sq] = true;
+                        continue;
+                    }
+                }
+            }
+            let undo_inter = work.make_move(mv);
+            let mut futile = false;
+            for cap in checking_caps {
+                let undo_cap = work.make_move(cap);
+                let sub = mate_modulo_ctl(&work, depth + 1, ctl);
+                work.unmake_move(cap, undo_cap);
+                if sub? {
+                    futile = true;
+                    break;
+                }
+            }
+            work.unmake_move(mv, undo_inter);
+            if !futile {
+                result = false;
+                break;
+            }
+        }
+    }
+    mate_modulo_cache_put(bkey, def_hand, result);
     Ok(result)
 }
 
@@ -209,8 +342,7 @@ pub fn is_mate_modulo_funded(board: &Board, ctl: &mut Control) -> Result<bool, S
 fn is_mate_modulo_capped(board: &Board, ctl: &mut Control, cap: u64) -> Result<bool, StopReason> {
     ctl.check_now()?;
     let mut sub_ctl = ctl.sub_budget(cap);
-    let mut memo = HashMap::new();
-    let res = mate_modulo_ctl(board, 0, &mut memo, &mut sub_ctl);
+    let res = mate_modulo_ctl(board, 0, &mut sub_ctl);
     ctl.absorb_child(&sub_ctl);
     if let Some(reason) = ctl.stop_reason() {
         return Err(reason);
@@ -555,5 +687,40 @@ pub fn select_nominal_pv(
             Some(pv)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mate_modulo_dominance_cache_and_drop_collapse_are_sound() {
+        // 5a white king boxed in by its own lances (4a/6a) and pawns (4b/6b);
+        // 5e black rook backed by 5i black lance checks along file 5.
+        // Every interposition on 5b..5d is captured along file 5 while keeping check
+        // and remains mate modulo mudaai regardless of defender/attacker hands.
+        let full_hand = Board::from_sfen("3lkl3/3p1p3/9/9/4R4/9/9/9/4L4 w rb2g2s2nl3p 1").unwrap();
+        let sub_hand = Board::from_sfen("3lkl3/3p1p3/9/9/4R4/9/9/9/4L4 w p 1").unwrap();
+        let empty_hand = Board::from_sfen("3lkl3/3p1p3/9/9/4R4/9/9/9/4L4 w - 1").unwrap();
+        let diff_atk_hand =
+            Board::from_sfen("3lkl3/3p1p3/9/9/4R4/9/9/9/4L4 w P2G2S2Nrb2g2s2nl3p 1").unwrap();
+
+        assert!(is_mate_modulo(&full_hand));
+        assert!(is_mate_modulo(&sub_hand));
+        assert!(is_mate_modulo(&empty_hand));
+        assert!(is_mate_modulo(&diff_atk_hand));
+
+        // Add a white gold on 4c guarding 5c: with an empty defender hand it is
+        // still strict mate (mate_modulo = true), whereas any drop on 5c is defended
+        // (capturing on 5c lets the gold recapture the rook), so mate_modulo = false.
+        let with_guard_empty = Board::from_sfen("3lkl3/3p1p3/3g5/9/4R4/9/9/9/4L4 w - 1").unwrap();
+        let with_guard_pawn = Board::from_sfen("3lkl3/3p1p3/3g5/9/4R4/9/9/9/4L4 w p 1").unwrap();
+        let with_guard_many = Board::from_sfen("3lkl3/3p1p3/3g5/9/4R4/9/9/9/4L4 w gsp 1").unwrap();
+
+        assert!(is_mate_modulo(&with_guard_empty));
+        assert!(!is_mate_modulo(&with_guard_pawn));
+        assert!(!is_mate_modulo(&with_guard_many));
+        assert!(is_mate_modulo(&with_guard_empty));
     }
 }

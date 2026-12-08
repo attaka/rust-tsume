@@ -1,6 +1,6 @@
 use crate::board::{Board, Move};
 use crate::control::Control;
-use crate::movegen::{checking_moves, evasion_moves, is_mated, legal_moves};
+use crate::movegen::{captures_on, checking_moves, evasion_moves, in_check, is_mated, legal_moves};
 use crate::piece::Color;
 use crate::proof::ExactBoardKey;
 use std::collections::HashSet;
@@ -288,7 +288,7 @@ impl Solver {
                 *e = plies_left;
             }
         } else {
-            if self.fail_memo.len() >= 180_000 {
+            if self.fail_memo.len() >= 2_000_000 {
                 self.fail_memo.clear();
                 self.cache_stats.cache_clears += 1;
             }
@@ -321,7 +321,7 @@ impl Solver {
             if cur_len <= pv.len() {
                 return;
             }
-        } else if self.mate_memo.len() >= 180_000 {
+        } else if self.mate_memo.len() >= 2_000_000 {
             self.mate_memo.clear();
             self.cache_stats.cache_clears += 1;
         }
@@ -701,10 +701,6 @@ impl Solver {
         let key0 = ExactBoardKey::from_board(board);
         let rep0 = self.rep_events;
         let und0 = self.undecided_events;
-        if is_mated(board) {
-            self.note_mate(key0, &[]);
-            return Some(Vec::new());
-        }
         if self.tt_fail_hit(&key0, plies_left) {
             return None;
         }
@@ -732,24 +728,12 @@ impl Solver {
             self.note_mate(key0, &[]);
             return Some(Vec::new());
         }
-        // With no real defences, whether this node may end the PV
-        // here (0 plies) is decided by the mate-modulo criterion, so
-        // ask for the funded verdict (funded by this search's own
-        // remaining budget: `mate_modulo_verdict`). `None` means the
-        // modulo check itself stayed undecided: the position may
-        // still be mate modulo mudaai, which the ply-counting
-        // judgements below cannot be trusted to refute. In that case
-        // keep looking for a concrete mating line, but any verdict
-        // that would rest on "not mate modulo" (the 0-ply fail just
-        // below, an escaping interposition in pass 2, the all-futile
-        // termination) must stay undecided for this branch instead
-        // of becoming a definite (and possibly cached) fail: the
-        // node is marked via `undecided_events`, sibling branches
-        // keep being explored, and the pass result is downgraded to
-        // Unknown only if its verdict would rest on such a node.
         let mut modulo_undecided = false;
+        let mut cached_modulo: Option<Option<bool>> = None;
         if real.is_empty() {
-            match self.mate_modulo_verdict(board) {
+            let mv_res = self.mate_modulo_verdict(board);
+            cached_modulo = Some(mv_res);
+            match mv_res {
                 Some(true) => {
                     // Mate modulo mudaai costs 0 plies by definition, so it
                     // holds even with no plies left; check it before the
@@ -772,6 +756,22 @@ impl Solver {
         // Pass 1: real defences. Every one must mate; the PV follows
         // the longest. L0 is the length the real defences force --
         // the yardstick for judging interpositions.
+        // Pre-probe `fail_memo` across all real defences before recursing:
+        // if any real defence is already known to escape within `plies_left - 1`,
+        // we can fail immediately without altering the tie-break order on
+        // winning nodes.
+        if self.use_tt && real.len() > 1 {
+            let mut work = board.clone();
+            for mv in &real {
+                let undo = work.make_move(*mv);
+                let hit = self.tt_fail_hit(&ExactBoardKey::from_board(&work), plies_left - 1);
+                work.unmake_move(*mv, undo);
+                if hit {
+                    self.note_fail(key0, plies_left, rep0, und0);
+                    return None;
+                }
+            }
+        }
         let mut best: Option<Vec<Move>> = None;
         let mut best_len = 0usize;
         for mv in &real {
@@ -834,11 +834,13 @@ impl Solver {
         if best.is_none() {
             // No real defences and every interposition futile: the
             // PV may end here only if the position is mate modulo
-            // mudaai under the capture-collapsible criterion. Use
-            // the funded verdict: if the modulo check stayed
-            // undecided, the node is undecided -- never record or
-            // return a definite fail for it.
-            return match self.mate_modulo_verdict(board) {
+            // mudaai under the capture-collapsible criterion. Reuse
+            // the verdict computed above when `real.is_empty()`.
+            let mv_res = match cached_modulo {
+                Some(v) => v,
+                None => self.mate_modulo_verdict(board),
+            };
+            return match mv_res {
                 Some(true) => {
                     self.note_mate(key0, &[]);
                     Some(Vec::new())
@@ -873,7 +875,7 @@ impl Solver {
             return;
         }
         let key = (node_key, move_pack(d));
-        if self.futile_cache.len() >= 80_000 && !self.futile_cache.contains_key(&key) {
+        if self.futile_cache.len() >= 500_000 && !self.futile_cache.contains_key(&key) {
             self.futile_cache.clear();
             self.cache_stats.cache_clears += 1;
         }
@@ -908,13 +910,6 @@ impl Solver {
         // both stated against it. The branch keys inserted during
         // the sub-searches are functions of (node, interposition,
         // response), so they are not part of the stored path.
-        let path_snapshot: Vec<u64> = if self.use_futile_cache && self.futile_guard {
-            let mut v: Vec<u64> = path.iter().copied().collect();
-            v.sort_unstable();
-            v
-        } else {
-            Vec::new()
-        };
         if self.use_futile_cache {
             self.cache_stats.futile_lookups += 1;
             if let Some(e) = self.futile_cache.get(&(node_key, move_pack(&d))) {
@@ -936,39 +931,75 @@ impl Solver {
             self.rep_events += 1;
             return Inter::Escape; // defender repeats -> not mate here
         }
+        let snapshot_ambient = |p: &HashSet<u64>, need: bool| -> Vec<u64> {
+            if need {
+                let mut v: Vec<u64> = p.iter().copied().collect();
+                v.sort_unstable();
+                v
+            } else {
+                Vec::new()
+            }
+        };
+        let need_snap = self.use_futile_cache && self.futile_guard;
         path.insert(akey);
         // Collapsed test (pair counts as 0 plies), bounded by l0:
         // some checking capture of the interposed piece leaves a
-        // defender node mating within l0.
+        // defender node mating within l0. Use `captures_on` directly
+        // instead of generating all checking drops across the board,
+        // and probe shallower bounds (0, 2, ..., probe) first so a short
+        // refutation of a futile interposition is found immediately without
+        // deep search on other captures. (PV is discarded; only futility matters.)
         let probe = l0.min(plies_left);
-        for cap in checking_moves(&after) {
-            if cap.from.is_none() || cap.to != d.to {
+        let mut cap_targets: Vec<(Board, u64)> = Vec::new();
+        for cap in captures_on(&after, d.to) {
+            let after_cap = after.apply(cap);
+            if !in_check(&after_cap, after_cap.turn) {
                 continue;
             }
-            let after_cap = after.apply(cap);
             let ckey = after_cap.key();
             if path.contains(&ckey) {
                 self.rep_events += 1;
                 continue;
             }
-            path.insert(ckey);
-            let sub = self.search_excl_defender(&after_cap, probe, path);
-            path.remove(&ckey);
-            if self.aborted {
-                path.remove(&akey);
-                return Inter::Aborted;
-            }
-            if let Some(pv) = sub {
-                self.record_futile(node_key, &d, pv.len(), &path_snapshot);
-                path.remove(&akey);
-                return Inter::Futile;
+            cap_targets.push((after_cap, ckey));
+        }
+        if !cap_targets.is_empty() {
+            let mut d_probe = 0usize;
+            loop {
+                let bound = d_probe.min(probe);
+                for (after_cap, ckey) in &cap_targets {
+                    path.insert(*ckey);
+                    let sub = self.search_excl_defender(after_cap, bound, path);
+                    path.remove(ckey);
+                    if self.aborted {
+                        path.remove(&akey);
+                        return Inter::Aborted;
+                    }
+                    if let Some(pv) = sub {
+                        path.remove(&akey);
+                        let snap = snapshot_ambient(path, need_snap);
+                        self.record_futile(node_key, &d, pv.len(), &snap);
+                        return Inter::Futile;
+                    }
+                }
+                if bound >= probe {
+                    break;
+                }
+                d_probe = (d_probe + 2).min(probe);
             }
         }
+        let checks = if l0 >= 2 || plies_left >= 2 {
+            checking_moves(&after)
+        } else {
+            Vec::new()
+        };
         // Futility probe of the full branch, bounded by l0: some
         // checking response mates with 2 + length <= l0.
-        if l0 >= 2 {
+        let mut probed_full_depth = false;
+        if l0 >= 2 && plies_left >= 2 {
             let sub_probe = (l0 - 2).min(plies_left - 2);
-            for r in checking_moves(&after) {
+            probed_full_depth = sub_probe == plies_left - 2;
+            for &r in &checks {
                 let after_r = after.apply(r);
                 let rkey = after_r.key();
                 if path.contains(&rkey) {
@@ -983,17 +1014,20 @@ impl Solver {
                     return Inter::Aborted;
                 }
                 if let Some(pv) = sub {
-                    self.record_futile(node_key, &d, pv.len() + 2, &path_snapshot);
                     path.remove(&akey);
+                    let snap = snapshot_ambient(path, need_snap);
+                    self.record_futile(node_key, &d, pv.len() + 2, &snap);
                     return Inter::Futile;
                 }
             }
         }
         // Full branch at the node's real budget: the attacker
         // answers with the checking move that mates fastest.
+        // Skip if Pass B already exhausted `plies_left - 2` with no mate.
         let mut best_full: Option<Vec<Move>> = None;
-        if plies_left >= 2 {
-            for r in checking_moves(&after) {
+        if plies_left >= 2 && !probed_full_depth {
+            let mut search_cap = plies_left - 2;
+            for &r in &checks {
                 let after_r = after.apply(r);
                 let rkey = after_r.key();
                 if path.contains(&rkey) {
@@ -1001,7 +1035,7 @@ impl Solver {
                     continue;
                 }
                 path.insert(rkey);
-                let sub = self.search_excl_defender(&after_r, plies_left - 2, path);
+                let sub = self.search_excl_defender(&after_r, search_cap, path);
                 path.remove(&rkey);
                 if self.aborted {
                     path.remove(&akey);
@@ -1014,10 +1048,14 @@ impl Solver {
                         .as_ref()
                         .is_none_or(|b: &Vec<Move>| line.len() < b.len())
                     {
+                        let blen = line.len();
                         best_full = Some(line);
-                        if best_full.as_ref().is_some_and(|b| b.len() <= 2) {
+                        if blen <= 2 {
                             break; // cannot do better than block + mate
                         }
+                        // Only strictly shorter responses can beat `best_full`
+                        // (defender sub-PV lengths are even).
+                        search_cap = search_cap.min(blen.saturating_sub(4));
                     }
                 }
             }
@@ -1025,7 +1063,8 @@ impl Solver {
         path.remove(&akey);
         match best_full {
             Some(pv) if pv.len() <= l0 => {
-                self.record_futile(node_key, &d, pv.len(), &path_snapshot);
+                let snap = snapshot_ambient(path, need_snap);
+                self.record_futile(node_key, &d, pv.len(), &snap);
                 Inter::Futile
             }
             Some(pv) => Inter::Meaningful(pv),

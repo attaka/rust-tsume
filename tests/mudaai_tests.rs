@@ -317,10 +317,12 @@ fn mate_modulo_budget_exhaustion_is_err_not_a_verdict() {
     // production budget must answer Some(true). An exhausted check
     // is undecided -- never a definite "not mate modulo".
     let board = Board::from_sfen("8B/9/9/9/9/9/9/8R/kl7 w 4p2l2n2s2g1b1r 1").unwrap();
-    let mut ctl = Control::new(None, None, Some(100));
+    // With defender-hand dominance collapse, this 7-square diagonal resolves in ~8 nodes,
+    // so use a 3-node budget to exercise the budget-exhaustion contract.
+    let mut ctl = Control::new(None, None, Some(3));
     assert!(
         is_mate_modulo_controlled(&board, &mut ctl).is_err(),
-        "a 100-node budget must stop before the verdict"
+        "a 3-node budget must stop before the verdict"
     );
     assert_eq!(is_mate_modulo_checked(&board), Some(true));
 }

@@ -258,7 +258,9 @@ fn z053_abort_position_modulo_verdict_decided_when_funded() {
     use rust_tsume::control::Control;
     use rust_tsume::mudaai::{is_mate_modulo_checked, is_mate_modulo_funded};
     let board = Board::from_sfen("R7k/2+Rp4p/4Bgs+N1/9/9/9/9/9/9 w P15p4l3n3s3gb 1").unwrap();
-    assert_eq!(is_mate_modulo_checked(&board), None);
+    // Dominance-cached mate_modulo resolves this formerly 58,777-node tree well
+    // within `MATE_MODULO_NODE_BUDGET`, matching the funded verdict directly.
+    assert_eq!(is_mate_modulo_checked(&board), Some(false));
     let mut ctl = Control::new(None, None, Some(1_000_000));
     assert_eq!(is_mate_modulo_funded(&board, &mut ctl), Ok(false));
 }

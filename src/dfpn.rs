@@ -506,9 +506,14 @@ pub struct SolveTimings {
     pub pp_root_rebuild_movegen_us: u64,
     pub pp_root_rebuild_sfen_us: u64,
     pub pp_root_rebuild_stop: Option<StopReason>,
+    pub tt_extract_verify_us: u64,
+    pub ppt_insert_us: u64,
+    pub tt_disproof_export_us: u64,
     pub pv_extract_us: u64,
     pub refine_andor_us: u64,
     pub mudaai_filter_us: u64,
+    pub mudaai_cleanup_us: u64,
+    pub mudaai_select_nominal_us: u64,
     pub pv_clean_us: u64,
     pub total_us: u64,
     pub tt_hits: u64,
@@ -1869,6 +1874,7 @@ impl DfpnSolver {
         // `Unknown`.
         let stop_arc0 = self.stop.clone();
         let mut solve_ctl = Control::new(stop_arc0.as_deref(), self.deadline, None);
+        let t_solve_verified = Instant::now();
         let Ok(vstats) = engine.solve_verified(board, &mut solve_ctl) else {
             self.aborted = solve_ctl.is_aborted_externally();
             return DfpnResult::Unknown {
@@ -1887,8 +1893,10 @@ impl DfpnSolver {
         self.last_timings.tt_est_calls_by_depth = stats.est_calls_by_depth.clone();
         self.last_timings.tt_est_ns_by_depth = stats.est_ns_by_depth.clone();
         self.last_timings.tt_pn_trace = stats.pn_trace.clone();
+        let solve_verified_us = t_solve_verified.elapsed().as_micros() as u64;
         self.last_proof_ms = stats.proof_ms;
         self.last_timings.proof_search_us = stats.proof_us;
+        self.last_timings.tt_extract_verify_us = solve_verified_us.saturating_sub(stats.proof_us);
         self.max_depth = stats.max_depth;
         self.dominance_hits = stats.dom_proof_hits + stats.dom_disproof_hits;
         let visits = stats.visits;
@@ -1948,12 +1956,17 @@ impl DfpnSolver {
                 }
                 self.last_covering_proof_dag = Some(Arc::clone(&dag_arc));
                 self.last_proof_dag = Some(Arc::clone(&dag_arc));
+                let t_ppt = Instant::now();
                 let _ = self.ppt.insert_dag_controlled(
                     board,
                     dag_arc,
                     self.attacker_color,
                     &mut post_ctl,
                 );
+                self.last_timings.ppt_insert_us = self
+                    .last_timings
+                    .ppt_insert_us
+                    .saturating_add(t_ppt.elapsed().as_micros() as u64);
                 if self.solve_mode == SolveMode::ProofDagOnly {
                     return DfpnResult::Mate {
                         pv: vp.pv,
@@ -1970,6 +1983,7 @@ impl DfpnSolver {
                 // retained on the instance (guarded by the root board
                 // hash) for a warm refine of the same board.
                 if self.tt_disproof_transfer {
+                    let t_export = Instant::now();
                     let mut facts = engine.export_disproof_facts();
                     facts.sort_by_key(|f| std::cmp::Reverse(f.amount));
                     facts.truncate(
@@ -1978,6 +1992,7 @@ impl DfpnSolver {
                     );
                     self.tt_disproof_facts = facts;
                     self.tt_disproof_facts_root = board.hash;
+                    self.last_timings.tt_disproof_export_us = t_export.elapsed().as_micros() as u64;
                 }
                 self.refine_mate(
                     board,
@@ -2029,16 +2044,12 @@ impl DfpnSolver {
         let t_mudaai = Instant::now();
         let final_line =
             match crate::mudaai::filter_and_truncate_pv_controlled(board, &line, post_ctl) {
-                Err(_) => {
-                    self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
-                    line
-                }
+                Err(_) => line,
                 Ok((filtered, removed, cut)) => {
                     if removed > 0 || cut > 0 {
                         let verified = crate::mudaai::verify_line_modulo_controlled(
                             board, &filtered, board.turn, post_ctl,
                         );
-                        self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
                         match verified {
                             Ok(true) => filtered,
                             // Ok(false) and Err(_) both keep the original
@@ -2046,11 +2057,13 @@ impl DfpnSolver {
                             _ => line,
                         }
                     } else {
-                        self.last_timings.mudaai_filter_us = t_mudaai.elapsed().as_micros() as u64;
                         line
                     }
                 }
             };
+        let cleanup_us = t_mudaai.elapsed().as_micros() as u64;
+        self.last_timings.mudaai_cleanup_us = cleanup_us;
+        self.last_timings.mudaai_filter_us = cleanup_us;
         // PV selection soundness: replace the filtered line with a
         // nominal-accounting (mudaai exclusion) line whenever the
         // exclusion search resolves one within its dedicated
@@ -2071,10 +2084,10 @@ impl DfpnSolver {
                 self.stop.clone(),
                 self.selection_deadline(),
             );
-            self.last_timings.mudaai_filter_us = self
-                .last_timings
-                .mudaai_filter_us
-                .saturating_add(t_select.elapsed().as_micros() as u64);
+            let select_us = t_select.elapsed().as_micros() as u64;
+            self.last_timings.mudaai_select_nominal_us = select_us;
+            self.last_timings.mudaai_filter_us =
+                self.last_timings.mudaai_filter_us.saturating_add(select_us);
             match selected {
                 Some(selected) => selected,
                 None => final_line,
