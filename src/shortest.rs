@@ -376,6 +376,28 @@ impl SharedBounds {
         })
     }
 
+    #[inline]
+    fn sb_hash_growth_peak<T>(len: usize, cap: usize) -> usize {
+        if cap == 0 || len.saturating_mul(8) >= cap.saturating_mul(7) {
+            cap.max(4)
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<T>())
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn sb_vec_growth_peak<T>(len: usize, cap: usize) -> usize {
+        if len == cap {
+            cap.max(4)
+                .saturating_mul(2)
+                .saturating_mul(std::mem::size_of::<T>())
+        } else {
+            0
+        }
+    }
+
     fn ensure_budget_for_growth(&mut self, extra_bytes: usize) -> bool {
         let target = self.own_estimated_bytes().saturating_add(extra_bytes);
         if target > self.reserved_bytes {
@@ -386,6 +408,37 @@ impl SharedBounds {
                 }
             }
             self.reserved_bytes = target;
+        }
+        true
+    }
+
+    fn sync_reserved_down(&mut self) {
+        let actual = self.own_estimated_bytes();
+        if self.reserved_bytes > actual {
+            let release = self.reserved_bytes - actual;
+            if let Some(ref mb) = self.mem_budget {
+                mb.release(release);
+            }
+            self.reserved_bytes = actual;
+        }
+    }
+
+    fn reconcile_or_rollback(&mut self) -> bool {
+        let actual = self.own_estimated_bytes();
+        if actual > self.reserved_bytes {
+            let delta = actual - self.reserved_bytes;
+            if let Some(ref mb) = self.mem_budget {
+                if !mb.try_reserve(delta) {
+                    return false;
+                }
+            }
+            self.reserved_bytes = actual;
+        } else if self.reserved_bytes > actual {
+            let release = self.reserved_bytes - actual;
+            if let Some(ref mb) = self.mem_budget {
+                mb.release(release);
+            }
+            self.reserved_bytes = actual;
         }
         true
     }
@@ -407,80 +460,113 @@ impl SharedBounds {
         if !force && self.entries.len() >= Self::max_non_root_disproofs() && is_new_entry {
             return;
         }
-        if is_new_entry && self.mem_budget.is_some() {
-            let extra = if self.entries.len() == self.entries.capacity() {
-                self.entries.capacity().max(4) * std::mem::size_of::<(ExactBoardKey, BoundEntry)>()
-            } else {
-                std::mem::size_of::<(ExactBoardKey, BoundEntry)>()
-            };
-            if !self.ensure_budget_for_growth(extra) {
-                // Skip caching rather than exceeding the shared memory budget.
+        if is_new_entry {
+            if self.mem_budget.is_some() {
+                let extra = Self::sb_hash_growth_peak::<(ExactBoardKey, BoundEntry)>(
+                    self.entries.len(),
+                    self.entries.capacity(),
+                );
+                if !self.ensure_budget_for_growth(extra) {
+                    // Skip caching rather than exceeding the shared memory budget.
+                    return;
+                }
+            }
+            self.entries.insert(
+                key,
+                BoundEntry {
+                    disproven_len: dlen,
+                    proven_len: MateLen::UNBOUNDED_PLUS_1,
+                },
+            );
+            if self.mem_budget.is_some() && !self.reconcile_or_rollback() {
+                self.entries.remove(&key);
+                self.sync_reserved_down();
                 return;
             }
-        }
-        let entry = self.entries.entry(key).or_default();
-        if entry.proven_len <= dlen {
-            // Never violate disproven_len < proven_len.
-            return;
-        }
-        if dlen > entry.disproven_len {
-            entry.disproven_len = dlen;
+        } else {
+            let entry = self.entries.get_mut(&key).expect("contains_key was true");
+            if entry.proven_len <= dlen {
+                // Never violate disproven_len < proven_len.
+                return;
+            }
+            if dlen > entry.disproven_len {
+                entry.disproven_len = dlen;
+            }
         }
         if self.use_dominance {
             let bkey = board_only_key(board);
             let atk = *board.hand(self.attacker);
             let def = *board.hand(self.attacker.opp());
             let is_new_bkey = !self.dom.contains_key(&bkey);
-            if is_new_bkey && self.mem_budget.is_some() {
-                let extra = if self.dom.len() == self.dom.capacity() {
-                    self.dom.capacity().max(4) * std::mem::size_of::<(u64, Vec<BoundedDomEntry>)>()
-                } else {
-                    std::mem::size_of::<(u64, Vec<BoundedDomEntry>)>()
-                };
-                if !self.ensure_budget_for_growth(extra) {
-                    return;
+            if is_new_bkey {
+                if self.mem_budget.is_some() {
+                    let outer_extra = Self::sb_hash_growth_peak::<(u64, Vec<BoundedDomEntry>)>(
+                        self.dom.len(),
+                        self.dom.capacity(),
+                    );
+                    let vec_initial = Self::sb_vec_growth_peak::<BoundedDomEntry>(0, 0);
+                    if !self.ensure_budget_for_growth(outer_extra.saturating_add(vec_initial)) {
+                        return;
+                    }
                 }
-            }
-            if self.mem_budget.is_some() {
-                if let Some(existing_list) = self.dom.get(&bkey) {
-                    if existing_list.len() < 16
-                        && existing_list.len() == existing_list.capacity()
-                        && !existing_list.iter().any(|existing| {
-                            existing.turn == board.turn
-                                && existing.squares == board.squares
-                                && existing.atk == atk
-                                && existing.def == def
-                        })
-                    {
-                        let extra = existing_list.capacity().max(4)
-                            * std::mem::size_of::<BoundedDomEntry>();
+                self.dom.insert(
+                    bkey,
+                    vec![BoundedDomEntry {
+                        squares: board.squares,
+                        turn: board.turn,
+                        atk,
+                        def,
+                        disproven_len: dlen,
+                    }],
+                );
+                if self.mem_budget.is_some() && !self.reconcile_or_rollback() {
+                    self.dom.remove(&bkey);
+                    self.sync_reserved_down();
+                }
+            } else {
+                let mut need_push = false;
+                if let Some(list) = self.dom.get_mut(&bkey) {
+                    for existing in list.iter_mut() {
+                        if existing.turn == board.turn
+                            && existing.squares == board.squares
+                            && existing.atk == atk
+                            && existing.def == def
+                        {
+                            if dlen > existing.disproven_len {
+                                existing.disproven_len = dlen;
+                            }
+                            return;
+                        }
+                    }
+                    if list.len() < 16 {
+                        need_push = true;
+                    }
+                }
+                if need_push {
+                    if self.mem_budget.is_some() {
+                        let extra = self.dom.get(&bkey).map_or(0, |list| {
+                            Self::sb_vec_growth_peak::<BoundedDomEntry>(list.len(), list.capacity())
+                        });
                         if !self.ensure_budget_for_growth(extra) {
                             return;
                         }
                     }
-                }
-            }
-            let list = self.dom.entry(bkey).or_default();
-            if list.len() < 16 {
-                for existing in list.iter_mut() {
-                    if existing.turn == board.turn
-                        && existing.squares == board.squares
-                        && existing.atk == atk
-                        && existing.def == def
-                    {
-                        if dlen > existing.disproven_len {
-                            existing.disproven_len = dlen;
+                    if let Some(list) = self.dom.get_mut(&bkey) {
+                        list.push(BoundedDomEntry {
+                            squares: board.squares,
+                            turn: board.turn,
+                            atk,
+                            def,
+                            disproven_len: dlen,
+                        });
+                    }
+                    if self.mem_budget.is_some() && !self.reconcile_or_rollback() {
+                        if let Some(list) = self.dom.get_mut(&bkey) {
+                            list.pop();
                         }
-                        return;
+                        self.sync_reserved_down();
                     }
                 }
-                list.push(BoundedDomEntry {
-                    squares: board.squares,
-                    turn: board.turn,
-                    atk,
-                    def,
-                    disproven_len: dlen,
-                });
             }
         }
     }
@@ -494,53 +580,71 @@ impl SharedBounds {
         if plen.is_unbounded() {
             return;
         }
-        if !self.entries.contains_key(&key) && self.mem_budget.is_some() {
-            let extra = if self.entries.len() == self.entries.capacity() {
-                self.entries.capacity().max(4) * std::mem::size_of::<(ExactBoardKey, BoundEntry)>()
-            } else {
-                std::mem::size_of::<(ExactBoardKey, BoundEntry)>()
-            };
-            if !self.ensure_budget_for_growth(extra) {
-                return;
-            }
-        }
-        let entry = self.entries.entry(key).or_default();
-        if plen <= entry.disproven_len {
-            return;
-        }
-        if plen < entry.proven_len {
-            entry.proven_len = plen;
-        }
-        if let (Some(p), Some((dag, proof_id, attack_move))) = (plen.plies(), dag) {
-            if !self.proofs.contains_key(&key) && self.mem_budget.is_some() {
-                let extra = if self.proofs.len() == self.proofs.capacity() {
-                    self.proofs.capacity().max(4)
-                        * std::mem::size_of::<(ExactBoardKey, IndexedProof)>()
-                } else {
-                    std::mem::size_of::<(ExactBoardKey, IndexedProof)>()
-                };
+        if !self.entries.contains_key(&key) {
+            if self.mem_budget.is_some() {
+                let extra = Self::sb_hash_growth_peak::<(ExactBoardKey, BoundEntry)>(
+                    self.entries.len(),
+                    self.entries.capacity(),
+                );
                 if !self.ensure_budget_for_growth(extra) {
                     return;
                 }
             }
-            self.proofs
-                .entry(key)
-                .and_modify(|cur| {
-                    if p < cur.exact_plies {
-                        *cur = IndexedProof {
-                            exact_plies: p,
-                            dag: Arc::clone(&dag),
-                            proof_id,
-                            attack_move,
-                        };
+            self.entries.insert(
+                key,
+                BoundEntry {
+                    disproven_len: MateLen::MINUS_1,
+                    proven_len: plen,
+                },
+            );
+            if self.mem_budget.is_some() && !self.reconcile_or_rollback() {
+                self.entries.remove(&key);
+                self.sync_reserved_down();
+                return;
+            }
+        } else {
+            let entry = self.entries.get_mut(&key).expect("contains_key was true");
+            if plen <= entry.disproven_len {
+                return;
+            }
+            if plen < entry.proven_len {
+                entry.proven_len = plen;
+            }
+        }
+        if let (Some(p), Some((dag, proof_id, attack_move))) = (plen.plies(), dag) {
+            if !self.proofs.contains_key(&key) {
+                if self.mem_budget.is_some() {
+                    let extra = Self::sb_hash_growth_peak::<(ExactBoardKey, IndexedProof)>(
+                        self.proofs.len(),
+                        self.proofs.capacity(),
+                    );
+                    if !self.ensure_budget_for_growth(extra) {
+                        return;
                     }
-                })
-                .or_insert(IndexedProof {
-                    exact_plies: p,
-                    dag,
-                    proof_id,
-                    attack_move,
-                });
+                }
+                self.proofs.insert(
+                    key,
+                    IndexedProof {
+                        exact_plies: p,
+                        dag,
+                        proof_id,
+                        attack_move,
+                    },
+                );
+                if self.mem_budget.is_some() && !self.reconcile_or_rollback() {
+                    self.proofs.remove(&key);
+                    self.sync_reserved_down();
+                }
+            } else if let Some(cur) = self.proofs.get_mut(&key) {
+                if p < cur.exact_plies {
+                    *cur = IndexedProof {
+                        exact_plies: p,
+                        dag: Arc::clone(&dag),
+                        proof_id,
+                        attack_move,
+                    };
+                }
+            }
         }
     }
 
@@ -623,19 +727,31 @@ impl SharedBounds {
         include_proofs: bool,
         mem_budget: Option<Arc<shortest_tt::SharedMemBudget>>,
     ) -> Result<Self, StopReason> {
-        let proofs = if include_proofs {
+        let (proofs, reserved_bytes) = if include_proofs {
             let map_bytes = self.proofs_map_bytes();
             if let Some(ref mb) = mem_budget {
                 if !mb.try_reserve(map_bytes) {
                     return Err(StopReason::MemoryBudget);
                 }
             }
-            self.proofs.clone()
+            let cloned = self.proofs.clone();
+            let actual_bytes =
+                cloned.capacity() * std::mem::size_of::<(ExactBoardKey, IndexedProof)>();
+            if let Some(ref mb) = mem_budget {
+                if actual_bytes > map_bytes {
+                    if !mb.try_reserve(actual_bytes - map_bytes) {
+                        drop(cloned);
+                        mb.release(map_bytes);
+                        return Err(StopReason::MemoryBudget);
+                    }
+                } else if map_bytes > actual_bytes {
+                    mb.release(map_bytes - actual_bytes);
+                }
+            }
+            (cloned, actual_bytes)
         } else {
-            HashMap::new()
+            (HashMap::new(), 0)
         };
-        let reserved_bytes =
-            proofs.capacity() * std::mem::size_of::<(ExactBoardKey, IndexedProof)>();
         Ok(Self {
             attacker: self.attacker,
             entries: HashMap::new(),
@@ -2195,7 +2311,7 @@ fn run_root_parallel_disproof(
     let claimed: Vec<AtomicBool> = (0..pending.len()).map(|_| AtomicBool::new(false)).collect();
     let cancel = AtomicBool::new(false);
     let panicked = AtomicBool::new(false);
-    let proven_dag: Mutex<Option<ProofDag>> = Mutex::new(None);
+    let proven_dag: Mutex<Option<(ProofDag, shortest_tt::ExtractMemGuard)>> = Mutex::new(None);
     let root_hash = board.hash;
     let par_profile = std::env::var("RT_MIN_PAR_PROFILE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -2252,6 +2368,10 @@ fn run_root_parallel_disproof(
                             saw_unclean: true,
                         };
                     }
+                    let mut worker_tt = shortest_tt::BoundedTt::with_clusters_and_budget(
+                        effective_clusters,
+                        Some(Arc::clone(&worker_mem)),
+                    );
                     let mut worker_bounds = match bounds.clone_for_worker(
                         worker_guidance,
                         Some(Arc::clone(&worker_mem)),
@@ -2274,10 +2394,6 @@ fn run_root_parallel_disproof(
                             };
                         }
                     };
-                    let mut worker_tt = shortest_tt::BoundedTt::with_clusters_and_budget(
-                        effective_clusters,
-                        Some(Arc::clone(&worker_mem)),
-                    );
                     shortest_tt::seed_bounds_into_tt(bounds, &mut worker_tt, worker_guidance);
                     let mut worker_ctl = worker_ctl_seed;
 
@@ -2410,10 +2526,10 @@ fn run_root_parallel_disproof(
                                 extract_stop = Some(reason);
                             }
                             match extracted {
-                                Ok(Some(dag)) => {
+                                Ok(Some((dag, dag_guard))) => {
                                     if let Ok(mut guard) = proven_ref.lock() {
                                         if guard.is_none() {
-                                            *guard = Some(dag);
+                                            *guard = Some((dag, dag_guard));
                                         }
                                     }
                                 }
@@ -2508,7 +2624,7 @@ fn run_root_parallel_disproof(
         return ParallelOutcome::Incomplete(Some(reason));
     }
     if let Ok(mut guard) = proven_dag.lock() {
-        if let Some(dag) = guard.take() {
+        if let Some((dag, _dag_guard)) = guard.take() {
             return ParallelOutcome::Proven(dag);
         }
     }
@@ -4671,7 +4787,42 @@ mod tests {
         let z076 =
             Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
         let mut parent_tt = shortest_tt::BoundedTt::with_clusters(256);
-        let bounds = SharedBounds::new(Color::Black, true);
+        let mut bounds = SharedBounds::new(Color::Black, true);
+
+        // Seed `bounds` with an indexed proof DAG so `use_guidance = true`
+        // exercises `clone_for_worker(true, ...)`, `copy_subdag_into_budgeted`,
+        // and `ExtractMemGuard` ownership transfer during parallel extraction.
+        let init_dag = {
+            let mut tt_init = shortest_tt::BoundedTt::with_clusters(256);
+            let mut b_init = SharedBounds::new(Color::Black, true);
+            let mut c_init = Control::new(None, None, Some(200_000));
+            let mut s_init =
+                shortest_tt::BoundedTtDfpn::new(&mut tt_init, &mut b_init, false, &mut c_init);
+            let r = s_init.solve(&z076, true, MateLen::from_plies(11));
+            assert_eq!(r.pn, 0);
+            Arc::new(
+                s_init
+                    .extract_proof_dag(&z076, MateLen::from_plies(11))
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        let mut idx_ctl = Control::unlimited();
+        let (_, hints) =
+            verify_and_index_proof_dag_strict(&z076, &init_dag, Color::Black, &mut idx_ctl)
+                .unwrap()
+                .unwrap();
+        for (k, h) in hints {
+            bounds.record_proven(
+                k,
+                MateLen::from_plies(h.exact_plies),
+                Some((Arc::clone(&init_dag), h.proof_id, h.attack_move)),
+            );
+        }
+        let base_bytes = parent_tt
+            .allocated_bytes()
+            .saturating_add(bounds.estimated_bytes());
+        let min_worker_bytes = 64 * shortest_tt::CLUSTER_BYTES;
 
         let mut ctl = Control::new(None, None, Some(2_000_000));
         let mut stats = ShortestStats::default();
@@ -4681,7 +4832,7 @@ mod tests {
             MateLen::from_plies(11),
             &parent_tt,
             &bounds,
-            false,
+            true,
             ParConfig {
                 threads: 64,
                 clusters_per_worker: 1 << 20,
@@ -4695,9 +4846,18 @@ mod tests {
             &mut ctl,
             &mut stats,
         );
-        assert!(matches!(out, ParallelOutcome::Proven(_)));
+        let dag = match out {
+            ParallelOutcome::Proven(d) => d,
+            _ => panic!("expected ParallelOutcome::Proven"),
+        };
         let peak = OBSERVED_PEAK.load(Ordering::Acquire);
-        assert!(peak > 0, "peak_bytes must be tracked");
+        assert!(
+            peak >= base_bytes
+                .saturating_add(min_worker_bytes)
+                .saturating_add(dag.estimated_bytes()),
+            "observed peak ({peak}) must include parent ({base_bytes}), worker TT ({min_worker_bytes}), and extracted DAG ({})",
+            dag.estimated_bytes()
+        );
         assert!(
             peak <= TOTAL_PAR_MEMORY_BUDGET_BYTES,
             "observed peak ({peak}) exceeded 512 MiB cap"
@@ -4722,7 +4882,7 @@ mod tests {
             MateLen::from_plies(11),
             &parent_tt,
             &bounds,
-            false,
+            true,
             ParConfig {
                 threads: 4,
                 clusters_per_worker: 256,
@@ -4756,36 +4916,114 @@ mod tests {
         );
         assert!(parent_bounds.proofs_map_bytes() > 0);
 
-        // 1. Worker proof-index clone must reserve `proofs_map_bytes()` and reject if over budget.
-        let tiny_mb = Arc::new(shortest_tt::SharedMemBudget::new(0, 16));
-        assert!(matches!(
-            parent_bounds.clone_for_worker(true, Some(Arc::clone(&tiny_mb))),
-            Err(StopReason::MemoryBudget)
-        ));
-
-        // 2. Forced `record_disproof` must skip recording (not bypass) when `mem_budget` is full.
-        let full_mb = Arc::new(shortest_tt::SharedMemBudget::new(100, 100));
-        let mut budgeted_bounds = parent_bounds
-            .clone_for_worker(false, Some(Arc::clone(&full_mb)))
-            .unwrap();
-        budgeted_bounds.record_disproof(&z076, MateLen::from_plies(5));
+        // 1. Worker proof-index clone must reserve `proofs_map_bytes()` and reject if over budget,
+        //    and an already-reserved worker TT must release its initial bytes on failure.
+        let init_tt_bytes =
+            shortest_tt::BoundedTt::initial_clusters_for(256) * shortest_tt::CLUSTER_BYTES;
+        let tiny_limit = init_tt_bytes + 16;
+        let tiny_mb = Arc::new(shortest_tt::SharedMemBudget::new(0, tiny_limit));
+        assert!(tiny_mb.try_reserve(init_tt_bytes));
+        {
+            let _worker_tt =
+                shortest_tt::BoundedTt::with_clusters_and_budget(256, Some(Arc::clone(&tiny_mb)));
+            assert!(matches!(
+                parent_bounds.clone_for_worker(true, Some(Arc::clone(&tiny_mb))),
+                Err(StopReason::MemoryBudget)
+            ));
+        }
         assert_eq!(
-            budgeted_bounds.disproof_entries(),
+            tiny_mb
+                .used_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
             0,
-            "budgeted SharedBounds must not bypass SharedMemBudget even on force=true"
+            "BoundedTt drop must roll back initial_worker_bytes when clone_for_worker fails"
         );
 
-        // 3. `ProofDag` extraction must atomically reserve and fail with MemoryBudget when full.
+        // 2. Forced `record_disproof` with dominance must reserve BOTH HashMap growth and
+        //    the inner Vec<BoundedDomEntry> allocation, never exceeding `limit_bytes`.
+        let dom_tight_limit = 512usize;
+        let dom_mb = Arc::new(shortest_tt::SharedMemBudget::new(0, dom_tight_limit));
+        {
+            let mut dom_bounds = parent_bounds
+                .clone_for_worker(false, Some(Arc::clone(&dom_mb)))
+                .unwrap();
+            let mut b = z076.clone();
+            for i in 0..32u8 {
+                b.hand_black[0] = i;
+                dom_bounds.record_disproof(&b, MateLen::from_plies(5));
+            }
+            assert!(
+                dom_mb.peak_bytes() <= dom_tight_limit,
+                "SharedBounds peak ({}) must not exceed budget ({dom_tight_limit})",
+                dom_mb.peak_bytes()
+            );
+            assert!(
+                dom_mb.used_bytes.load(std::sync::atomic::Ordering::Acquire) <= dom_tight_limit
+            );
+        }
+        assert_eq!(
+            dom_mb.used_bytes.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        // 3. `extract_child_and_proof_dag` must transfer `ExtractMemGuard` ownership so
+        //    `dag.estimated_bytes()` stays reserved until the caller drops the guard.
         let mut tt = shortest_tt::BoundedTt::with_clusters(256);
         let mut b_solve = SharedBounds::new(Color::Black, true);
         let mut ctl = Control::new(None, None, Some(200_000));
         let mut solver = shortest_tt::BoundedTtDfpn::new(&mut tt, &mut b_solve, false, &mut ctl);
         let res = solver.solve(&z076, true, MateLen::from_plies(9));
         assert_eq!(res.pn, 0);
-        let extract_mb = Arc::new(shortest_tt::SharedMemBudget::new(0, 64));
-        solver.set_mem_budget(Arc::clone(&extract_mb));
+
+        let extract_mb_tight = Arc::new(shortest_tt::SharedMemBudget::new(0, 64));
+        solver.set_mem_budget(Arc::clone(&extract_mb_tight));
         let ext = solver.extract_proof_dag(&z076, MateLen::from_plies(9));
         assert!(matches!(ext, Err(StopReason::MemoryBudget)));
-        assert!(extract_mb.peak_bytes() <= 64);
+        assert!(extract_mb_tight.peak_bytes() <= 64);
+
+        let first_mv = checking_moves(&z076)
+            .into_iter()
+            .find(|&mv| {
+                let mut tt_c = shortest_tt::BoundedTt::with_clusters(256);
+                let mut b_c = SharedBounds::new(Color::Black, true);
+                let mut c_c = Control::new(None, None, Some(200_000));
+                let mut s_c = shortest_tt::BoundedTtDfpn::new(&mut tt_c, &mut b_c, false, &mut c_c);
+                s_c.solve(&z076.apply(mv), false, MateLen::from_plies(8)).pn == 0
+            })
+            .unwrap();
+        let child_board = z076.apply(first_mv);
+        let mut tt_child = shortest_tt::BoundedTt::with_clusters(256);
+        let mut b_child = SharedBounds::new(Color::Black, true);
+        let mut ctl_child = Control::new(None, None, Some(200_000));
+        let mut solver_child =
+            shortest_tt::BoundedTtDfpn::new(&mut tt_child, &mut b_child, false, &mut ctl_child);
+        assert_eq!(
+            solver_child
+                .solve(&child_board, false, MateLen::from_plies(8))
+                .pn,
+            0
+        );
+        let hold_mb = Arc::new(shortest_tt::SharedMemBudget::new(0, 1024 * 1024));
+        solver_child.set_mem_budget(Arc::clone(&hold_mb));
+        let (held_dag, held_guard) = solver_child
+            .extract_child_and_proof_dag(&z076, first_mv, &child_board, MateLen::from_plies(8))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hold_mb
+                .used_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+            held_dag.estimated_bytes(),
+            "returned ProofDag must keep its estimated_bytes reserved while ExtractMemGuard is held"
+        );
+        assert!(hold_mb.peak_bytes() >= held_dag.estimated_bytes());
+        drop(held_guard);
+        assert_eq!(
+            hold_mb
+                .used_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "dropping ExtractMemGuard must release the held DAG reservation"
+        );
     }
 }
