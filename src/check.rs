@@ -238,6 +238,33 @@ pub fn classify_defects_with_ruleset(
     (defects, notes)
 }
 
+/// True when `ruleset` classifies an extra condition (`Extra_R`: equal-length
+/// defender variation, same-length alternative surplus hand, or variable-length
+/// defence) as a defect, and that condition is either undetermined or not yet
+/// checked by the current engine (PR #229 review #2 P1).
+///
+/// Under default `R_0` (`ConventionRuleset::DEFAULT`) and `R_strict`
+/// (`ConventionRuleset::STRICT`), none of these extra conditions are defects,
+/// so this returns `false` and leaves `R_0` / `R_strict` completeness
+/// unchanged.
+pub const fn extra_conditions_undetermined(
+    ruleset: &ConventionRuleset,
+    defender_uniqueness: DefenderUniqueness,
+) -> bool {
+    let non_limited_undetermined =
+        matches!(ruleset.non_limited_defence, NonLimitedDefencePolicy::Defect)
+            && matches!(defender_uniqueness, DefenderUniqueness::Undetermined);
+    let same_length_surplus_unchecked = matches!(
+        ruleset.same_length_surplus_hand,
+        SameLengthSurplusPolicy::Defect
+    );
+    let variable_length_unchecked = matches!(
+        ruleset.variable_length_defence,
+        VariableLengthPolicy::Defect
+    );
+    non_limited_undetermined || same_length_surplus_unchecked || variable_length_unchecked
+}
+
 /// Compute [`Completeness`] from already-evaluated ruleset defects and
 /// ruleset-specific undetermined flags (#222 §5 / PR #229 P1-3).
 pub fn classify_completeness(
@@ -245,9 +272,22 @@ pub fn classify_completeness(
     yozume_undetermined: bool,
     surplus_undetermined: bool,
 ) -> Completeness {
+    classify_completeness_with_extra(defects, yozume_undetermined, surplus_undetermined, false)
+}
+
+/// Compute [`Completeness`] from already-evaluated ruleset defects, core
+/// `#222 §5` undetermined flags (`yozume_undetermined`, `surplus_undetermined`),
+/// and ruleset-required extra-condition undetermined/unchecked state
+/// (`extra_undetermined`, e.g., `ConventionRuleset::STRICT_DEFENDER`).
+pub fn classify_completeness_with_extra(
+    defects: &[Defect],
+    yozume_undetermined: bool,
+    surplus_undetermined: bool,
+    extra_undetermined: bool,
+) -> Completeness {
     if !defects.is_empty() {
         Completeness::Incomplete
-    } else if yozume_undetermined || surplus_undetermined {
+    } else if yozume_undetermined || surplus_undetermined || extra_undetermined {
         Completeness::Unknown
     } else {
         Completeness::CompleteWithNotes
@@ -314,8 +354,14 @@ pub fn check_composition_with_ruleset(
             let yozume_undetermined = d
                 .yozume
                 .is_undetermined_under(nominal_len, ruleset.uniqueness);
-            let completeness =
-                classify_completeness(&defects, yozume_undetermined, d.flags.surplus_undetermined);
+            let extra_undetermined =
+                extra_conditions_undetermined(ruleset, d.flags.defender_uniqueness);
+            let completeness = classify_completeness_with_extra(
+                &defects,
+                yozume_undetermined,
+                d.flags.surplus_undetermined,
+                extra_undetermined,
+            );
             let unknown_alternatives: usize = d
                 .report
                 .defences

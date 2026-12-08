@@ -17,9 +17,12 @@
 use rust_tsume::board::{Board, Move};
 use rust_tsume::check::{
     check_composition, check_composition_with_ruleset, classify_completeness,
-    classify_defects_with_ruleset, Completeness, Defect, MateStatus,
+    classify_completeness_with_extra, classify_defects_with_ruleset, extra_conditions_undetermined,
+    Completeness, Defect, MateStatus,
 };
-use rust_tsume::convention::{ConventionRuleset, NonLimitedDefencePolicy, UniquenessPolicy};
+use rust_tsume::convention::{
+    ConventionRuleset, NonLimitedDefencePolicy, SameLengthSurplusPolicy, UniquenessPolicy,
+};
 use rust_tsume::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome, YozumeReport};
 use rust_tsume::dfpn::{DfpnResult, DfpnSolver};
 use rust_tsume::movegen::evasion_moves;
@@ -369,21 +372,26 @@ fn stage3_p2_2_starved_budget_returns_unknown_completeness() {
 
 #[test]
 fn stage3_p2_2_off_mainline_p_star_branch_yozume_is_detected() {
-    // PR #229 P2-2 regression (#222 §3):
+    // PR #229 P2-2 / review #2 P2-1 regression (#222 §3):
     // 3-ply mate (`1. 5f6e` is the ONLY legal check in the root position,
     // discovered check by `5g` Rook) with two equal-value `(3, 1)` optimal
     // defender replies in `O(y)`:
-    // - `2. 5c6c`: unique mate `3. 5g5c+`
+    // - `2. 5c6c`: unique mate `3. 5g5c+` (selected as representative `d.line[1]`)
     // - `2. 5c4c`: two non-`~_x` mates (`3. 5g5c+` and `3. 4e4d` defended by `4f` Lance)
     // Both branches belong to `P_star^A`, so `checked_attacker_states == 3`
-    // (root + both ply-3 branches), and yozume on the `5c4c` optimal branch is
-    // detected even when the representative line follows the unique `5c6c` branch.
+    // (root + both ply-3 branches), and yozume on the off-main-line `5c4c`
+    // optimal branch is detected even though `d.line` follows `2. 5c6c`.
     let board = Board::from_sfen("9/2ppbpp2/2p1k1p2/2pp2p2/5P3/4SL3/3PRP3/9/9 b - 1").unwrap();
 
     match derive_sakui(&board, 100_000, 2_000_000) {
         DeriveOutcome::Derived(d) => {
             assert_eq!(d.line.len(), 3, "expected 3-ply mate, got {:?}", d.line);
             assert_eq!(d.line[0], mv("5f6e"));
+            assert_eq!(
+                d.line[1],
+                mv("5c6c"),
+                "representative line must follow the unique 5c6c branch so 5c4c is strictly off-main-line"
+            );
             assert!(d.yozume.p_star_complete);
             assert_eq!(
                 d.yozume.checked_attacker_states, 3,
@@ -398,13 +406,19 @@ fn stage3_p2_2_off_mainline_p_star_branch_yozume_is_detected() {
                 !d.yozume.final_move_witnesses.is_empty(),
                 "expected yozume witness on the 5c4c optimal branch in P_star^A"
             );
+            let mut line_boards = vec![board.clone()];
+            for &m in &d.line {
+                line_boards.push(line_boards.last().unwrap().apply(m));
+            }
             let branch_4c = board.apply(mv("5f6e")).apply(mv("5c4c"));
             assert!(
-                d.yozume
-                    .final_move_witnesses
-                    .iter()
-                    .all(|w| w.board.position_key() == branch_4c.position_key()),
-                "witness must come exclusively from the 5c4c branch, got {:?}",
+                d.yozume.final_move_witnesses.iter().all(|w| {
+                    w.board.position_key() == branch_4c.position_key()
+                        && !line_boards
+                            .iter()
+                            .any(|b| b.position_key() == w.board.position_key())
+                }),
+                "witness must come exclusively from the off-main-line 5c4c branch, got {:?}",
                 d.yozume.final_move_witnesses
             );
         }
@@ -425,4 +439,171 @@ fn stage3_p2_2_off_mainline_p_star_branch_yozume_is_detected() {
         check_composition_with_ruleset(&board, 100_000, 2_000_000, &ConventionRuleset::STRICT);
     assert_eq!(r_strict.completeness, Completeness::Incomplete);
     assert!(r_strict.defects.contains(&Defect::SideSolution));
+}
+
+#[test]
+fn stage3_review2_p1_strict_defender_extra_conditions_gate_completeness() {
+    // PR #229 review #2 P1 regression:
+    // Rulesets that classify extra conditions (`Extra_R`: `non_limited_defence`,
+    // `same_length_surplus_hand`, `variable_length_defence`) as defects must NOT
+    // return `CompleteWithNotes` when those required conditions are unchecked or
+    // undetermined — they must return `Completeness::Unknown`. Meanwhile, `R_0`
+    // (`DEFAULT`) and `R_strict` (`STRICT`) completeness remain unchanged.
+
+    // 1. Unique 3-ply mate (unique ply 1 `5e5d`, unique ply 2 `1a1b`, final-move
+    //    yozume allowed under R_0, no equal-length defender variation).
+    let unique_def_board = Board::from_sfen("6Sbk/9/9/7GP/4P4/3B5/9/9/9 b - 1").unwrap();
+
+    // Under DEFAULT (`R_0`), extra conditions are AllowedNote -> CompleteWithNotes.
+    let r_r0 = check_composition(&unique_def_board, 100_000, 2_000_000);
+    assert_eq!(r_r0.completeness, Completeness::CompleteWithNotes);
+    assert!(r_r0.defects.is_empty());
+
+    // Under STRICT_DEFENDER (`non_limited_defence: Defect`,
+    // `same_length_surplus_hand: Defect`): no defect is proven, but
+    // `same_length_surplus_hand` is NOT checked yet -> must return Unknown.
+    let r_strict_def = check_composition_with_ruleset(
+        &unique_def_board,
+        100_000,
+        2_000_000,
+        &ConventionRuleset::STRICT_DEFENDER,
+    );
+    assert_eq!(r_strict_def.mate_status, MateStatus::ProvenMate);
+    assert!(r_strict_def.defects.is_empty());
+    assert_eq!(
+        r_strict_def.completeness,
+        Completeness::Unknown,
+        "STRICT_DEFENDER must return Unknown while same_length_surplus_hand is unchecked"
+    );
+
+    // 2. When a defect IS proven under STRICT_DEFENDER (equal-length defender
+    //    variation `変同`), it still classifies as Incomplete with Defect::NonLimitedDefence.
+    let eq_var_board = Board::from_sfen("6Spk/9/9/7GP/4P4/3B5/9/9/9 b - 1").unwrap();
+    let r_strict_def_defect = check_composition_with_ruleset(
+        &eq_var_board,
+        100_000,
+        2_000_000,
+        &ConventionRuleset::STRICT_DEFENDER,
+    );
+    assert_eq!(r_strict_def_defect.completeness, Completeness::Incomplete);
+    assert!(r_strict_def_defect
+        .defects
+        .contains(&Defect::NonLimitedDefence));
+
+    // 3. Individual ruleset requiring ONLY `non_limited_defence: Defect`
+    //    (`same_length_surplus_hand: AllowedNote`):
+    //    - When defender uniqueness is proven `Unique` -> CompleteWithNotes.
+    //    - When defender uniqueness is proven `NotUnique` -> Incomplete.
+    //    - When defender uniqueness is `Undetermined` -> Unknown (while R_0 / R_strict
+    //      still return CompleteWithNotes when core yozume & surplus are determined).
+    let non_limited_only = ConventionRuleset {
+        non_limited_defence: NonLimitedDefencePolicy::Defect,
+        same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
+        ..ConventionRuleset::DEFAULT
+    };
+
+    let r_proven_unique =
+        check_composition_with_ruleset(&unique_def_board, 100_000, 2_000_000, &non_limited_only);
+    assert!(r_proven_unique.defects.is_empty());
+    assert!(!r_proven_unique.unverified.defender_uniqueness_undetermined);
+    assert_eq!(
+        r_proven_unique.completeness,
+        Completeness::CompleteWithNotes
+    );
+
+    let r_proven_defect =
+        check_composition_with_ruleset(&eq_var_board, 100_000, 2_000_000, &non_limited_only);
+    assert_eq!(r_proven_defect.completeness, Completeness::Incomplete);
+    assert!(r_proven_defect.defects.contains(&Defect::NonLimitedDefence));
+
+    // Direct completeness gate check when `defender_uniqueness == Undetermined`
+    // while core yozume & surplus are determined:
+    assert!(extra_conditions_undetermined(
+        &non_limited_only,
+        DefenderUniqueness::Undetermined
+    ));
+    assert_eq!(
+        classify_completeness_with_extra(
+            &[],
+            false,
+            false,
+            extra_conditions_undetermined(&non_limited_only, DefenderUniqueness::Undetermined),
+        ),
+        Completeness::Unknown
+    );
+    assert!(!extra_conditions_undetermined(
+        &ConventionRuleset::DEFAULT,
+        DefenderUniqueness::Undetermined
+    ));
+    assert!(!extra_conditions_undetermined(
+        &ConventionRuleset::STRICT,
+        DefenderUniqueness::Undetermined
+    ));
+    assert_eq!(
+        classify_completeness_with_extra(
+            &[],
+            false,
+            false,
+            extra_conditions_undetermined(
+                &ConventionRuleset::DEFAULT,
+                DefenderUniqueness::Undetermined,
+            ),
+        ),
+        Completeness::CompleteWithNotes
+    );
+}
+
+#[test]
+fn stage3_review2_p2_2_final_move_only_unknown_splits_r0_and_r_strict_via_public_api() {
+    // PR #229 review #2 P2-2 regression:
+    // Verify the public API `check_composition_with_ruleset` directly on a real
+    // 3-ply position (`N = 3`) where:
+    // - `1. 5f6e` is the ONLY legal check at ply 1 (`unknown_non_final_states == 0`)
+    // - `2. 5c6c` is the ONLY legal evasion at ply 2
+    // - `3. 5g5c+` is the unique 1-ply mate at ply 3 (`d(x) == 1`)
+    // - `3. 6e7d` is a non-1-ply sacrificial check allowing `4. 6c7d` into open
+    //   space, so with tight `alt_budget = 10` (`per_ev_budget = 5`),
+    //   `(n, r)` refinement and `P_star^A` enumeration finish completely while
+    //   ONLY the final-move (`d(x) == 1`) check candidate stays `Unknown`.
+    // Public API contract:
+    // - `ConventionRuleset::DEFAULT` (`R_0`): `CompleteWithNotes`, `yozume_undetermined == false`
+    // - `ConventionRuleset::STRICT` (`R_strict`): `Unknown`, `yozume_undetermined == true`
+    let board = Board::from_sfen("4p4/2ppbpp2/2p1kpp2/3p1p3/5P3/4S4/3PRP3/4L4/1R7 b - 1").unwrap();
+    let alt_budget = 10;
+
+    match derive_sakui(&board, 100_000, alt_budget) {
+        DeriveOutcome::Derived(d) => {
+            assert_eq!(d.line.len(), 3, "expected 3-ply mate, got {:?}", d.line);
+            assert!(d.value_refined, "nr refinement must finish within budget");
+            assert!(d.yozume.p_star_complete, "P_star^A must be complete");
+            assert_eq!(
+                d.yozume.unknown_non_final_states, 0,
+                "ply 1 has only one legal check so non-final states must be determined"
+            );
+            assert_eq!(
+                d.yozume.unknown_final_states, 1,
+                "ply 3 non-mate check must be undetermined under tight alt_budget, yozume={:?}",
+                d.yozume
+            );
+            assert!(d.yozume.non_final_witnesses.is_empty());
+            assert!(d.yozume.final_move_witnesses.is_empty());
+        }
+        other => panic!("expected Derived, got {other:?}"),
+    }
+
+    let r_r0 =
+        check_composition_with_ruleset(&board, 100_000, alt_budget, &ConventionRuleset::DEFAULT);
+    assert_eq!(r_r0.mate_status, MateStatus::ProvenMate);
+    assert!(r_r0.defects.is_empty());
+    assert!(!r_r0.unverified.yozume_undetermined);
+    assert!(!r_r0.unverified.surplus_undetermined);
+    assert_eq!(r_r0.completeness, Completeness::CompleteWithNotes);
+
+    let r_strict =
+        check_composition_with_ruleset(&board, 100_000, alt_budget, &ConventionRuleset::STRICT);
+    assert_eq!(r_strict.mate_status, MateStatus::ProvenMate);
+    assert!(r_strict.defects.is_empty());
+    assert!(r_strict.unverified.yozume_undetermined);
+    assert!(!r_strict.unverified.surplus_undetermined);
+    assert_eq!(r_strict.completeness, Completeness::Unknown);
 }
