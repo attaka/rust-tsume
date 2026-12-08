@@ -14,7 +14,7 @@ use crate::convention::{
 };
 use crate::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome};
 use crate::movegen::is_mated;
-use crate::sakui::DefenderUniqueness;
+use crate::sakui::{DefenderUniqueness, VariationClassificationReport};
 
 /// Three-valued mate outcome preserved independently of completeness
 /// classification so proven `NoMate` is never conflated with `Unknown`
@@ -166,16 +166,29 @@ pub struct CheckResult {
     /// convention criteria, unchecked convention domains, and the board-only
     /// author-intent disclaimer).
     pub convention_notes: Vec<ConventionNote>,
+    /// Evidence-backed variation classification (`変長`・`変同`・`同手数駒余り`・`変別`,
+    /// Issue #220 / #222 §3), populated when a mate solution was derived.
+    pub variation_classification: Option<VariationClassificationReport>,
 }
 
 fn ruleset_notes(ruleset: &ConventionRuleset) -> Vec<ConventionNote> {
+    ruleset_notes_with_classification(ruleset, None)
+}
+
+fn ruleset_notes_with_classification(
+    ruleset: &ConventionRuleset,
+    vc: Option<&VariationClassificationReport>,
+) -> Vec<ConventionNote> {
+    let branches_determined = vc.is_some_and(|r| r.all_defender_branches_determined());
     let mut notes = Vec::new();
     match ruleset.same_length_surplus_hand {
         SameLengthSurplusPolicy::Undetermined => {
             notes.push(ConventionNote::SameLengthSurplusPolicyUndetermined);
         }
         SameLengthSurplusPolicy::Defect | SameLengthSurplusPolicy::AllowedNote => {
-            notes.push(ConventionNote::SameLengthSurplusNotChecked);
+            if !branches_determined {
+                notes.push(ConventionNote::SameLengthSurplusNotChecked);
+            }
         }
     }
     match ruleset.variable_length_defence {
@@ -183,7 +196,9 @@ fn ruleset_notes(ruleset: &ConventionRuleset) -> Vec<ConventionNote> {
             notes.push(ConventionNote::VariableLengthPolicyUndetermined);
         }
         VariableLengthPolicy::Defect | VariableLengthPolicy::AllowedNote => {
-            notes.push(ConventionNote::VariableLengthNotChecked);
+            if !branches_determined {
+                notes.push(ConventionNote::VariableLengthNotChecked);
+            }
         }
     }
     notes.push(ConventionNote::AuthorIntentNotAssertedFromBoard);
@@ -254,6 +269,7 @@ pub fn check_composition_with_ruleset(
             },
             ruleset: *ruleset,
             convention_notes: ruleset_notes(ruleset),
+            variation_classification: None,
         },
         DeriveOutcome::Unknown => CheckResult {
             mate_status: MateStatus::Unknown,
@@ -267,9 +283,14 @@ pub fn check_composition_with_ruleset(
             },
             ruleset: *ruleset,
             convention_notes: ruleset_notes(ruleset),
+            variation_classification: None,
         },
         DeriveOutcome::Derived(d) => {
-            let (defects, convention_notes) = classify_defects_with_ruleset(&d.flags, ruleset);
+            let (defects, _) = classify_defects_with_ruleset(&d.flags, ruleset);
+            let mut variation_classification = d.variation_classification;
+            variation_classification.ruleset = *ruleset;
+            let convention_notes =
+                ruleset_notes_with_classification(ruleset, Some(&variation_classification));
             let completeness = if defects.is_empty() {
                 // No defect proven, but the alternative check is bounded (and
                 // convention rules such as variable-length / same-length
@@ -321,6 +342,7 @@ pub fn check_composition_with_ruleset(
                 },
                 ruleset: *ruleset,
                 convention_notes,
+                variation_classification: Some(variation_classification),
             }
         }
     }

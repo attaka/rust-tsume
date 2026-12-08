@@ -84,7 +84,15 @@ fn req003_z076_separates_strict_and_composition_evaluated_lengths_and_certificat
     assert_ne!(strict.observed, eval.observed);
     assert_ne!(strict.certification, eval.certification);
     assert_eq!(sol.nominal_certified, eval.certification.is_certified());
-    assert!(r
+    // Issue #220 requirement 4: variation classification runs and determines
+    // every defender branch on z076, so `SameLengthSurplusNotChecked` is
+    // cleared while `VariableLengthPolicyUndetermined` stays active.
+    let vc = r
+        .variation_classification
+        .as_ref()
+        .expect("variation classification must be populated on ProvenMate");
+    assert!(vc.all_defender_branches_determined());
+    assert!(!r
         .convention_notes
         .contains(&ConventionNote::SameLengthSurplusNotChecked));
     assert!(r
@@ -93,6 +101,13 @@ fn req003_z076_separates_strict_and_composition_evaluated_lengths_and_certificat
     assert!(r
         .convention_notes
         .contains(&ConventionNote::AuthorIntentNotAssertedFromBoard));
+
+    // When budget-starved (`alt_budget == 0`), defender branches stay
+    // Undetermined and `SameLengthSurplusNotChecked` must still be emitted.
+    let r_starved = check_composition(&board, 2_000_000, 0);
+    assert!(r_starved
+        .convention_notes
+        .contains(&ConventionNote::SameLengthSurplusNotChecked));
 }
 
 #[test]
@@ -152,7 +167,9 @@ fn req003_mainline_surplus_stays_defect_and_ruleset_metadata_stays_decoupled_fro
         assert_eq!(r.completeness, Completeness::Incomplete);
         assert_eq!(r.defects, vec![Defect::SurplusHand]);
     }
-    assert!(r_note
+    // 1-ply mate has no defender branches left undetermined, so
+    // `SameLengthSurplusNotChecked` is cleared under SURPLUS_ALLOWED_NOTE.
+    assert!(!r_note
         .convention_notes
         .contains(&ConventionNote::SameLengthSurplusNotChecked));
     assert!(r_und
