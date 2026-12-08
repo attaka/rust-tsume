@@ -55,6 +55,15 @@ const MAX_EXTRACT_DEPTH: usize = 2048;
 /// and unwinds without TT writes so the verdict degrades safely to `Unknown`.
 pub const DEFAULT_MAX_SEARCH_DEPTH: usize = 2048;
 
+/// Hard upper bound enforced by [`TtSolver::set_max_search_depth`].
+///
+/// Matches [`DEFAULT_MAX_SEARCH_DEPTH`], `MAX_EXTRACT_DEPTH` (2048), and
+/// `MIN_DIST_MAX` (2047): stack safety on 2 MiB worker threads and proof
+/// extraction compatibility are only verified up to this bound, so callers
+/// cannot raise the search depth limit above it (e.g. via `usize::MAX`) and
+/// disable stack-overflow protection.
+pub const MAX_SEARCH_DEPTH_CAP: usize = DEFAULT_MAX_SEARCH_DEPTH;
+
 // Bit-packed hand layout inside `u32` (values 0..=MAX_HAND[k], separated by 1
 // zero guard bit above each field so subtraction borrow propagation detects any
 // componentwise `<` via `(a.wrapping_sub(b) & HAND_BORROW_MASK) != 0`).
@@ -1238,6 +1247,7 @@ pub struct TtSolver {
     dom_disproof_hits: u64,
     aborted: bool,
     depth_limited: bool,
+    reprove_depth_limited: bool,
     profile_est: bool,
     path: Vec<u64>,
     path_counts: [u16; 256],
@@ -1272,6 +1282,7 @@ impl TtSolver {
             dom_disproof_hits: 0,
             aborted: false,
             depth_limited: false,
+            reprove_depth_limited: false,
             profile_est: std::env::var_os("RT_DFPN_PROFILE").is_some(),
             path: Vec::with_capacity(256),
             path_counts: [0u16; 256],
@@ -1311,8 +1322,18 @@ impl TtSolver {
     /// Set the maximum recursion depth (in AND/OR node levels) for `search_node`
     /// (and combined `extract_rec + search_node` depth during on-demand
     /// re-proving). Reaching the limit unconditionally aborts to `Unknown`.
+    ///
+    /// # Safety Bound
+    ///
+    /// Each recursion level allocates a stack frame in `search_node` (plus
+    /// `extract_rec` during on-demand re-proving). Stack safety on 2 MiB worker
+    /// threads—as well as compatibility with `MAX_EXTRACT_DEPTH` (2048) and
+    /// `MIN_DIST_MAX` (2047)—is only verified up to [`MAX_SEARCH_DEPTH_CAP`]
+    /// (`2048`). Any `limit` above `MAX_SEARCH_DEPTH_CAP` is clamped to
+    /// `MAX_SEARCH_DEPTH_CAP` so callers cannot bypass stack-overflow
+    /// protection. Inspect the effective cap via [`Self::max_search_depth`].
     pub fn set_max_search_depth(&mut self, limit: usize) {
-        self.max_search_depth = limit;
+        self.max_search_depth = limit.min(MAX_SEARCH_DEPTH_CAP);
     }
 
     pub fn max_search_depth(&self) -> usize {
@@ -2883,6 +2904,7 @@ impl TtSolver {
         ctl: &mut Control,
     ) -> Result<Option<(ProofDag, ProofId)>, StopReason> {
         self.attacker_color = root.turn;
+        self.reprove_depth_limited = false;
         let mut dag = ProofDag::new();
         let mut memo: HashMap<BoardCoreKey, Vec<(ProofId, StrictHandEnvelope)>> = HashMap::new();
         let mut exact_memo: HashMap<ExactBoardKey, (ProofId, StrictHandEnvelope)> = HashMap::new();
@@ -3068,6 +3090,9 @@ impl TtSolver {
                     self.search_node(board, true, INF, INF, Some(on_stack), ctl.stop_flag());
                 let reprove_visits = self.visits;
                 let reprove_aborted = self.aborted;
+                if self.depth_limited {
+                    self.reprove_depth_limited = true;
+                }
 
                 self.path = saved_path;
                 self.path_counts = saved_path_counts;
@@ -3816,8 +3841,25 @@ mod tests {
             "9/9/9/9/4k4/9/9/9/4R4 b p 1",
         ];
 
-        let mut saw_depth_limited_mate = false;
-        let mut saw_depth_limited_nomate = false;
+        let verdict_kind = |v: &TtVerifiedVerdict| match v {
+            TtVerifiedVerdict::Mate(_) => "Mate",
+            TtVerifiedVerdict::NoMate(_) => "NoMate",
+            TtVerifiedVerdict::Unknown => "Unknown",
+        };
+        let raw_kind = |pn: u32, dn: u32, aborted: bool| {
+            if aborted {
+                "Unknown"
+            } else if pn == 0 {
+                "Mate"
+            } else if dn == 0 {
+                "NoMate"
+            } else {
+                "Unknown"
+            }
+        };
+
+        let mut saw_pos_child_truncation_mate = false;
+        let mut saw_pos_child_truncation_nomate = false;
 
         for sfen in cases {
             let board = Board::from_sfen(sfen).unwrap();
@@ -3863,30 +3905,197 @@ mod tests {
                         matches!(stats.verdict, TtVerifiedVerdict::Unknown),
                         "depth-limited search must return verified Unknown (limit={limit}, sfen={sfen})"
                     );
+                    // Root is on the active path when truncated; its TT entry must not be written.
+                    assert!(
+                        matches!(
+                            solver.tt.lookup(&board, board.turn, true, false),
+                            LookupHit::Miss
+                        ),
+                        "truncated root must not write incomplete TT entry (limit={limit}, sfen={sfen})"
+                    );
+                    if limit >= 1 && stats.raw.max_depth >= 1 {
+                        match base.verdict {
+                            TtVerifiedVerdict::Mate(_) => saw_pos_child_truncation_mate = true,
+                            TtVerifiedVerdict::NoMate(_) => saw_pos_child_truncation_nomate = true,
+                            TtVerifiedVerdict::Unknown => {}
+                        }
+                    }
+
+                    // Reuse the exact same TT WITHOUT clearing it (`solve()` clears TT, so call
+                    // `search_node` directly after restoring `DEFAULT_MAX_SEARCH_DEPTH`) and
+                    // verify the resumed verdict matches the fresh-TT baseline.
+                    solver.set_max_search_depth(DEFAULT_MAX_SEARCH_DEPTH);
+                    solver.attacker_color = board.turn;
+                    solver.visits = 0;
+                    solver.max_depth = 0;
+                    solver.depth_base = 0;
+                    solver.aborted = false;
+                    solver.depth_limited = false;
+                    let mut work = board.clone();
+                    let (pn, dn, _, _, _) =
+                        solver.search_node(&mut work, true, INF, INF, None, None);
+                    assert_eq!(
+                        raw_kind(pn, dn, solver.aborted),
+                        verdict_kind(&base.verdict),
+                        "reused-TT search diverged from fresh-TT baseline after limit={limit} on {sfen}"
+                    );
                     match base.verdict {
-                        TtVerifiedVerdict::Mate(_) => saw_depth_limited_mate = true,
-                        TtVerifiedVerdict::NoMate(_) => saw_depth_limited_nomate = true,
+                        TtVerifiedVerdict::Mate(_) => {
+                            let (dag, _) = solver
+                                .extract_proof_dag(&board, &mut Control::unlimited())
+                                .unwrap()
+                                .expect("reused TT must extract a complete proof DAG");
+                            assert!(
+                                crate::proof::verify_proof_dag_strict(
+                                    &board,
+                                    &dag,
+                                    board.turn,
+                                    &mut Control::unlimited(),
+                                )
+                                .unwrap()
+                                .is_some(),
+                                "reused-TT proof DAG must pass strict verification"
+                            );
+                        }
+                        TtVerifiedVerdict::NoMate(_) => {
+                            let cert = solver
+                                .extract_disproof_certificate(&board, &mut Control::unlimited())
+                                .unwrap()
+                                .expect("reused TT must extract a complete disproof certificate");
+                            assert!(
+                                verify_disproof_certificate(
+                                    &board,
+                                    &cert,
+                                    &mut Control::unlimited(),
+                                )
+                                .unwrap(),
+                                "reused-TT disproof certificate must pass verification"
+                            );
+                        }
                         TtVerifiedVerdict::Unknown => {}
                     }
                 } else {
-                    // Without hitting the depth limit, verdict must never flip Mate <-> NoMate.
-                    match (&base.verdict, &stats.verdict) {
-                        (TtVerifiedVerdict::Mate(_), TtVerifiedVerdict::NoMate(_))
-                        | (TtVerifiedVerdict::NoMate(_), TtVerifiedVerdict::Mate(_)) => {
-                            panic!("verdict flipped at limit={limit} on {sfen}");
-                        }
-                        _ => {}
-                    }
+                    assert_eq!(
+                        verdict_kind(&stats.verdict),
+                        verdict_kind(&base.verdict),
+                        "non-depth-limited verdict diverged at limit={limit} on {sfen}"
+                    );
                 }
             }
         }
         assert!(
-            saw_depth_limited_mate,
-            "expected at least one Mate case to trigger depth_limited"
+            saw_pos_child_truncation_mate,
+            "expected at least one Mate case to trigger child-node truncation at positive limit"
         );
         assert!(
-            saw_depth_limited_nomate,
-            "expected at least one NoMate case to trigger depth_limited"
+            saw_pos_child_truncation_nomate,
+            "expected at least one NoMate case to trigger child-node truncation at positive limit"
+        );
+
+        // Pre-seeded non-terminal TT entries on both root and truncated child must remain
+        // completely untouched when a positive-limit child truncation occurs (tested directly via
+        // `search_node` without clearing TT), and reusing that exact TT after restoring the limit
+        // must match the fresh-TT Mate verdict.
+        let z010 =
+            Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
+                .unwrap();
+        let first_check = checking_moves(&z010)
+            .into_iter()
+            .next()
+            .expect("z010 must have checking moves");
+        let mut child_board = z010.clone();
+        child_board.make_move(first_check);
+
+        let mut solver = TtSolver::with_clusters_for_test(64);
+        solver.configure(true, true, 500_000, None, None);
+        let root_ha = pack_hand(z010.hand(z010.turn));
+        let root_hd = pack_hand(z010.hand(z010.turn.opp()));
+        solver.tt.store(
+            z010.board_hash,
+            z010.board_hash2,
+            true,
+            root_ha,
+            root_hd,
+            7,
+            11,
+            1,
+            None,
+            false,
+            false,
+        );
+        let child_ha = pack_hand(child_board.hand(z010.turn));
+        let child_hd = pack_hand(child_board.hand(z010.turn.opp()));
+        solver.tt.store(
+            child_board.board_hash,
+            child_board.board_hash2,
+            false,
+            child_ha,
+            child_hd,
+            13,
+            17,
+            1,
+            None,
+            false,
+            false,
+        );
+
+        solver.set_max_search_depth(1);
+        solver.attacker_color = z010.turn;
+        solver.visits = 0;
+        solver.max_depth = 0;
+        solver.depth_base = 0;
+        solver.aborted = false;
+        solver.depth_limited = false;
+        let mut work = z010.clone();
+        let _ = solver.search_node(&mut work, true, INF, INF, None, None);
+        assert!(
+            solver.aborted && solver.depth_limited && solver.max_depth == 1,
+            "limit=1 on z010 must trigger child-node truncation at depth 1"
+        );
+        assert!(solver.child_arena.is_empty());
+        assert!(solver.path.is_empty());
+        assert!(
+            matches!(
+                solver.tt.lookup(&z010, z010.turn, true, false),
+                LookupHit::Exact { pn: 7, dn: 11, .. }
+            ),
+            "pre-seeded root TT entry was modified during depth-limited unwind"
+        );
+        assert!(
+            matches!(
+                solver.tt.lookup(&child_board, z010.turn, false, false),
+                LookupHit::Exact { pn: 13, dn: 17, .. }
+            ),
+            "pre-seeded child TT entry was modified during depth-limited truncation"
+        );
+
+        // Resume with the exact same TT (no clear) after restoring the default depth limit.
+        solver.set_max_search_depth(DEFAULT_MAX_SEARCH_DEPTH);
+        solver.visits = 0;
+        solver.max_depth = 0;
+        solver.depth_base = 0;
+        solver.aborted = false;
+        solver.depth_limited = false;
+        let mut work2 = z010.clone();
+        let (pn, _dn, _, _, _) = solver.search_node(&mut work2, true, INF, INF, None, None);
+        assert!(
+            !solver.aborted && pn == 0,
+            "reused TT must solve z010 as Mate"
+        );
+        let (dag, _) = solver
+            .extract_proof_dag(&z010, &mut Control::unlimited())
+            .unwrap()
+            .expect("reused TT must extract proof DAG for z010");
+        assert!(
+            crate::proof::verify_proof_dag_strict(
+                &z010,
+                &dag,
+                z010.turn,
+                &mut Control::unlimited(),
+            )
+            .unwrap()
+            .is_some(),
+            "reused-TT proof DAG for z010 must pass strict verification"
         );
     }
 
@@ -3911,9 +4120,38 @@ mod tests {
             extracted.is_none(),
             "depth-limited on-demand re-prove must safely degrade to None (Unknown)"
         );
+        assert!(
+            solver.reprove_depth_limited,
+            "narrow depth limit must actually trigger depth_limited during on-demand re-proving"
+        );
         assert_eq!(solver.depth_base, 0);
         assert!(solver.child_arena.is_empty());
         assert!(solver.path.is_empty());
+
+        // The exact same position and solver must succeed in proof extraction once the depth
+        // limit is restored to a sufficient bound.
+        solver.set_max_search_depth(DEFAULT_MAX_SEARCH_DEPTH);
+        let mut ctl_ok = Control::new(None, None, Some(2_000_000));
+        let extracted_ok = solver
+            .extract_proof_dag(&z010, &mut ctl_ok)
+            .expect("extraction under default depth limit must not raise StopReason");
+        let (dag, _root_id) = extracted_ok
+            .expect("same position must extract a complete proof DAG under default depth limit");
+        assert!(
+            !solver.reprove_depth_limited,
+            "re-proving under default depth limit must not hit depth limit"
+        );
+        let verified = crate::proof::verify_proof_dag_strict(
+            &z010,
+            &dag,
+            z010.turn,
+            &mut Control::unlimited(),
+        )
+        .expect("verification under unlimited Control must not stop");
+        assert!(
+            verified.is_some(),
+            "extracted proof DAG under default depth limit must pass strict verification"
+        );
     }
 
     #[test]
@@ -3922,25 +4160,66 @@ mod tests {
             .name("tt_depth_2mib".into())
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
+                let mut saw_depth_limited_unknown = false;
                 for sfen in [
                     "9/9/9/9/4k4/9/9/9/4R4 b - 1",
                     "4k4/9/9/9/9/9/9/9/4R3B b - 1",
-                    "4k4/9/9/9/9/9/9/9/9 b B4G2S9P2rb2s4n4l9p 1",
+                    "4k4/9/9/9/9/9/9/9/3+R+B4 b - 1",
                 ] {
                     let board = Board::from_sfen(sfen).unwrap();
-                    let mut solver = TtSolver::new(1);
+                    let mut solver = TtSolver::new(4);
                     assert_eq!(solver.max_search_depth(), DEFAULT_MAX_SEARCH_DEPTH);
-                    solver.configure(true, true, 200_000, None, None);
+                    solver.configure(true, true, 500_000, None, None);
                     let stats = solver
                         .solve_verified(&board, &mut Control::unlimited())
                         .expect("must not abort under unlimited Control");
                     assert!(stats.raw.max_depth <= DEFAULT_MAX_SEARCH_DEPTH);
                     if stats.raw.depth_limited {
                         assert!(matches!(stats.verdict, TtVerifiedVerdict::Unknown));
+                        saw_depth_limited_unknown = true;
                     }
                 }
+                assert!(
+                    saw_depth_limited_unknown,
+                    "expected at least one position on 2 MiB thread to hit DEFAULT_MAX_SEARCH_DEPTH and degrade to Unknown"
+                );
             })
             .expect("spawn 2 MiB stack thread");
         handle.join().expect("2 MiB stack thread must not overflow");
+    }
+
+    #[test]
+    fn set_max_search_depth_clamps_excessive_limit_and_preserves_stack_protection() {
+        let mut s = TtSolver::with_clusters_for_test(16);
+        s.set_max_search_depth(128);
+        assert_eq!(s.max_search_depth(), 128);
+        s.set_max_search_depth(MAX_SEARCH_DEPTH_CAP + 1);
+        assert_eq!(s.max_search_depth(), MAX_SEARCH_DEPTH_CAP);
+        s.set_max_search_depth(usize::MAX);
+        assert_eq!(s.max_search_depth(), MAX_SEARCH_DEPTH_CAP);
+
+        let handle = std::thread::Builder::new()
+            .name("tt_depth_clamp_2mib".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let board = Board::from_sfen("4k4/9/9/9/9/9/9/9/3+R+B4 b - 1").unwrap();
+                let mut solver = TtSolver::new(4);
+                solver.configure(true, true, 500_000, None, None);
+                solver.set_max_search_depth(usize::MAX);
+                assert_eq!(solver.max_search_depth(), MAX_SEARCH_DEPTH_CAP);
+                let stats = solver
+                    .solve_verified(&board, &mut Control::unlimited())
+                    .expect("must not abort under unlimited Control");
+                assert!(stats.raw.max_depth <= MAX_SEARCH_DEPTH_CAP);
+                assert!(
+                    stats.raw.depth_limited,
+                    "excessive limit must remain clamped and still trigger depth_limited on deep dive"
+                );
+                assert!(matches!(stats.verdict, TtVerifiedVerdict::Unknown));
+            })
+            .expect("spawn 2 MiB stack thread");
+        handle.join().expect(
+            "2 MiB stack thread must not overflow even after set_max_search_depth(usize::MAX)",
+        );
     }
 }

@@ -331,7 +331,14 @@ fn dfpn_default_configuration_is_the_verified_tt_engine() {
 
 #[test]
 fn tt_search_depth_limit_monotonic_degradation_across_categories() {
-    use rust_tsume::tt_dfpn::{TtVerifiedVerdict, DEFAULT_MAX_SEARCH_DEPTH};
+    use rust_tsume::tt_dfpn::{TtVerifiedVerdict, DEFAULT_MAX_SEARCH_DEPTH, MAX_SEARCH_DEPTH_CAP};
+
+    // Public API must clamp excessive limits to `MAX_SEARCH_DEPTH_CAP`.
+    let mut clamp_probe = TtSolver::new(1);
+    clamp_probe.set_max_search_depth(usize::MAX);
+    assert_eq!(clamp_probe.max_search_depth(), MAX_SEARCH_DEPTH_CAP);
+    clamp_probe.set_max_search_depth(MAX_SEARCH_DEPTH_CAP + 1);
+    assert_eq!(clamp_probe.max_search_depth(), MAX_SEARCH_DEPTH_CAP);
 
     let cases = [
         // Short / mid Mate
@@ -368,13 +375,15 @@ fn tt_search_depth_limit_monotonic_degradation_across_categories() {
         let board = Board::from_sfen(sfen).unwrap();
         let mut base_solver = TtSolver::new(4);
         base_solver.configure(true, true, 500_000, None, None);
-        base_solver.set_max_search_depth(usize::MAX);
+        // Use the finite safe cap as the baseline (never `usize::MAX`).
+        base_solver.set_max_search_depth(DEFAULT_MAX_SEARCH_DEPTH);
+        assert_eq!(base_solver.max_search_depth(), MAX_SEARCH_DEPTH_CAP);
         let base = base_solver
             .solve_verified(&board, &mut Control::new(None, None, Some(2_000_000)))
             .unwrap();
         let base_lbl = label(&base.verdict);
 
-        for limit in [DEFAULT_MAX_SEARCH_DEPTH, 64, 16, 4] {
+        for limit in [512usize, 64, 16, 4] {
             let mut solver = TtSolver::new(4);
             solver.configure(true, true, 500_000, None, None);
             solver.set_max_search_depth(limit);
@@ -393,7 +402,7 @@ fn tt_search_depth_limit_monotonic_degradation_across_categories() {
                     "{name} limit={limit}: depth_limited must yield Unknown"
                 );
             }
-            // Only allowed transitions from unlimited baseline: identical or Yes/No -> Unknown.
+            // Only allowed transitions from finite safe baseline: identical or Yes/No -> Unknown.
             assert!(
                 got_lbl == base_lbl || got_lbl == "Unknown",
                 "{name} limit={limit}: illegal verdict change {base_lbl} -> {got_lbl}"
@@ -404,14 +413,24 @@ fn tt_search_depth_limit_monotonic_degradation_across_categories() {
 
 /// Differential audit over bench/corpus/corpus.csv (all SFEN works) +
 /// bench/foundation/corpus.tsv + NoMate / cyclic / open-board stress cases,
-/// comparing unlimited (`usize::MAX`) vs `DEFAULT_MAX_SEARCH_DEPTH` (2048)
-/// and narrow caps (64, 16). Run with:
+/// comparing the finite safe cap (`MAX_SEARCH_DEPTH_CAP` = 2048) against
+/// narrower caps (256, 64, 16). Records exact comparison counts, `StopReason`s,
+/// and attributes degradations using `raw.depth_limited`. Run with:
 /// `cargo test --release --test tt_dfpn_tests tt_search_depth_limit_corpus_differential_audit -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn tt_search_depth_limit_corpus_differential_audit() {
-    use rust_tsume::tt_dfpn::{TtVerifiedVerdict, DEFAULT_MAX_SEARCH_DEPTH};
+    use rust_tsume::control::StopReason;
+    use rust_tsume::tt_dfpn::{TtVerifiedVerdict, MAX_SEARCH_DEPTH_CAP};
     use std::collections::HashSet;
+
+    struct LimitAudit {
+        limit: usize,
+        compared_ok: usize,
+        stopped: Vec<(String, StopReason)>,
+        depth_limited_diffs: Vec<String>,
+        non_depth_limited_diffs: Vec<String>,
+    }
 
     let mut problems: Vec<(String, String)> = Vec::new();
     let mut seen_sfens: HashSet<String> = HashSet::new();
@@ -459,6 +478,7 @@ fn tt_search_depth_limit_corpus_differential_audit() {
         ("stress:nomate_rook_p", "9/9/9/9/4k4/9/9/9/4R4 b p 1"),
         ("stress:cyclic_rook_bare", "9/9/9/9/4k4/9/9/9/4R4 b - 1"),
         ("stress:open_rook_bishop", "4k4/9/9/9/9/9/9/9/4R3B b - 1"),
+        ("stress:open_dragon_horse", "4k4/9/9/9/9/9/9/9/3+R+B4 b - 1"),
     ] {
         if seen_sfens.insert(sfen.to_string()) {
             problems.push((name.to_string(), sfen.to_string()));
@@ -473,69 +493,126 @@ fn tt_search_depth_limit_corpus_differential_audit() {
 
     let visit_budget = 2_000_000u64;
     let cert_budget = 5_000_000u64;
-    let limits = [DEFAULT_MAX_SEARCH_DEPTH, 64, 16];
+    let limits = [256usize, 64, 16];
 
     println!(
-        "=== Corpus Differential Audit ({} unique positions) ===",
+        "=== Corpus Differential Audit ({} unique positions, baseline={MAX_SEARCH_DEPTH_CAP}) ===",
         problems.len()
     );
-    let mut diffs_by_limit: Vec<(usize, Vec<String>)> =
-        limits.iter().map(|&l| (l, Vec::new())).collect();
-    let mut max_depth_unlim = 0usize;
+    let mut audits: Vec<LimitAudit> = limits
+        .iter()
+        .map(|&limit| LimitAudit {
+            limit,
+            compared_ok: 0,
+            stopped: Vec::new(),
+            depth_limited_diffs: Vec::new(),
+            non_depth_limited_diffs: Vec::new(),
+        })
+        .collect();
+    let mut baseline_compared = 0usize;
+    let mut baseline_stopped: Vec<(String, StopReason)> = Vec::new();
+    let mut max_depth_base = 0usize;
 
     for (name, sfen) in &problems {
         let board = Board::from_sfen(sfen)
             .or_else(|_| Board::from_sfen_unchecked(sfen))
             .unwrap();
-        let mut s_unlim = TtSolver::new(16);
-        s_unlim.configure(true, true, visit_budget, None, None);
-        s_unlim.set_max_search_depth(usize::MAX);
-        let base = match s_unlim
-            .solve_verified(&board, &mut Control::new(None, None, Some(cert_budget)))
-        {
-            Ok(st) => st,
-            Err(_) => continue,
-        };
+        let mut s_base = TtSolver::new(16);
+        s_base.configure(true, true, visit_budget, None, None);
+        s_base.set_max_search_depth(MAX_SEARCH_DEPTH_CAP);
+        let base =
+            match s_base.solve_verified(&board, &mut Control::new(None, None, Some(cert_budget))) {
+                Ok(st) => {
+                    baseline_compared += 1;
+                    st
+                }
+                Err(reason) => {
+                    baseline_stopped.push((name.clone(), reason));
+                    continue;
+                }
+            };
         let base_lbl = label(&base.verdict);
-        max_depth_unlim = max_depth_unlim.max(base.raw.max_depth);
+        max_depth_base = max_depth_base.max(base.raw.max_depth);
 
-        for (lim, diffs) in &mut diffs_by_limit {
+        for audit in &mut audits {
             let mut s_lim = TtSolver::new(16);
             s_lim.configure(true, true, visit_budget, None, None);
-            s_lim.set_max_search_depth(*lim);
-            let (got_lbl, got_max_depth, got_depth_limited) = match s_lim
+            s_lim.set_max_search_depth(audit.limit);
+            let got = match s_lim
                 .solve_verified(&board, &mut Control::new(None, None, Some(cert_budget)))
             {
-                Ok(got) => (
-                    label(&got.verdict),
-                    got.raw.max_depth,
-                    got.raw.depth_limited,
-                ),
-                Err(_) => ("Unknown", 0, false),
+                Ok(got) => {
+                    audit.compared_ok += 1;
+                    got
+                }
+                Err(reason) => {
+                    audit.stopped.push((name.clone(), reason));
+                    continue;
+                }
             };
+            let got_lbl = label(&got.verdict);
             assert!(
-                got_max_depth <= *lim,
-                "{name} limit={lim}: max_depth={} > limit",
-                got_max_depth
+                got.raw.max_depth <= audit.limit,
+                "{name} limit={}: max_depth={} > limit",
+                audit.limit,
+                got.raw.max_depth
             );
+            if got.raw.depth_limited {
+                assert_eq!(
+                    got_lbl, "Unknown",
+                    "{name} limit={}: depth_limited must yield Unknown",
+                    audit.limit
+                );
+            }
             assert!(
                 got_lbl == base_lbl || got_lbl == "Unknown",
-                "ILLEGAL TRANSITION on {name} at limit={lim}: {base_lbl} -> {got_lbl}"
+                "ILLEGAL TRANSITION on {name} at limit={}: {base_lbl} -> {got_lbl}",
+                audit.limit
             );
             if got_lbl != base_lbl {
-                diffs.push(format!(
-                    "{name}: {base_lbl} -> {got_lbl} (unlim_max_depth={}, depth_limited={})",
-                    base.raw.max_depth, got_depth_limited
-                ));
+                let entry = format!(
+                    "{name}: {base_lbl} -> {got_lbl} (base_max_depth={}, lim_max_depth={}, depth_limited={})",
+                    base.raw.max_depth, got.raw.max_depth, got.raw.depth_limited
+                );
+                if got.raw.depth_limited {
+                    audit.depth_limited_diffs.push(entry);
+                } else {
+                    audit.non_depth_limited_diffs.push(entry);
+                }
             }
         }
     }
 
-    println!("Max depth observed (unlimited): {max_depth_unlim}");
-    for (lim, diffs) in &diffs_by_limit {
-        println!("--- limit={lim}: {} verdict change(s) ---", diffs.len());
-        for d in diffs {
-            println!("  {d}");
+    assert!(
+        baseline_compared > 0,
+        "baseline must complete comparison on at least one position"
+    );
+
+    println!(
+        "Baseline (limit={MAX_SEARCH_DEPTH_CAP}): compared={baseline_compared}/{}, stopped={}, max_depth={max_depth_base}",
+        problems.len(),
+        baseline_stopped.len()
+    );
+    for (name, reason) in &baseline_stopped {
+        println!("  [baseline stopped] {name}: {reason:?}");
+    }
+    for audit in &audits {
+        println!(
+            "--- limit={}: compared={}/{baseline_compared}, stopped={}, depth_limited_diffs={}, non_depth_limited_diffs={} ---",
+            audit.limit,
+            audit.compared_ok,
+            audit.stopped.len(),
+            audit.depth_limited_diffs.len(),
+            audit.non_depth_limited_diffs.len()
+        );
+        for (name, reason) in &audit.stopped {
+            println!("  [stopped] {name}: {reason:?}");
+        }
+        for d in &audit.depth_limited_diffs {
+            println!("  [depth_limited] {d}");
+        }
+        for d in &audit.non_depth_limited_diffs {
+            println!("  [non_depth_limited] {d}");
         }
     }
 }
