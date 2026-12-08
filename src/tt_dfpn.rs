@@ -4012,11 +4012,65 @@ mod tests {
         let checks = checking_moves(&z010);
         assert!(!checks.is_empty(), "z010 must have checking moves");
 
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        struct EntryBits {
+            key_lo: u64,
+            key_hi: u64,
+            hand_atk: u32,
+            hand_def: u32,
+            pn: u32,
+            dn: u32,
+            amount: u32,
+            meta: u32,
+        }
+        struct SeededChild {
+            mv: Move,
+            board: Board,
+            pn: u32,
+            dn: u32,
+            best_mv: Option<Move>,
+            hd: bool,
+            min_dist: u16,
+            snapshot: EntryBits,
+        }
+        let entry_bits = |e: TtEntry| -> EntryBits {
+            EntryBits {
+                key_lo: e.key_lo,
+                key_hi: e.key_hi,
+                hand_atk: e.hand_atk,
+                hand_def: e.hand_def,
+                pn: e.pn,
+                dn: e.dn,
+                amount: e.amount,
+                meta: e.meta,
+            }
+        };
+        let find_exact_entry = |tt: &TtTable, board: &Board, attacker: Color, is_or: bool| {
+            let ha = pack_hand(board.hand(attacker));
+            let hd = pack_hand(board.hand(attacker.opp()));
+            let cluster = &tt.clusters[tt.cluster_idx(board.board_hash)];
+            cluster
+                .iter()
+                .copied()
+                .find(|e| {
+                    e.valid()
+                        && e.key_lo == board.board_hash
+                        && e.key_hi == board.board_hash2
+                        && e.is_or() == is_or
+                        && e.hand_atk == ha
+                        && e.hand_def == hd
+                })
+                .map(entry_bits)
+        };
+
         let mut solver = TtSolver::with_clusters_for_test(256);
         solver.configure(true, true, 500_000, None, None);
         let root_ha = pack_hand(z010.hand(z010.turn));
         let root_hd = pack_hand(z010.hand(z010.turn.opp()));
-        solver.tt.store(
+        let root_best_mv = Some(checks[0]);
+        let root_min_dist = 42u16;
+        let root_hd_flag = true;
+        solver.tt.store_with_dist(
             z010.board_hash,
             z010.board_hash2,
             true,
@@ -4024,13 +4078,16 @@ mod tests {
             root_hd,
             7,
             11,
-            1,
-            None,
+            3,
+            root_min_dist,
+            root_best_mv,
             false,
-            false,
+            root_hd_flag,
         );
+        let root_snapshot = find_exact_entry(&solver.tt, &z010, z010.turn, true)
+            .expect("precondition: seeded root entry must exist in TT");
 
-        let mut seeded_children: Vec<(Move, Board, u32, u32)> = Vec::with_capacity(checks.len());
+        let mut seeded_children: Vec<SeededChild> = Vec::with_capacity(checks.len());
         for (i, mv) in checks.into_iter().enumerate() {
             let mut child_board = z010.clone();
             child_board.make_move(mv);
@@ -4039,9 +4096,13 @@ mod tests {
             } else {
                 (10u32 + i as u32, 20u32 + i as u32)
             };
+            let seed_best_mv = Some(mv);
+            let seed_hd = i % 2 == 0;
+            let seed_min_dist = 100u16 + i as u16;
+            let seed_amount = 5u32 + i as u32;
             let child_ha = pack_hand(child_board.hand(z010.turn));
             let child_hd = pack_hand(child_board.hand(z010.turn.opp()));
-            solver.tt.store(
+            solver.tt.store_with_dist(
                 child_board.board_hash,
                 child_board.board_hash2,
                 false,
@@ -4049,20 +4110,56 @@ mod tests {
                 child_hd,
                 seed_pn,
                 seed_dn,
-                1,
-                None,
+                seed_amount,
+                seed_min_dist,
+                seed_best_mv,
                 false,
-                false,
+                seed_hd,
             );
-            seeded_children.push((mv, child_board, seed_pn, seed_dn));
+            let snapshot = find_exact_entry(&solver.tt, &child_board, z010.turn, false)
+                .expect("precondition: seeded child entry must exist in TT");
+            seeded_children.push(SeededChild {
+                mv,
+                board: child_board,
+                pn: seed_pn,
+                dn: seed_dn,
+                best_mv: seed_best_mv,
+                hd: seed_hd,
+                min_dist: seed_min_dist,
+                snapshot,
+            });
         }
-        for (mv, child_board, seed_pn, seed_dn) in &seeded_children {
+        assert!(
+            matches!(
+                solver.tt.lookup(&z010, z010.turn, true, false),
+                LookupHit::Exact {
+                    pn: 7,
+                    dn: 11,
+                    best_mv,
+                    hd,
+                    min_dist,
+                } if best_mv == root_best_mv && hd == root_hd_flag && min_dist == root_min_dist
+            ),
+            "precondition: seeded root entry metadata must match before depth-limited search"
+        );
+        for c in &seeded_children {
             assert!(
                 matches!(
-                    solver.tt.lookup(child_board, z010.turn, false, false),
-                    LookupHit::Exact { pn, dn, .. } if pn == *seed_pn && dn == *seed_dn
+                    solver.tt.lookup(&c.board, z010.turn, false, false),
+                    LookupHit::Exact {
+                        pn,
+                        dn,
+                        best_mv,
+                        hd,
+                        min_dist,
+                    } if pn == c.pn
+                        && dn == c.dn
+                        && best_mv == c.best_mv
+                        && hd == c.hd
+                        && min_dist == c.min_dist
                 ),
-                "precondition: seeded child {mv:?} must be retrievable before depth-limited search"
+                "precondition: seeded child {:?} must be retrievable with exact metadata before depth-limited search",
+                c.mv
             );
         }
 
@@ -4084,17 +4181,45 @@ mod tests {
         assert!(
             matches!(
                 solver.tt.lookup(&z010, z010.turn, true, false),
-                LookupHit::Exact { pn: 7, dn: 11, .. }
+                LookupHit::Exact {
+                    pn: 7,
+                    dn: 11,
+                    best_mv,
+                    hd,
+                    min_dist,
+                } if best_mv == root_best_mv && hd == root_hd_flag && min_dist == root_min_dist
             ),
-            "pre-seeded root TT entry was modified during depth-limited unwind"
+            "pre-seeded root TT entry (pn/dn/best_mv/hd/min_dist) was modified during depth-limited unwind"
         );
-        for (mv, child_board, seed_pn, seed_dn) in &seeded_children {
+        assert_eq!(
+            find_exact_entry(&solver.tt, &z010, z010.turn, true),
+            Some(root_snapshot),
+            "pre-seeded root TtEntry raw fields were modified during depth-limited unwind"
+        );
+        for c in &seeded_children {
             assert!(
                 matches!(
-                    solver.tt.lookup(child_board, z010.turn, false, false),
-                    LookupHit::Exact { pn, dn, .. } if pn == *seed_pn && dn == *seed_dn
+                    solver.tt.lookup(&c.board, z010.turn, false, false),
+                    LookupHit::Exact {
+                        pn,
+                        dn,
+                        best_mv,
+                        hd,
+                        min_dist,
+                    } if pn == c.pn
+                        && dn == c.dn
+                        && best_mv == c.best_mv
+                        && hd == c.hd
+                        && min_dist == c.min_dist
                 ),
-                "pre-seeded child TT entry for {mv:?} was modified during depth-limited truncation"
+                "pre-seeded child TT entry metadata for {:?} was modified during depth-limited truncation",
+                c.mv
+            );
+            assert_eq!(
+                find_exact_entry(&solver.tt, &c.board, z010.turn, false),
+                Some(c.snapshot),
+                "pre-seeded child TtEntry raw fields for {:?} were modified during depth-limited truncation",
+                c.mv
             );
         }
 
@@ -4205,9 +4330,18 @@ mod tests {
 
     #[test]
     fn default_max_search_depth_prevents_stack_overflow_on_2mib_thread() {
+        // Release builds verify strict 2 MiB worker-thread stack safety at
+        // DEFAULT_MAX_SEARCH_DEPTH (2048). Unoptimized debug builds have much
+        // larger per-frame stack usage in `search_node`, so use 16 MiB there
+        // while keeping the exact same depth limit and assertions.
+        const THREAD_STACK_BYTES: usize = if cfg!(debug_assertions) {
+            16 * 1024 * 1024
+        } else {
+            2 * 1024 * 1024
+        };
         let handle = std::thread::Builder::new()
             .name("tt_depth_2mib".into())
-            .stack_size(2 * 1024 * 1024)
+            .stack_size(THREAD_STACK_BYTES)
             .spawn(|| {
                 let mut saw_depth_limited_unknown = false;
                 for sfen in [
@@ -4247,9 +4381,17 @@ mod tests {
         s.set_max_search_depth(usize::MAX);
         assert_eq!(s.max_search_depth(), MAX_SEARCH_DEPTH_CAP);
 
+        // Release builds verify strict 2 MiB worker-thread stack safety at
+        // MAX_SEARCH_DEPTH_CAP (2048); unoptimized debug builds use 16 MiB
+        // due to larger unoptimized `search_node` stack frames.
+        const THREAD_STACK_BYTES: usize = if cfg!(debug_assertions) {
+            16 * 1024 * 1024
+        } else {
+            2 * 1024 * 1024
+        };
         let handle = std::thread::Builder::new()
             .name("tt_depth_clamp_2mib".into())
-            .stack_size(2 * 1024 * 1024)
+            .stack_size(THREAD_STACK_BYTES)
             .spawn(|| {
                 let board = Board::from_sfen("4k4/9/9/9/9/9/9/9/3+R+B4 b - 1").unwrap();
                 let mut solver = TtSolver::new(4);
