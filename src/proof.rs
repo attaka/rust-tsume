@@ -1918,6 +1918,24 @@ pub(crate) fn copy_subdag_into(
     local_visiting: &mut std::collections::HashSet<ProofId>,
     ctl: &mut Control,
 ) -> Result<Option<ProofId>, StopReason> {
+    let mut no_budget = |_out: &ProofDag, _map: &HashMap<ProofId, ProofId>, _add: usize| Ok(());
+    copy_subdag_into_budgeted(src, src_id, out, map, local_visiting, ctl, &mut no_budget)
+}
+
+/// Budget-aware variant of [`copy_subdag_into`] that invokes `reserve(out, map, additional_bytes)`
+/// before adding each node to `out` or inserting into `map`.
+pub(crate) fn copy_subdag_into_budgeted<F>(
+    src: &ProofDag,
+    src_id: ProofId,
+    out: &mut ProofDag,
+    map: &mut HashMap<ProofId, ProofId>,
+    local_visiting: &mut std::collections::HashSet<ProofId>,
+    ctl: &mut Control,
+    reserve: &mut F,
+) -> Result<Option<ProofId>, StopReason>
+where
+    F: FnMut(&ProofDag, &HashMap<ProofId, ProofId>, usize) -> Result<(), StopReason>,
+{
     ctl.step()?;
     if src_id == ProofDag::MATED_ID {
         return Ok(Some(ProofDag::MATED_ID));
@@ -1932,11 +1950,24 @@ pub(crate) fn copy_subdag_into(
         local_visiting.remove(&src_id);
         return Ok(None);
     };
+    let map_growth = if map.len() == map.capacity() {
+        map.capacity().max(4) * std::mem::size_of::<(ProofId, ProofId)>()
+    } else {
+        0
+    };
     let res = match node {
         ProofDagNode::Mated => Ok(Some(ProofDag::MATED_ID)),
         ProofDagNode::Attack { mv, child } => {
-            match copy_subdag_into(src, *child, out, map, local_visiting, ctl)? {
-                Some(mapped_child) => Ok(Some(out.add_attack(*mv, mapped_child))),
+            match copy_subdag_into_budgeted(src, *child, out, map, local_visiting, ctl, reserve)? {
+                Some(mapped_child) => {
+                    let add_node = if out.nodes.len() == out.nodes.capacity() {
+                        out.nodes.capacity().max(4) * std::mem::size_of::<ProofDagNode>()
+                    } else {
+                        std::mem::size_of::<ProofDagNode>()
+                    };
+                    reserve(out, map, add_node.saturating_add(map_growth))?;
+                    Ok(Some(out.add_attack(*mv, mapped_child)))
+                }
                 None => Ok(None),
             }
         }
@@ -1944,7 +1975,7 @@ pub(crate) fn copy_subdag_into(
             let mut out_replies = Vec::with_capacity(replies.len());
             let mut ok = true;
             for &(mv, cid) in replies {
-                match copy_subdag_into(src, cid, out, map, local_visiting, ctl)? {
+                match copy_subdag_into_budgeted(src, cid, out, map, local_visiting, ctl, reserve)? {
                     Some(mapped_cid) => out_replies.push((mv, mapped_cid)),
                     None => {
                         ok = false;
@@ -1953,6 +1984,19 @@ pub(crate) fn copy_subdag_into(
                 }
             }
             if ok {
+                let add_node = if out.nodes.len() == out.nodes.capacity() {
+                    out.nodes.capacity().max(4) * std::mem::size_of::<ProofDagNode>()
+                } else {
+                    std::mem::size_of::<ProofDagNode>()
+                };
+                let replies_bytes = out_replies.capacity() * std::mem::size_of::<(Move, ProofId)>();
+                reserve(
+                    out,
+                    map,
+                    add_node
+                        .saturating_add(replies_bytes)
+                        .saturating_add(map_growth),
+                )?;
                 Ok(Some(out.add_defend(out_replies)))
             } else {
                 Ok(None)
@@ -1961,6 +2005,7 @@ pub(crate) fn copy_subdag_into(
     };
     local_visiting.remove(&src_id);
     if let Ok(Some(mapped)) = res {
+        reserve(out, map, map_growth)?;
         map.insert(src_id, mapped);
     }
     res

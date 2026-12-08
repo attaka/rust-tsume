@@ -363,6 +363,7 @@ pub(super) const CLUSTER_BYTES: usize = std::mem::size_of::<BCluster>();
 /// and `ProofDag` extraction in root-parallel disproof.
 pub(super) struct SharedMemBudget {
     pub(super) used_bytes: std::sync::atomic::AtomicUsize,
+    pub(super) peak_bytes: std::sync::atomic::AtomicUsize,
     pub(super) limit_bytes: usize,
 }
 
@@ -370,6 +371,7 @@ impl SharedMemBudget {
     pub(super) fn new(initial_bytes: usize, limit_bytes: usize) -> Self {
         Self {
             used_bytes: std::sync::atomic::AtomicUsize::new(initial_bytes),
+            peak_bytes: std::sync::atomic::AtomicUsize::new(initial_bytes),
             limit_bytes,
         }
     }
@@ -377,12 +379,19 @@ impl SharedMemBudget {
     #[allow(deprecated)]
     pub(super) fn try_reserve(&self, add_bytes: usize) -> bool {
         use std::sync::atomic::Ordering;
-        self.used_bytes
+        match self
+            .used_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 let next = cur.checked_add(add_bytes)?;
                 (next <= self.limit_bytes).then_some(next)
-            })
-            .is_ok()
+            }) {
+            Ok(prev) => {
+                let next = prev.saturating_add(add_bytes);
+                self.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     #[allow(deprecated)]
@@ -395,8 +404,9 @@ impl SharedMemBudget {
             });
     }
 
-    pub(super) fn current_bytes(&self) -> usize {
-        self.used_bytes.load(std::sync::atomic::Ordering::Acquire)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn peak_bytes(&self) -> usize {
+        self.peak_bytes.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -499,9 +509,13 @@ impl BoundedTt {
             return;
         }
         debug_assert!(old_n.is_power_of_two() && new_n.is_power_of_two());
-        let add_bytes = old_n.saturating_mul(CLUSTER_BYTES);
+        // `Vec::try_reserve_exact(old_n)` allocates a new `new_n` buffer while
+        // the old `old_n` buffer is still live, so the transient peak above
+        // `old_n * CLUSTER_BYTES` is `new_n * CLUSTER_BYTES`.
+        let old_bytes = old_n.saturating_mul(CLUSTER_BYTES);
+        let peak_add_bytes = new_n.saturating_mul(CLUSTER_BYTES);
         if let Some(ref mb) = self.mem_budget {
-            if !mb.try_reserve(add_bytes) {
+            if !mb.try_reserve(peak_add_bytes) {
                 self.max_clusters = old_n;
                 self.gc_next_trigger = (old_n * B_CLUSTER_WAYS * 3) / 4;
                 return;
@@ -509,13 +523,18 @@ impl BoundedTt {
         }
         if self.clusters.try_reserve_exact(old_n).is_err() {
             if let Some(ref mb) = self.mem_budget {
-                mb.release(add_bytes);
+                mb.release(peak_add_bytes);
             }
             self.max_clusters = old_n;
             self.gc_next_trigger = (old_n * B_CLUSTER_WAYS * 3) / 4;
             return;
         }
         self.clusters.resize(new_n, BCluster::default());
+        if let Some(ref mb) = self.mem_budget {
+            // Old buffer is now freed; release its bytes so only the net
+            // increment (`old_bytes`) remains reserved.
+            mb.release(old_bytes);
+        }
         self.mask = new_n - 1;
         for i in 0..old_n {
             let old = self.clusters[i];
@@ -1101,6 +1120,14 @@ impl BoundedTt {
             best_mv: pack_move(best_mv),
             meta: BTtSlot::pack_meta_dist(is_or, gen, min_dist),
         };
+    }
+}
+
+impl Drop for BoundedTt {
+    fn drop(&mut self) {
+        if let Some(ref mb) = self.mem_budget {
+            mb.release(self.allocated_bytes());
+        }
     }
 }
 
@@ -3245,6 +3272,11 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         let mut memo: HashMap<ExactBoardKey, (ProofId, usize)> = HashMap::new();
         let mut subdag_maps: HashMap<usize, HashMap<ProofId, ProofId>> = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+        let mut guard = ExtractMemGuard::new(self.mem_budget.clone());
+        guard.sync_and_reserve(
+            extraction_footprint_bytes(&dag, &memo, &subdag_maps, &on_stack),
+            0,
+        )?;
         let mut work = board.clone();
         let root_opt = self.extract_rec(
             &mut work,
@@ -3254,6 +3286,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             &mut memo,
             &mut subdag_maps,
             &mut on_stack,
+            &mut guard,
         )?;
         match root_opt {
             Some((root_pid, _)) => {
@@ -3278,6 +3311,11 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         let mut memo: HashMap<ExactBoardKey, (ProofId, usize)> = HashMap::new();
         let mut subdag_maps: HashMap<usize, HashMap<ProofId, ProofId>> = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+        let mut guard = ExtractMemGuard::new(self.mem_budget.clone());
+        guard.sync_and_reserve(
+            extraction_footprint_bytes(&dag, &memo, &subdag_maps, &on_stack),
+            std::mem::size_of::<ExactBoardKey>().saturating_mul(4),
+        )?;
         on_stack.insert(ExactBoardKey::from_board(root_board));
         let mut work = child_board.clone();
         let child_opt = self.extract_rec(
@@ -3288,9 +3326,15 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             &mut memo,
             &mut subdag_maps,
             &mut on_stack,
+            &mut guard,
         )?;
         match child_opt {
             Some((child_pid, _)) => {
+                let add_node = dag_node_growth_bytes(&dag);
+                guard.sync_and_reserve(
+                    extraction_footprint_bytes(&dag, &memo, &subdag_maps, &on_stack),
+                    add_node,
+                )?;
                 let root_pid = dag.add_attack(root_mv, child_pid);
                 dag.set_root(root_pid);
                 Ok(Some(dag))
@@ -3379,13 +3423,18 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         memo: &mut HashMap<ExactBoardKey, (ProofId, usize)>,
         subdag_maps: &mut HashMap<usize, HashMap<ProofId, ProofId>>,
         on_stack: &mut HashSet<ExactBoardKey>,
+        guard: &mut ExtractMemGuard,
     ) -> Result<Option<(ProofId, usize)>, StopReason> {
         self.ctl.step()?;
-        if let Some(ref mb) = self.mem_budget {
-            if mb.current_bytes().saturating_add(dag.estimated_bytes()) > mb.limit_bytes {
-                return Err(StopReason::MemoryBudget);
-            }
-        }
+        let on_stack_growth = if on_stack.len() == on_stack.capacity() {
+            on_stack.capacity().max(4) * std::mem::size_of::<ExactBoardKey>()
+        } else {
+            0
+        };
+        guard.sync_and_reserve(
+            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack),
+            on_stack_growth,
+        )?;
         let key = ExactBoardKey::from_board(board);
         if let Some(&(pid, plies)) = memo.get(&key) {
             if MateLen::from_plies(plies) <= rem {
@@ -3417,8 +3466,16 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     let mut all_ok = true;
                     for &mv in evs.as_slice() {
                         let undo = board.make_move(mv);
-                        let sub =
-                            self.extract_rec(board, true, rem_c, dag, memo, subdag_maps, on_stack);
+                        let sub = self.extract_rec(
+                            board,
+                            true,
+                            rem_c,
+                            dag,
+                            memo,
+                            subdag_maps,
+                            on_stack,
+                            guard,
+                        );
                         board.unmake_move(mv, undo);
                         match sub? {
                             Some((cid, cp)) => {
@@ -3434,6 +3491,13 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         }
                     }
                     if all_ok {
+                        let add_bytes = dag_node_growth_bytes(dag).saturating_add(
+                            replies.capacity() * std::mem::size_of::<(Move, ProofId)>(),
+                        );
+                        guard.sync_and_reserve(
+                            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack),
+                            add_bytes,
+                        )?;
                         Ok(Some((dag.add_defend(replies), 1 + max_sub)))
                     } else {
                         Ok(None)
@@ -3450,11 +3514,51 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         let src = Arc::clone(&ip.dag);
                         let src_id = ip.proof_id;
                         let exact_plies = ip.exact_plies;
+                        let subdag_outer_growth = if subdag_maps.len() == subdag_maps.capacity() {
+                            subdag_maps.capacity().max(4)
+                                * std::mem::size_of::<(usize, HashMap<ProofId, ProofId>)>()
+                        } else {
+                            0
+                        };
+                        guard.sync_and_reserve(
+                            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack),
+                            subdag_outer_growth,
+                        )?;
+                        let base_other_bytes =
+                            memo_bytes(memo).saturating_add(on_stack_bytes(on_stack));
+                        let outer_map_bytes = subdag_maps.capacity()
+                            * std::mem::size_of::<(usize, HashMap<ProofId, ProofId>)>();
+                        let other_subdag_bytes: usize = subdag_maps
+                            .iter()
+                            .filter(|&(&ptr, _)| ptr != Arc::as_ptr(&src) as usize)
+                            .map(|(_, m)| m.capacity() * std::mem::size_of::<(ProofId, ProofId)>())
+                            .sum();
                         let map = subdag_maps.entry(Arc::as_ptr(&src) as usize).or_default();
                         let mut lv = HashSet::new();
-                        if let Some(pid) =
-                            copy_subdag_into(&src, src_id, dag, map, &mut lv, self.ctl)?
-                        {
+                        let mut reserve_fn =
+                            |cur_dag: &ProofDag,
+                             cur_map: &HashMap<ProofId, ProofId>,
+                             add_bytes: usize| {
+                                let cur_bytes = cur_dag
+                                    .estimated_bytes()
+                                    .saturating_add(base_other_bytes)
+                                    .saturating_add(outer_map_bytes)
+                                    .saturating_add(other_subdag_bytes)
+                                    .saturating_add(
+                                        cur_map.capacity()
+                                            * std::mem::size_of::<(ProofId, ProofId)>(),
+                                    );
+                                guard.sync_and_reserve(cur_bytes, add_bytes)
+                            };
+                        if let Some(pid) = crate::proof::copy_subdag_into_budgeted(
+                            &src,
+                            src_id,
+                            dag,
+                            map,
+                            &mut lv,
+                            self.ctl,
+                            &mut reserve_fn,
+                        )? {
                             found = Some((pid, exact_plies));
                         }
                     }
@@ -3463,10 +3567,23 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             if found.is_none() {
                 for mv in self.ordered_or_proof_candidates(board, rem) {
                     let undo = board.make_move(mv);
-                    let sub =
-                        self.extract_rec(board, false, rem_c, dag, memo, subdag_maps, on_stack);
+                    let sub = self.extract_rec(
+                        board,
+                        false,
+                        rem_c,
+                        dag,
+                        memo,
+                        subdag_maps,
+                        on_stack,
+                        guard,
+                    );
                     board.unmake_move(mv, undo);
                     if let Some((cid, cp)) = sub? {
+                        let add_bytes = dag_node_growth_bytes(dag);
+                        guard.sync_and_reserve(
+                            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack),
+                            add_bytes,
+                        )?;
                         found = Some((dag.add_attack(mv, cid), 1 + cp));
                         break;
                     }
@@ -3487,10 +3604,23 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 if res.pn == 0 {
                     for mv in self.ordered_or_proof_candidates(board, rem) {
                         let undo = board.make_move(mv);
-                        let sub =
-                            self.extract_rec(board, false, rem_c, dag, memo, subdag_maps, on_stack);
+                        let sub = self.extract_rec(
+                            board,
+                            false,
+                            rem_c,
+                            dag,
+                            memo,
+                            subdag_maps,
+                            on_stack,
+                            guard,
+                        );
                         board.unmake_move(mv, undo);
                         if let Some((cid, cp)) = sub? {
+                            let add_bytes = dag_node_growth_bytes(dag);
+                            guard.sync_and_reserve(
+                                extraction_footprint_bytes(dag, memo, subdag_maps, on_stack),
+                                add_bytes,
+                            )?;
                             found = Some((dag.add_attack(mv, cid), 1 + cp));
                             break;
                         }
@@ -3502,6 +3632,14 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
 
         on_stack.remove(&key);
         if let Ok(Some((pid, plies))) = out {
+            if !memo.contains_key(&key) && memo.len() == memo.capacity() {
+                let memo_growth = memo.capacity().max(4)
+                    * std::mem::size_of::<(ExactBoardKey, (ProofId, usize))>();
+                guard.sync_and_reserve(
+                    extraction_footprint_bytes(dag, memo, subdag_maps, on_stack),
+                    memo_growth,
+                )?;
+            }
             memo.entry(key)
                 .and_modify(|cur| {
                     if plies < cur.1 {
@@ -3512,6 +3650,81 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         }
         out
     }
+}
+
+struct ExtractMemGuard {
+    mem_budget: Option<Arc<SharedMemBudget>>,
+    reserved_bytes: usize,
+}
+
+impl ExtractMemGuard {
+    fn new(mem_budget: Option<Arc<SharedMemBudget>>) -> Self {
+        Self {
+            mem_budget,
+            reserved_bytes: 0,
+        }
+    }
+
+    fn sync_and_reserve(
+        &mut self,
+        current_bytes: usize,
+        additional_bytes: usize,
+    ) -> Result<(), StopReason> {
+        let needed = current_bytes.saturating_add(additional_bytes);
+        if needed > self.reserved_bytes {
+            let delta = needed - self.reserved_bytes;
+            if let Some(ref mb) = self.mem_budget {
+                if !mb.try_reserve(delta) {
+                    return Err(StopReason::MemoryBudget);
+                }
+            }
+            self.reserved_bytes = needed;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ExtractMemGuard {
+    fn drop(&mut self) {
+        if let Some(ref mb) = self.mem_budget {
+            mb.release(self.reserved_bytes);
+        }
+    }
+}
+
+fn dag_node_growth_bytes(dag: &ProofDag) -> usize {
+    if dag.nodes.len() == dag.nodes.capacity() {
+        dag.nodes.capacity().max(4) * std::mem::size_of::<crate::proof::ProofDagNode>()
+    } else {
+        std::mem::size_of::<crate::proof::ProofDagNode>()
+    }
+}
+
+fn memo_bytes(memo: &HashMap<ExactBoardKey, (ProofId, usize)>) -> usize {
+    memo.capacity() * std::mem::size_of::<(ExactBoardKey, (ProofId, usize))>()
+}
+
+fn on_stack_bytes(on_stack: &HashSet<ExactBoardKey>) -> usize {
+    on_stack.capacity() * std::mem::size_of::<ExactBoardKey>()
+}
+
+fn extraction_footprint_bytes(
+    dag: &ProofDag,
+    memo: &HashMap<ExactBoardKey, (ProofId, usize)>,
+    subdag_maps: &HashMap<usize, HashMap<ProofId, ProofId>>,
+    on_stack: &HashSet<ExactBoardKey>,
+) -> usize {
+    let subdag_outer =
+        subdag_maps.capacity() * std::mem::size_of::<(usize, HashMap<ProofId, ProofId>)>();
+    let subdag_inner: usize = subdag_maps
+        .values()
+        .map(|m| m.capacity() * std::mem::size_of::<(ProofId, ProofId)>())
+        .sum();
+    dag.estimated_bytes()
+        .saturating_add(memo_bytes(memo))
+        .saturating_add(on_stack_bytes(on_stack))
+        .saturating_add(subdag_outer)
+        .saturating_add(subdag_inner)
 }
 
 pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use_guidance: bool) {
@@ -4507,6 +4720,47 @@ mod s2a_tests {
         assert!(
             found_checkless_in_tt,
             "non-root checkless leaf must retain UNBOUNDED disproof in BoundedTt"
+        );
+    }
+
+    #[test]
+    fn grow_in_place_reserves_transient_reallocation_peak_and_caps_at_limit() {
+        let init_bytes = INITIAL_TT_CLUSTERS * CLUSTER_BYTES;
+        let max_clusters = INITIAL_TT_CLUSTERS * 2;
+        // Net increment for doubling is `init_bytes` (total 2 * init_bytes),
+        // but transient coexistence peak during `try_reserve_exact` is `3 * init_bytes`.
+        let net_only_limit = init_bytes * 2;
+        let mb_tight = Arc::new(SharedMemBudget::new(init_bytes, net_only_limit));
+        {
+            let mut tt =
+                BoundedTt::with_clusters_and_budget(max_clusters, Some(Arc::clone(&mb_tight)));
+            tt.grow_in_place();
+            assert_eq!(
+                tt.clusters.len(),
+                INITIAL_TT_CLUSTERS,
+                "grow_in_place must NOT grow when transient old+new peak exceeds limit"
+            );
+            assert!(mb_tight.peak_bytes() <= net_only_limit);
+        }
+
+        // With `3 * init_bytes` allowed, doubling succeeds, `peak_bytes()` records
+        // `3 * init_bytes`, and live `used_bytes` settles at `2 * init_bytes` (then 0 on Drop).
+        let peak_limit = init_bytes * 3;
+        let mb_ok = Arc::new(SharedMemBudget::new(init_bytes, peak_limit));
+        {
+            let mut tt =
+                BoundedTt::with_clusters_and_budget(max_clusters, Some(Arc::clone(&mb_ok)));
+            tt.grow_in_place();
+            assert_eq!(tt.clusters.len(), max_clusters);
+            assert_eq!(mb_ok.peak_bytes(), peak_limit);
+            assert_eq!(
+                mb_ok.used_bytes.load(std::sync::atomic::Ordering::Acquire),
+                init_bytes * 2
+            );
+        }
+        assert_eq!(
+            mb_ok.used_bytes.load(std::sync::atomic::Ordering::Acquire),
+            0
         );
     }
 }

@@ -15,6 +15,8 @@ use crate::proof::{
 };
 use crate::solver::verify_pv_for;
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -233,6 +235,8 @@ pub struct SharedBounds {
     proofs: HashMap<ExactBoardKey, IndexedProof>,
     use_dominance: bool,
     transferred: Vec<TransferredDisproof>,
+    mem_budget: Option<Arc<shortest_tt::SharedMemBudget>>,
+    reserved_bytes: usize,
 }
 
 impl SharedBounds {
@@ -244,6 +248,8 @@ impl SharedBounds {
             proofs: HashMap::new(),
             use_dominance,
             transferred: Vec::new(),
+            mem_budget: None,
+            reserved_bytes: 0,
         }
     }
 
@@ -370,6 +376,20 @@ impl SharedBounds {
         })
     }
 
+    fn ensure_budget_for_growth(&mut self, extra_bytes: usize) -> bool {
+        let target = self.own_estimated_bytes().saturating_add(extra_bytes);
+        if target > self.reserved_bytes {
+            let delta = target - self.reserved_bytes;
+            if let Some(ref mb) = self.mem_budget {
+                if !mb.try_reserve(delta) {
+                    return false;
+                }
+            }
+            self.reserved_bytes = target;
+        }
+        true
+    }
+
     fn record_disproof(&mut self, board: &Board, dlen: MateLen) {
         self.record_disproof_with_priority(board, dlen, true);
     }
@@ -383,11 +403,20 @@ impl SharedBounds {
             return;
         }
         let key = ExactBoardKey::from_board(board);
-        if !force
-            && self.entries.len() >= Self::max_non_root_disproofs()
-            && !self.entries.contains_key(&key)
-        {
+        let is_new_entry = !self.entries.contains_key(&key);
+        if !force && self.entries.len() >= Self::max_non_root_disproofs() && is_new_entry {
             return;
+        }
+        if is_new_entry && self.mem_budget.is_some() {
+            let extra = if self.entries.len() == self.entries.capacity() {
+                self.entries.capacity().max(4) * std::mem::size_of::<(ExactBoardKey, BoundEntry)>()
+            } else {
+                std::mem::size_of::<(ExactBoardKey, BoundEntry)>()
+            };
+            if !self.ensure_budget_for_growth(extra) {
+                // Skip caching rather than exceeding the shared memory budget.
+                return;
+            }
         }
         let entry = self.entries.entry(key).or_default();
         if entry.proven_len <= dlen {
@@ -401,6 +430,36 @@ impl SharedBounds {
             let bkey = board_only_key(board);
             let atk = *board.hand(self.attacker);
             let def = *board.hand(self.attacker.opp());
+            let is_new_bkey = !self.dom.contains_key(&bkey);
+            if is_new_bkey && self.mem_budget.is_some() {
+                let extra = if self.dom.len() == self.dom.capacity() {
+                    self.dom.capacity().max(4) * std::mem::size_of::<(u64, Vec<BoundedDomEntry>)>()
+                } else {
+                    std::mem::size_of::<(u64, Vec<BoundedDomEntry>)>()
+                };
+                if !self.ensure_budget_for_growth(extra) {
+                    return;
+                }
+            }
+            if self.mem_budget.is_some() {
+                if let Some(existing_list) = self.dom.get(&bkey) {
+                    if existing_list.len() < 16
+                        && existing_list.len() == existing_list.capacity()
+                        && !existing_list.iter().any(|existing| {
+                            existing.turn == board.turn
+                                && existing.squares == board.squares
+                                && existing.atk == atk
+                                && existing.def == def
+                        })
+                    {
+                        let extra = existing_list.capacity().max(4)
+                            * std::mem::size_of::<BoundedDomEntry>();
+                        if !self.ensure_budget_for_growth(extra) {
+                            return;
+                        }
+                    }
+                }
+            }
             let list = self.dom.entry(bkey).or_default();
             if list.len() < 16 {
                 for existing in list.iter_mut() {
@@ -435,6 +494,16 @@ impl SharedBounds {
         if plen.is_unbounded() {
             return;
         }
+        if !self.entries.contains_key(&key) && self.mem_budget.is_some() {
+            let extra = if self.entries.len() == self.entries.capacity() {
+                self.entries.capacity().max(4) * std::mem::size_of::<(ExactBoardKey, BoundEntry)>()
+            } else {
+                std::mem::size_of::<(ExactBoardKey, BoundEntry)>()
+            };
+            if !self.ensure_budget_for_growth(extra) {
+                return;
+            }
+        }
         let entry = self.entries.entry(key).or_default();
         if plen <= entry.disproven_len {
             return;
@@ -443,6 +512,17 @@ impl SharedBounds {
             entry.proven_len = plen;
         }
         if let (Some(p), Some((dag, proof_id, attack_move))) = (plen.plies(), dag) {
+            if !self.proofs.contains_key(&key) && self.mem_budget.is_some() {
+                let extra = if self.proofs.len() == self.proofs.capacity() {
+                    self.proofs.capacity().max(4)
+                        * std::mem::size_of::<(ExactBoardKey, IndexedProof)>()
+                } else {
+                    std::mem::size_of::<(ExactBoardKey, IndexedProof)>()
+                };
+                if !self.ensure_budget_for_growth(extra) {
+                    return;
+                }
+            }
             self.proofs
                 .entry(key)
                 .and_modify(|cur| {
@@ -538,22 +618,41 @@ impl SharedBounds {
     /// clones of indexed proofs, while leaving `entries`/`dom`/`transferred`
     /// empty because worker `BoundedTt` tables are seeded directly from the
     /// parent `SharedBounds`.
-    pub(super) fn clone_for_worker(&self, include_proofs: bool) -> Self {
-        Self {
+    fn clone_for_worker(
+        &self,
+        include_proofs: bool,
+        mem_budget: Option<Arc<shortest_tt::SharedMemBudget>>,
+    ) -> Result<Self, StopReason> {
+        let proofs = if include_proofs {
+            let map_bytes = self.proofs_map_bytes();
+            if let Some(ref mb) = mem_budget {
+                if !mb.try_reserve(map_bytes) {
+                    return Err(StopReason::MemoryBudget);
+                }
+            }
+            self.proofs.clone()
+        } else {
+            HashMap::new()
+        };
+        let reserved_bytes =
+            proofs.capacity() * std::mem::size_of::<(ExactBoardKey, IndexedProof)>();
+        Ok(Self {
             attacker: self.attacker,
             entries: HashMap::new(),
             dom: HashMap::new(),
-            proofs: if include_proofs {
-                self.proofs.clone()
-            } else {
-                HashMap::new()
-            },
+            proofs,
             use_dominance: self.use_dominance,
             transferred: Vec::new(),
-        }
+            mem_budget,
+            reserved_bytes,
+        })
     }
 
-    pub(crate) fn estimated_bytes(&self) -> usize {
+    pub(super) fn proofs_map_bytes(&self) -> usize {
+        self.proofs.capacity() * std::mem::size_of::<(ExactBoardKey, IndexedProof)>()
+    }
+
+    pub(crate) fn own_estimated_bytes(&self) -> usize {
         let entries_bytes =
             self.entries.capacity() * std::mem::size_of::<(ExactBoardKey, BoundEntry)>();
         let dom_outer = self.dom.capacity() * std::mem::size_of::<(u64, Vec<BoundedDomEntry>)>();
@@ -562,8 +661,17 @@ impl SharedBounds {
             .values()
             .map(|v| v.capacity() * std::mem::size_of::<BoundedDomEntry>())
             .sum();
-        let proofs_map =
-            self.proofs.capacity() * std::mem::size_of::<(ExactBoardKey, IndexedProof)>();
+        let proofs_map = self.proofs_map_bytes();
+        let transferred_bytes =
+            self.transferred.capacity() * std::mem::size_of::<TransferredDisproof>();
+        entries_bytes
+            .saturating_add(dom_outer)
+            .saturating_add(dom_inner)
+            .saturating_add(proofs_map)
+            .saturating_add(transferred_bytes)
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
         let mut seen_dags: HashSet<usize> = HashSet::new();
         let mut proofs_dags = 0usize;
         for ip in self.proofs.values() {
@@ -572,14 +680,15 @@ impl SharedBounds {
                 proofs_dags = proofs_dags.saturating_add(ip.dag.estimated_bytes());
             }
         }
-        let transferred_bytes =
-            self.transferred.capacity() * std::mem::size_of::<TransferredDisproof>();
-        entries_bytes
-            .saturating_add(dom_outer)
-            .saturating_add(dom_inner)
-            .saturating_add(proofs_map)
-            .saturating_add(proofs_dags)
-            .saturating_add(transferred_bytes)
+        self.own_estimated_bytes().saturating_add(proofs_dags)
+    }
+}
+
+impl Drop for SharedBounds {
+    fn drop(&mut self) {
+        if let Some(ref mb) = self.mem_budget {
+            mb.release(self.reserved_bytes);
+        }
     }
 }
 
@@ -1902,6 +2011,8 @@ struct ParConfig {
     inject_panic_worker: Option<usize>,
     #[cfg(test)]
     observed_cancel: Option<&'static AtomicBool>,
+    #[cfg(test)]
+    observed_peak_bytes: Option<&'static AtomicUsize>,
 }
 
 impl ParConfig {
@@ -1916,6 +2027,8 @@ impl ParConfig {
             inject_panic_worker: None,
             #[cfg(test)]
             observed_cancel: None,
+            #[cfg(test)]
+            observed_peak_bytes: None,
         }
     }
 }
@@ -2139,12 +2252,33 @@ fn run_root_parallel_disproof(
                             saw_unclean: true,
                         };
                     }
+                    let mut worker_bounds = match bounds.clone_for_worker(
+                        worker_guidance,
+                        Some(Arc::clone(&worker_mem)),
+                    ) {
+                        Ok(wb) => wb,
+                        Err(reason) => {
+                            cancel_ref.store(true, Ordering::Release);
+                            return WorkerSummary {
+                                visits: 0,
+                                max_nodes: 0,
+                                proof_reuse_hits: 0,
+                                disproof_reuse_hits: 0,
+                                ctl_nodes: 0,
+                                ctl_stop: Some(reason),
+                                extract_nodes: 0,
+                                extract_stop: None,
+                                clean_disproven: 0,
+                                saw_hd: false,
+                                saw_unclean: true,
+                            };
+                        }
+                    };
                     let mut worker_tt = shortest_tt::BoundedTt::with_clusters_and_budget(
                         effective_clusters,
                         Some(Arc::clone(&worker_mem)),
                     );
                     shortest_tt::seed_bounds_into_tt(bounds, &mut worker_tt, worker_guidance);
-                    let mut worker_bounds = bounds.clone_for_worker(worker_guidance);
                     let mut worker_ctl = worker_ctl_seed;
 
                     let mut visits = 0u64;
@@ -2361,6 +2495,10 @@ fn run_root_parallel_disproof(
     #[cfg(test)]
     if let Some(obs) = par_cfg.observed_cancel {
         obs.store(cancel.load(Ordering::Acquire), Ordering::Release);
+    }
+    #[cfg(test)]
+    if let Some(obs_peak) = par_cfg.observed_peak_bytes {
+        obs_peak.store(mem_budget.peak_bytes(), Ordering::Release);
     }
 
     if panicked.load(Ordering::Acquire) {
@@ -4034,6 +4172,7 @@ mod tests {
                 max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
+                observed_peak_bytes: None,
             },
         );
 
@@ -4055,6 +4194,7 @@ mod tests {
                 max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
+                observed_peak_bytes: None,
             },
         );
 
@@ -4119,6 +4259,7 @@ mod tests {
                 max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
+                observed_peak_bytes: None,
             },
         );
         match out {
@@ -4179,6 +4320,7 @@ mod tests {
                 max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: Some(1),
                 observed_cancel: Some(&OBSERVED_CANCEL),
+                observed_peak_bytes: None,
             },
         );
 
@@ -4208,13 +4350,77 @@ mod tests {
         }
     }
 
+    fn seed_other_root_moves_disproven(
+        board: &Board,
+        attacker: Color,
+        rem_c: MateLen,
+        keep_mv: Move,
+        tt: &mut shortest_tt::BoundedTt,
+    ) -> usize {
+        let mut moves = checking_moves(board);
+        order_checking_moves(board, &mut moves);
+        let mut seeded = 0usize;
+        for mv in moves {
+            if mv == keep_mv {
+                continue;
+            }
+            let child = board.apply(mv);
+            let atk_bits = crate::tt_dfpn::pack_hand(child.hand(attacker));
+            let def_bits = crate::tt_dfpn::pack_hand(child.hand(attacker.opp()));
+            tt.store(
+                child.board_hash,
+                child.board_hash2,
+                false,
+                atk_bits,
+                def_bits,
+                INF,
+                0,
+                rem_c,
+                MateLen::UNBOUNDED_PLUS_1,
+                rem_c,
+                1,
+                None,
+                false,
+            );
+            seeded += 1;
+        }
+        seeded
+    }
+
     #[test]
     fn root_parallel_unknown_branch_demotes_to_incomplete_without_root_disproof() {
         let z076 =
             Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
-        let parent_tt = shortest_tt::BoundedTt::with_clusters(256);
+        let mut parent_tt = shortest_tt::BoundedTt::with_clusters(256);
+        let mut moves = checking_moves(&z076);
+        order_checking_moves(&z076, &mut moves);
+        let hard_mv = moves
+            .iter()
+            .copied()
+            .find(|&mv| {
+                let mut tt_p = shortest_tt::BoundedTt::with_clusters(64);
+                let mut b_p = SharedBounds::new(Color::Black, true);
+                let mut c_p = Control::new(None, None, Some(10));
+                let mut s_p = shortest_tt::BoundedTtDfpn::new(&mut tt_p, &mut b_p, false, &mut c_p);
+                let r = s_p.solve_with_root_ancestor(
+                    z076.hash,
+                    &z076.apply(mv),
+                    false,
+                    MateLen::from_plies(6),
+                );
+                r.stop_reason == Some(StopReason::NodeBudget)
+            })
+            .expect("z076 must have a branch that exceeds 10 nodes at rem=7");
+        // Fix all branches except `hard_mv` as already disproven in `parent_tt`.
+        seed_other_root_moves_disproven(
+            &z076,
+            Color::Black,
+            MateLen::from_plies(6),
+            hard_mv,
+            &mut parent_tt,
+        );
         let bounds = SharedBounds::new(Color::Black, true);
-        let mut ctl = Control::new(None, None, Some(150));
+        let mut ctl = Control::new(None, None, Some(10));
         let mut stats = ShortestStats::default();
         let outcome = run_root_parallel_disproof(
             &z076,
@@ -4231,6 +4437,7 @@ mod tests {
                 max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
+                observed_peak_bytes: None,
             },
             &mut ctl,
             &mut stats,
@@ -4262,9 +4469,44 @@ mod tests {
         // Black Knights on 4h/3h protecting 5f/4f.
         // R4f-5f -> K5e-4e -> R5f-4f -> K4e-5e cycles back to root_hash (`dn==0, hd==true`),
         // while R4f-4e -> K5e-4e is an UNBOUNDED non-hd disproof (`dn==0, hd==false`).
-        // Mixing `hd==true` with `dn==0` must NEVER return DisprovenClean or record root disproof.
+        // Fix the non-hd branch as already disproven in `parent_tt` so ONLY the `hd` branch
+        // remains pending, and verify `HistoryDependentFallback` without root disproof.
         let board = Board::from_sfen("9/9/9/3pppp2/3pk1p2/3p1Rp2/9/5NN2/9 b - 1").unwrap();
-        let parent_tt = shortest_tt::BoundedTt::with_clusters(256);
+        let mut parent_tt = shortest_tt::BoundedTt::with_clusters(256);
+        let moves = checking_moves(&board);
+        assert_eq!(moves.len(), 2);
+        // Identify the `hd == true` move deterministically and pre-seed the other.
+        let hd_mv = moves
+            .iter()
+            .copied()
+            .find(|&mv| {
+                let mut tt_probe = shortest_tt::BoundedTt::with_clusters(64);
+                let mut b_probe = SharedBounds::new(Color::Black, true);
+                let mut c_probe = Control::new(None, None, Some(50_000));
+                let mut s_probe = shortest_tt::BoundedTtDfpn::new(
+                    &mut tt_probe,
+                    &mut b_probe,
+                    false,
+                    &mut c_probe,
+                );
+                let r = s_probe.solve_with_root_ancestor(
+                    board.hash,
+                    &board.apply(mv),
+                    false,
+                    MateLen::from_plies(6),
+                );
+                r.dn == 0 && r.hd
+            })
+            .expect("expected an hd==true checking move");
+        let seeded = seed_other_root_moves_disproven(
+            &board,
+            Color::Black,
+            MateLen::from_plies(6),
+            hd_mv,
+            &mut parent_tt,
+        );
+        assert_eq!(seeded, 1);
+
         let bounds = SharedBounds::new(Color::Black, true);
         let mut ctl = Control::new(None, None, Some(200_000));
         let mut stats = ShortestStats::default();
@@ -4283,6 +4525,7 @@ mod tests {
                 max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
+                observed_peak_bytes: None,
             },
             &mut ctl,
             &mut stats,
@@ -4300,11 +4543,57 @@ mod tests {
 
     #[test]
     fn root_parallel_combined_search_and_extraction_respects_node_budget() {
+        // Use a single pending winning branch (all other root moves pre-disproven in
+        // `parent_tt`) so `run_root_parallel_disproof` runs deterministically on 1 worker.
         let z076 =
             Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
-        let parent_tt = shortest_tt::BoundedTt::with_clusters(256);
+        let mut parent_tt = shortest_tt::BoundedTt::with_clusters(256);
         let bounds = SharedBounds::new(Color::Black, true);
+        let moves = checking_moves(&z076);
+        let winning_mv = moves
+            .iter()
+            .copied()
+            .find(|&mv| {
+                let mut tt_p = shortest_tt::BoundedTt::with_clusters(256);
+                let mut b_p = SharedBounds::new(Color::Black, true);
+                let mut c_p = Control::new(None, None, Some(200_000));
+                let mut s_p = shortest_tt::BoundedTtDfpn::new(&mut tt_p, &mut b_p, false, &mut c_p);
+                let r = s_p.solve_with_root_ancestor(
+                    z076.hash,
+                    &z076.apply(mv),
+                    false,
+                    MateLen::from_plies(10),
+                );
+                r.pn == 0
+            })
+            .expect("z076 must have a winning move within 11 plies");
+        seed_other_root_moves_disproven(
+            &z076,
+            Color::Black,
+            MateLen::from_plies(10),
+            winning_mv,
+            &mut parent_tt,
+        );
 
+        // Measure deterministic search-only node count on that single pending branch.
+        let mut search_only_ctl = Control::new(None, None, None);
+        {
+            let mut tt_s = shortest_tt::BoundedTt::with_clusters(256);
+            let mut b_s = SharedBounds::new(Color::Black, true);
+            let mut s_s =
+                shortest_tt::BoundedTtDfpn::new(&mut tt_s, &mut b_s, false, &mut search_only_ctl);
+            s_s.set_seq_or_rem(MateLen::from_plies(7));
+            let r = s_s.solve_with_root_ancestor(
+                z076.hash,
+                &z076.apply(winning_mv),
+                false,
+                MateLen::from_plies(10),
+            );
+            assert_eq!(r.pn, 0);
+        }
+        let search_nodes = search_only_ctl.nodes_used();
+
+        // Measure deterministic search + extraction node count via `run_root_parallel_disproof`.
         let mut full_ctl = Control::new(None, None, None);
         let mut full_stats = ShortestStats::default();
         let full_out = run_root_parallel_disproof(
@@ -4322,15 +4611,21 @@ mod tests {
                 max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
+                observed_peak_bytes: None,
             },
             &mut full_ctl,
             &mut full_stats,
         );
         assert!(matches!(full_out, ParallelOutcome::Proven(_)));
         let full_nodes = full_ctl.nodes_used();
-        assert!(full_nodes > 20, "expected > 20 nodes, got {full_nodes}");
+        assert!(
+            full_nodes > search_nodes + 10,
+            "extraction must consume nodes beyond search ({full_nodes} vs {search_nodes})"
+        );
 
-        let tight_limit = full_nodes / 2;
+        // Set budget strictly above `search_nodes` and strictly below `full_nodes` so
+        // search succeeds and ONLY search + extraction combined exhausts the budget.
+        let tight_limit = search_nodes + (full_nodes - search_nodes) / 2;
         let mut tight_ctl = Control::new(None, None, Some(tight_limit));
         let mut tight_stats = ShortestStats::default();
         let tight_out = run_root_parallel_disproof(
@@ -4348,6 +4643,7 @@ mod tests {
                 max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
+                observed_peak_bytes: None,
             },
             &mut tight_ctl,
             &mut tight_stats,
@@ -4361,7 +4657,7 @@ mod tests {
         );
         assert!(
             tight_ctl.nodes_used() <= tight_limit + 5,
-            "total absorbed nodes ({}) must be bounded by tight_limit ({tight_limit}) + worker overshoot",
+            "total absorbed nodes ({}) must stay within tight_limit ({tight_limit}) + overshoot",
             tight_ctl.nodes_used()
         );
         assert_eq!(bounds.final_range(&z076, Color::Black).0, MateLen::MINUS_1);
@@ -4369,9 +4665,12 @@ mod tests {
 
     #[test]
     fn root_parallel_memory_budget_caps_workers_and_rejects_over_budget() {
+        static OBSERVED_PEAK: AtomicUsize = AtomicUsize::new(0);
+        OBSERVED_PEAK.store(0, Ordering::SeqCst);
+
         let z076 =
             Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
-        let parent_tt = shortest_tt::BoundedTt::with_clusters(256);
+        let mut parent_tt = shortest_tt::BoundedTt::with_clusters(256);
         let bounds = SharedBounds::new(Color::Black, true);
 
         let mut ctl = Control::new(None, None, Some(2_000_000));
@@ -4391,11 +4690,29 @@ mod tests {
                 max_total_bytes: TOTAL_PAR_MEMORY_BUDGET_BYTES,
                 inject_panic_worker: None,
                 observed_cancel: None,
+                observed_peak_bytes: Some(&OBSERVED_PEAK),
             },
             &mut ctl,
             &mut stats,
         );
         assert!(matches!(out, ParallelOutcome::Proven(_)));
+        let peak = OBSERVED_PEAK.load(Ordering::Acquire);
+        assert!(peak > 0, "peak_bytes must be tracked");
+        assert!(
+            peak <= TOTAL_PAR_MEMORY_BUDGET_BYTES,
+            "observed peak ({peak}) exceeded 512 MiB cap"
+        );
+
+        // Fix all root moves except one as disproven, then reject when over budget.
+        let mut moves = checking_moves(&z076);
+        order_checking_moves(&z076, &mut moves);
+        seed_other_root_moves_disproven(
+            &z076,
+            Color::Black,
+            MateLen::from_plies(10),
+            moves[0],
+            &mut parent_tt,
+        );
 
         let mut tight_ctl = Control::new(None, None, Some(2_000_000));
         let mut tight_stats = ShortestStats::default();
@@ -4414,6 +4731,7 @@ mod tests {
                 max_total_bytes: 1024,
                 inject_panic_worker: None,
                 observed_cancel: None,
+                observed_peak_bytes: None,
             },
             &mut tight_ctl,
             &mut tight_stats,
@@ -4422,5 +4740,52 @@ mod tests {
             tight_out,
             ParallelOutcome::Incomplete(Some(StopReason::MemoryBudget))
         ));
+        assert_eq!(bounds.final_range(&z076, Color::Black).0, MateLen::MINUS_1);
+    }
+
+    #[test]
+    fn shared_bounds_and_extraction_respect_mem_budget_atomically() {
+        let z076 =
+            Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let mut parent_bounds = SharedBounds::new(Color::Black, true);
+        // Populate parent `proofs` with a dummy entry so `proofs_map_bytes() > 0`.
+        parent_bounds.record_proven(
+            ExactBoardKey::from_board(&z076),
+            MateLen::from_plies(9),
+            Some((Arc::new(ProofDag::new()), ProofId(0), None)),
+        );
+        assert!(parent_bounds.proofs_map_bytes() > 0);
+
+        // 1. Worker proof-index clone must reserve `proofs_map_bytes()` and reject if over budget.
+        let tiny_mb = Arc::new(shortest_tt::SharedMemBudget::new(0, 16));
+        assert!(matches!(
+            parent_bounds.clone_for_worker(true, Some(Arc::clone(&tiny_mb))),
+            Err(StopReason::MemoryBudget)
+        ));
+
+        // 2. Forced `record_disproof` must skip recording (not bypass) when `mem_budget` is full.
+        let full_mb = Arc::new(shortest_tt::SharedMemBudget::new(100, 100));
+        let mut budgeted_bounds = parent_bounds
+            .clone_for_worker(false, Some(Arc::clone(&full_mb)))
+            .unwrap();
+        budgeted_bounds.record_disproof(&z076, MateLen::from_plies(5));
+        assert_eq!(
+            budgeted_bounds.disproof_entries(),
+            0,
+            "budgeted SharedBounds must not bypass SharedMemBudget even on force=true"
+        );
+
+        // 3. `ProofDag` extraction must atomically reserve and fail with MemoryBudget when full.
+        let mut tt = shortest_tt::BoundedTt::with_clusters(256);
+        let mut b_solve = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(200_000));
+        let mut solver = shortest_tt::BoundedTtDfpn::new(&mut tt, &mut b_solve, false, &mut ctl);
+        let res = solver.solve(&z076, true, MateLen::from_plies(9));
+        assert_eq!(res.pn, 0);
+        let extract_mb = Arc::new(shortest_tt::SharedMemBudget::new(0, 64));
+        solver.set_mem_budget(Arc::clone(&extract_mb));
+        let ext = solver.extract_proof_dag(&z076, MateLen::from_plies(9));
+        assert!(matches!(ext, Err(StopReason::MemoryBudget)));
+        assert!(extract_mb.peak_bytes() <= 64);
     }
 }
