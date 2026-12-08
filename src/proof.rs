@@ -1927,14 +1927,46 @@ pub(crate) fn copy_subdag_into(
 }
 
 #[inline]
-fn hash_table_growth_peak_bytes<T>(len: usize, cap: usize) -> usize {
-    if cap == 0 || len.saturating_mul(8) >= cap.saturating_mul(7) {
-        cap.max(4)
-            .saturating_mul(2)
-            .saturating_mul(std::mem::size_of::<T>())
+pub(crate) fn hash_physical_bytes<T>(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = if cap <= 3 {
+        4
+    } else {
+        cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4)
+    };
+    let elem_bytes = buckets.saturating_mul(std::mem::size_of::<T>());
+    let ctrl_and_pad = buckets
+        .saturating_add(32)
+        .saturating_add(std::mem::align_of::<T>());
+    elem_bytes.saturating_add(ctrl_and_pad)
+}
+
+#[inline]
+pub(crate) fn hash_growth_peak_bytes<T>(len: usize, cap: usize) -> usize {
+    if cap == 0 {
+        hash_physical_bytes::<T>(3)
+    } else if len >= cap {
+        let cur_buckets = if cap <= 3 {
+            4
+        } else {
+            cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4)
+        };
+        let next_buckets = cur_buckets.saturating_mul(2);
+        let elem_bytes = next_buckets.saturating_mul(std::mem::size_of::<T>());
+        let ctrl_and_pad = next_buckets
+            .saturating_add(32)
+            .saturating_add(std::mem::align_of::<T>());
+        elem_bytes.saturating_add(ctrl_and_pad)
     } else {
         0
     }
+}
+
+#[inline]
+fn hash_table_growth_peak_bytes<T>(len: usize, cap: usize) -> usize {
+    hash_growth_peak_bytes::<T>(len, cap)
 }
 
 #[inline]
