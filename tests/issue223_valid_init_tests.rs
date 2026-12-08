@@ -383,35 +383,139 @@ fn cond8_rejects_immobile_unpromoted_pieces_and_allows_promoted_or_mobile() {
     }
 }
 
-// ---- Corpus compatibility check ----
+// ---- Legacy from_sfen error format compatibility ----
 
 #[test]
-fn corpus_initial_positions_satisfy_valid_init() {
-    let path = "bench/corpus/corpus.csv";
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let mut checked = 0usize;
-    for (line_no, line) in text.lines().skip(1).enumerate() {
+fn from_sfen_preserves_legacy_piece_count_overflow_error_string() {
+    // 3 Rooks (2 on board + 1 in hand) -> Rook has PieceKind::index() == 6.
+    let err = Board::from_sfen("4k4/9/9/9/9/9/1+R7/1r7/9 b R 1").unwrap_err();
+    assert_eq!(
+        err,
+        "too many pieces of kind index 6 across board and hands (3 > 2)"
+    );
+}
+
+// ---- Corpus compatibility check ----
+
+const CORPUS_PLACEHOLDER_SFEN: &str =
+    "（利用条件未確認のため配布物に含めない。ローカル台帳に保管）";
+const EXPECTED_CORPUS_TOTAL_ROWS: usize = 241;
+const EXPECTED_CORPUS_PUBLIC_SFEN_ROWS: usize = 31;
+const EXPECTED_CORPUS_PLACEHOLDER_ROWS: usize = 210;
+
+fn verify_corpus_text(
+    text: &str,
+    expected_total: usize,
+    expected_sfens: usize,
+) -> Result<(usize, usize), String> {
+    let mut lines = text.lines();
+    let header_line = lines
+        .next()
+        .ok_or_else(|| "corpus CSV is empty (missing header)".to_string())?;
+    let headers: Vec<&str> = header_line.split(',').collect();
+    let expected_cols = headers.len();
+    let sfen_col = headers
+        .iter()
+        .position(|h| h.trim() == "sfen")
+        .ok_or_else(|| "corpus CSV header missing 'sfen' column".to_string())?;
+
+    let mut total_rows = 0usize;
+    let mut checked_sfens = 0usize;
+    let mut placeholder_rows = 0usize;
+
+    for (idx, line) in lines.enumerate() {
+        let line_no = idx + 2;
         if line.trim().is_empty() {
             continue;
         }
-        // Extract the SFEN field (3rd column in corpus.csv: id,name,sfen,... or similar).
-        // Parse minimally by locating the field containing 8 slashes.
-        let Some(sfen) = line.split(',').find(|col| col.matches('/').count() == 8) else {
+        total_rows += 1;
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() != expected_cols {
+            return Err(format!(
+                "corpus row {line_no} has {} columns, expected {expected_cols}",
+                cols.len()
+            ));
+        }
+        let sfen = cols[sfen_col].trim().trim_matches('"');
+        if sfen == CORPUS_PLACEHOLDER_SFEN {
+            placeholder_rows += 1;
             continue;
-        };
-        let sfen = sfen.trim().trim_matches('"');
-        let parsed = Board::from_sfen(sfen).unwrap_or_else(|e| {
-            panic!("corpus row {} failed from_sfen: {e}", line_no + 2);
-        });
+        }
+        if sfen.matches('/').count() != 8 {
+            return Err(format!(
+                "corpus row {line_no} has unextractable SFEN cell: {sfen:?}"
+            ));
+        }
+        let parsed =
+            Board::from_sfen(sfen).map_err(|e| format!("corpus row {line_no} from_sfen: {e}"))?;
         let attacker = parsed.turn;
-        let b =
-            Board::from_sfen_init(sfen, attacker, DefenderHandMode::Explicit).unwrap_or_else(|e| {
-                panic!("corpus row {} failed ValidInit: {e}", line_no + 2);
-            });
-        assert_eq!(b.validate_init(attacker), Ok(()));
-        checked += 1;
+        let b = Board::from_sfen_init(sfen, attacker, DefenderHandMode::Explicit)
+            .map_err(|e| format!("corpus row {line_no} ValidInit: {e}"))?;
+        if let Err(e) = b.validate_init(attacker) {
+            return Err(format!("corpus row {line_no} validate_init: {e}"));
+        }
+        checked_sfens += 1;
     }
-    assert!(checked > 0, "expected at least one corpus position");
+
+    if total_rows != expected_total {
+        return Err(format!(
+            "corpus row count mismatch: got {total_rows}, expected {expected_total}"
+        ));
+    }
+    if checked_sfens != expected_sfens {
+        return Err(format!(
+            "corpus verified SFEN count mismatch: got {checked_sfens}, expected {expected_sfens}"
+        ));
+    }
+    if checked_sfens + placeholder_rows != total_rows {
+        return Err(format!(
+            "corpus accounting mismatch: {checked_sfens} + {placeholder_rows} != {total_rows}"
+        ));
+    }
+    Ok((checked_sfens, placeholder_rows))
+}
+
+fn verify_corpus_file(
+    path: &std::path::Path,
+    expected_total: usize,
+    expected_sfens: usize,
+) -> Result<(usize, usize), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read corpus at {}: {e}", path.display()))?;
+    verify_corpus_text(&text, expected_total, expected_sfens)
+}
+
+#[test]
+fn corpus_initial_positions_satisfy_valid_init() {
+    let path = std::path::Path::new("bench/corpus/corpus.csv");
+    let (checked, placeholders) = verify_corpus_file(
+        path,
+        EXPECTED_CORPUS_TOTAL_ROWS,
+        EXPECTED_CORPUS_PUBLIC_SFEN_ROWS,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(checked, EXPECTED_CORPUS_PUBLIC_SFEN_ROWS);
+    assert_eq!(placeholders, EXPECTED_CORPUS_PLACEHOLDER_ROWS);
+    assert_eq!(checked + placeholders, EXPECTED_CORPUS_TOTAL_ROWS);
+}
+
+#[test]
+fn corpus_check_fails_when_unreadable_malformed_or_short_count() {
+    // 1. Unreadable corpus file must fail (never return Ok).
+    let missing = verify_corpus_file(
+        std::path::Path::new("bench/corpus/nonexistent_corpus.csv"),
+        EXPECTED_CORPUS_TOTAL_ROWS,
+        EXPECTED_CORPUS_PUBLIC_SFEN_ROWS,
+    );
+    assert!(missing.is_err(), "missing corpus file must fail");
+
+    // 2. Row with unextractable SFEN must fail (never be silently skipped).
+    let unextractable_csv = "id,sfen\n1,not_a_valid_sfen\n";
+    let bad_sfen = verify_corpus_text(unextractable_csv, 1, 1);
+    assert!(bad_sfen.is_err(), "unextractable SFEN row must fail");
+
+    // 3. Short verified count must fail against expected corpus count.
+    let short_csv = "id,sfen\n1,4k4/9/4P4/9/9/9/9/9/4K4 b G 1\n";
+    let short = verify_corpus_text(short_csv, 2, 2);
+    assert!(short.is_err(), "short corpus count must fail");
 }

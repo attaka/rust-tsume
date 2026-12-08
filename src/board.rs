@@ -360,8 +360,14 @@ fn sfen_hand_mentions_color(hand_field: &str, color: Color) -> bool {
 
 fn validate_material(board: &Board) -> Result<(), String> {
     let (board_counts, kings, _) = board_piece_counts_and_kings(board);
-    check_total_piece_counts(&board_counts, &board.hand_black, &board.hand_white)
-        .map_err(|e| e.to_string())?;
+    if let Err(InitValidationError::PieceCountExceeded { kind, total, max }) =
+        check_total_piece_counts(&board_counts, &board.hand_black, &board.hand_white)
+    {
+        return Err(format!(
+            "too many pieces of kind index {} across board and hands ({total} > {max})",
+            kind.to_piece_kind().index()
+        ));
+    }
     if kings[0] > 1 || kings[1] > 1 {
         return Err("more than one king for one side".to_string());
     }
