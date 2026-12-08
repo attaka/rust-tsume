@@ -569,12 +569,16 @@ fn tt_search_depth_limit_corpus_differential_audit() {
                 "ILLEGAL TRANSITION on {name} at limit={}: {base_lbl} -> {got_lbl}",
                 audit.limit
             );
+            let any_depth_limited = got.raw.depth_limited || got.reprove_depth_limited;
             if got_lbl != base_lbl {
                 let entry = format!(
-                    "{name}: {base_lbl} -> {got_lbl} (base_max_depth={}, lim_max_depth={}, depth_limited={})",
-                    base.raw.max_depth, got.raw.max_depth, got.raw.depth_limited
+                    "{name}: {base_lbl} -> {got_lbl} (base_max_depth={}, lim_max_depth={}, depth_limited={}, reprove_depth_limited={})",
+                    base.raw.max_depth,
+                    got.raw.max_depth,
+                    got.raw.depth_limited,
+                    got.reprove_depth_limited
                 );
-                if got.raw.depth_limited {
+                if any_depth_limited {
                     audit.depth_limited_diffs.push(entry);
                 } else {
                     audit.non_depth_limited_diffs.push(entry);

@@ -1110,6 +1110,10 @@ pub struct TtVerifiedStats {
     /// is **not** a verdict; `verdict` is the only determination in
     /// this struct.
     pub raw: TtSearchStats,
+    /// True if on-demand re-proving inside `extract_proof_dag` hit the
+    /// recursion depth limit during certification. Diagnostic data only;
+    /// it does not alter the verified verdict.
+    pub reprove_depth_limited: bool,
     /// Single-pass strict verification witness (`upper_bound`, `pv`) produced
     /// during `certify_raw` for `TtVerifiedVerdict::Mate`, avoiding redundant
     /// re-traversal of the exact same `ProofDag` in `DfpnSolver::solve_inner_tt`.
@@ -1509,6 +1513,7 @@ impl TtSolver {
         raw: TtSearchStats,
         ctl: &mut Control,
     ) -> Result<TtVerifiedStats, StopReason> {
+        self.reprove_depth_limited = false;
         let (verdict, verified_proof) = match raw.verdict {
             TtRawVerdict::Mate => match self.extract_proof_dag(board, ctl)? {
                 Some((dag, _root_id)) => match crate::proof::verify_proof_dag_strict(
@@ -1533,6 +1538,7 @@ impl TtSolver {
         Ok(TtVerifiedStats {
             verdict,
             raw,
+            reprove_depth_limited: self.reprove_depth_limited,
             verified_proof,
         })
     }
@@ -3992,21 +3998,21 @@ mod tests {
             "expected at least one NoMate case to trigger child-node truncation at positive limit"
         );
 
-        // Pre-seeded non-terminal TT entries on both root and truncated child must remain
-        // completely untouched when a positive-limit child truncation occurs (tested directly via
-        // `search_node` without clearing TT), and reusing that exact TT after restoring the limit
-        // must match the fresh-TT Mate verdict.
+        // Pre-seeded non-terminal TT entries on both root and EVERY checking-move child must
+        // remain completely untouched when a positive-limit child truncation occurs (tested
+        // directly via `search_node` without clearing TT), and reusing that exact TT after
+        // restoring the limit must match the fresh-TT Mate verdict.
+        // Seeding candidate 0 with the strictly smallest pn (`pn=2`) while seeding every other
+        // candidate `i >= 1` with larger unique `(pn=10+i, dn=20+i)` guarantees both that
+        // candidate 0 is the child actually selected and truncated at depth 1 and that no other
+        // candidate's TT entry is modified either.
         let z010 =
             Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
                 .unwrap();
-        let first_check = checking_moves(&z010)
-            .into_iter()
-            .next()
-            .expect("z010 must have checking moves");
-        let mut child_board = z010.clone();
-        child_board.make_move(first_check);
+        let checks = checking_moves(&z010);
+        assert!(!checks.is_empty(), "z010 must have checking moves");
 
-        let mut solver = TtSolver::with_clusters_for_test(64);
+        let mut solver = TtSolver::with_clusters_for_test(256);
         solver.configure(true, true, 500_000, None, None);
         let root_ha = pack_hand(z010.hand(z010.turn));
         let root_hd = pack_hand(z010.hand(z010.turn.opp()));
@@ -4023,21 +4029,42 @@ mod tests {
             false,
             false,
         );
-        let child_ha = pack_hand(child_board.hand(z010.turn));
-        let child_hd = pack_hand(child_board.hand(z010.turn.opp()));
-        solver.tt.store(
-            child_board.board_hash,
-            child_board.board_hash2,
-            false,
-            child_ha,
-            child_hd,
-            13,
-            17,
-            1,
-            None,
-            false,
-            false,
-        );
+
+        let mut seeded_children: Vec<(Move, Board, u32, u32)> = Vec::with_capacity(checks.len());
+        for (i, mv) in checks.into_iter().enumerate() {
+            let mut child_board = z010.clone();
+            child_board.make_move(mv);
+            let (seed_pn, seed_dn) = if i == 0 {
+                (2u32, 100u32)
+            } else {
+                (10u32 + i as u32, 20u32 + i as u32)
+            };
+            let child_ha = pack_hand(child_board.hand(z010.turn));
+            let child_hd = pack_hand(child_board.hand(z010.turn.opp()));
+            solver.tt.store(
+                child_board.board_hash,
+                child_board.board_hash2,
+                false,
+                child_ha,
+                child_hd,
+                seed_pn,
+                seed_dn,
+                1,
+                None,
+                false,
+                false,
+            );
+            seeded_children.push((mv, child_board, seed_pn, seed_dn));
+        }
+        for (mv, child_board, seed_pn, seed_dn) in &seeded_children {
+            assert!(
+                matches!(
+                    solver.tt.lookup(child_board, z010.turn, false, false),
+                    LookupHit::Exact { pn, dn, .. } if pn == *seed_pn && dn == *seed_dn
+                ),
+                "precondition: seeded child {mv:?} must be retrievable before depth-limited search"
+            );
+        }
 
         solver.set_max_search_depth(1);
         solver.attacker_color = z010.turn;
@@ -4061,13 +4088,15 @@ mod tests {
             ),
             "pre-seeded root TT entry was modified during depth-limited unwind"
         );
-        assert!(
-            matches!(
-                solver.tt.lookup(&child_board, z010.turn, false, false),
-                LookupHit::Exact { pn: 13, dn: 17, .. }
-            ),
-            "pre-seeded child TT entry was modified during depth-limited truncation"
-        );
+        for (mv, child_board, seed_pn, seed_dn) in &seeded_children {
+            assert!(
+                matches!(
+                    solver.tt.lookup(child_board, z010.turn, false, false),
+                    LookupHit::Exact { pn, dn, .. } if pn == *seed_pn && dn == *seed_dn
+                ),
+                "pre-seeded child TT entry for {mv:?} was modified during depth-limited truncation"
+            );
+        }
 
         // Resume with the exact same TT (no clear) after restoring the default depth limit.
         solver.set_max_search_depth(DEFAULT_MAX_SEARCH_DEPTH);
@@ -4128,17 +4157,37 @@ mod tests {
         assert!(solver.child_arena.is_empty());
         assert!(solver.path.is_empty());
 
+        // `certify_raw` must surface `reprove_depth_limited` on `TtVerifiedStats` while
+        // downgrading to `Unknown` even though the raw search itself was not depth-limited.
+        let mut ctl_cert = Control::new(None, None, Some(2_000_000));
+        let cert_limited = solver
+            .certify_raw(&z010, raw.clone(), &mut ctl_cert)
+            .expect("depth-limited certify_raw must not raise StopReason");
+        assert!(matches!(cert_limited.verdict, TtVerifiedVerdict::Unknown));
+        assert!(!cert_limited.raw.depth_limited);
+        assert!(
+            cert_limited.reprove_depth_limited,
+            "TtVerifiedStats must surface reprove_depth_limited when extraction hits depth limit"
+        );
+
         // The exact same position and solver must succeed in proof extraction once the depth
-        // limit is restored to a sufficient bound.
+        // limit is restored to a sufficient bound, resetting `reprove_depth_limited` to false.
         solver.set_max_search_depth(DEFAULT_MAX_SEARCH_DEPTH);
         let mut ctl_ok = Control::new(None, None, Some(2_000_000));
-        let extracted_ok = solver
-            .extract_proof_dag(&z010, &mut ctl_ok)
-            .expect("extraction under default depth limit must not raise StopReason");
-        let (dag, _root_id) = extracted_ok
-            .expect("same position must extract a complete proof DAG under default depth limit");
+        let cert_ok = solver
+            .certify_raw(&z010, raw, &mut ctl_ok)
+            .expect("certification under default depth limit must not raise StopReason");
+        let dag = match cert_ok.verdict {
+            TtVerifiedVerdict::Mate(dag) => dag,
+            TtVerifiedVerdict::NoMate(_) => {
+                panic!("expected verified Mate under default depth limit, got NoMate")
+            }
+            TtVerifiedVerdict::Unknown => {
+                panic!("expected verified Mate under default depth limit, got Unknown")
+            }
+        };
         assert!(
-            !solver.reprove_depth_limited,
+            !cert_ok.reprove_depth_limited && !solver.reprove_depth_limited,
             "re-proving under default depth limit must not hit depth limit"
         );
         let verified = crate::proof::verify_proof_dag_strict(
