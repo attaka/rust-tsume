@@ -373,11 +373,12 @@ fn main() {
             None => "none",
         };
         println!(
-            "unverified: report_holds={} unknown_alternatives={} defender_unique_undetermined={} convention_policy_undetermined={}",
+            "unverified: report_holds={} unknown_alternatives={} defender_unique_undetermined={} convention_policy_undetermined={} surplus_undetermined={}",
             holds,
             r.unverified.unknown_alternatives,
             r.unverified.defender_uniqueness_undetermined,
-            r.unverified.convention_policy_undetermined
+            r.unverified.convention_policy_undetermined,
+            r.unverified.surplus_undetermined
         );
         return;
     }

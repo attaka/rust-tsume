@@ -128,6 +128,10 @@ pub struct Unverified {
     /// `alt_budget` (`SakuiFlags::defender_uniqueness == Undetermined`). In
     /// that case the absence of [`Defect::NonLimitedDefence`] is not proven.
     pub defender_uniqueness_undetermined: bool,
+    /// True when bounded `(n, r)` refinement did not complete within budget
+    /// (`SakuiFlags::surplus_undetermined`). In that case neither the presence
+    /// nor the absence of [`Defect::SurplusHand`] is established (#222 §5).
+    pub surplus_undetermined: bool,
     /// True when the applied [`ConventionRuleset`] contains at least one
     /// undetermined policy (such as `variable_length_defence == Undetermined`).
     pub convention_policy_undetermined: bool,
@@ -207,7 +211,7 @@ pub fn classify_defects_with_ruleset(
     if flags.defender_uniqueness == DefenderUniqueness::NotUnique {
         defects.push(Defect::NonLimitedDefence);
     }
-    if flags.surplus {
+    if flags.surplus && !flags.surplus_undetermined {
         defects.push(Defect::SurplusHand);
     }
     let notes = ruleset_notes(ruleset);
@@ -312,6 +316,7 @@ pub fn check_composition_with_ruleset(
                     unknown_alternatives,
                     defender_uniqueness_undetermined: d.flags.defender_uniqueness
                         == DefenderUniqueness::Undetermined,
+                    surplus_undetermined: d.flags.surplus_undetermined,
                     convention_policy_undetermined: ruleset.has_undetermined_policy(),
                 },
                 ruleset: *ruleset,
@@ -333,6 +338,7 @@ mod tests {
             tsumekawari: false,
             variations,
             surplus: false,
+            surplus_undetermined: false,
         }
     }
 
@@ -356,6 +362,15 @@ mod tests {
     #[test]
     fn undetermined_uniqueness_is_not_a_defect() {
         let f = flags(true, DefenderUniqueness::Undetermined);
+        assert!(classify_defects(&f).is_empty());
+    }
+
+    // Unrefined / undetermined surplus must never emit Defect::SurplusHand.
+    #[test]
+    fn undetermined_surplus_is_not_a_defect() {
+        let mut f = flags(false, DefenderUniqueness::Unique);
+        f.surplus = true;
+        f.surplus_undetermined = true;
         assert!(classify_defects(&f).is_empty());
     }
 

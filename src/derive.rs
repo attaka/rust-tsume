@@ -39,8 +39,14 @@ pub struct SakuiFlags {
     pub tsumekawari: bool,
     /// Some defender alternative also mates (変化).
     pub variations: bool,
-    /// The attacker still has pieces in hand at the mating leaf (駒余り).
+    /// Proven surplus pieces in the attacker's hand at mate (駒余り).
+    /// Always `false` when `surplus_undetermined` is `true` (conservative:
+    /// never asserts `Defect::SurplusHand` from an unrefined fallback).
     pub surplus: bool,
+    /// True when `(n, r)` refinement did not complete within budget, so the
+    /// covering-proof fallback cannot certify whether an optimal `(n, r)`
+    /// line ends with surplus pieces or an empty hand (#222 §2 / §5).
+    pub surplus_undetermined: bool,
 }
 
 /// A derived composed line and its independent checks.
@@ -51,7 +57,13 @@ pub struct SakuiDerivation {
     /// Proven forced-mate upper bound of the covering proof.
     pub bound: usize,
     /// Aggregated `(n, r)` value under #222 §2 carried across branches.
+    /// Guaranteed to be the exact `(n, r)` optimum only when `value_refined`
+    /// is `true`; otherwise it is the covering-proof fallback value.
     pub value: MateValue,
+    /// True iff bounded `(n, r)` minimax refinement completed within budget
+    /// and reconstructed a verified optimal line, certifying `value` as the
+    /// exact `(n, r)` optimum across all attacker and defender branches.
+    pub value_refined: bool,
     /// Number of nodes in the independently verified covering `ProofDag`.
     pub proof_dag_nodes: usize,
     /// True only when the line holds and no attacker alternative mates within
@@ -208,19 +220,35 @@ fn eval_nr_rec(
     }
 }
 
+/// Outcome of bounded `(n, r)` minimax refinement.
+enum NrRefinement {
+    /// Refinement completed within budget and reconstructed a verified optimal
+    /// line; `value` is the certified `(n, r)` optimum under #222 §2.
+    Exact { value: MateValue, pv: Vec<Move> },
+    /// Refinement did not complete (zero budget, budget exhaustion, incomplete
+    /// search, or PV reconstruction failure); `value` and `pv` are the covering
+    /// proof fallback and do NOT certify `(n, r)` optimality across alternative
+    /// attacker moves (#222 §5).
+    Fallback { value: MateValue, pv: Vec<Move> },
+}
+
 /// Refine the covering proof's representative line and `(n, r)` value by
 /// evaluating attacker and defender `(n, r)` choices within `budget`.
-/// Falls back to `(fallback_val, fallback_pv)` if `budget == 0` or exhausted.
+/// Returns [`NrRefinement::Exact`] only when refinement completes and the
+/// reconstructed PV matches `val`; otherwise returns [`NrRefinement::Fallback`].
 fn refine_nr_line(
     board: &Board,
     attacker: Color,
     fallback_val: MateValue,
     fallback_pv: Vec<Move>,
     budget: u64,
-) -> (MateValue, Vec<Move>) {
+) -> NrRefinement {
     let nr_budget = budget.min(NR_REFINEMENT_MAX_NODES);
     if nr_budget == 0 {
-        return (fallback_val, fallback_pv);
+        return NrRefinement::Fallback {
+            value: fallback_val,
+            pv: fallback_pv,
+        };
     }
     let mut ctl = Control::new(None, None, Some(nr_budget));
     let mut exact_memo: HashMap<ExactBoardKey, (MateValue, Option<Move>)> = HashMap::new();
@@ -234,13 +262,19 @@ fn refine_nr_line(
         &mut exact_memo,
         &mut none_memo,
     ) else {
-        return (fallback_val, fallback_pv);
+        return NrRefinement::Fallback {
+            value: fallback_val,
+            pv: fallback_pv,
+        };
     };
     let mut pv = Vec::with_capacity(val.plies);
     let mut cur = board.clone();
     while pv.len() < val.plies {
         let Some(&(_, Some(mv))) = exact_memo.get(&ExactBoardKey::from_board(&cur)) else {
-            return (fallback_val, fallback_pv);
+            return NrRefinement::Fallback {
+                value: fallback_val,
+                pv: fallback_pv,
+            };
         };
         pv.push(mv);
         cur = cur.apply(mv);
@@ -250,9 +284,12 @@ fn refine_nr_line(
         && is_mated(&cur)
         && MateValue::terminal(&cur, attacker).no_surplus == val.no_surplus
     {
-        (val, pv)
+        NrRefinement::Exact { value: val, pv }
     } else {
-        (fallback_val, fallback_pv)
+        NrRefinement::Fallback {
+            value: fallback_val,
+            pv: fallback_pv,
+        }
     }
 }
 
@@ -272,7 +309,11 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 return SakuiOutcome::Unknown;
             };
             let proof_dag_nodes = dag.len();
-            let (value, raw_pv) = refine_nr_line(board, attacker, vp.value, vp.pv, alt_budget);
+            let (value, value_refined, raw_pv) =
+                match refine_nr_line(board, attacker, vp.value, vp.pv, alt_budget) {
+                    NrRefinement::Exact { value, pv } => (value, true, pv),
+                    NrRefinement::Fallback { value, pv } => (value, false, pv),
+                };
             let (line, dropped) = mudaai::filter_pv(board, &raw_pv);
             let report = verify_sakui(board, &line);
             let analysis = analyze_line(board, &line, alt_budget);
@@ -286,16 +327,26 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 .iter()
                 .filter(|p| !p.attacker)
                 .any(|p| p.alternatives.iter().any(|a| a.verdict == Verdict::Yes));
-            // Under the basic model (no futile interposition stripped), surplus is
-            // carried directly by the aggregated `(n, r)` value. When mudaai
-            // filtering removed futile interposition-capture pairs from `raw_pv`,
-            // measure the filtered nominal line's terminal hand so stripped
-            // interpositions are not reported as nominal main-line surplus.
-            let surplus = if dropped == 0 {
-                value.has_surplus()
+            // Surplus classification (#222 §2 / §5):
+            // - When `(n, r)` refinement did NOT complete (`!value_refined`),
+            //   the covering-proof fallback only proves a forced mate for one
+            //   chosen attacker line and does not certify `(n, r)` optimality
+            //   across alternative attacker moves. Conservatively leave
+            //   `surplus = false` (do not emit `Defect::SurplusHand`) and mark
+            //   `surplus_undetermined = true`.
+            // - When refinement completed (`value_refined`) and no futile
+            //   interpositions were stripped (`dropped == 0`), surplus comes
+            //   directly from the certified `(n, r)` value. When mudaai
+            //   filtering stripped futile interposition-capture pairs, measure
+            //   the filtered nominal line's terminal hand so stripped
+            //   interpositions are not reported as nominal main-line surplus.
+            let (surplus, surplus_undetermined) = if !value_refined {
+                (false, true)
+            } else if dropped == 0 {
+                (value.has_surplus(), false)
             } else {
                 let final_board = line.iter().fold(board.clone(), |b, mv| b.apply(*mv));
-                final_board.hand(attacker).iter().any(|&n| n > 0)
+                (final_board.hand(attacker).iter().any(|&n| n > 0), false)
             };
             let unique = report.holds && !tsumekawari;
             let defender_uniqueness = defender_uniqueness(&analysis);
@@ -306,11 +357,13 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 tsumekawari,
                 variations,
                 surplus,
+                surplus_undetermined,
             };
             SakuiOutcome::Derived(SakuiDerivation {
                 line,
                 bound: vp.upper_bound.min(value.plies),
                 value,
+                value_refined,
                 proof_dag_nodes,
                 unique,
                 flags,

@@ -105,10 +105,12 @@ fn stage1_t06_issue217_defender_prefers_no_surplus_on_equal_plies() {
     // 2. End-to-end derive_sakui and check_composition.
     match derive_sakui(&board, 20_000, 2_000_000) {
         SakuiOutcome::Derived(d) => {
+            assert!(d.value_refined);
             assert_eq!(d.value, expected_val);
             assert_eq!(d.line[0], mv("4b3c+"));
             assert_eq!(d.line[1], mv("1a1b"));
             assert!(!d.flags.surplus);
+            assert!(!d.flags.surplus_undetermined);
         }
         other => panic!("expected Derived, got {other:?}"),
     }
@@ -120,6 +122,7 @@ fn stage1_t06_issue217_defender_prefers_no_surplus_on_equal_plies() {
     assert_eq!(sol.line[1], mv("1a1b"));
     assert_eq!(sol.proven_bound_strict, 3);
     assert!(!r.defects.contains(&Defect::SurplusHand));
+    assert!(!r.unverified.surplus_undetermined);
 }
 
 #[test]
@@ -133,6 +136,7 @@ fn stage1_t09_issue218_attacker_prefers_surplus_on_equal_plies() {
 
     match derive_sakui(&board, 20_000, 2_000_000) {
         SakuiOutcome::Derived(d) => {
+            assert!(d.value_refined);
             assert_eq!(
                 d.value,
                 MateValue {
@@ -142,6 +146,7 @@ fn stage1_t09_issue218_attacker_prefers_surplus_on_equal_plies() {
             );
             assert_eq!(d.line, vec![mv("2c2a+")]);
             assert!(d.flags.surplus);
+            assert!(!d.flags.surplus_undetermined);
             assert!(d.flags.tsumekawari);
         }
         other => panic!("expected Derived, got {other:?}"),
@@ -154,6 +159,54 @@ fn stage1_t09_issue218_attacker_prefers_surplus_on_equal_plies() {
     assert_eq!(sol.proven_bound_strict, 1);
     assert!(r.defects.contains(&Defect::SideSolution));
     assert!(r.defects.contains(&Defect::SurplusHand));
+    assert!(!r.unverified.surplus_undetermined);
+}
+
+#[test]
+fn stage1_unrefined_fallback_leaves_surplus_undetermined_without_false_classification() {
+    // PR #226 P1 regression (#222 §5 proof boundary):
+    // When bounded `(n, r)` refinement cannot complete (alt_budget == 0 or
+    // exhausted after 1 step), the covering-proof fallback still proves mate
+    // and the strict upper bound, but must NOT certify surplus or
+    // surplus-freeness on positions where equal-length lines split on r.
+    let t09 = Board::from_sfen("6Gpk/9/7R1/9/9/9/9/9/9 b - 1").unwrap();
+    let t06 = Board::from_sfen("7pk/5B3/9/7R1/9/9/9/9/9 b - 1").unwrap();
+
+    for (name, board, expected_bound) in [("T09", &t09, 1usize), ("T06", &t06, 3usize)] {
+        for tiny_budget in [0u64, 1u64] {
+            match derive_sakui(board, 20_000, tiny_budget) {
+                SakuiOutcome::Derived(d) => {
+                    assert!(
+                        !d.value_refined,
+                        "{name} (budget={tiny_budget}): refinement must not claim exactness"
+                    );
+                    assert_eq!(d.bound, expected_bound);
+                    assert!(
+                        !d.flags.surplus,
+                        "{name} (budget={tiny_budget}): fallback must not assert SurplusHand"
+                    );
+                    assert!(
+                        d.flags.surplus_undetermined,
+                        "{name} (budget={tiny_budget}): fallback must mark surplus_undetermined"
+                    );
+                }
+                other => panic!("{name} (budget={tiny_budget}): expected Derived, got {other:?}"),
+            }
+
+            let r = check_composition(board, 20_000, tiny_budget);
+            assert_eq!(r.mate_status, MateStatus::ProvenMate);
+            let sol = r.solution.expect("fallback must preserve proven mate");
+            assert_eq!(sol.proven_bound_strict, expected_bound);
+            assert!(
+                !r.defects.contains(&Defect::SurplusHand),
+                "{name} (budget={tiny_budget}): unrefined fallback must not emit Defect::SurplusHand"
+            );
+            assert!(
+                r.unverified.surplus_undetermined,
+                "{name} (budget={tiny_budget}): unrefined fallback must surface unverified.surplus_undetermined"
+            );
+        }
+    }
 }
 
 #[test]
