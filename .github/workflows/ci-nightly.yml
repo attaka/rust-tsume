@@ -51,7 +51,7 @@ jobs:
             pv_clean_opt_out_restores_stock_pv
 
   debug-overflow-full:
-    name: Full Suite (debug, overflow checks)
+    name: Full Suite (overflow checks & debug assertions)
     if: github.event_name == 'schedule' || inputs.suite == 'all' || inputs.suite == 'debug-overflow'
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -60,8 +60,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Full unit & integration tests (debug, overflow checks)
-        run: cargo test --all-targets
+      # Runs the entire `--all-targets` suite with both overflow checks and
+      # debug assertions explicitly enabled under `--release` optimization so
+      # wall-clock-bounded tests (`z063_and_z086_certify_exact_minimal_within_budget`)
+      # and the 7 multi-minute tests finish reliably within the 240m window.
+      - name: Full unit & integration tests (release + overflow checks + debug assertions)
+        env:
+          RUSTFLAGS: "-C overflow-checks=on -C debug-assertions=on"
+        run: cargo test --release --all-targets
 
   frontier-witness-full:
     name: Full Suite (research-frontier-witness, release)
