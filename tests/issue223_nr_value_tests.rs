@@ -210,17 +210,23 @@ fn stage1_unrefined_fallback_leaves_surplus_undetermined_without_false_classific
 }
 
 #[test]
-fn stage0_repro_t18_issue219_final_promote_unpromote_pair() {
-    // Issue #219 (T18): Stage 0 reproduction pin (to be flipped in Stage 2).
+fn stage2_t18_issue219_final_promote_unpromote_pair_is_same_solution() {
+    // Issue #219 (T18): under #222 §3 default convention R_0, the final-move
+    // promote/unpromote pair `4c1c` / `4c1c+` is equivalent (`~_x`), so it
+    // must not trigger `Defect::SideSolution` or `Completeness::Incomplete`.
     let board = Board::from_sfen("6Bpk/9/5R3/9/9/9/9/9/9 b - 1").unwrap();
     let r = check_composition(&board, 20_000, 2_000_000);
     assert_eq!(r.mate_status, MateStatus::ProvenMate);
     let sol = r.solution.expect("proven mate solution");
     let usi_line: Vec<String> = sol.line.iter().map(|m| m.to_usi()).collect();
-    assert_eq!(usi_line, vec!["4c1c"]);
+    assert!(
+        usi_line == vec!["4c1c"] || usi_line == vec!["4c1c+"],
+        "expected 4c1c or 4c1c+, got {usi_line:?}"
+    );
     assert_eq!(sol.proven_bound_strict, 1);
-    assert_eq!(r.completeness, Completeness::Incomplete);
-    assert!(r.defects.contains(&Defect::SideSolution));
+    assert_eq!(r.completeness, Completeness::CompleteWithNotes);
+    assert!(!r.defects.contains(&Defect::SideSolution));
+    assert!(r.defects.is_empty());
 }
 
 #[test]

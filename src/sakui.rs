@@ -51,6 +51,47 @@ fn all_evasions(board: &Board) -> Vec<Move> {
     real.extend(inters);
     real
 }
+
+/// Same-solution equivalence relation `~_x` under the default convention `R_0`
+/// (#222 §3 / #219).
+///
+/// Two legal checking moves `m1, m2 ∈ L_0(x)` on `board` are equivalent iff:
+/// 1. `m1 == m2` (identical move), OR
+/// 2. Final-move promote / unpromote pair: same board piece and same `(from, to)`
+///    squares, `m1.promote != m2.promote`, both are legal checking moves, both
+///    reach strict checkmate `M` (`is_mated`) in 1 move, and the attacker's hand
+///    after the move is identical.
+///
+/// Non-final promote/unpromote differences, different pieces/squares, illegal
+/// moves, or moves that do not both reach `M` in 1 move are never equivalent.
+pub fn same_solution_r0(board: &Board, m1: Move, m2: Move) -> bool {
+    let checks = checking_moves(board);
+    same_solution_r0_among_checks(board, &checks, m1, m2)
+}
+
+fn same_solution_r0_among_checks(board: &Board, checks: &[Move], m1: Move, m2: Move) -> bool {
+    if !checks.contains(&m1) || !checks.contains(&m2) {
+        return false;
+    }
+    if m1 == m2 {
+        return true;
+    }
+    let (Some(from1), Some(from2)) = (m1.from, m2.from) else {
+        return false;
+    };
+    if m1.drop_kind.is_some()
+        || m2.drop_kind.is_some()
+        || from1 != from2
+        || m1.to != m2.to
+        || m1.promote == m2.promote
+    {
+        return false;
+    }
+    let attacker = board.turn;
+    let b1 = board.apply(m1);
+    let b2 = board.apply(m2);
+    is_mated(&b1) && is_mated(&b2) && b1.hand(attacker) == b2.hand(attacker)
+}
 use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo, verify_line_modulo_controlled};
 use crate::solver::{SolveResult, Solver};
 use std::collections::HashMap;
@@ -1077,9 +1118,11 @@ fn verify_sakui_impl(
                 discrepancies,
             });
         } else {
-            let alts: Vec<Move> = checking_moves(pos)
-                .into_iter()
-                .filter(|m| *m != line[i])
+            let checks = checking_moves(pos);
+            let alts: Vec<Move> = checks
+                .iter()
+                .copied()
+                .filter(|m| !same_solution_r0_among_checks(pos, &checks, line[i], *m))
                 .collect();
             let total = alts.len();
             let mut mating = 0;
@@ -1357,8 +1400,9 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
         };
         let mut alternatives = Vec::new();
         if attacker {
-            for mv in checking_moves(pos) {
-                if mv == line[i] {
+            let checks = checking_moves(pos);
+            for &mv in &checks {
+                if same_solution_r0_among_checks(pos, &checks, line[i], mv) {
                     continue;
                 }
                 let child = pos.apply(mv);
