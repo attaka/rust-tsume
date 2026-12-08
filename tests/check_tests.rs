@@ -152,7 +152,12 @@ fn req001_eleven_ply_solution_and_longer_side_solution_reported_separately() {
     assert_eq!(sol.line.len(), 11);
     assert_eq!(sol.line[0], Move::from_usi("9a8b+").unwrap());
     assert_eq!(r.completeness, Completeness::Incomplete);
-    assert_eq!(r.defects, vec![Defect::SideSolution]);
+    // Under #222 §2 `(n, r)` aggregation, at ply 7 `6b6c` captures a pawn and
+    // still mates in 11 plies (`(11, 0)`), strictly dominating `6b5b`
+    // (`(11, 1)`), so `SurplusHand` (and `NonLimitedDefence`) surface
+    // alongside the 19-ply `SideSolution`.
+    assert!(r.defects.contains(&Defect::SideSolution));
+    assert!(r.defects.contains(&Defect::SurplusHand));
 
     // Independently verify that the side-solution first move `9b8a+` forces
     // a strictly longer (19-ply) mate across all legal evasions.

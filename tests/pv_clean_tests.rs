@@ -402,18 +402,21 @@ fn komagomari_audit_works_present_clean_pvs() {
 #[cfg(not(debug_assertions))]
 #[test]
 fn pv_clean_opt_out_restores_stock_pv() {
-    // z144's stock PV leaves a lance in hand; with cleaning disabled
-    // the same solve must return that stock line (same length, same
-    // surplus), and with cleaning enabled a clean line.
-    let sfens = sfen_map();
-    let sfen = sfens.get("z144").expect("z144 SFEN embedded");
+    // Under #222 §2 `(n, r)` proof-DAG aggregation, z144 and z019 already
+    // produce clean (empty-hand) stock PVs even with `pv_clean` disabled
+    // (defender prefers `r = 1` on equal plies). Exercise the
+    // `set_pv_clean(false)` / `set_pv_clean(true)` toggle on a 1-ply position
+    // (`8k/9/7G1/9/9/9/9/9/K7R b G 1`) where the stock solver picks a
+    // surplus mate (`2c1b`, gold left in hand) while `pv_clean` rewrites it
+    // to the same-length empty-hand mate (`G*1b`).
+    let sfen = "8k/9/7G1/9/9/9/9/9/K7R b G 1";
     let board = Board::from_sfen(sfen).unwrap();
 
-    let (off_result, _) = solve(sfen, 120, false);
+    let (off_result, _) = solve(sfen, 10, false);
     let DfpnResult::Mate { pv: off_pv, .. } = &off_result else {
-        panic!("z144: expected Mate with cleaning off, got {off_result:?}");
+        panic!("expected Mate with cleaning off, got {off_result:?}");
     };
-    assert_eq!(off_pv.len(), 21);
+    assert_eq!(off_pv.len(), 1);
     let mut fin = board.clone();
     for mv in off_pv {
         fin = fin.apply(*mv);
@@ -421,20 +424,20 @@ fn pv_clean_opt_out_restores_stock_pv() {
     let off_hand = fin.hand(board.turn);
     assert!(
         off_hand.iter().any(|&n| n != 0),
-        "z144 stock PV must show the audited surplus, got {off_hand:?}"
+        "stock PV must keep the surplus piece when pv_clean is disabled, got {off_hand:?}"
     );
 
-    let (on_result, _) = solve(sfen, 120, true);
+    let (on_result, _) = solve(sfen, 10, true);
     let DfpnResult::Mate { pv: on_pv, .. } = &on_result else {
-        panic!("z144: expected Mate with cleaning on, got {on_result:?}");
+        panic!("expected Mate with cleaning on, got {on_result:?}");
     };
-    assert_eq!(on_pv.len(), 21);
+    assert_eq!(on_pv.len(), 1);
     let mut fin = board.clone();
     for mv in on_pv {
         fin = fin.apply(*mv);
     }
     assert!(
         fin.hand(board.turn).iter().all(|&n| n == 0),
-        "z144 cleaned PV must end with an empty hand"
+        "cleaned PV must end with an empty hand"
     );
 }

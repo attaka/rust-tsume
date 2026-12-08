@@ -1,20 +1,26 @@
 //! Full sakui derivation from a verified covering proof (MISSION goal 3).
 //!
-//! The engine solves the position, takes the longest defence line from the
-//! covering `ProofDag`, removes futile interposition pairs (nominal line),
-//! then checks the composed line and the verdict of every alternative. A line
-//! is reported as unique only when every composed move holds, every defence
-//! is covered, and no attacker alternative mates within the nominal length.
+//! The engine solves the position, aggregates the covering `ProofDag` with
+//! `(n, r)` values (#222 §2: attacker minimizes `(plies, no_surplus)`,
+//! defender maximizes `(plies, no_surplus)`), refines attacker branches
+//! within budget when alternative checking moves can improve `(n, r)`,
+//! removes futile interposition pairs (nominal line), then checks the
+//! composed line and the verdict of every alternative. A line is reported
+//! as unique only when every composed move holds, every defence is covered,
+//! and no attacker alternative mates within the nominal length.
 
 use crate::board::{Board, Move};
-use crate::control::Control;
+use crate::control::{Control, StopReason};
 use crate::dfpn::{DfpnResult, DfpnSolver};
+use crate::movegen::{checking_moves, evasion_moves, in_check, is_mated, legal_moves};
 use crate::mudaai;
-use crate::proof::verify_proof_dag_covering;
+use crate::piece::Color;
+use crate::proof::{verify_proof_dag_covering, ExactBoardKey, MateValue};
 use crate::sakui::{
     analyze_line, defender_uniqueness, verify_sakui, DefenderUniqueness, LineAnalysis, SakuiReport,
     Verdict,
 };
+use std::collections::HashMap;
 
 /// Goal 4 classification flags for a derived line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +50,8 @@ pub struct SakuiDerivation {
     pub line: Vec<Move>,
     /// Proven forced-mate upper bound of the covering proof.
     pub bound: usize,
+    /// Aggregated `(n, r)` value under #222 §2 carried across branches.
+    pub value: MateValue,
     /// Number of nodes in the independently verified covering `ProofDag`.
     pub proof_dag_nodes: usize,
     /// True only when the line holds and no attacker alternative mates within
@@ -62,6 +70,192 @@ pub enum SakuiOutcome {
     Unknown,
 }
 
+/// Cap on bounded `(n, r)` minimax refinement in `derive_sakui`.
+/// When exhausted on deep trees, `derive_sakui` falls back cleanly to the
+/// `(n, r)`-aggregated covering proof line from `verify_proof_dag_covering`.
+const NR_REFINEMENT_MAX_NODES: u64 = 50_000;
+
+fn defend_moves_sorted(board: &Board) -> Vec<Move> {
+    if in_check(board, board.turn) {
+        let (mut real, inter) = evasion_moves(board);
+        real.extend(inter);
+        real.sort_unstable_by_key(|mv| {
+            (
+                mv.from.is_none(),
+                mv.from.unwrap_or(81),
+                mv.drop_kind
+                    .and_then(|k| k.as_hand_kind())
+                    .map_or(7u8, |hk| hk as u8),
+                mv.to,
+                mv.promote,
+            )
+        });
+        real.dedup();
+        real
+    } else {
+        legal_moves(board)
+    }
+}
+
+/// Bounded `(n, r)` minimax evaluation under #222 §2 (basic model):
+/// - Attacker minimizes `(plies, no_surplus)` (shortest; on tie prefers `r = 0` surplus).
+/// - Defender maximizes `(plies, no_surplus)` (longest; on tie prefers `r = 1` no surplus).
+///
+/// Returns `Ok(Some(val))` iff a forced mate exists within `plies_left` plies,
+/// in which case `val` is the exact `(n, r)` value of `board` and `best_move`
+/// records the optimal move at every visited mating state.
+fn eval_nr_rec(
+    board: &mut Board,
+    attacker: Color,
+    plies_left: usize,
+    ctl: &mut Control,
+    exact_memo: &mut HashMap<ExactBoardKey, (MateValue, Option<Move>)>,
+    none_memo: &mut HashMap<(ExactBoardKey, usize), ()>,
+) -> Result<Option<MateValue>, StopReason> {
+    ctl.step()?;
+    let key = ExactBoardKey::from_board(board);
+    if let Some(&(val, _)) = exact_memo.get(&key) {
+        return Ok((val.plies <= plies_left).then_some(val));
+    }
+    if none_memo.contains_key(&(key, plies_left)) {
+        return Ok(None);
+    }
+
+    if board.turn == attacker {
+        if plies_left == 0 {
+            none_memo.insert((key, plies_left), ());
+            return Ok(None);
+        }
+        let checks = checking_moves(board);
+        let mut best: Option<(MateValue, Move)> = None;
+        for mv in checks {
+            let sub_limit = match best {
+                None => plies_left - 1,
+                Some((b_val, _)) => {
+                    if !b_val.no_surplus {
+                        // Already have `(n, 0)`: only a strictly shorter mate (<= n - 2)
+                        // can beat it (defender sub-ply <= n - 3).
+                        if b_val.plies <= 2 {
+                            break;
+                        }
+                        b_val.plies - 3
+                    } else {
+                        // Have `(n, 1)`: `(n, 0)` or shorter can beat it.
+                        b_val.plies - 1
+                    }
+                }
+            };
+            let undo = board.make_move(mv);
+            let sub = eval_nr_rec(board, attacker, sub_limit, ctl, exact_memo, none_memo);
+            board.unmake_move(mv, undo);
+            if let Some(sub_val) = sub? {
+                let cand = sub_val.add_plies(1);
+                if best.is_none_or(|(b_val, _)| cand < b_val) {
+                    best = Some((cand, mv));
+                }
+            }
+        }
+        match best {
+            Some((val, mv)) => {
+                exact_memo.insert(key, (val, Some(mv)));
+                Ok(Some(val))
+            }
+            None => {
+                none_memo.insert((key, plies_left), ());
+                Ok(None)
+            }
+        }
+    } else {
+        if is_mated(board) {
+            let val = MateValue::terminal(board, attacker);
+            exact_memo.insert(key, (val, None));
+            return Ok(Some(val));
+        }
+        if plies_left == 0 || !in_check(board, board.turn) {
+            none_memo.insert((key, plies_left), ());
+            return Ok(None);
+        }
+        let evasions = defend_moves_sorted(board);
+        if evasions.is_empty() {
+            let val = MateValue::terminal(board, attacker);
+            exact_memo.insert(key, (val, None));
+            return Ok(Some(val));
+        }
+        let mut best: Option<(MateValue, Move)> = None;
+        for mv in evasions {
+            let undo = board.make_move(mv);
+            let sub = eval_nr_rec(board, attacker, plies_left - 1, ctl, exact_memo, none_memo);
+            board.unmake_move(mv, undo);
+            let Some(sub_val) = sub? else {
+                none_memo.insert((key, plies_left), ());
+                return Ok(None);
+            };
+            let cand = sub_val.add_plies(1);
+            if best.is_none_or(|(b_val, _)| cand > b_val) {
+                best = Some((cand, mv));
+            }
+        }
+        match best {
+            Some((val, mv)) => {
+                exact_memo.insert(key, (val, Some(mv)));
+                Ok(Some(val))
+            }
+            None => {
+                none_memo.insert((key, plies_left), ());
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Refine the covering proof's representative line and `(n, r)` value by
+/// evaluating attacker and defender `(n, r)` choices within `budget`.
+/// Falls back to `(fallback_val, fallback_pv)` if `budget == 0` or exhausted.
+fn refine_nr_line(
+    board: &Board,
+    attacker: Color,
+    fallback_val: MateValue,
+    fallback_pv: Vec<Move>,
+    budget: u64,
+) -> (MateValue, Vec<Move>) {
+    let nr_budget = budget.min(NR_REFINEMENT_MAX_NODES);
+    if nr_budget == 0 {
+        return (fallback_val, fallback_pv);
+    }
+    let mut ctl = Control::new(None, None, Some(nr_budget));
+    let mut exact_memo: HashMap<ExactBoardKey, (MateValue, Option<Move>)> = HashMap::new();
+    let mut none_memo: HashMap<(ExactBoardKey, usize), ()> = HashMap::new();
+    let mut work = board.clone();
+    let Ok(Some(val)) = eval_nr_rec(
+        &mut work,
+        attacker,
+        fallback_val.plies,
+        &mut ctl,
+        &mut exact_memo,
+        &mut none_memo,
+    ) else {
+        return (fallback_val, fallback_pv);
+    };
+    let mut pv = Vec::with_capacity(val.plies);
+    let mut cur = board.clone();
+    while pv.len() < val.plies {
+        let Some(&(_, Some(mv))) = exact_memo.get(&ExactBoardKey::from_board(&cur)) else {
+            return (fallback_val, fallback_pv);
+        };
+        pv.push(mv);
+        cur = cur.apply(mv);
+    }
+    if pv.len() == val.plies
+        && cur.turn == attacker.opp()
+        && is_mated(&cur)
+        && MateValue::terminal(&cur, attacker).no_surplus == val.no_surplus
+    {
+        (val, pv)
+    } else {
+        (fallback_val, fallback_pv)
+    }
+}
+
 /// Derive the composed line without consulting the composer's solution.
 pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOutcome {
     let attacker = board.turn;
@@ -78,7 +272,8 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 return SakuiOutcome::Unknown;
             };
             let proof_dag_nodes = dag.len();
-            let (line, _) = mudaai::filter_pv(board, &vp.pv);
+            let (value, raw_pv) = refine_nr_line(board, attacker, vp.value, vp.pv, alt_budget);
+            let (line, dropped) = mudaai::filter_pv(board, &raw_pv);
             let report = verify_sakui(board, &line);
             let analysis = analyze_line(board, &line, alt_budget);
             let tsumekawari = analysis
@@ -91,8 +286,17 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 .iter()
                 .filter(|p| !p.attacker)
                 .any(|p| p.alternatives.iter().any(|a| a.verdict == Verdict::Yes));
-            let final_board = line.iter().fold(board.clone(), |b, mv| b.apply(*mv));
-            let surplus = final_board.hand(attacker).iter().any(|&n| n > 0);
+            // Under the basic model (no futile interposition stripped), surplus is
+            // carried directly by the aggregated `(n, r)` value. When mudaai
+            // filtering removed futile interposition-capture pairs from `raw_pv`,
+            // measure the filtered nominal line's terminal hand so stripped
+            // interpositions are not reported as nominal main-line surplus.
+            let surplus = if dropped == 0 {
+                value.has_surplus()
+            } else {
+                let final_board = line.iter().fold(board.clone(), |b, mv| b.apply(*mv));
+                final_board.hand(attacker).iter().any(|&n| n > 0)
+            };
             let unique = report.holds && !tsumekawari;
             let defender_uniqueness = defender_uniqueness(&analysis);
             let flags = SakuiFlags {
@@ -105,7 +309,8 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
             };
             SakuiOutcome::Derived(SakuiDerivation {
                 line,
-                bound: vp.upper_bound,
+                bound: vp.upper_bound.min(value.plies),
+                value,
                 proof_dag_nodes,
                 unique,
                 flags,
