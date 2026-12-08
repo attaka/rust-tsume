@@ -16,9 +16,9 @@
 
 use rust_tsume::board::{Board, Move};
 use rust_tsume::check::{
-    check_composition, check_composition_with_ruleset, classify_completeness,
-    classify_completeness_with_extra, classify_defects_with_ruleset, extra_conditions_undetermined,
-    Completeness, Defect, MateStatus,
+    check_composition, check_composition_with_ruleset, classify_check_outcome,
+    classify_completeness, classify_completeness_with_extra, classify_defects_with_ruleset,
+    extra_conditions_undetermined, Completeness, Defect, MateStatus,
 };
 use rust_tsume::convention::{
     ConventionRuleset, NonLimitedDefencePolicy, SameLengthSurplusPolicy, UniquenessPolicy,
@@ -606,4 +606,116 @@ fn stage3_review2_p2_2_final_move_only_unknown_splits_r0_and_r_strict_via_public
     assert!(r_strict.unverified.yozume_undetermined);
     assert!(!r_strict.unverified.surplus_undetermined);
     assert_eq!(r_strict.completeness, Completeness::Unknown);
+}
+
+#[test]
+fn stage3_review3_p2_defender_uniqueness_undetermined_gates_completeness_deterministically() {
+    // PR #229 review #3 P2 regression (Option B: pure extraction):
+    // Exercise `classify_check_outcome` — the exact classification body that
+    // `check_composition_with_ruleset` delegates to directly — on a real
+    // `SakuiDerivation` where `surplus_undetermined == false` and
+    // `yozume_undetermined == false`, isolating `defender_uniqueness` as the
+    // sole undetermined condition.
+    let board = Board::from_sfen("6Sbk/9/9/7GP/4P4/3B5/9/9/9 b - 1").unwrap();
+    let base = match derive_sakui(&board, 100_000, 2_000_000) {
+        DeriveOutcome::Derived(d) => d,
+        other => panic!("expected Derived, got {other:?}"),
+    };
+    assert!(!base.flags.surplus_undetermined);
+    assert!(!base.flags.yozume_undetermined);
+    assert_eq!(base.flags.defender_uniqueness, DefenderUniqueness::Unique);
+
+    // Ruleset requiring ONLY `non_limited_defence: Defect` (with
+    // `same_length_surplus_hand: AllowedNote`), so unchecked
+    // `same_length_surplus_hand` cannot mask a broken `defender_uniqueness`
+    // wiring.
+    let non_limited_only = ConventionRuleset {
+        same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
+        ..ConventionRuleset::STRICT_DEFENDER
+    };
+
+    // 1. Sole undetermined factor: `defender_uniqueness == Undetermined` while
+    //    `surplus_undetermined == false` and `yozume_undetermined == false`.
+    let mut und_derivation = base.clone();
+    und_derivation.flags.defender_uniqueness = DefenderUniqueness::Undetermined;
+    und_derivation.flags.strict_unique = false;
+
+    let r_non_limited_und = classify_check_outcome(
+        &board,
+        DeriveOutcome::Derived(und_derivation.clone()),
+        &non_limited_only,
+    );
+    assert_eq!(r_non_limited_und.mate_status, MateStatus::ProvenMate);
+    assert!(r_non_limited_und.defects.is_empty());
+    assert!(!r_non_limited_und.unverified.surplus_undetermined);
+    assert!(!r_non_limited_und.unverified.yozume_undetermined);
+    assert!(
+        r_non_limited_und
+            .unverified
+            .defender_uniqueness_undetermined
+    );
+    assert_eq!(
+        r_non_limited_und.completeness,
+        Completeness::Unknown,
+        "non_limited_defence: Defect must return Unknown when defender_uniqueness is Undetermined"
+    );
+
+    // Under STRICT_DEFENDER, the same Undetermined outcome also yields Unknown.
+    let r_strict_def_und = classify_check_outcome(
+        &board,
+        DeriveOutcome::Derived(und_derivation.clone()),
+        &ConventionRuleset::STRICT_DEFENDER,
+    );
+    assert_eq!(r_strict_def_und.mate_status, MateStatus::ProvenMate);
+    assert!(r_strict_def_und.defects.is_empty());
+    assert!(r_strict_def_und.unverified.defender_uniqueness_undetermined);
+    assert_eq!(r_strict_def_und.completeness, Completeness::Unknown);
+
+    // Under default R_0 (`Extra_{R_0} == true`), `defender_uniqueness == Undetermined`
+    // does NOT downgrade completeness to Unknown.
+    let r_r0_und = classify_check_outcome(
+        &board,
+        DeriveOutcome::Derived(und_derivation),
+        &ConventionRuleset::DEFAULT,
+    );
+    assert!(r_r0_und.defects.is_empty());
+    assert!(r_r0_und.unverified.defender_uniqueness_undetermined);
+    assert_eq!(r_r0_und.completeness, Completeness::CompleteWithNotes);
+
+    // 2. Contrast: when `defender_uniqueness` IS determined (`Unique`),
+    //    `non_limited_only` does NOT return Unknown -> CompleteWithNotes.
+    let r_non_limited_unique = classify_check_outcome(
+        &board,
+        DeriveOutcome::Derived(base.clone()),
+        &non_limited_only,
+    );
+    assert!(r_non_limited_unique.defects.is_empty());
+    assert!(!r_non_limited_unique.unverified.surplus_undetermined);
+    assert!(!r_non_limited_unique.unverified.yozume_undetermined);
+    assert!(
+        !r_non_limited_unique
+            .unverified
+            .defender_uniqueness_undetermined
+    );
+    assert_eq!(
+        r_non_limited_unique.completeness,
+        Completeness::CompleteWithNotes
+    );
+
+    // 3. Contrast: when `defender_uniqueness` IS determined (`NotUnique`),
+    //    both `non_limited_only` and `STRICT_DEFENDER` return Incomplete with
+    //    `Defect::NonLimitedDefence`.
+    let mut not_unique_derivation = base;
+    not_unique_derivation.flags.defender_uniqueness = DefenderUniqueness::NotUnique;
+    not_unique_derivation.flags.strict_unique = false;
+    for ruleset in [&non_limited_only, &ConventionRuleset::STRICT_DEFENDER] {
+        let r_defect = classify_check_outcome(
+            &board,
+            DeriveOutcome::Derived(not_unique_derivation.clone()),
+            ruleset,
+        );
+        assert_eq!(r_defect.completeness, Completeness::Incomplete);
+        assert!(r_defect.defects.contains(&Defect::NonLimitedDefence));
+        assert!(!r_defect.unverified.defender_uniqueness_undetermined);
+    }
 }

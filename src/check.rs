@@ -317,7 +317,20 @@ pub fn check_composition_with_ruleset(
     alt_budget: u64,
     ruleset: &ConventionRuleset,
 ) -> CheckResult {
-    match derive_sakui(board, node_limit, alt_budget) {
+    classify_check_outcome(board, derive_sakui(board, node_limit, alt_budget), ruleset)
+}
+
+/// Classify a [`DeriveOutcome`] for `board` under an explicit, versioned
+/// [`ConventionRuleset`] into a [`CheckResult`].
+///
+/// [`check_composition_with_ruleset`] delegates directly to this function
+/// without duplicating any classification logic.
+pub fn classify_check_outcome(
+    board: &Board,
+    outcome: DeriveOutcome,
+    ruleset: &ConventionRuleset,
+) -> CheckResult {
+    match outcome {
         DeriveOutcome::NoMate => CheckResult {
             mate_status: MateStatus::NoMate,
             solution: None,
