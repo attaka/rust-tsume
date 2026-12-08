@@ -10,7 +10,7 @@
 use crate::board::{Board, Move};
 use crate::convention::{
     CertificateRef, ConventionNote, ConventionRuleset, LengthBreakdown, SameLengthSurplusPolicy,
-    VariableLengthPolicy,
+    UniquenessPolicy, VariableLengthPolicy,
 };
 use crate::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome};
 use crate::movegen::is_mated;
@@ -132,6 +132,10 @@ pub struct Unverified {
     /// (`SakuiFlags::surplus_undetermined`). In that case neither the presence
     /// nor the absence of [`Defect::SurplusHand`] is established (#222 §5).
     pub surplus_undetermined: bool,
+    /// True when `P_star^A` enumeration or unbounded `C(x)` verification left
+    /// at least one required attacker state undecided under the applied
+    /// `UniquenessPolicy` and §5 proof boundary.
+    pub yozume_undetermined: bool,
     /// True when the applied [`ConventionRuleset`] contains at least one
     /// undetermined policy (such as `variable_length_defence == Undetermined`).
     pub convention_policy_undetermined: bool,
@@ -158,6 +162,11 @@ pub struct CheckResult {
     /// reported separately from the equal-length [`Defect::NonLimitedDefence`]
     /// (REQ-005: separate detection from defect evaluation).
     pub variations: bool,
+    /// Final-move yozume (`d(x) == 1` with `|C(x)/~_x| >= 2`): a *detection
+    /// fact* separated from defect evaluation (#222 §3・§5). Allowed under
+    /// `R_0` for `N >= 3`, and classified as [`Defect::SideSolution`] under
+    /// `R_strict` (or when `N == 1`).
+    pub final_move_yozume: bool,
     /// Explicit record of unverified ranges (REQ-005).
     pub unverified: Unverified,
     /// Versioned convention ruleset applied to composition evaluation (REQ-003).
@@ -205,7 +214,11 @@ pub fn classify_defects_with_ruleset(
     ruleset: &ConventionRuleset,
 ) -> (Vec<Defect>, Vec<ConventionNote>) {
     let mut defects = Vec::new();
-    if flags.tsumekawari {
+    let side_solution_defect = match ruleset.uniqueness {
+        UniquenessPolicy::R0 => flags.tsumekawari,
+        UniquenessPolicy::RStrict => flags.tsumekawari || flags.final_move_yozume,
+    };
+    if side_solution_defect {
         defects.push(Defect::SideSolution);
     }
     if flags.defender_uniqueness == DefenderUniqueness::NotUnique {
@@ -248,6 +261,7 @@ pub fn check_composition_with_ruleset(
             completeness: Completeness::Unknown,
             defects: Vec::new(),
             variations: false,
+            final_move_yozume: false,
             unverified: Unverified {
                 convention_policy_undetermined: ruleset.has_undetermined_policy(),
                 ..Unverified::default()
@@ -261,6 +275,7 @@ pub fn check_composition_with_ruleset(
             completeness: Completeness::Unknown,
             defects: Vec::new(),
             variations: false,
+            final_move_yozume: false,
             unverified: Unverified {
                 convention_policy_undetermined: ruleset.has_undetermined_policy(),
                 ..Unverified::default()
@@ -298,6 +313,9 @@ pub fn check_composition_with_ruleset(
                 ruleset,
             );
             let nominal_certified = lengths.composition_evaluated.certification.is_certified();
+            let yozume_undetermined = d
+                .yozume
+                .is_undetermined_under(nominal_len, ruleset.uniqueness);
             CheckResult {
                 mate_status: MateStatus::ProvenMate,
                 solution: Some(Solution {
@@ -311,12 +329,14 @@ pub fn check_composition_with_ruleset(
                 completeness,
                 defects,
                 variations: d.flags.variations,
+                final_move_yozume: d.flags.final_move_yozume,
                 unverified: Unverified {
                     report_holds: Some(d.report.holds),
                     unknown_alternatives,
                     defender_uniqueness_undetermined: d.flags.defender_uniqueness
                         == DefenderUniqueness::Undetermined,
                     surplus_undetermined: d.flags.surplus_undetermined,
+                    yozume_undetermined,
                     convention_policy_undetermined: ruleset.has_undetermined_policy(),
                 },
                 ruleset: *ruleset,
@@ -336,6 +356,8 @@ mod tests {
             defender_uniqueness,
             strict_unique: defender_uniqueness == DefenderUniqueness::Unique,
             tsumekawari: false,
+            final_move_yozume: false,
+            yozume_undetermined: false,
             variations,
             surplus: false,
             surplus_undetermined: false,

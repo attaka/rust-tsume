@@ -4,28 +4,30 @@
 //! `(n, r)` values (#222 §2: attacker minimizes `(plies, no_surplus)`,
 //! defender maximizes `(plies, no_surplus)`), refines attacker branches
 //! within budget when alternative checking moves can improve `(n, r)`,
-//! removes futile interposition pairs (nominal line), then checks the
-//! composed line and the verdict of every alternative. A line is reported
-//! as unique only when every composed move holds, every defence is covered,
-//! and no attacker alternative mates within the nominal length.
+//! removes futile interposition pairs (nominal line), checks unbounded
+//! side solutions `C(x)` across `P_star^A` under #222 §3・§5 (`R_0` and
+//! `R_strict`), and checks the composed line and defender variations.
 
 use crate::board::{Board, Move};
 use crate::control::{Control, StopReason};
+use crate::convention::UniquenessPolicy;
 use crate::dfpn::{DfpnResult, DfpnSolver};
 use crate::movegen::{checking_moves, evasion_moves, in_check, is_mated, legal_moves};
 use crate::mudaai;
 use crate::piece::Color;
 use crate::proof::{verify_proof_dag_covering, ExactBoardKey, MateValue};
 use crate::sakui::{
-    analyze_line, defender_uniqueness, verify_sakui, DefenderUniqueness, LineAnalysis, SakuiReport,
-    Verdict,
+    analyze_line, defender_uniqueness, evaluate_unbounded_check_candidate,
+    same_solution_r0_among_checks, verify_sakui, DefenderUniqueness, LineAnalysis, ProofBound,
+    SakuiReport, Verdict,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Goal 4 classification flags for a derived line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SakuiFlags {
-    /// No attack alternative mates within the nominal length and the line holds.
+    /// Attacker uniqueness holds under default convention `R_0` (#222 §5)
+    /// and all line defences are verified.
     pub unique: bool,
     /// Whether any defender variation has the same continuation mate
     /// length, three-valued: `Unique` only when every defender ply
@@ -33,10 +35,20 @@ pub struct SakuiFlags {
     /// variation exists; `Undetermined` when some ply could not be
     /// measured. Never silently `Unique` on an unmeasured analysis.
     pub defender_uniqueness: DefenderUniqueness,
-    /// Both attacker and defender uniqueness hold (proven).
+    /// Both attacker (`R_0`) and defender uniqueness hold (proven).
     pub strict_unique: bool,
-    /// Some attacker alternative also mates (余詰 / non-uniqueness).
+    /// Proven side solution defect under default convention `R_0` (#222 §5):
+    /// non-final side solution in `P_star^A` (including longer side solutions),
+    /// or final-move yozume when `N == 1`.
     pub tsumekawari: bool,
+    /// Detection fact (#222 §3・§5): final-move yozume (`d(x) == 1` with
+    /// `|C(x)/~_x| >= 2`) was proven. Separated from defect evaluation: not a
+    /// defect under `R_0` when `N >= 3`, but a defect under `R_strict`.
+    pub final_move_yozume: bool,
+    /// True when `P_star^A` enumeration or unbounded `C(x)` verification left
+    /// at least one required attacker state undecided under the §5 proof
+    /// boundary (default convention `R_0`).
+    pub yozume_undetermined: bool,
     /// Some defender alternative also mates (変化).
     pub variations: bool,
     /// Proven surplus pieces in the attacker's hand at mate (駒余り).
@@ -47,6 +59,75 @@ pub struct SakuiFlags {
     /// covering-proof fallback cannot certify whether an optimal `(n, r)`
     /// line ends with surplus pieces or an empty hand (#222 §2 / §5).
     pub surplus_undetermined: bool,
+}
+
+/// A verifiable witness of attacker non-uniqueness (`|C(x)/~_x| >= 2`) at an
+/// attacker state `x ∈ P_star^A` (#222 §3・§5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YozumeWitness {
+    /// The attacker-to-move position `x ∈ P_star^A`.
+    pub board: Board,
+    /// Plies elapsed from the initial position `x_0` to reach `x`.
+    pub depth_from_root: usize,
+    /// Remaining mate length `d(x)` at `x`.
+    pub remaining_plies: usize,
+    /// One optimal mating move at `x`.
+    pub chosen_mv: Move,
+    /// A distinct (`!~_x`) proven mating move in `C(x)` (may be longer than
+    /// `remaining_plies`).
+    pub alt_mv: Move,
+    /// Certified §5 proof boundary `(\underline{n}, \overline{n})` of `alt_mv`.
+    pub alt_bound: ProofBound,
+    /// True iff `remaining_plies == 1` (最終手余詰).
+    pub is_final_move: bool,
+}
+
+/// Result of checking `C(x) / ~_x` across `P_star^A` (#222 §3・§5).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct YozumeReport {
+    /// True iff `P_star^A` was completely enumerated from exact `(n, r)`
+    /// minimax optimal sets `O(x)`. When `false`, only attacker positions on
+    /// the derived representative line were inspected.
+    pub p_star_complete: bool,
+    /// Number of distinct attacker states `x ∈ P_star^A` inspected.
+    pub checked_attacker_states: usize,
+    /// Proven non-final side-solution witnesses (`d(x) > 1`).
+    pub non_final_witnesses: Vec<YozumeWitness>,
+    /// Proven final-move yozume witnesses (`d(x) == 1`).
+    pub final_move_witnesses: Vec<YozumeWitness>,
+    /// Number of non-final states (`d(x) > 1`) with unresolved `C(x)`
+    /// candidates (and no proven witness at that state).
+    pub unknown_non_final_states: usize,
+    /// Number of final-move states (`d(x) == 1`) with unresolved `C(x)`
+    /// candidates (and no proven witness at that state).
+    pub unknown_final_states: usize,
+    /// Total unresolved `C(x)` candidate moves across all inspected states.
+    pub unknown_candidates: usize,
+}
+
+impl YozumeReport {
+    /// True iff a proven side-solution defect exists under `policy` (#222 §5):
+    /// - Under `R_0`: any non-final witness, or a final-move witness when `N < 3`.
+    /// - Under `R_strict`: any non-final or final-move witness.
+    pub fn has_defect_under(&self, total_plies: usize, policy: UniquenessPolicy) -> bool {
+        if !self.non_final_witnesses.is_empty() {
+            return true;
+        }
+        if !self.final_move_witnesses.is_empty() {
+            return !policy.is_unique(total_plies, 1, 2);
+        }
+        false
+    }
+
+    /// True iff completeness of `Unique_R(x)` across `P_star^A` is not fully
+    /// established under `policy` and §5 proof boundaries.
+    pub fn is_undetermined_under(&self, total_plies: usize, policy: UniquenessPolicy) -> bool {
+        if !self.p_star_complete || self.unknown_non_final_states > 0 {
+            return true;
+        }
+        let final_move_exempt = policy == UniquenessPolicy::R0 && total_plies >= 3;
+        !final_move_exempt && self.unknown_final_states > 0
+    }
 }
 
 /// A derived composed line and its independent checks.
@@ -66,10 +147,11 @@ pub struct SakuiDerivation {
     pub value_refined: bool,
     /// Number of nodes in the independently verified covering `ProofDag`.
     pub proof_dag_nodes: usize,
-    /// True only when the line holds and no attacker alternative mates within
-    /// the nominal remaining length.
+    /// True only when the line holds and attacker uniqueness holds under `R_0`.
     pub unique: bool,
     pub flags: SakuiFlags,
+    /// Full `P_star^A` unbounded `C(x)` side-solution report (#222 §3・§5).
+    pub yozume: YozumeReport,
     pub report: SakuiReport,
     pub analysis: LineAnalysis,
 }
@@ -86,6 +168,15 @@ pub enum SakuiOutcome {
 /// When exhausted on deep trees, `derive_sakui` falls back cleanly to the
 /// `(n, r)`-aggregated covering proof line from `verify_proof_dag_covering`.
 const NR_REFINEMENT_MAX_NODES: u64 = 50_000;
+
+/// Safety cap on the number of `P_star^A` states enumerated during BFS.
+const MAX_P_STAR_STATES: usize = 256;
+
+/// Cap on per-evasion unbounded `C(x)` solver nodes during `derive_sakui`.
+const YOZUME_PER_EVASION_CAP: u64 = 200_000;
+
+/// Cap on total candidate evaluations across `P_star^A` in one `derive_sakui`.
+const YOZUME_MAX_SOLVER_CANDIDATES: usize = 64;
 
 fn defend_moves_sorted(board: &Board) -> Vec<Move> {
     if in_check(board, board.turn) {
@@ -113,21 +204,20 @@ fn defend_moves_sorted(board: &Board) -> Vec<Move> {
 /// - Attacker minimizes `(plies, no_surplus)` (shortest; on tie prefers `r = 0` surplus).
 /// - Defender maximizes `(plies, no_surplus)` (longest; on tie prefers `r = 1` no surplus).
 ///
-/// Returns `Ok(Some(val))` iff a forced mate exists within `plies_left` plies,
-/// in which case `val` is the exact `(n, r)` value of `board` and `best_move`
-/// records the optimal move at every visited mating state.
+/// Records ALL optimal moves `O(x)` achieving `V(x)` in `exact_memo` so
+/// `P_star^A` can be enumerated across optimal defender/attacker branches.
 fn eval_nr_rec(
     board: &mut Board,
     attacker: Color,
     plies_left: usize,
     ctl: &mut Control,
-    exact_memo: &mut HashMap<ExactBoardKey, (MateValue, Option<Move>)>,
+    exact_memo: &mut HashMap<ExactBoardKey, (MateValue, Vec<Move>)>,
     none_memo: &mut HashMap<(ExactBoardKey, usize), ()>,
 ) -> Result<Option<MateValue>, StopReason> {
     ctl.step()?;
     let key = ExactBoardKey::from_board(board);
-    if let Some(&(val, _)) = exact_memo.get(&key) {
-        return Ok((val.plies <= plies_left).then_some(val));
+    if let Some((val, _)) = exact_memo.get(&key) {
+        return Ok((val.plies <= plies_left).then_some(*val));
     }
     if none_memo.contains_key(&(key, plies_left)) {
         return Ok(None);
@@ -139,37 +229,36 @@ fn eval_nr_rec(
             return Ok(None);
         }
         let checks = checking_moves(board);
-        let mut best: Option<(MateValue, Move)> = None;
+        let mut best: Option<(MateValue, Vec<Move>)> = None;
         for mv in checks {
-            let sub_limit = match best {
+            // Keep equal-value ties within `b_val.plies - 1` so all moves in
+            // `O(x)` are collected for `P_star^A` enumeration (#222 §3).
+            let sub_limit = match &best {
                 None => plies_left - 1,
-                Some((b_val, _)) => {
-                    if !b_val.no_surplus {
-                        // Already have `(n, 0)`: only a strictly shorter mate (<= n - 2)
-                        // can beat it (defender sub-ply <= n - 3).
-                        if b_val.plies <= 2 {
-                            break;
-                        }
-                        b_val.plies - 3
-                    } else {
-                        // Have `(n, 1)`: `(n, 0)` or shorter can beat it.
-                        b_val.plies - 1
-                    }
-                }
+                Some((b_val, _)) => b_val.plies - 1,
             };
             let undo = board.make_move(mv);
             let sub = eval_nr_rec(board, attacker, sub_limit, ctl, exact_memo, none_memo);
             board.unmake_move(mv, undo);
             if let Some(sub_val) = sub? {
                 let cand = sub_val.add_plies(1);
-                if best.is_none_or(|(b_val, _)| cand < b_val) {
-                    best = Some((cand, mv));
+                match &mut best {
+                    None => best = Some((cand, vec![mv])),
+                    Some((b_val, moves)) => {
+                        if cand < *b_val {
+                            *b_val = cand;
+                            moves.clear();
+                            moves.push(mv);
+                        } else if cand == *b_val {
+                            moves.push(mv);
+                        }
+                    }
                 }
             }
         }
         match best {
-            Some((val, mv)) => {
-                exact_memo.insert(key, (val, Some(mv)));
+            Some((val, moves)) => {
+                exact_memo.insert(key, (val, moves));
                 Ok(Some(val))
             }
             None => {
@@ -180,7 +269,7 @@ fn eval_nr_rec(
     } else {
         if is_mated(board) {
             let val = MateValue::terminal(board, attacker);
-            exact_memo.insert(key, (val, None));
+            exact_memo.insert(key, (val, Vec::new()));
             return Ok(Some(val));
         }
         if plies_left == 0 || !in_check(board, board.turn) {
@@ -190,10 +279,10 @@ fn eval_nr_rec(
         let evasions = defend_moves_sorted(board);
         if evasions.is_empty() {
             let val = MateValue::terminal(board, attacker);
-            exact_memo.insert(key, (val, None));
+            exact_memo.insert(key, (val, Vec::new()));
             return Ok(Some(val));
         }
-        let mut best: Option<(MateValue, Move)> = None;
+        let mut best: Option<(MateValue, Vec<Move>)> = None;
         for mv in evasions {
             let undo = board.make_move(mv);
             let sub = eval_nr_rec(board, attacker, plies_left - 1, ctl, exact_memo, none_memo);
@@ -203,13 +292,22 @@ fn eval_nr_rec(
                 return Ok(None);
             };
             let cand = sub_val.add_plies(1);
-            if best.is_none_or(|(b_val, _)| cand > b_val) {
-                best = Some((cand, mv));
+            match &mut best {
+                None => best = Some((cand, vec![mv])),
+                Some((b_val, moves)) => {
+                    if cand > *b_val {
+                        *b_val = cand;
+                        moves.clear();
+                        moves.push(mv);
+                    } else if cand == *b_val {
+                        moves.push(mv);
+                    }
+                }
             }
         }
         match best {
-            Some((val, mv)) => {
-                exact_memo.insert(key, (val, Some(mv)));
+            Some((val, moves)) => {
+                exact_memo.insert(key, (val, moves));
                 Ok(Some(val))
             }
             None => {
@@ -220,11 +318,72 @@ fn eval_nr_rec(
     }
 }
 
+struct PStarAttackerState {
+    board: Board,
+    depth_from_root: usize,
+    remaining_plies: usize,
+    optimal_moves: Vec<Move>,
+}
+
+/// Enumerate `P_star^A(x_0)` by following all optimal moves `O(x)` recorded in
+/// `exact_memo`. Returns `(states, complete)`.
+fn enumerate_p_star_attacker(
+    root: &Board,
+    attacker: Color,
+    exact_memo: &HashMap<ExactBoardKey, (MateValue, Vec<Move>)>,
+) -> (Vec<PStarAttackerState>, bool) {
+    let mut visited: HashSet<ExactBoardKey> = HashSet::new();
+    let mut queue: VecDeque<(Board, usize)> = VecDeque::new();
+    let mut out: Vec<PStarAttackerState> = Vec::new();
+    let mut complete = true;
+
+    let root_key = ExactBoardKey::from_board(root);
+    visited.insert(root_key);
+    queue.push_back((root.clone(), 0));
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        let key = ExactBoardKey::from_board(&cur);
+        let Some((val, opt_moves)) = exact_memo.get(&key) else {
+            complete = false;
+            continue;
+        };
+        if cur.turn == attacker {
+            if out.len() >= MAX_P_STAR_STATES {
+                complete = false;
+                break;
+            }
+            out.push(PStarAttackerState {
+                board: cur.clone(),
+                depth_from_root: depth,
+                remaining_plies: val.plies,
+                optimal_moves: opt_moves.clone(),
+            });
+        }
+        for &mv in opt_moves {
+            let next = cur.apply(mv);
+            if next.turn != attacker && is_mated(&next) {
+                continue;
+            }
+            let nkey = ExactBoardKey::from_board(&next);
+            if visited.insert(nkey) {
+                queue.push_back((next, depth + 1));
+            }
+        }
+    }
+    (out, complete)
+}
+
 /// Outcome of bounded `(n, r)` minimax refinement.
 enum NrRefinement {
     /// Refinement completed within budget and reconstructed a verified optimal
-    /// line; `value` is the certified `(n, r)` optimum under #222 §2.
-    Exact { value: MateValue, pv: Vec<Move> },
+    /// line; `value` is the certified `(n, r)` optimum under #222 §2 and
+    /// `p_star_attacker` carries `P_star^A(x_0)`.
+    Exact {
+        value: MateValue,
+        pv: Vec<Move>,
+        p_star_attacker: Vec<PStarAttackerState>,
+        p_star_complete: bool,
+    },
     /// Refinement did not complete (zero budget, budget exhaustion, incomplete
     /// search, or PV reconstruction failure); `value` and `pv` are the covering
     /// proof fallback and do NOT certify `(n, r)` optimality across alternative
@@ -251,7 +410,7 @@ fn refine_nr_line(
         };
     }
     let mut ctl = Control::new(None, None, Some(nr_budget));
-    let mut exact_memo: HashMap<ExactBoardKey, (MateValue, Option<Move>)> = HashMap::new();
+    let mut exact_memo: HashMap<ExactBoardKey, (MateValue, Vec<Move>)> = HashMap::new();
     let mut none_memo: HashMap<(ExactBoardKey, usize), ()> = HashMap::new();
     let mut work = board.clone();
     let Ok(Some(val)) = eval_nr_rec(
@@ -270,7 +429,13 @@ fn refine_nr_line(
     let mut pv = Vec::with_capacity(val.plies);
     let mut cur = board.clone();
     while pv.len() < val.plies {
-        let Some(&(_, Some(mv))) = exact_memo.get(&ExactBoardKey::from_board(&cur)) else {
+        let Some((_, moves)) = exact_memo.get(&ExactBoardKey::from_board(&cur)) else {
+            return NrRefinement::Fallback {
+                value: fallback_val,
+                pv: fallback_pv,
+            };
+        };
+        let Some(&mv) = moves.first() else {
             return NrRefinement::Fallback {
                 value: fallback_val,
                 pv: fallback_pv,
@@ -284,13 +449,169 @@ fn refine_nr_line(
         && is_mated(&cur)
         && MateValue::terminal(&cur, attacker).no_surplus == val.no_surplus
     {
-        NrRefinement::Exact { value: val, pv }
+        let (p_star_attacker, p_star_complete) =
+            enumerate_p_star_attacker(board, attacker, &exact_memo);
+        NrRefinement::Exact {
+            value: val,
+            pv,
+            p_star_attacker,
+            p_star_complete,
+        }
     } else {
         NrRefinement::Fallback {
             value: fallback_val,
             pv: fallback_pv,
         }
     }
+}
+
+/// Build fallback attacker states along the derived nominal representative line
+/// when full `P_star^A` enumeration could not finish within budget.
+fn fallback_line_attacker_states(board: &Board, line: &[Move]) -> Vec<PStarAttackerState> {
+    let mut states = Vec::new();
+    let mut cur = board.clone();
+    for (i, &mv) in line.iter().enumerate() {
+        if i % 2 == 0 {
+            states.push(PStarAttackerState {
+                board: cur.clone(),
+                depth_from_root: i,
+                remaining_plies: line.len() - i,
+                optimal_moves: vec![mv],
+            });
+        }
+        cur = cur.apply(mv);
+    }
+    states
+}
+
+/// Check unbounded attacker side solutions `C(x) / ~_x` across `states`
+/// (`P_star^A`, or representative line on fallback) under #222 §3・§5.
+fn check_yozume_on_p_star(
+    states: &[PStarAttackerState],
+    p_star_complete: bool,
+    alt_budget: u64,
+) -> YozumeReport {
+    let mut report = YozumeReport {
+        p_star_complete,
+        checked_attacker_states: states.len(),
+        ..YozumeReport::default()
+    };
+    let per_ev_budget = if alt_budget == 0 {
+        0
+    } else {
+        (alt_budget / 2).clamp(1, YOZUME_PER_EVASION_CAP)
+    };
+    let mut solver_candidates_used = 0usize;
+
+    for st in states {
+        let checks = checking_moves(&st.board);
+        let Some(&chosen_mv) = st.optimal_moves.first() else {
+            continue;
+        };
+        let mut reps: Vec<Move> = vec![chosen_mv];
+        let mut witness: Option<YozumeWitness> = None;
+
+        // 1. Check whether `O(x)` itself already contains two non-`~_x` moves.
+        for &opt_mv in st.optimal_moves.iter().skip(1) {
+            if !reps
+                .iter()
+                .any(|&r| same_solution_r0_among_checks(&st.board, &checks, r, opt_mv))
+            {
+                reps.push(opt_mv);
+                witness = Some(YozumeWitness {
+                    board: st.board.clone(),
+                    depth_from_root: st.depth_from_root,
+                    remaining_plies: st.remaining_plies,
+                    chosen_mv,
+                    alt_mv: opt_mv,
+                    alt_bound: ProofBound::exact(st.remaining_plies),
+                    is_final_move: st.remaining_plies == 1,
+                });
+                break;
+            }
+        }
+
+        // 2. Fast O(checks) 1-ply mate pass (zero solver allocations).
+        if witness.is_none() {
+            for &mv in &checks {
+                if reps
+                    .iter()
+                    .any(|&r| same_solution_r0_among_checks(&st.board, &checks, r, mv))
+                {
+                    continue;
+                }
+                if is_mated(&st.board.apply(mv)) {
+                    reps.push(mv);
+                    witness = Some(YozumeWitness {
+                        board: st.board.clone(),
+                        depth_from_root: st.depth_from_root,
+                        remaining_plies: st.remaining_plies,
+                        chosen_mv,
+                        alt_mv: mv,
+                        alt_bound: ProofBound::exact(1),
+                        is_final_move: st.remaining_plies == 1,
+                    });
+                    break;
+                }
+            }
+        }
+
+        // 3. Unbounded `C(x)` pass for remaining non-1-ply checking moves
+        //    (catches side solutions strictly longer than `remaining_plies`).
+        let mut state_unknowns = 0usize;
+        if witness.is_none() {
+            for &mv in &checks {
+                if reps
+                    .iter()
+                    .any(|&r| same_solution_r0_among_checks(&st.board, &checks, r, mv))
+                {
+                    continue;
+                }
+                let bound = if solver_candidates_used >= YOZUME_MAX_SOLVER_CANDIDATES {
+                    ProofBound::unknown()
+                } else {
+                    solver_candidates_used += 1;
+                    evaluate_unbounded_check_candidate(&st.board, mv, per_ev_budget)
+                };
+                match bound.in_c_set() {
+                    Verdict::Yes => {
+                        reps.push(mv);
+                        witness = Some(YozumeWitness {
+                            board: st.board.clone(),
+                            depth_from_root: st.depth_from_root,
+                            remaining_plies: st.remaining_plies,
+                            chosen_mv,
+                            alt_mv: mv,
+                            alt_bound: bound,
+                            is_final_move: st.remaining_plies == 1,
+                        });
+                        break;
+                    }
+                    Verdict::No => {}
+                    Verdict::Unknown => {
+                        state_unknowns += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some(w) = witness {
+            if w.is_final_move {
+                report.final_move_witnesses.push(w);
+            } else {
+                report.non_final_witnesses.push(w);
+            }
+        } else if state_unknowns > 0 {
+            report.unknown_candidates += state_unknowns;
+            if st.remaining_plies == 1 {
+                report.unknown_final_states += 1;
+            } else {
+                report.unknown_non_final_states += 1;
+            }
+        }
+    }
+
+    report
 }
 
 /// Derive the composed line without consulting the composer's solution.
@@ -309,19 +630,39 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 return SakuiOutcome::Unknown;
             };
             let proof_dag_nodes = dag.len();
-            let (value, value_refined, raw_pv) =
+            let (value, value_refined, raw_pv, p_star_opt) =
                 match refine_nr_line(board, attacker, vp.value, vp.pv, alt_budget) {
-                    NrRefinement::Exact { value, pv } => (value, true, pv),
-                    NrRefinement::Fallback { value, pv } => (value, false, pv),
+                    NrRefinement::Exact {
+                        value,
+                        pv,
+                        p_star_attacker,
+                        p_star_complete,
+                    } => (value, true, pv, Some((p_star_attacker, p_star_complete))),
+                    NrRefinement::Fallback { value, pv } => (value, false, pv, None),
                 };
             let (line, dropped) = mudaai::filter_pv(board, &raw_pv);
             let report = verify_sakui(board, &line);
             let analysis = analyze_line(board, &line, alt_budget);
-            let tsumekawari = analysis
-                .plies
-                .iter()
-                .filter(|p| p.attacker)
-                .any(|p| p.alternatives.iter().any(|a| a.verdict == Verdict::Yes));
+
+            // #222 §3・§5: check unbounded `C(x) / ~_x` across `P_star^A`
+            // (falling back to the derived line when full `P_star^A` could not
+            // be enumerated, while marking `p_star_complete = false`).
+            let yozume = match p_star_opt {
+                Some((states, complete)) if dropped == 0 => {
+                    check_yozume_on_p_star(&states, complete, alt_budget)
+                }
+                _ => {
+                    let states = fallback_line_attacker_states(board, &line);
+                    check_yozume_on_p_star(&states, false, alt_budget)
+                }
+            };
+
+            let total_plies = line.len();
+            let tsumekawari = yozume.has_defect_under(total_plies, UniquenessPolicy::R0);
+            let final_move_yozume = !yozume.final_move_witnesses.is_empty();
+            let yozume_undetermined =
+                yozume.is_undetermined_under(total_plies, UniquenessPolicy::R0);
+
             let variations = analysis
                 .plies
                 .iter()
@@ -348,13 +689,18 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 let final_board = line.iter().fold(board.clone(), |b, mv| b.apply(*mv));
                 (final_board.hand(attacker).iter().any(|&n| n > 0), false)
             };
-            let unique = report.holds && !tsumekawari;
+            let unique = report.line_valid
+                && report.defences.iter().all(|d| d.ok)
+                && !tsumekawari
+                && !yozume_undetermined;
             let defender_uniqueness = defender_uniqueness(&analysis);
             let flags = SakuiFlags {
                 unique,
                 defender_uniqueness,
                 strict_unique: unique && defender_uniqueness == DefenderUniqueness::Unique,
                 tsumekawari,
+                final_move_yozume,
+                yozume_undetermined,
                 variations,
                 surplus,
                 surplus_undetermined,
@@ -367,6 +713,7 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 proof_dag_nodes,
                 unique,
                 flags,
+                yozume,
                 report,
                 analysis,
             })

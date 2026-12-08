@@ -69,7 +69,12 @@ pub fn same_solution_r0(board: &Board, m1: Move, m2: Move) -> bool {
     same_solution_r0_among_checks(board, &checks, m1, m2)
 }
 
-fn same_solution_r0_among_checks(board: &Board, checks: &[Move], m1: Move, m2: Move) -> bool {
+pub(crate) fn same_solution_r0_among_checks(
+    board: &Board,
+    checks: &[Move],
+    m1: Move,
+    m2: Move,
+) -> bool {
     if !checks.contains(&m1) || !checks.contains(&m2) {
         return false;
     }
@@ -91,6 +96,168 @@ fn same_solution_r0_among_checks(board: &Board, checks: &[Move], m1: Move, m2: M
     let b1 = board.apply(m1);
     let b2 = board.apply(m2);
     is_mated(&b1) && is_mated(&b2) && b1.hand(attacker) == b2.hand(attacker)
+}
+
+/// Certified counted-length bounds `(\underline{n}, \overline{n})` for a
+/// state or candidate move (#222 §5 proof boundary).
+///
+/// A candidate's counted length is determined (`exact_len() == Some(n)`) iff
+/// both lower bound `lower` and upper bound `upper` are finite and equal.
+/// Unbounded disproof (`V(x) = \infty`) is represented strictly by
+/// `no_mate == true`, which is only set from an independently verified
+/// unbounded disproof (never from a bounded search failing to find a mate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProofBound {
+    pub lower: Option<usize>,
+    pub upper: Option<usize>,
+    pub no_mate: bool,
+}
+
+impl ProofBound {
+    pub const fn exact(n: usize) -> Self {
+        Self {
+            lower: Some(n),
+            upper: Some(n),
+            no_mate: false,
+        }
+    }
+
+    pub const fn upper_only(ub: usize) -> Self {
+        Self {
+            lower: None,
+            upper: Some(ub),
+            no_mate: false,
+        }
+    }
+
+    pub const fn lower_only(lb: usize) -> Self {
+        Self {
+            lower: Some(lb),
+            upper: None,
+            no_mate: false,
+        }
+    }
+
+    pub const fn proven_no_mate() -> Self {
+        Self {
+            lower: None,
+            upper: None,
+            no_mate: true,
+        }
+    }
+
+    pub const fn unknown() -> Self {
+        Self {
+            lower: None,
+            upper: None,
+            no_mate: false,
+        }
+    }
+
+    /// Returns `Some(n)` iff both `\underline{n}` and `\overline{n}` are
+    /// proven equal to `n` (#222 §5).
+    pub const fn exact_len(self) -> Option<usize> {
+        if self.no_mate {
+            return None;
+        }
+        match (self.lower, self.upper) {
+            (Some(l), Some(u)) if l == u => Some(l),
+            _ => None,
+        }
+    }
+
+    /// Three-valued membership in `C(x) = { m in L(x) | d(x_m) < \infty }`:
+    /// - `Yes`: finite upper bound `\overline{n} < \infty` proved.
+    /// - `No`: unbounded disproof (`no_mate == true`) proved.
+    /// - `Unknown`: neither proved within budget.
+    pub const fn in_c_set(self) -> Verdict {
+        if self.no_mate {
+            Verdict::No
+        } else if self.upper.is_some() {
+            Verdict::Yes
+        } else {
+            Verdict::Unknown
+        }
+    }
+}
+
+/// Evaluate whether legal checking move `mv` at attacker state `board` belongs
+/// to `C(x) = { m in L(x) | d(x_m) < \infty }` (including side solutions
+/// strictly longer than the main line), returning certified §5 [`ProofBound`].
+///
+/// Soundness (#222 §5):
+/// - `ProofBound::exact(1)` when `board.apply(mv)` is immediately mated.
+/// - `ProofBound::proven_no_mate()` ONLY when some legal defence has zero
+///   legal checks or an independently verified unbounded `DfpnResult::NoMate`.
+/// - `ProofBound::exact(n)` / `ProofBound::upper_only(ub)` ONLY when EVERY
+///   legal defence has an independently verified forced mate (`DfpnResult::Mate`).
+/// - `ProofBound::unknown()` whenever any defence remains unresolved within
+///   `per_evasion_budget` (bounded non-discovery is never treated as `NoMate`).
+pub fn evaluate_unbounded_check_candidate(
+    board: &Board,
+    mv: Move,
+    per_evasion_budget: u64,
+) -> ProofBound {
+    let child = board.apply(mv);
+    if is_mated(&child) {
+        return ProofBound::exact(1);
+    }
+    let evasions = all_evasions(&child);
+    if evasions.is_empty() {
+        return ProofBound::exact(1);
+    }
+
+    let mut max_ub = 0usize;
+    let mut all_exact = true;
+    let mut saw_unknown = false;
+
+    for ev in evasions {
+        let grandchild = child.apply(ev);
+        let checks = checking_moves(&grandchild);
+        if checks.is_empty() {
+            // Defender escaped to a checkless position: proven unbounded NoMate.
+            return ProofBound::proven_no_mate();
+        }
+        // Fast O(checks) 1-ply mate check (exact length 1, zero solver allocation).
+        if checks.iter().any(|&c| is_mated(&grandchild.apply(c))) {
+            max_ub = max_ub.max(3);
+            continue;
+        }
+        if per_evasion_budget == 0 {
+            saw_unknown = true;
+            continue;
+        }
+        let mut solver = crate::dfpn::DfpnSolver::new(per_evasion_budget);
+        solver.set_tt_mb(4);
+        solver.set_proof_only(true);
+        match solver.solve(&grandchild) {
+            crate::dfpn::DfpnResult::NoMate { .. } => {
+                // Independently verified unbounded disproof for this evasion.
+                return ProofBound::proven_no_mate();
+            }
+            crate::dfpn::DfpnResult::Mate { pv_minimal, .. } => {
+                if let Some(ub) = solver.last_proven_upper_bound() {
+                    max_ub = max_ub.max(2 + ub);
+                    if !pv_minimal {
+                        all_exact = false;
+                    }
+                } else {
+                    saw_unknown = true;
+                }
+            }
+            crate::dfpn::DfpnResult::Unknown { .. } => {
+                saw_unknown = true;
+            }
+        }
+    }
+
+    if saw_unknown {
+        ProofBound::unknown()
+    } else if all_exact {
+        ProofBound::exact(max_ub)
+    } else {
+        ProofBound::upper_only(max_ub)
+    }
 }
 use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo, verify_line_modulo_controlled};
 use crate::solver::{SolveResult, Solver};

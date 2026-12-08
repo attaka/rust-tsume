@@ -111,6 +111,46 @@ impl AuthorIntentPolicy {
     }
 }
 
+/// Policy governing attacker uniqueness `Unique_R(x)` across `P_star^A` (#222 §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniquenessPolicy {
+    /// Default convention `R_0` (#222 §5, 2026-12-08):
+    /// `Unique_{R_0}(x) <=> (N >= 3 && d(x) == 1) || (|C(x)/~_x| == 1)`,
+    /// with `Extra_{R_0} == true`.
+    /// Allows final-move yozume (`d(x) == 1`) for `N >= 3`, while disallowing
+    /// it for 1-ply problems (`N == 1`).
+    R0,
+    /// Strict convention `R_strict` (legacy `R_0`):
+    /// `Unique_{R_strict}(x) <=> |C(x)/~_x| == 1`.
+    /// Treats final-move yozume as a defect at every length.
+    RStrict,
+}
+
+impl UniquenessPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::R0 => "r0",
+            Self::RStrict => "r_strict",
+        }
+    }
+
+    /// Evaluate `Unique_R(x)` (#222 §5) given total mate length `total_plies`
+    /// (`N`), remaining mate length `remaining_plies` (`d(x)`), and the number
+    /// of `~_x`-equivalence classes of forced-mate checking moves
+    /// `distinct_mate_classes` (`|C(x)/~_x|`).
+    pub const fn is_unique(
+        self,
+        total_plies: usize,
+        remaining_plies: usize,
+        distinct_mate_classes: usize,
+    ) -> bool {
+        match self {
+            Self::R0 => (total_plies >= 3 && remaining_plies == 1) || distinct_mate_classes == 1,
+            Self::RStrict => distinct_mate_classes == 1,
+        }
+    }
+}
+
 /// Versioned composition convention ruleset, separated from search (REQ-003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConventionRuleset {
@@ -118,6 +158,8 @@ pub struct ConventionRuleset {
     pub id: &'static str,
     /// Semantic version string of this convention ruleset.
     pub version: &'static str,
+    /// How attacker uniqueness `Unique_R(x)` is evaluated (#222 §5).
+    pub uniqueness: UniquenessPolicy,
     /// How same-length alternative surplus hand (`同手数駒余り`) is evaluated.
     pub same_length_surplus_hand: SameLengthSurplusPolicy,
     /// How variable-length defence (`変長`) is evaluated.
@@ -127,7 +169,9 @@ pub struct ConventionRuleset {
 }
 
 impl ConventionRuleset {
-    /// Default conservative ruleset (REQ-003):
+    /// Default conservative ruleset (REQ-003 / #222 §5 `R_0`):
+    /// - Attacker uniqueness follows `R_0`: final-move yozume (`d(x) == 1`) is
+    ///   allowed for `N >= 3` and disallowed for `N == 1`.
     /// - Same-length alternative surplus hand policy is `Defect` (checked
     ///   status is surfaced explicitly until full-domain checker exists).
     /// - Variable-length defence criteria remain `Undetermined` (not promoted
@@ -136,6 +180,19 @@ impl ConventionRuleset {
     pub const DEFAULT: Self = Self {
         id: "tsume-convention-default",
         version: "0.1.0-draft",
+        uniqueness: UniquenessPolicy::R0,
+        same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
+        variable_length_defence: VariableLengthPolicy::Undetermined,
+        author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+    };
+
+    /// Strict ruleset (`R_strict`, legacy `R_0`): identical to `DEFAULT`
+    /// except that final-move yozume (`d(x) == 1`) is also classified as
+    /// `Defect::SideSolution` for `N >= 3`.
+    pub const STRICT: Self = Self {
+        id: "tsume-convention-strict",
+        version: "0.1.0-draft",
+        uniqueness: UniquenessPolicy::RStrict,
         same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
         variable_length_defence: VariableLengthPolicy::Undetermined,
         author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
@@ -148,6 +205,7 @@ impl ConventionRuleset {
     pub const SURPLUS_ALLOWED_NOTE: Self = Self {
         id: "tsume-convention-surplus-note",
         version: "0.1.0-draft",
+        uniqueness: UniquenessPolicy::R0,
         same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
         variable_length_defence: VariableLengthPolicy::Undetermined,
         author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
@@ -180,9 +238,10 @@ impl fmt::Display for ConventionRuleset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}@{} (same_length_surplus={}, variable_length={}, author_intent={})",
+            "{}@{} (uniqueness={}, same_length_surplus={}, variable_length={}, author_intent={})",
             self.id,
             self.version,
+            self.uniqueness.as_str(),
             self.same_length_surplus_hand.as_str(),
             self.variable_length_defence.as_str(),
             self.author_intent.as_str(),
