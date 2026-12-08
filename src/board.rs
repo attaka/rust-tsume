@@ -190,36 +190,178 @@ pub struct Board {
     occ: [u128; 2],
 }
 
+/// Standard shogi piece totals in [`HandKind`] order:
+/// Pawn, Lance, Knight, Silver, Gold, Bishop, Rook = `(18, 4, 4, 4, 4, 2, 2)`
+/// (#222 §1 `T`).
+pub const STANDARD_PIECE_TOTALS: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
+
+/// How the defender's hand in an SFEN is interpreted when constructing an
+/// initial tsume position (#222 §1 condition 6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DefenderHandMode {
+    /// Keep the defender's hand exactly as written in the SFEN (no complement).
+    Explicit,
+    /// Standard tsume diagram convention: when the SFEN hand field omits
+    /// defender pieces, fill `H_D = T - B_count - H_A`; when any defender
+    /// piece is explicitly written, keep that explicit specification.
+    ComplementIfOmitted,
+}
+
+/// Violation of the initial-position admissibility predicate `ValidInit(x_0)`
+/// defined in Issue #222 §1.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum InitValidationError {
+    /// Condition 1: side to move is not the attacker (`t(s_0) != A`).
+    WrongTurn { expected: Color, actual: Color },
+    /// Condition 2: the defender's king is already in check at the root
+    /// (`Check_D(x_0)`).
+    DefenderInCheck { defender: Color },
+    /// Condition 3: the board does not contain exactly one defender king.
+    DefenderKingCount { defender: Color, count: usize },
+    /// Condition 4: the board contains more than one attacker king.
+    AttackerKingCount { attacker: Color, count: usize },
+    /// Condition 5 (and condition 6 complement overflow):
+    /// `B_count(s_0) + H_A(s_0) + H_D(s_0) > T` for some piece kind.
+    PieceCountExceeded { kind: HandKind, total: u32, max: u8 },
+    /// Condition 7: two or more unpromoted pawns of the same side on one file.
+    /// `file` is the shogi file number (`1..=9`).
+    DoublePawn { color: Color, file: u8 },
+    /// Condition 8: an unpromoted piece on a dead rank (pawn/lance on its
+    /// farthest rank, or knight on its two farthest ranks).
+    ImmobilePiece {
+        color: Color,
+        kind: PieceKind,
+        square: Square,
+    },
+}
+
+impl std::fmt::Display for InitValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::WrongTurn { expected, actual } => {
+                write!(
+                    f,
+                    "initial turn must be attacker {expected:?}, got {actual:?}"
+                )
+            }
+            Self::DefenderInCheck { defender } => {
+                write!(
+                    f,
+                    "defender king ({defender:?}) is already in check at initial position"
+                )
+            }
+            Self::DefenderKingCount { defender, count } => {
+                write!(
+                    f,
+                    "defender ({defender:?}) must have exactly one king on the board (found {count})"
+                )
+            }
+            Self::AttackerKingCount { attacker, count } => {
+                write!(
+                    f,
+                    "attacker ({attacker:?}) must have at most one king on the board (found {count})"
+                )
+            }
+            Self::PieceCountExceeded { kind, total, max } => {
+                write!(
+                    f,
+                    "too many {:?} across board and hands ({total} > {max})",
+                    kind.to_piece_kind()
+                )
+            }
+            Self::DoublePawn { color, file } => {
+                write!(
+                    f,
+                    "nifu: two or more unpromoted {color:?} pawns on file {file}"
+                )
+            }
+            Self::ImmobilePiece {
+                color,
+                kind,
+                square,
+            } => {
+                write!(
+                    f,
+                    "immobile unpromoted {color:?} {kind:?} on {} (dead rank)",
+                    sq_to_usi(square)
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for InitValidationError {}
+
+fn board_piece_counts_and_kings(board: &Board) -> ([u8; 7], [usize; 2], [Option<Square>; 2]) {
+    let mut counts = [0u8; 7];
+    let mut kings = [0usize; 2];
+    let mut king_sq = [None; 2];
+    for (sq, piece) in board.squares.iter().enumerate() {
+        let Some(piece) = piece else {
+            continue;
+        };
+        if piece.kind == PieceKind::King {
+            let ci = (piece.color == Color::White) as usize;
+            kings[ci] += 1;
+            if king_sq[ci].is_none() {
+                king_sq[ci] = Some(sq as Square);
+            }
+        } else if let Some(hk) = piece.kind.as_hand_kind() {
+            counts[hk as usize] = counts[hk as usize].saturating_add(1);
+        }
+    }
+    (counts, kings, king_sq)
+}
+
+fn check_total_piece_counts(
+    board_counts: &[u8; 7],
+    hand_black: &[u8; 7],
+    hand_white: &[u8; 7],
+) -> Result<(), InitValidationError> {
+    for hk in HandKind::ALL {
+        let idx = hk as usize;
+        let total = board_counts[idx] as u32 + hand_black[idx] as u32 + hand_white[idx] as u32;
+        let max = STANDARD_PIECE_TOTALS[idx];
+        if total > max as u32 {
+            return Err(InitValidationError::PieceCountExceeded {
+                kind: hk,
+                total,
+                max,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_immobile_unpromoted(color: Color, kind: PieceKind, rank: i32) -> bool {
+    match color {
+        Color::Black => match kind {
+            PieceKind::Pawn | PieceKind::Lance => rank == 0,
+            PieceKind::Knight => rank <= 1,
+            _ => false,
+        },
+        Color::White => match kind {
+            PieceKind::Pawn | PieceKind::Lance => rank == 8,
+            PieceKind::Knight => rank >= 7,
+            _ => false,
+        },
+    }
+}
+
+fn sfen_hand_mentions_color(hand_field: &str, color: Color) -> bool {
+    if hand_field == "-" {
+        return false;
+    }
+    match color {
+        Color::Black => hand_field.chars().any(|c| c.is_ascii_uppercase()),
+        Color::White => hand_field.chars().any(|c| c.is_ascii_lowercase()),
+    }
+}
+
 fn validate_material(board: &Board) -> Result<(), String> {
-    let mut totals = [0u32; 8];
-    let mut kings = [0u32; 2];
-    for piece in board.squares.iter().flatten() {
-        let base = piece
-            .kind
-            .as_hand_kind()
-            .map(HandKind::to_piece_kind)
-            .unwrap_or(piece.kind);
-        if base == PieceKind::King {
-            kings[(piece.color == Color::White) as usize] += 1;
-        } else {
-            totals[base.index()] += 1;
-        }
-    }
-    for color in [Color::Black, Color::White] {
-        for hk in HandKind::ALL {
-            totals[hk.to_piece_kind().index()] += board.hand(color)[hk as usize] as u32;
-        }
-    }
-    // 18 pawns, 4 each of L/N/S/G, 2 each of B/R across the whole position.
-    const MAX: [u32; 8] = [18, 4, 4, 4, 4, 2, 2, 0];
-    for (i, &n) in totals.iter().enumerate() {
-        if n > MAX[i] {
-            return Err(format!(
-                "too many pieces of kind index {i} across board and hands ({n} > {})",
-                MAX[i]
-            ));
-        }
-    }
+    let (board_counts, kings, _) = board_piece_counts_and_kings(board);
+    check_total_piece_counts(&board_counts, &board.hand_black, &board.hand_white)
+        .map_err(|e| e.to_string())?;
     if kings[0] > 1 || kings[1] > 1 {
         return Err("more than one king for one side".to_string());
     }
@@ -252,8 +394,156 @@ impl Board {
         self.occ[0] | self.occ[1]
     }
 
+    /// On-board piece counts `B_count(s)` with promoted pieces counted as their
+    /// unpromoted base kinds, in [`HandKind`] order (Pawn..Rook). Kings are
+    /// excluded.
+    pub fn board_piece_counts(&self) -> [u8; 7] {
+        board_piece_counts_and_kings(self).0
+    }
+
+    /// Return a copy of `self` with the defender's hand filled by the standard
+    /// diagram complement formula `H_D = T - B_count - H_A` (#222 §1 condition 6).
+    ///
+    /// Fails with [`InitValidationError::PieceCountExceeded`] if
+    /// `B_count[k] + H_A[k] > T[k]` for any piece kind `k`.
+    pub fn with_complemented_defender_hand(
+        &self,
+        attacker: Color,
+    ) -> Result<Board, InitValidationError> {
+        let board_counts = self.board_piece_counts();
+        let atk_hand = *self.hand(attacker);
+        let mut def_hand = [0u8; 7];
+        for hk in HandKind::ALL {
+            let idx = hk as usize;
+            let used = board_counts[idx] as u32 + atk_hand[idx] as u32;
+            let max = STANDARD_PIECE_TOTALS[idx];
+            if used > max as u32 {
+                return Err(InitValidationError::PieceCountExceeded {
+                    kind: hk,
+                    total: used,
+                    max,
+                });
+            }
+            def_hand[idx] = max - used as u8;
+        }
+        let mut complemented = self.clone();
+        *complemented.hand_mut(attacker.opp()) = def_hand;
+        complemented.hash = complemented.compute_hash();
+        Ok(complemented)
+    }
+
+    /// Validate all `ValidInit(x_0)` conditions from Issue #222 §1 for an
+    /// initial tsume position where `attacker` is the attacking side (`A`):
+    ///
+    /// 1. Side to move is the attacker (`turn == attacker`).
+    /// 2. Defender's king is not in check (`!Check_D(x_0)`).
+    /// 3. Exactly one defender king on the board.
+    /// 4. At most one attacker king on the board.
+    /// 5. Piece totals across board (promoted counted as base) and both hands
+    ///    do not exceed `STANDARD_PIECE_TOTALS`.
+    /// 7. At most one unpromoted pawn per file for each side (no nifu).
+    /// 8. No unpromoted immobile pieces on dead ranks (pawn/lance on farthest
+    ///    rank, knight on two farthest ranks).
+    ///
+    /// (Condition 6, defender-hand complement for standard diagrams, is handled
+    /// by [`Board::with_complemented_defender_hand`] and [`Board::from_sfen_init`].)
+    pub fn validate_init(&self, attacker: Color) -> Result<(), InitValidationError> {
+        // Condition 1: t(s_0) = A
+        if self.turn != attacker {
+            return Err(InitValidationError::WrongTurn {
+                expected: attacker,
+                actual: self.turn,
+            });
+        }
+
+        let defender = attacker.opp();
+        let (board_counts, kings, king_sq) = board_piece_counts_and_kings(self);
+        let atk_idx = (attacker == Color::White) as usize;
+        let def_idx = (defender == Color::White) as usize;
+
+        // Condition 3: exactly one defender king
+        if kings[def_idx] != 1 {
+            return Err(InitValidationError::DefenderKingCount {
+                defender,
+                count: kings[def_idx],
+            });
+        }
+        // Condition 4: at most one attacker king
+        if kings[atk_idx] > 1 {
+            return Err(InitValidationError::AttackerKingCount {
+                attacker,
+                count: kings[atk_idx],
+            });
+        }
+
+        // Condition 5: B_count(s_0) + H_A(s_0) + H_D(s_0) <= T
+        check_total_piece_counts(&board_counts, &self.hand_black, &self.hand_white)?;
+
+        // Conditions 7 & 8: no nifu (unpromoted pawns per file, both sides)
+        // and no immobile unpromoted pieces on dead ranks.
+        let mut pawn_files = [[false; 9]; 2];
+        for (sq, piece) in self.squares.iter().enumerate() {
+            let Some(piece) = piece else {
+                continue;
+            };
+            let sq = sq as Square;
+            let rank = rank_of(sq);
+            if is_immobile_unpromoted(piece.color, piece.kind, rank) {
+                return Err(InitValidationError::ImmobilePiece {
+                    color: piece.color,
+                    kind: piece.kind,
+                    square: sq,
+                });
+            }
+            if piece.kind == PieceKind::Pawn {
+                let ci = (piece.color == Color::White) as usize;
+                let file_idx = file_of(sq) as usize;
+                if pawn_files[ci][file_idx] {
+                    return Err(InitValidationError::DoublePawn {
+                        color: piece.color,
+                        file: (9 - file_idx) as u8,
+                    });
+                }
+                pawn_files[ci][file_idx] = true;
+            }
+        }
+
+        // Condition 2: !Check_D(x_0)
+        if let Some(def_ksq) = king_sq[def_idx] {
+            if crate::movegen::is_attacked(self, def_ksq, attacker) {
+                return Err(InitValidationError::DefenderInCheck { defender });
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn from_sfen(sfen: &str) -> Result<Board, String> {
         Self::from_sfen_impl(sfen, true)
+    }
+
+    /// Parse an SFEN as an initial tsume position and validate all
+    /// `ValidInit(x_0)` conditions (#222 §1 conditions 1-8).
+    ///
+    /// Under [`DefenderHandMode::ComplementIfOmitted`], if the SFEN hand field
+    /// does not mention any piece of the defender's color, the defender's hand
+    /// is complemented via `H_D = T - B_count - H_A` before validation.
+    pub fn from_sfen_init(
+        sfen: &str,
+        attacker: Color,
+        mode: DefenderHandMode,
+    ) -> Result<Board, String> {
+        let mut board = Self::from_sfen_impl(sfen, false)?;
+        if mode == DefenderHandMode::ComplementIfOmitted {
+            let hand_field = sfen.split_whitespace().nth(2).unwrap_or("-");
+            if !sfen_hand_mentions_color(hand_field, attacker.opp()) {
+                board = board
+                    .with_complemented_defender_hand(attacker)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        board.validate_init(attacker).map_err(|e| e.to_string())?;
+        Ok(board)
     }
 
     /// Parse an SFEN **without** the board+hands material check.
