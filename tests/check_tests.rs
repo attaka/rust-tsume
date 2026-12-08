@@ -73,9 +73,15 @@ fn starved_alt_budget_surfaces_undetermined_uniqueness() {
 
 #[test]
 fn z076_reports_nominal_strict_and_equal_length_variation() {
+    use rust_tsume::check::check_composition_with_ruleset;
+    use rust_tsume::convention::ConventionRuleset;
+
     // z076: nominal 3 (mudaai-filtered), strict bound 9 (REQ-003: report both
-    // separately). It has a proven *equal-length* defender variation, so it is
-    // a genuine NonLimitedDefence (the positive case for the Issue #128 fix).
+    // separately). It has a proven *equal-length* defender variation (`変同`):
+    // - Under #222 §5 default `R_0` (`Extra_{R_0} == true`), `変同` is reported
+    //   as a detection fact (`non_limited_defence == true`) rather than a defect.
+    // - Under the individual ruleset `STRICT_DEFENDER` (`NonLimitedDefencePolicy::Defect`),
+    //   it is classified as `Defect::NonLimitedDefence` (`Completeness::Incomplete`).
     let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let r = check_composition(&board, 2_000_000, 2_000_000);
     let sol = r.solution.expect("z076 must solve");
@@ -86,8 +92,23 @@ fn z076_reports_nominal_strict_and_equal_length_variation() {
         sol.proven_bound_strict > sol.nominal_len,
         "strict > nominal"
     );
-    assert_eq!(r.completeness, Completeness::Incomplete);
-    assert!(r.defects.contains(&Defect::NonLimitedDefence));
+    assert!(
+        r.non_limited_defence,
+        "equal-length defender variation must be reported as a detection fact"
+    );
+    assert!(
+        !r.defects.contains(&Defect::NonLimitedDefence),
+        "default R_0 (Extra_R0 == true) must not classify 変同 as a defect"
+    );
+
+    let r_strict_def = check_composition_with_ruleset(
+        &board,
+        2_000_000,
+        2_000_000,
+        &ConventionRuleset::STRICT_DEFENDER,
+    );
+    assert_eq!(r_strict_def.completeness, Completeness::Incomplete);
+    assert!(r_strict_def.defects.contains(&Defect::NonLimitedDefence));
 }
 
 // z147 has defender *short* variations (some alternative defence mates sooner)

@@ -151,6 +151,31 @@ impl UniquenessPolicy {
     }
 }
 
+/// Policy governing equal-length defender variations (`変同`,
+/// `DefenderUniqueness::NotUnique`) under an explicit convention (#222 §5).
+///
+/// Under default convention `R_0` (`Extra_{R_0} == true`), equal-length
+/// defender variations are recorded as a detection fact (`AllowedNote`) and do
+/// not break completeness. An individual convention may opt into `Defect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonLimitedDefencePolicy {
+    /// Record equal-length defender variations as a detection fact / note
+    /// rather than a defect (`Extra_{R_0} == true`).
+    AllowedNote,
+    /// Classify proven equal-length defender variations as
+    /// `Defect::NonLimitedDefence`.
+    Defect,
+}
+
+impl NonLimitedDefencePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowedNote => "allowed_note",
+            Self::Defect => "defect",
+        }
+    }
+}
+
 /// Versioned composition convention ruleset, separated from search (REQ-003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConventionRuleset {
@@ -160,6 +185,8 @@ pub struct ConventionRuleset {
     pub version: &'static str,
     /// How attacker uniqueness `Unique_R(x)` is evaluated (#222 §5).
     pub uniqueness: UniquenessPolicy,
+    /// How equal-length defender variations (`変同`) are evaluated (#222 §5).
+    pub non_limited_defence: NonLimitedDefencePolicy,
     /// How same-length alternative surplus hand (`同手数駒余り`) is evaluated.
     pub same_length_surplus_hand: SameLengthSurplusPolicy,
     /// How variable-length defence (`変長`) is evaluated.
@@ -169,11 +196,13 @@ pub struct ConventionRuleset {
 }
 
 impl ConventionRuleset {
-    /// Default conservative ruleset (REQ-003 / #222 §5 `R_0`):
+    /// Default ruleset aligned with #222 §5 `R_0` (`Extra_{R_0} == true`):
     /// - Attacker uniqueness follows `R_0`: final-move yozume (`d(x) == 1`) is
     ///   allowed for `N >= 3` and disallowed for `N == 1`.
-    /// - Same-length alternative surplus hand policy is `Defect` (checked
-    ///   status is surfaced explicitly until full-domain checker exists).
+    /// - Equal-length defender variations (`変同`) and same-length alternative
+    ///   surplus hand (`同手数駒余り`) are detection facts (`AllowedNote`), not
+    ///   defects (`Extra_{R_0} == true`). Main-line surplus hand (`本手順駒余り`,
+    ///   i.e., `V(x_0) != (N, 1)`) remains `Defect::SurplusHand`.
     /// - Variable-length defence criteria remain `Undetermined` (not promoted
     ///   to an arbitrary default).
     /// - Composer intent is never asserted from the board alone.
@@ -181,18 +210,33 @@ impl ConventionRuleset {
         id: "tsume-convention-default",
         version: "0.1.0-draft",
         uniqueness: UniquenessPolicy::R0,
-        same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
+        non_limited_defence: NonLimitedDefencePolicy::AllowedNote,
+        same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
         variable_length_defence: VariableLengthPolicy::Undetermined,
         author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
     };
 
-    /// Strict ruleset (`R_strict`, legacy `R_0`): identical to `DEFAULT`
-    /// except that final-move yozume (`d(x) == 1`) is also classified as
-    /// `Defect::SideSolution` for `N >= 3`.
+    /// Strict attacker-uniqueness ruleset (`R_strict`, legacy `R_0`): identical
+    /// to `DEFAULT` except that final-move yozume (`d(x) == 1`) is also
+    /// classified as `Defect::SideSolution` for `N >= 3`.
     pub const STRICT: Self = Self {
         id: "tsume-convention-strict",
         version: "0.1.0-draft",
         uniqueness: UniquenessPolicy::RStrict,
+        non_limited_defence: NonLimitedDefencePolicy::AllowedNote,
+        same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
+        variable_length_defence: VariableLengthPolicy::Undetermined,
+        author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+    };
+
+    /// Individual ruleset (`Extra_R` opt-in) that additionally classifies
+    /// equal-length defender variations (`変同`) and same-length alternative
+    /// surplus hand (`同手数駒余り`) as defects.
+    pub const STRICT_DEFENDER: Self = Self {
+        id: "tsume-convention-strict-defender",
+        version: "0.1.0-draft",
+        uniqueness: UniquenessPolicy::R0,
+        non_limited_defence: NonLimitedDefencePolicy::Defect,
         same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
         variable_length_defence: VariableLengthPolicy::Undetermined,
         author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
@@ -206,6 +250,7 @@ impl ConventionRuleset {
         id: "tsume-convention-surplus-note",
         version: "0.1.0-draft",
         uniqueness: UniquenessPolicy::R0,
+        non_limited_defence: NonLimitedDefencePolicy::AllowedNote,
         same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
         variable_length_defence: VariableLengthPolicy::Undetermined,
         author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
@@ -238,10 +283,11 @@ impl fmt::Display for ConventionRuleset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}@{} (uniqueness={}, same_length_surplus={}, variable_length={}, author_intent={})",
+            "{}@{} (uniqueness={}, non_limited_defence={}, same_length_surplus={}, variable_length={}, author_intent={})",
             self.id,
             self.version,
             self.uniqueness.as_str(),
+            self.non_limited_defence.as_str(),
             self.same_length_surplus_hand.as_str(),
             self.variable_length_defence.as_str(),
             self.author_intent.as_str(),
@@ -658,7 +704,12 @@ mod tests {
         assert_eq!(r.id, "tsume-convention-default");
         assert_eq!(r.version, "0.1.0-draft");
         assert_eq!(r.label(), "tsume-convention-default@0.1.0-draft");
-        assert_eq!(r.same_length_surplus_hand, SameLengthSurplusPolicy::Defect);
+        assert_eq!(r.uniqueness, UniquenessPolicy::R0);
+        assert_eq!(r.non_limited_defence, NonLimitedDefencePolicy::AllowedNote);
+        assert_eq!(
+            r.same_length_surplus_hand,
+            SameLengthSurplusPolicy::AllowedNote
+        );
         assert_eq!(
             r.variable_length_defence,
             VariableLengthPolicy::Undetermined

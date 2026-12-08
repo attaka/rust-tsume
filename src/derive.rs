@@ -91,10 +91,14 @@ pub struct YozumeReport {
     pub p_star_complete: bool,
     /// Number of distinct attacker states `x ∈ P_star^A` inspected.
     pub checked_attacker_states: usize,
-    /// Proven non-final side-solution witnesses (`d(x) > 1`).
+    /// Proven non-final side-solution witnesses (`x ∈ P_star^A` and exact `d(x) > 1`).
     pub non_final_witnesses: Vec<YozumeWitness>,
-    /// Proven final-move yozume witnesses (`d(x) == 1`).
+    /// Proven final-move yozume witnesses (`x ∈ P_star^A` and exact `d(x) == 1`).
     pub final_move_witnesses: Vec<YozumeWitness>,
+    /// Provisional witnesses detected on fallback lines where `P_star^A`
+    /// membership or exact `d(x)` was NOT proven. Surfaced for diagnostics
+    /// only; NEVER used to establish `Defect::SideSolution` (#222 §5).
+    pub provisional_witnesses: Vec<YozumeWitness>,
     /// Number of non-final states (`d(x) > 1`) with unresolved `C(x)`
     /// candidates (and no proven witness at that state).
     pub unknown_non_final_states: usize,
@@ -323,6 +327,9 @@ struct PStarAttackerState {
     depth_from_root: usize,
     remaining_plies: usize,
     optimal_moves: Vec<Move>,
+    /// True iff `board` is proven to belong to `P_star^A(x_0)` and
+    /// `remaining_plies` is proven to equal exact `d(x)`.
+    proven_in_p_star: bool,
 }
 
 /// Enumerate `P_star^A(x_0)` by following all optimal moves `O(x)` recorded in
@@ -357,6 +364,7 @@ fn enumerate_p_star_attacker(
                 depth_from_root: depth,
                 remaining_plies: val.plies,
                 optimal_moves: opt_moves.clone(),
+                proven_in_p_star: true,
             });
         }
         for &mv in opt_moves {
@@ -467,6 +475,10 @@ fn refine_nr_line(
 
 /// Build fallback attacker states along the derived nominal representative line
 /// when full `P_star^A` enumeration could not finish within budget.
+///
+/// These states have `proven_in_p_star = false`: any alternative detected here
+/// is recorded in `YozumeReport::provisional_witnesses` and NEVER promotes to
+/// a proven `Defect::SideSolution` (#222 §5 / PR #229 P1-1).
 fn fallback_line_attacker_states(board: &Board, line: &[Move]) -> Vec<PStarAttackerState> {
     let mut states = Vec::new();
     let mut cur = board.clone();
@@ -477,6 +489,7 @@ fn fallback_line_attacker_states(board: &Board, line: &[Move]) -> Vec<PStarAttac
                 depth_from_root: i,
                 remaining_plies: line.len() - i,
                 optimal_moves: vec![mv],
+                proven_in_p_star: false,
             });
         }
         cur = cur.apply(mv);
@@ -596,7 +609,9 @@ fn check_yozume_on_p_star(
         }
 
         if let Some(w) = witness {
-            if w.is_final_move {
+            if !st.proven_in_p_star {
+                report.provisional_witnesses.push(w);
+            } else if w.is_final_move {
                 report.final_move_witnesses.push(w);
             } else {
                 report.non_final_witnesses.push(w);
