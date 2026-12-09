@@ -3453,9 +3453,30 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         }
     }
 
-    /// Theoretical maximum legal moves in Shogi is 593 (tsume checks/evasions <= 681);
-    /// 1,024 gives a strict power-of-two upper bound so `MoveList` / candidate `Vec`
-    /// pre-reservations cover the allocation before `checking_moves_into` / `evasion_moves_into` run.
+    /// Power-of-two capacity upper bound covering every `checking_moves_into` and
+    /// `evasion_moves_into` call under the standard 40-piece Shogi piece-count invariant
+    /// (`<= 2R, 2B, 4G, 4S, 4N, 4L, 18P, 2K`, allowing any subset to be promoted):
+    ///
+    /// - **Board moves (with promote/unpromote variants)**:
+    ///   `2*(R/+R <= 32) + 2*(B/+B <= 32) + 4*(G <= 6) + 4*(S/+S <= 10)`
+    ///   `+ 4*(N/+N <= 6) + 4*(L/+L <= 16) + 18*(P/+P <= 6) + 1*(K <= 8) = 396`.
+    /// - **`checking_moves_into` (including illegal `root_in_check == true` roots)**:
+    ///   Even when `in_check(board, opp)` disables the attack-set filter and scans all
+    ///   pseudo-legal board moves, board moves are `<= 396` and `drop_check_squares` yields
+    ///   at most `1(P) + 2(N) + 5(S) + 6(G) + 8(L) + 16(B) + 16(R) = 54` drop checks;
+    ///   total `<= 450 < 1024`.
+    /// - **`evasion_moves_into` (in-check AND-node invariant + non-in-check fallback)**:
+    ///   Every AND node in tsume search/extraction is in check (`search_inner` returns
+    ///   `Disproven(UNBOUNDED)` immediately if `!is_or && !in_check(board, opp)`, and
+    ///   `extract_rec` only enters AND nodes via `checking_moves_into`), where `evs <= 396`
+    ///   and `inter <= 396 + 7*7 = 445 < 1024`. Even if `evasion_moves_into` hits its
+    ///   non-in-check fallback (`checkers.is_empty()` -> `evs.extend(legal_moves(board))`,
+    ///   `inter` empty) on an arbitrary 40-piece Shogi board, `legal_moves` is bounded by
+    ///   `<= 593` (legal max) and independently by `396` board moves `+ 7*81 = 567` drops
+    ///   `= 963 < 1024`.
+    ///
+    /// As defense-in-depth, callers also reconcile actual `Vec::capacity()` via
+    /// `guard.sync_and_reserve(...)` immediately after move generation returns.
     const MAX_SHOGI_LEGAL_MOVES_CAP: usize = 1024;
 
     fn ordered_or_proof_candidates(
@@ -5178,6 +5199,77 @@ mod s2a_tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             baseline,
             "BoundedTt::drop must release new_n * CLUSTER_BYTES exactly once on post-transfer grow panic"
+        );
+    }
+
+    #[test]
+    fn max_shogi_legal_moves_cap_covers_root_in_check_and_non_check_evasion() {
+        // 1. Dense illegal `root_in_check == true` position (White king already in check by
+        // Black Rook; Black has promoted pieces + all 7 piece types in hand, within standard
+        // 40-piece Shogi counts). Exercises the full-scan fallback in `checking_moves_into`.
+        let b_root_check = Board::from_sfen(
+            "4k4/1+B1+P1+P1+P1/2+S1R1+S2/1+N1+P1+P1+N1/2+L1+P1+L2/1G1+P1+P1G1/2+P1+P1+P2/9/4K4 b RGSNLBP 1",
+        )
+        .expect("valid dense root_in_check SFEN");
+        assert!(
+            in_check(&b_root_check, Color::White),
+            "root_in_check path requires opponent king to be already in check"
+        );
+        let mut checks = MoveList::with_capacity(BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP);
+        checking_moves_into(&b_root_check, &mut checks);
+        assert!(!checks.is_empty());
+        assert!(
+            checks.len() <= 450,
+            "checking_moves_into on root_in_check ({}) must stay within combinatorial bound 450",
+            checks.len()
+        );
+        assert!(
+            checks.len() < BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP,
+            "checking_moves_into ({}) must stay strictly below MAX_SHOGI_LEGAL_MOVES_CAP ({})",
+            checks.len(),
+            BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP
+        );
+        assert_eq!(
+            checks.v.capacity(),
+            BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP,
+            "MoveList must not reallocate beyond MAX_SHOGI_LEGAL_MOVES_CAP"
+        );
+
+        // 2. Dense non-in-check position (White to move, White king not in check, White has
+        // promoted pieces on board + all 7 piece types in hand, within standard 40-piece
+        // Shogi counts). Exercises the `checkers.is_empty()` -> `legal_moves` fallback in
+        // `evasion_moves_into`.
+        let b_non_check = Board::from_sfen(
+            "4k4/1+b1+p1+p1+p1/2+s1+r1+s2/1+n1+p1+p1+n1/2+l1+p1+l2/1g1+p1+p1g1/2+p1+p1+p2/9/4K4 w rgsnlbp 1",
+        )
+        .expect("valid dense non-in-check SFEN");
+        assert!(
+            !in_check(&b_non_check, Color::White),
+            "non-in-check fallback path requires defender king not to be in check"
+        );
+        let mut evs = MoveList::with_capacity(BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP);
+        let mut inter = MoveList::with_capacity(BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP);
+        evasion_moves_into(&b_non_check, &mut evs, &mut inter);
+        assert!(!evs.is_empty());
+        assert!(
+            inter.is_empty(),
+            "non-in-check fallback must leave interposition list empty"
+        );
+        assert!(
+            evs.len() <= 963,
+            "evasion_moves_into non-in-check fallback ({}) must stay within combinatorial bound 963",
+            evs.len()
+        );
+        assert!(
+            evs.len() < BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP,
+            "evasion_moves_into fallback ({}) must stay strictly below MAX_SHOGI_LEGAL_MOVES_CAP ({})",
+            evs.len(),
+            BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP
+        );
+        assert_eq!(
+            evs.v.capacity(),
+            BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP,
+            "MoveList must not reallocate beyond MAX_SHOGI_LEGAL_MOVES_CAP"
         );
     }
 }

@@ -232,6 +232,7 @@ pub(crate) struct TransferredDisproof {
 thread_local! {
     static INJECT_RECONCILE_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static INJECT_CLONE_WORKER_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INJECT_SHRINK_BUDGET_SQUEEZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub struct SharedBounds {
@@ -248,6 +249,10 @@ pub struct SharedBounds {
     reserved_bytes: usize,
     #[cfg(test)]
     rollback_count: usize,
+    #[cfg(test)]
+    last_shrink_pre_reserved: usize,
+    #[cfg(test)]
+    shrink_skipped_count: usize,
 }
 
 impl SharedBounds {
@@ -266,6 +271,10 @@ impl SharedBounds {
             reserved_bytes: 0,
             #[cfg(test)]
             rollback_count: 0,
+            #[cfg(test)]
+            last_shrink_pre_reserved: 0,
+            #[cfg(test)]
+            shrink_skipped_count: 0,
         }
     }
 
@@ -503,7 +512,7 @@ impl SharedBounds {
                     self.entries = HashMap::new();
                     self.entries_tracker.reset();
                 } else if self.entries_tracker.bytes() > old_entries_hwm
-                    && self.ensure_budget_for_growth(old_entries_hwm)
+                    && self.reserve_for_rollback_shrink(old_entries_hwm)
                 {
                     let cap_before_shrink = self.entries.capacity();
                     self.entries.shrink_to(old_entries_cap);
@@ -566,7 +575,7 @@ impl SharedBounds {
                         self.dom = HashMap::new();
                         self.dom_tracker.reset();
                     } else if self.dom_tracker.bytes() > old_dom_hwm
-                        && self.ensure_budget_for_growth(old_dom_hwm)
+                        && self.reserve_for_rollback_shrink(old_dom_hwm)
                     {
                         let cap_before_shrink = self.dom.capacity();
                         self.dom.shrink_to(old_dom_cap);
@@ -631,7 +640,7 @@ impl SharedBounds {
                         if need_shrink {
                             let old_list_bytes =
                                 old_list_cap.saturating_mul(std::mem::size_of::<BoundedDomEntry>());
-                            if self.ensure_budget_for_growth(old_list_bytes) {
+                            if self.reserve_for_rollback_shrink(old_list_bytes) {
                                 if let Some(list) = self.dom.get_mut(&bkey) {
                                     list.shrink_to(old_list_cap);
                                 }
@@ -686,7 +695,7 @@ impl SharedBounds {
                     self.entries = HashMap::new();
                     self.entries_tracker.reset();
                 } else if self.entries_tracker.bytes() > old_entries_hwm
-                    && self.ensure_budget_for_growth(old_entries_hwm)
+                    && self.reserve_for_rollback_shrink(old_entries_hwm)
                 {
                     let cap_before_shrink = self.entries.capacity();
                     self.entries.shrink_to(old_entries_cap);
@@ -745,7 +754,7 @@ impl SharedBounds {
                         self.proofs = HashMap::new();
                         self.proofs_tracker.reset();
                     } else if self.proofs_tracker.bytes() > old_proofs_hwm
-                        && self.ensure_budget_for_growth(old_proofs_hwm)
+                        && self.reserve_for_rollback_shrink(old_proofs_hwm)
                     {
                         let cap_before_shrink = self.proofs.capacity();
                         self.proofs.shrink_to(old_proofs_cap);
@@ -891,7 +900,42 @@ impl SharedBounds {
             reserved_bytes,
             #[cfg(test)]
             rollback_count: 0,
+            #[cfg(test)]
+            last_shrink_pre_reserved: 0,
+            #[cfg(test)]
+            shrink_skipped_count: 0,
         })
+    }
+
+    /// Releases pre-insert growth headroom down to the post-insert footprint,
+    /// then reserves `old_bytes` for old+new coexistence during `shrink_to`.
+    /// Returns `true` only when the coexistence reservation succeeds.
+    fn reserve_for_rollback_shrink(&mut self, old_bytes: usize) -> bool {
+        self.sync_reserved_down();
+        #[cfg(test)]
+        let _squeeze_guard = if INJECT_SHRINK_BUDGET_SQUEEZE.with(|f| f.replace(false)) {
+            self.mem_budget.as_ref().and_then(|mb| {
+                let rem = mb
+                    .limit_bytes
+                    .saturating_sub(mb.used_bytes.load(Ordering::Acquire));
+                shortest_tt::BudgetReservationGuard::try_reserve(Some(Arc::clone(mb)), rem).ok()
+            })
+        } else {
+            None
+        };
+        let ok = self.ensure_budget_for_growth(old_bytes);
+        #[cfg(test)]
+        if ok {
+            self.last_shrink_pre_reserved =
+                self.mem_budget.as_ref().map_or(self.reserved_bytes, |mb| {
+                    mb.used_bytes.load(Ordering::Acquire)
+                });
+        } else {
+            self.shrink_skipped_count += 1;
+        }
+        #[cfg(test)]
+        drop(_squeeze_guard);
+        ok
     }
 
     pub(super) fn proofs_map_bytes(&self) -> usize {
@@ -5350,11 +5394,16 @@ mod tests {
             BASELINE + hwm_at_3
         );
 
-        // 4th insert triggers table growth (4 -> 8 buckets); inject reconcile failure
+        // 2a. 4th insert triggers table growth (4 -> 8 buckets); inject reconcile failure
         // to force rollback + coexistence-reserved shrink_to back to 4 buckets.
+        // `reserve_for_rollback_shrink` first releases pre-insert growth headroom down to
+        // `BASELINE + hwm_at_8`, then explicitly reserves `hwm_at_3` before `shrink_to`.
+        // Removing the shrink-time reservation would leave `last_shrink_pre_reserved` at
+        // `BASELINE + hwm_at_8` and fail the equality assertion below.
         INJECT_RECONCILE_FAIL.with(|f| f.set(true));
         bounds.record_disproof(&boards[3], MateLen::from_plies(3));
         assert_eq!(bounds.rollback_count, 1);
+        assert_eq!(bounds.shrink_skipped_count, 0);
         assert_eq!(bounds.entries.len(), 3);
         assert_eq!(
             bounds.entries.capacity(),
@@ -5362,12 +5411,7 @@ mod tests {
             "rollback must shrink table capacity back to pre-growth bucket size"
         );
         assert_eq!(bounds.entries_tracker.bytes(), hwm_at_3);
-        assert!(
-            mb.peak_bytes() >= BASELINE + hwm_at_3 * 3,
-            "peak_bytes ({}) must have reserved old+new coexistence peak ({})",
-            mb.peak_bytes(),
-            BASELINE + hwm_at_3 * 3
-        );
+        let shrink_pre_reserved = bounds.last_shrink_pre_reserved;
         assert_eq!(
             mb.used_bytes.load(std::sync::atomic::Ordering::Acquire),
             BASELINE + hwm_at_3
@@ -5376,6 +5420,51 @@ mod tests {
         drop(bounds);
         assert_eq!(
             mb.used_bytes.load(std::sync::atomic::Ordering::Acquire),
+            BASELINE
+        );
+
+        // 2b. When concurrent budget pressure exhausts headroom before shrink_to,
+        // rollback must NOT shrink without a coexistence reservation and must retain
+        // the grown 8-bucket HWM accounting within budget.
+        let mb_sq = Arc::new(shortest_tt::SharedMemBudget::new(
+            BASELINE,
+            64 * 1024 * 1024,
+        ));
+        let mut bounds_sq = SharedBounds::new(Color::Black, false);
+        bounds_sq.mem_budget = Some(Arc::clone(&mb_sq));
+        for b in boards.iter().take(3) {
+            bounds_sq.record_disproof(b, MateLen::from_plies(3));
+        }
+        INJECT_RECONCILE_FAIL.with(|f| f.set(true));
+        INJECT_SHRINK_BUDGET_SQUEEZE.with(|f| f.set(true));
+        bounds_sq.record_disproof(&boards[3], MateLen::from_plies(3));
+        assert_eq!(bounds_sq.rollback_count, 1);
+        assert_eq!(bounds_sq.shrink_skipped_count, 1);
+        assert_eq!(bounds_sq.last_shrink_pre_reserved, 0);
+        assert_eq!(bounds_sq.entries.len(), 3);
+        assert!(
+            bounds_sq.entries.capacity() > cap_at_3,
+            "rollback must skip shrink_to when coexistence reservation fails"
+        );
+        let hwm_at_8 = bounds_sq.entries_tracker.bytes();
+        assert!(
+            hwm_at_8 > hwm_at_3,
+            "tracker must retain grown HWM when shrink_to is skipped"
+        );
+        assert_eq!(
+            shrink_pre_reserved,
+            BASELINE + hwm_at_8 + hwm_at_3,
+            "shrink_to must hold explicit old+new coexistence reservation (BASELINE + hwm_at_8 + hwm_at_3) after pre-insert headroom is released"
+        );
+        assert_eq!(
+            mb_sq.used_bytes.load(std::sync::atomic::Ordering::Acquire),
+            BASELINE + hwm_at_8
+        );
+        assert!(mb_sq.peak_bytes() <= 64 * 1024 * 1024);
+
+        drop(bounds_sq);
+        assert_eq!(
+            mb_sq.used_bytes.load(std::sync::atomic::Ordering::Acquire),
             BASELINE
         );
     }
