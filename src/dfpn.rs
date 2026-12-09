@@ -2065,11 +2065,23 @@ impl DfpnSolver {
         // never degrade a proven mate.
         let final_line = if self.pv_select {
             let t_select = Instant::now();
-            let selected = crate::mudaai::select_nominal_pv(
+            // When no wall-clock deadline is set, bound PV selection by the
+            // solver's `visit_budget` so callers without a deadline do not
+            // silently fall back to `SELECT_NOMINAL_NODE_LIMIT` (500M).
+            // When a deadline is set, let `selection_node_limit` scale with
+            // the remaining time budget (e.g. z045 needs >150M nodes under a
+            // 120s solve even when `visit_budget` is 100M).
+            let select_max_nodes = if self.deadline.is_none() {
+                Some(self.visit_budget)
+            } else {
+                None
+            };
+            let selected = crate::mudaai::select_nominal_pv_with_limit(
                 board,
                 &final_line,
                 self.stop.clone(),
                 self.selection_deadline(),
+                select_max_nodes,
             );
             self.last_timings.mudaai_filter_us = self
                 .last_timings

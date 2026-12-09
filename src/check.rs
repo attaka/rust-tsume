@@ -12,9 +12,12 @@ use crate::convention::{
     CertificateRef, ConventionNote, ConventionRuleset, LengthBreakdown, NonLimitedDefencePolicy,
     SameLengthSurplusPolicy, UniquenessPolicy, VariableLengthPolicy,
 };
-use crate::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome};
+use crate::derive::{derive_sakui_controlled, SakuiFlags, SakuiOutcome as DeriveOutcome};
 use crate::movegen::is_mated;
 use crate::sakui::DefenderUniqueness;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// Three-valued mate outcome preserved independently of completeness
 /// classification so proven `NoMate` is never conflated with `Unknown`
@@ -317,7 +320,25 @@ pub fn check_composition_with_ruleset(
     alt_budget: u64,
     ruleset: &ConventionRuleset,
 ) -> CheckResult {
-    classify_check_outcome(board, derive_sakui(board, node_limit, alt_budget), ruleset)
+    check_composition_with_control(board, node_limit, alt_budget, ruleset, None, None)
+}
+
+/// Controlled form of [`check_composition_with_ruleset`] that propagates
+/// cancellation (`stop`) and a wall-clock `deadline` through all derivation
+/// and verification stages (Stages 1–7).
+pub fn check_composition_with_control(
+    board: &Board,
+    node_limit: u64,
+    alt_budget: u64,
+    ruleset: &ConventionRuleset,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> CheckResult {
+    classify_check_outcome(
+        board,
+        derive_sakui_controlled(board, node_limit, alt_budget, stop, deadline),
+        ruleset,
+    )
 }
 
 /// Classify a [`DeriveOutcome`] for `board` under an explicit, versioned

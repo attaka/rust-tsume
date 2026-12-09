@@ -516,6 +516,22 @@ pub fn select_nominal_pv(
     stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     deadline: Option<std::time::Instant>,
 ) -> Option<Vec<Move>> {
+    select_nominal_pv_with_limit(board, incumbent, stop, deadline, None)
+}
+
+/// Bounded form of [`select_nominal_pv`] that caps the exclusion search's
+/// node budget at `max_nodes` (when `Some`) in addition to the deadline-derived
+/// limit [`selection_node_limit`]. Callers without a wall-clock deadline (such
+/// as `DfpnSolver::solve` under a finite `node_limit`) pass `Some(node_limit)`
+/// so PV selection never silently expands to [`SELECT_NOMINAL_NODE_LIMIT`]
+/// (500M nodes) when `deadline` is `None`.
+pub fn select_nominal_pv_with_limit(
+    board: &Board,
+    incumbent: &[Move],
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Option<std::time::Instant>,
+    max_nodes: Option<u64>,
+) -> Option<Vec<Move>> {
     use crate::solver::{SolveResult, Solver};
     if incumbent.is_empty() {
         return None;
@@ -535,10 +551,17 @@ pub fn select_nominal_pv(
         d.saturating_duration_since(std::time::Instant::now())
             .as_millis() as u64
     });
-    let node_limit = selection_node_limit(remaining_ms);
+    let base_limit = selection_node_limit(remaining_ms);
+    let node_limit = match max_nodes {
+        Some(limit) => base_limit.min(limit),
+        None => base_limit,
+    };
+    if node_limit == 0 {
+        return None;
+    }
     let mut solver = Solver::new(node_limit);
     solver.set_exclude_mudaai(true);
-    solver.set_cancellation(stop, deadline);
+    solver.set_cancellation(stop.clone(), deadline);
     let result = solver.solve(board, cap);
     if std::env::var_os("RT_SELECT_NOMINAL").is_some() {
         let (kind, nodes) = match &result {
@@ -551,8 +574,15 @@ pub fn select_nominal_pv(
         );
     }
     match result {
-        SolveResult::Mate { pv, .. } if pv != incumbent && verify_line_modulo(board, &pv) => {
-            Some(pv)
+        SolveResult::Mate { pv, .. } if pv != incumbent => {
+            let mut verify_ctl = Control::new(stop.as_deref(), deadline, Some(node_limit));
+            if verify_line_modulo_controlled(board, &pv, board.turn, &mut verify_ctl)
+                .unwrap_or(false)
+            {
+                Some(pv)
+            } else {
+                None
+            }
         }
         _ => None,
     }

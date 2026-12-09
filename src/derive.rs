@@ -17,11 +17,14 @@ use crate::mudaai;
 use crate::piece::Color;
 use crate::proof::{verify_proof_dag_covering, ExactBoardKey, MateValue};
 use crate::sakui::{
-    analyze_line, defender_uniqueness, evaluate_unbounded_check_candidate,
-    same_solution_r0_among_checks, verify_sakui, DefenderUniqueness, LineAnalysis, ProofBound,
-    SakuiReport, Verdict,
+    analyze_line_controlled, defender_uniqueness, evaluate_unbounded_check_candidate_controlled,
+    same_solution_r0_among_checks, verify_sakui_controlled, AltBudgetPlan, DeciderCascadeConfig,
+    DefenderUniqueness, LineAnalysis, PlyBudget, ProofBound, SakuiReport, Verdict,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// Goal 4 classification flags for a derived line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,6 +412,8 @@ fn refine_nr_line(
     fallback_val: MateValue,
     fallback_pv: Vec<Move>,
     budget: u64,
+    stop: Option<&AtomicBool>,
+    deadline: Option<Instant>,
 ) -> NrRefinement {
     let nr_budget = budget.min(NR_REFINEMENT_MAX_NODES);
     if nr_budget == 0 {
@@ -417,7 +422,7 @@ fn refine_nr_line(
             pv: fallback_pv,
         };
     }
-    let mut ctl = Control::new(None, None, Some(nr_budget));
+    let mut ctl = Control::new(stop, deadline, Some(nr_budget));
     let mut exact_memo: HashMap<ExactBoardKey, (MateValue, Vec<Move>)> = HashMap::new();
     let mut none_memo: HashMap<(ExactBoardKey, usize), ()> = HashMap::new();
     let mut work = board.clone();
@@ -499,10 +504,16 @@ fn fallback_line_attacker_states(board: &Board, line: &[Move]) -> Vec<PStarAttac
 
 /// Check unbounded attacker side solutions `C(x) / ~_x` across `states`
 /// (`P_star^A`, or representative line on fallback) under #222 §3・§5.
+///
+/// Shares a single overall [`Control`] capped at `alt_budget` (plus `stop` and
+/// `deadline`) across all states and candidate moves, and exits early on any
+/// candidate as soon as an evasion becomes `Unknown`.
 fn check_yozume_on_p_star(
     states: &[PStarAttackerState],
     p_star_complete: bool,
     alt_budget: u64,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
 ) -> YozumeReport {
     let mut report = YozumeReport {
         p_star_complete,
@@ -514,6 +525,7 @@ fn check_yozume_on_p_star(
     } else {
         (alt_budget / 2).clamp(1, YOZUME_PER_EVASION_CAP)
     };
+    let mut total_ctl = Control::new(stop.as_deref(), deadline, Some(alt_budget));
     let mut solver_candidates_used = 0usize;
 
     for st in states {
@@ -580,11 +592,19 @@ fn check_yozume_on_p_star(
                 {
                     continue;
                 }
-                let bound = if solver_candidates_used >= YOZUME_MAX_SOLVER_CANDIDATES {
+                let bound = if solver_candidates_used >= YOZUME_MAX_SOLVER_CANDIDATES
+                    || total_ctl.check_now().is_err()
+                {
                     ProofBound::unknown()
                 } else {
                     solver_candidates_used += 1;
-                    evaluate_unbounded_check_candidate(&st.board, mv, per_ev_budget)
+                    evaluate_unbounded_check_candidate_controlled(
+                        &st.board,
+                        mv,
+                        per_ev_budget,
+                        &mut total_ctl,
+                        stop.clone(),
+                    )
                 };
                 match bound.in_c_set() {
                     Verdict::Yes => {
@@ -631,8 +651,26 @@ fn check_yozume_on_p_star(
 
 /// Derive the composed line without consulting the composer's solution.
 pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOutcome {
+    derive_sakui_controlled(board, node_limit, alt_budget, None, None)
+}
+
+/// Controlled form of [`derive_sakui`] that propagates `node_limit`,
+/// `alt_budget`, cancellation (`stop`), and wall-clock `deadline` across
+/// Stages 1–7 so every sub-stage terminates deterministically within budget.
+pub fn derive_sakui_controlled(
+    board: &Board,
+    node_limit: u64,
+    alt_budget: u64,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> SakuiOutcome {
     let attacker = board.turn;
     let mut solver = DfpnSolver::new(node_limit);
+    // Stage 1 only consumes `last_covering_proof_dag()` and discards the
+    // presentation `pv`, so skip presentation-only PV selection / cleaning.
+    solver.set_pv_select(false);
+    solver.set_pv_clean(false);
+    solver.set_cancellation(stop.clone(), deadline);
     match solver.solve(board) {
         DfpnResult::NoMate { .. } => SakuiOutcome::NoMate,
         DfpnResult::Unknown { .. } => SakuiOutcome::Unknown,
@@ -640,35 +678,71 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
             let Some(dag) = solver.last_covering_proof_dag() else {
                 return SakuiOutcome::Unknown;
             };
-            let mut ctl = Control::unlimited();
+            let mut ctl = Control::new(stop.as_deref(), deadline, Some(node_limit.max(50_000)));
             let Ok(Some(vp)) = verify_proof_dag_covering(board, dag, attacker, &mut ctl) else {
                 return SakuiOutcome::Unknown;
             };
             let proof_dag_nodes = dag.len();
-            let (value, value_refined, raw_pv, p_star_opt) =
-                match refine_nr_line(board, attacker, vp.value, vp.pv, alt_budget) {
-                    NrRefinement::Exact {
-                        value,
-                        pv,
-                        p_star_attacker,
-                        p_star_complete,
-                    } => (value, true, pv, Some((p_star_attacker, p_star_complete))),
-                    NrRefinement::Fallback { value, pv } => (value, false, pv, None),
-                };
-            let (line, dropped) = mudaai::filter_pv(board, &raw_pv);
-            let report = verify_sakui(board, &line);
-            let analysis = analyze_line(board, &line, alt_budget);
+            let (value, value_refined, raw_pv, p_star_opt) = match refine_nr_line(
+                board,
+                attacker,
+                vp.value,
+                vp.pv,
+                alt_budget,
+                stop.as_deref(),
+                deadline,
+            ) {
+                NrRefinement::Exact {
+                    value,
+                    pv,
+                    p_star_attacker,
+                    p_star_complete,
+                } => (value, true, pv, Some((p_star_attacker, p_star_complete))),
+                NrRefinement::Fallback { value, pv } => (value, false, pv, None),
+            };
+            let mut filter_ctl =
+                Control::new(stop.as_deref(), deadline, Some(node_limit.max(50_000)));
+            let (line, dropped) = mudaai::filter_pv_controlled(board, &raw_pv, &mut filter_ctl)
+                .unwrap_or_else(|_| (raw_pv.clone(), 0));
+            let sakui_fast_nodes = if alt_budget == 0 {
+                0
+            } else {
+                (alt_budget / 8).clamp(1, 250_000)
+            };
+            let sakui_plan = AltBudgetPlan {
+                default: PlyBudget {
+                    fast_nodes: sakui_fast_nodes,
+                    decider_multiplier: 2,
+                },
+                per_ply: Vec::new(),
+                cascade: DeciderCascadeConfig::default(),
+                total_node_budget: Some(alt_budget),
+            };
+            let report = verify_sakui_controlled(board, &line, &sakui_plan, stop.clone(), deadline);
+            let analyze_per_query = if alt_budget == 0 {
+                0
+            } else {
+                (alt_budget / 4).clamp(1, 500_000)
+            };
+            let analysis = analyze_line_controlled(
+                board,
+                &line,
+                analyze_per_query,
+                Some(alt_budget),
+                stop.as_deref(),
+                deadline,
+            );
 
             // #222 §3・§5: check unbounded `C(x) / ~_x` across `P_star^A`
             // (falling back to the derived line when full `P_star^A` could not
             // be enumerated, while marking `p_star_complete = false`).
             let yozume = match p_star_opt {
                 Some((states, complete)) if dropped == 0 => {
-                    check_yozume_on_p_star(&states, complete, alt_budget)
+                    check_yozume_on_p_star(&states, complete, alt_budget, stop.clone(), deadline)
                 }
                 _ => {
                     let states = fallback_line_attacker_states(board, &line);
-                    check_yozume_on_p_star(&states, false, alt_budget)
+                    check_yozume_on_p_star(&states, false, alt_budget, stop.clone(), deadline)
                 }
             };
 
