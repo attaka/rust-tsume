@@ -5,3 +5,6 @@ __pycache__/
 # autoloop
 scripts/autoloop/log/
 scripts/autoloop/.lock/
+
+# local Python venv / research scratch
+/.re/
