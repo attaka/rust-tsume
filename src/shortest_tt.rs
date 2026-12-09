@@ -3475,6 +3475,13 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
     ///   `<= 593` (legal max) and independently by `396` board moves `+ 7*81 = 567` drops
     ///   `= 963 < 1024`.
     ///
+    /// The 40-piece material invariant is enforced at runtime at the common entry
+    /// boundary `minimize_strict_mate_with_bounds_par` via
+    /// `crate::board::validate_material(board)` before entering any `BoundedTtDfpn`
+    /// search or extraction path (out-of-material boards return
+    /// `ShortestOutcome::Incomplete` immediately), and is preserved across all child
+    /// states by `make_move`/`apply` transitions.
+    ///
     /// As defense-in-depth, callers also reconcile actual `Vec::capacity()` via
     /// `guard.sync_and_reserve(...)` immediately after move generation returns.
     const MAX_SHOGI_LEGAL_MOVES_CAP: usize = 1024;

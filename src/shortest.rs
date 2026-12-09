@@ -2873,7 +2873,11 @@ fn minimize_strict_mate_with_bounds_par(
     par_cfg: ParConfig,
 ) -> ShortestOutcome {
     let mut stats = ShortestStats::default();
-    if board.turn != attacker || initial_upper_bound == 0 || bounds.attacker() != attacker {
+    if board.turn != attacker
+        || initial_upper_bound == 0
+        || bounds.attacker() != attacker
+        || crate::board::validate_material(board).is_err()
+    {
         return ShortestOutcome::Incomplete {
             best_plies: initial_upper_bound,
             best_pv: None,
@@ -5495,5 +5499,132 @@ mod tests {
             BASELINE,
             "BudgetReservationGuard must release reservation exactly once on panic unwind"
         );
+    }
+
+    #[test]
+    fn minimize_strict_mate_rejects_out_of_material_boards() {
+        let valid_board =
+            Board::from_sfen("3lkl3/9/4P4/9/9/9/9/9/9 b G 1").expect("valid 1-ply mate sfen");
+        let mut baseline_ctl = Control::unlimited();
+        let baseline = minimize_strict_mate_controlled(
+            &valid_board,
+            Color::Black,
+            3,
+            None,
+            MinimizationPolicy::ProofDagGuided,
+            &mut baseline_ctl,
+        );
+        assert!(
+            matches!(
+                baseline,
+                ShortestOutcome::ExactMinimal {
+                    strict_plies: 1,
+                    ..
+                }
+            ),
+            "valid 1-ply mate baseline must still return ExactMinimal(1), got {baseline:?}"
+        );
+
+        let mut mutated_hand = valid_board.clone();
+        mutated_hand.hand_black[0] = 19;
+
+        let mut mutated_sq = valid_board.clone();
+        mutated_sq.squares[27] = Some(Piece {
+            kind: crate::piece::PieceKind::King,
+            color: Color::White,
+        });
+
+        let invalid_cases = [
+            (
+                "from_sfen_unchecked: 19 pawns",
+                Board::from_sfen_unchecked("3lkl3/9/4P4/9/9/9/9/9/9 b G18P 1")
+                    .expect("parse 19-pawn sfen"),
+            ),
+            (
+                "from_sfen_unchecked: 3 rooks",
+                Board::from_sfen_unchecked("3lkl3/9/4P4/R8/9/9/9/9/9 b G2R 1")
+                    .expect("parse 3-rook sfen"),
+            ),
+            (
+                "from_sfen_unchecked: 2 white kings",
+                Board::from_sfen_unchecked("3lkl3/9/4P4/k8/9/9/9/9/9 b G 1")
+                    .expect("parse 2-white-king sfen"),
+            ),
+            ("pub field mutation: hand_black[0] = 19", mutated_hand),
+            ("pub field mutation: extra white king on board", mutated_sq),
+        ];
+
+        let configs = [
+            (1usize, MinimizationPolicy::ProofDagGuided),
+            (3usize, MinimizationPolicy::KhBoundedDfpn),
+        ];
+
+        for (label, invalid_board) in &invalid_cases {
+            assert!(
+                crate::board::validate_material(invalid_board).is_err(),
+                "{label}: test fixture must violate validate_material"
+            );
+            for &(ub, policy) in &configs {
+                let mut ctl = Control::unlimited();
+                let out_ctrl = minimize_strict_mate_controlled(
+                    invalid_board,
+                    Color::Black,
+                    ub,
+                    None,
+                    policy,
+                    &mut ctl,
+                );
+                match out_ctrl {
+                    ShortestOutcome::Incomplete {
+                        best_plies,
+                        best_pv,
+                        best_proof,
+                        stop_reason,
+                        stats,
+                    } => {
+                        assert_eq!(best_plies, ub, "{label} (controlled, ub={ub})");
+                        assert!(best_pv.is_none(), "{label} (controlled, ub={ub})");
+                        assert!(best_proof.is_none(), "{label} (controlled, ub={ub})");
+                        assert!(stop_reason.is_none(), "{label} (controlled, ub={ub})");
+                        assert_eq!(stats.iterations, 0, "{label} (controlled, ub={ub})");
+                        assert_eq!(stats.bounded_visits, 0, "{label} (controlled, ub={ub})");
+                    }
+                    other => {
+                        panic!("{label} (controlled, ub={ub}): expected Incomplete, got {other:?}")
+                    }
+                }
+
+                let mut bounds = SharedBounds::new(Color::Black, true);
+                let mut ctl = Control::unlimited();
+                let out_bounds = minimize_strict_mate_with_bounds(
+                    invalid_board,
+                    Color::Black,
+                    ub,
+                    None,
+                    &mut bounds,
+                    policy,
+                    &mut ctl,
+                );
+                match out_bounds {
+                    ShortestOutcome::Incomplete {
+                        best_plies,
+                        best_pv,
+                        best_proof,
+                        stop_reason,
+                        stats,
+                    } => {
+                        assert_eq!(best_plies, ub, "{label} (with_bounds, ub={ub})");
+                        assert!(best_pv.is_none(), "{label} (with_bounds, ub={ub})");
+                        assert!(best_proof.is_none(), "{label} (with_bounds, ub={ub})");
+                        assert!(stop_reason.is_none(), "{label} (with_bounds, ub={ub})");
+                        assert_eq!(stats.iterations, 0, "{label} (with_bounds, ub={ub})");
+                        assert_eq!(stats.bounded_visits, 0, "{label} (with_bounds, ub={ub})");
+                    }
+                    other => {
+                        panic!("{label} (with_bounds, ub={ub}): expected Incomplete, got {other:?}")
+                    }
+                }
+            }
+        }
     }
 }
