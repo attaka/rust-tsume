@@ -409,8 +409,16 @@ fn check_distinguishes_nomate_and_budget_unknown_in_cli() {
         "stdout: {nomate_out}"
     );
     assert!(
-        nomate_out.contains("proof_line: none (no mate)"),
+        nomate_out.contains("mate_bound_strict: none (no mate)"),
         "stdout: {nomate_out}"
+    );
+    assert!(
+        nomate_out.contains("strict_representative_line: none (no mate)"),
+        "stdout: {nomate_out}"
+    );
+    assert!(
+        !nomate_out.contains("proof_line:"),
+        "must not claim proof_line: {nomate_out}"
     );
     assert!(
         nomate_out.contains("candidate_line: none (no mate)"),
@@ -445,8 +453,16 @@ fn check_distinguishes_nomate_and_budget_unknown_in_cli() {
         "stdout: {unknown_out}"
     );
     assert!(
-        unknown_out.contains("proof_line: none (unknown)"),
+        unknown_out.contains("mate_bound_strict: none (unknown)"),
         "stdout: {unknown_out}"
+    );
+    assert!(
+        unknown_out.contains("strict_representative_line: none (unknown)"),
+        "stdout: {unknown_out}"
+    );
+    assert!(
+        !unknown_out.contains("proof_line:"),
+        "must not claim proof_line: {unknown_out}"
     );
     assert!(
         unknown_out.contains("candidate_line: none (unknown)"),
@@ -494,12 +510,20 @@ fn check_prints_four_separated_sections_for_mudaai_position() {
         "sections out of order: {stdout}"
     );
     assert!(
-        stdout.contains("proof_line: strict mate in 9:"),
+        stdout.contains(
+            "mate_bound_strict: <= 9 plies (certified_upper_bound, cert=verify_proof_dag_covering("
+        ),
         "stdout: {stdout}"
     );
     assert!(
-        stdout.contains("(proven_bound_strict=9)"),
+        stdout.contains(
+            "strict_representative_line: strict-model representative line (9 plies; not a standalone forced-mate proof):"
+        ),
         "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("proof_line:") && !stdout.contains("strict mate in "),
+        "must not present representative PV as standalone strict mate proof: {stdout}"
     );
     assert!(
         stdout.contains("candidate_line: operational shortened line (candidate, status=not_certified): 3 plies:"),

@@ -86,17 +86,42 @@ pub enum Defect {
 }
 
 /// The solve result, reported independently of the completeness assessment.
+///
+/// # Source Compatibility (Breaking API Change — Issue #233 Stage 1)
+///
+/// Adding the public fields [`Solution::strict_line`] and
+/// [`Solution::candidate_status`] to this non-`#[non_exhaustive]` struct is a
+/// **source-breaking public API change** for external callers that construct
+/// `Solution { ... }` via struct literals or destructure all fields
+/// exhaustively without `..`. Callers that only read pre-existing fields
+/// (`line`, `nominal_len`, `nominal_certified`, `proven_bound_strict`,
+/// `lengths`, `author_intent_asserted`) or match with `..` remain
+/// source-compatible.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Solution {
     /// Operational shortened candidate line after post-hoc `mudaai::filter_pv`
     /// on `strict_line` (kept for compatibility; not a certified
     /// convention-optimal line).
     pub line: Vec<Move>,
-    /// Strict mate proof representative line prior to `mudaai::filter_pv`
-    /// (corresponding to `proven_bound_strict`).
+    /// Strict-model representative line (single PV) prior to `mudaai::filter_pv`.
+    ///
+    /// This single representative line is **not** a standalone forced-mate proof
+    /// (proving forced mate requires covering every defender reply); forced-mate
+    /// upper-bound certification is carried separately by
+    /// [`Solution::proven_bound_strict`] and [`LengthBreakdown::strict`] (backed
+    /// by the independently verified covering `ProofDag`).
+    ///
+    /// Provenance depends on refinement: reconstructed from `exact_memo` when
+    /// bounded basic-model `(n, r)` refinement completed
+    /// (`SakuiDerivation::value_refined == true`), or extracted as a
+    /// representative path from the verified covering `ProofDag` on fallback
+    /// (`value_refined == false`), where `strict_line.len()` does not certify
+    /// an exact strict shortest mate length.
     pub strict_line: Vec<Move>,
     /// Certification status of the operational candidate (`line`) under
-    /// composition evaluation conventions, separated from the strict mate proof.
+    /// composition evaluation conventions, kept separate from the
+    /// covering-proof mate upper bound (`proven_bound_strict` /
+    /// `lengths.strict`) and the strict-model representative line (`strict_line`).
     pub candidate_status: CandidateStatus,
     /// Operational shortened candidate length (`== line.len()`). This is an
     /// operational derivation (not certified); reported as
@@ -106,10 +131,11 @@ pub struct Solution {
     /// [`LengthBreakdown::composition_evaluated`]. Always `false` for the
     /// current operational derivation (C2 naming: `nominal_certified`).
     pub nominal_certified: bool,
-    /// Proven forced-mate upper bound under strict (mudaai-allowing) rules
-    /// (C2 name: `proven_bound_strict`). May exceed `nominal_len` when
-    /// futile interpositions lengthen the strict value (REQ-003: report both
-    /// separately).
+    /// Proven forced-mate upper bound under strict (mudaai-allowing) rules,
+    /// certified via the verified covering `ProofDag` (distinct from the single
+    /// representative PV in [`Solution::strict_line`]; C2 name:
+    /// `proven_bound_strict`). May exceed `nominal_len` when futile
+    /// interpositions lengthen the strict value (REQ-003: report both separately).
     pub proven_bound_strict: usize,
     /// Separated strict, mudaai-excluded, and composition-evaluated lengths
     /// with explicit claim kinds, bounds, certification status, applied rules,
@@ -154,6 +180,17 @@ pub struct Unverified {
 /// separate fields so they can be reported independently (REQ-001), and the
 /// versioned [`ConventionRuleset`] applied to composition evaluation is
 /// recorded explicitly (REQ-003).
+///
+/// # Source Compatibility (Breaking API Change — Issue #233 Stage 1)
+///
+/// Adding the public field [`CheckResult::candidate_status`] to this
+/// non-`#[non_exhaustive]` struct is a **source-breaking public API change**
+/// for external callers that construct `CheckResult { ... }` via struct
+/// literals or destructure all fields exhaustively without `..`. Callers that
+/// only read pre-existing fields (`mate_status`, `solution`, `completeness`,
+/// `defects`, `variations`, `non_limited_defence`, `final_move_yozume`,
+/// `unverified`, `ruleset`, `convention_notes`) or match with `..` remain
+/// source-compatible.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckResult {
     /// Three-valued mate outcome (`ProvenMate` / `NoMate` / `Unknown`),
@@ -313,10 +350,11 @@ fn classify_defects(flags: &SakuiFlags) -> Vec<Defect> {
 
 /// Check the completeness of a position under [`ConventionRuleset::DEFAULT`].
 ///
-/// This reuses the strict mate proof, operational shortened candidate line,
-/// and alternative verdicts ([`crate::derive::derive_sakui`]) and reclassifies
-/// them under the completeness contract above. The solve result and the
-/// completeness assessment are returned separately.
+/// This reuses the covering-proof mate bound, strict-model representative
+/// line, operational shortened candidate line, and alternative verdicts
+/// ([`crate::derive::derive_sakui`]) and reclassifies them under the
+/// completeness contract above. The solve result and the completeness
+/// assessment are returned separately.
 pub fn check_composition(board: &Board, node_limit: u64, alt_budget: u64) -> CheckResult {
     check_composition_with_ruleset(board, node_limit, alt_budget, &ConventionRuleset::DEFAULT)
 }

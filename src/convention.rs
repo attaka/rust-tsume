@@ -460,19 +460,23 @@ impl CertificationStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateStatusReason {
     /// Basic-model `(n, r)` refinement completed (`value_refined == true`) and
-    /// `mudaai::filter_pv` post-hoc shortened the representative PV
-    /// (`dropped > 0`); no composition-convention `(n, r)` candidate comparison
-    /// was performed.
+    /// `mudaai::filter_pv` post-hoc shortened the `exact_memo`-reconstructed
+    /// strict-model representative PV (`dropped > 0`); no
+    /// composition-convention `(n, r)` candidate comparison was performed.
     PostHocShortenedOnly,
     /// Basic-model `(n, r)` refinement did not complete within budget
     /// (`value_refined == false`) and `mudaai::filter_pv` post-hoc shortened
-    /// the covering-proof fallback PV (`dropped > 0`).
+    /// the covering-proof `ProofDag` fallback representative PV
+    /// (`dropped > 0`).
     RefinementIncompleteAndPostHocShortened,
     /// Basic-model `(n, r)` refinement did not complete within budget
-    /// (`value_refined == false`) and `dropped == 0`.
+    /// (`value_refined == false`) and `mudaai::filter_pv` removed no pairs
+    /// (`dropped == 0`) from the covering-proof `ProofDag` fallback
+    /// representative PV.
     RefinementIncomplete,
     /// Basic-model `(n, r)` refinement completed (`value_refined == true`) with
-    /// `dropped == 0`, but composition-convention `(n, r)` candidate
+    /// `dropped == 0` on the `exact_memo`-reconstructed strict-model
+    /// representative PV, but composition-convention `(n, r)` candidate
     /// comparison was not performed (Stage 1 separation only).
     ConventionComparisonNotPerformed,
     /// Reserved for Stage 2 when convention-level candidate comparison runs out
@@ -505,13 +509,15 @@ impl fmt::Display for CandidateStatusReason {
 }
 
 /// Certification status of the composition-convention candidate (`line`)
-/// separated from the strict mate proof (`strict_line` / `bound`)
-/// (Issue #233 Stage 1).
+/// separated from the covering-proof mate upper bound
+/// (`bound` / `proven_bound_strict`) and the strict-model representative line
+/// (`strict_line`) (Issue #233 Stage 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateStatus {
     /// Operational candidate only (e.g., post-hoc `filter_pv` shortened line
-    /// from the basic-model representative PV); NOT a certification of the
-    /// convention-optimal value or optimal move set.
+    /// derived from either the `exact_memo`-reconstructed strict-model
+    /// representative PV or the covering `ProofDag` fallback PV); NOT a
+    /// certification of the convention-optimal value or optimal move set.
     NotCertified(CandidateStatusReason),
     /// Convention-optimal value and optimal candidate range certified under
     /// the applied composition evaluation convention (never produced in Stage 1).

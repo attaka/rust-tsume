@@ -302,11 +302,13 @@ fn main() {
         die("--sakui cannot be combined with --dfpn, --proof-only, or --explain");
     }
     if check {
-        // REQ-001 / Issue #233 Stage 1: report the mate proof, convention
-        // candidate, candidate certification status, and completeness assessment
-        // in four separated sections while preserving existing compatibility
-        // lines. C2 naming (PR #107): the strict bound is
-        // `proven_bound_strict` and the operational candidate length is
+        // REQ-001 / Issue #233 Stage 1: report `[mate_proof]` (covering-proof
+        // mate bound plus strict-model representative line, clearly separated
+        // so the representative PV is not mistaken for a standalone forced-mate
+        // proof), convention candidate, candidate certification status, and
+        // completeness assessment in four separated sections while preserving
+        // existing compatibility lines. C2 naming (PR #107): the strict bound
+        // is `proven_bound_strict` and the operational candidate length is
         // `nominal_certified=uncertified`.
         use rust_tsume::check::{check_composition, MateStatus};
         use rust_tsume::convention::LengthBreakdown;
@@ -323,12 +325,23 @@ fn main() {
                     "uncertified"
                 };
 
+                let strict_cert_note = match &sol.lengths.strict.certificate_ref {
+                    Some(cert_ref) => format!(
+                        "{}, cert={cert_ref}",
+                        sol.lengths.strict.certification.as_str()
+                    ),
+                    None => sol.lengths.strict.certification.as_str().to_string(),
+                };
+
                 println!("[mate_proof]");
                 println!(
-                    "proof_line: strict mate in {}: {} (proven_bound_strict={})",
-                    sol.strict_line.len(),
-                    strict_usi.join(" "),
+                    "mate_bound_strict: <= {} plies ({strict_cert_note})",
                     sol.proven_bound_strict
+                );
+                println!(
+                    "strict_representative_line: strict-model representative line ({} plies; not a standalone forced-mate proof): {}",
+                    sol.strict_line.len(),
+                    strict_usi.join(" ")
                 );
                 println!("length.strict: {}", sol.lengths.strict);
 
@@ -373,7 +386,8 @@ fn main() {
                 };
 
                 println!("[mate_proof]");
-                println!("proof_line: {none_label}");
+                println!("mate_bound_strict: {none_label}");
+                println!("strict_representative_line: {none_label}");
                 println!("length.strict: {}", unknown.strict);
 
                 println!("[convention_candidate]");

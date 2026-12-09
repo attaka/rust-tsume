@@ -1,5 +1,6 @@
-//! Issue #233 Stage 1 regression tests: separation of strict mate proof
-//! (`strict_line` / `bound`) and composition-convention candidate (`line` /
+//! Issue #233 Stage 1 regression tests: separation of covering-proof mate
+//! upper bound (`bound` / `proven_bound_strict`), strict-model representative
+//! line (`strict_line`), and composition-convention candidate (`line` /
 //! `candidate_status`) without changing existing verdicts or completeness.
 
 use rust_tsume::board::Board;
@@ -8,10 +9,12 @@ use rust_tsume::derive::{derive_sakui, SakuiOutcome};
 use rust_tsume::mudaai;
 
 #[test]
-fn z076_separates_strict_proof_line_and_not_certified_shortened_candidate() {
+fn z076_separates_strict_representative_line_and_not_certified_shortened_candidate() {
     // Public position (Kanju No.76 from tests/mudaai_tests.rs & tests/check_tests.rs):
-    // strict mate line has 9 plies (with 3 futile interposition pairs), while
-    // `mudaai::filter_pv` shortens it post-hoc to 3 plies.
+    // strict-model representative line has 9 plies (with 3 futile interposition
+    // pairs; reconstructed from `exact_memo` when refined or from the covering
+    // `ProofDag` on fallback), while `mudaai::filter_pv` shortens it post-hoc
+    // to 3 plies. The covering proof certifies `bound == 9` independently.
     let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
 
     let d = match derive_sakui(&board, 2_000_000, 2_000_000) {
@@ -19,8 +22,9 @@ fn z076_separates_strict_proof_line_and_not_certified_shortened_candidate() {
         other => panic!("expected Derived, got {other:?}"),
     };
 
-    // (a) `strict_line` preserves the pre-shortening strict PV (9 plies) and
-    // filtering it reproduces `line` (3 plies, 3 dropped pairs).
+    // (a) `strict_line` preserves the pre-shortening strict-model
+    // representative PV (9 plies) and filtering it reproduces `line`
+    // (3 plies, 3 dropped pairs).
     assert_eq!(d.strict_line.len(), 9, "strict_line must precede filter_pv");
     assert_eq!(
         d.line.len(),
@@ -43,7 +47,8 @@ fn z076_separates_strict_proof_line_and_not_certified_shortened_candidate() {
     );
     assert!(!d.candidate_status.is_certified());
 
-    // (c) Strict mate bound is preserved independently of the shortened candidate.
+    // (c) Covering-proof forced-mate upper bound is preserved independently of
+    // the shortened candidate and distinct from the single representative PV.
     assert_eq!(d.bound, 9);
 
     let r = check_composition(&board, 2_000_000, 2_000_000);
@@ -60,9 +65,10 @@ fn z076_separates_strict_proof_line_and_not_certified_shortened_candidate() {
 
 #[test]
 fn synthetic_mudaai_position_distinguishes_refined_and_unrefined_not_certified_reasons() {
-    // Synthetic 3-ply strict mate (futile pawn interposition + capture) that
-    // `filter_pv` shortens to 1 ply (`4c4a`), with `value_refined == true`
-    // under normal `alt_budget` and `value_refined == false` when `alt_budget == 0`.
+    // Synthetic 3-ply position (futile pawn interposition + capture) whose
+    // strict-model representative line (from `exact_memo` when refined, or
+    // covering `ProofDag` fallback when unrefined) has 3 plies and is
+    // post-hoc shortened by `filter_pv` to 1 ply (`4c4a`).
     let board = Board::from_sfen("8k/7pl/5R3/9/9/9/9/9/K8 b p 1").unwrap();
 
     // 1. With budget: `value_refined == true` and `dropped > 0` -> PostHocShortenedOnly.
