@@ -564,15 +564,24 @@ pub enum ConventionNote {
     SameLengthSurplusPolicyUndetermined,
     /// The applied ruleset specifies a policy for same-length alternative
     /// surplus hand (`同手数駒余り`), but dedicated same-length alternative
-    /// surplus checking is not yet implemented, so absence is not claimed.
+    /// surplus checking is not yet implemented or did not finish, so absence
+    /// is not claimed.
     SameLengthSurplusNotChecked,
+    /// Variation classification detected at least one same-length alternative
+    /// surplus branch (`同手数駒余り`), but policy-based defect/note evaluation
+    /// is not yet applied to [`crate::check::CheckResult::defects`].
+    SameLengthSurplusDetectedPolicyNotApplied,
     /// The applied ruleset leaves variable-length defence (`変長`) criteria
     /// undetermined (REQ-003 default).
     VariableLengthPolicyUndetermined,
     /// The applied ruleset specifies a variable-length policy, but full-domain
-    /// variable-length checking is not yet implemented, so absence of
-    /// variable-length defences is not claimed.
+    /// variable-length checking is not yet implemented or did not finish, so
+    /// absence of variable-length defences is not claimed.
     VariableLengthNotChecked,
+    /// Variation classification detected at least one variable-length defence
+    /// (`変長`), but policy-based defect/note evaluation is not yet applied to
+    /// [`crate::check::CheckResult::defects`].
+    VariableLengthDetectedPolicyNotApplied,
     /// Composer intent (`作者の意図`) is never asserted from the board alone.
     AuthorIntentNotAssertedFromBoard,
 }
@@ -582,8 +591,14 @@ impl ConventionNote {
         match self {
             Self::SameLengthSurplusPolicyUndetermined => "same_length_surplus_policy_undetermined",
             Self::SameLengthSurplusNotChecked => "same_length_surplus_not_checked",
+            Self::SameLengthSurplusDetectedPolicyNotApplied => {
+                "same_length_surplus_detected_policy_not_applied"
+            }
             Self::VariableLengthPolicyUndetermined => "variable_length_policy_undetermined",
             Self::VariableLengthNotChecked => "variable_length_not_checked",
+            Self::VariableLengthDetectedPolicyNotApplied => {
+                "variable_length_detected_policy_not_applied"
+            }
             Self::AuthorIntentNotAssertedFromBoard => "author_intent_not_asserted_from_board",
         }
     }

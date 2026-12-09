@@ -264,8 +264,15 @@ fn contrast_same_length_clean_hendo_vs_same_length_surplus_and_attributes() {
         hand.iter().any(|&c| c > 0),
         "SameLengthSurplus terminal hand must be non-empty"
     );
+    let rendered_hendo = render_variation_classification(&r_hendo);
+    assert!(rendered_hendo.contains("is_final_composed_reply=true"));
+    assert!(rendered_hendo.contains("optimal_remaining_two=true"));
+    assert!(rendered_hendo.contains("defender_branches_undetermined=0"));
+    assert!(rendered_hendo.contains("undetermined_in_variation_attacker_checks=0"));
+
     let rendered = render_variation_classification(&r_surplus);
     assert!(rendered.contains("counting_model=basic-all-legal@issue222-sec2"));
+    assert!(rendered.contains("model_supported=true inspection_completed=true"));
     assert!(rendered.contains("same_length_surplus"));
     assert!(rendered.contains("hand=["));
 }
@@ -318,8 +325,12 @@ fn escape_undetermined_non_basic_model_and_general_henbetsu_unknown_contract() {
     }
 
     // 5. ConventionNote clearing vs retention under explicit VariableLengthPolicy
-    //    on a multi-ply position (z076, nominal 3 plies) with real defender branches.
-    let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    //    on a multi-ply strict position (z010 ply13: real defender branches,
+    //    0 SameLengthSurplus, 0 Hencho).
+    let z010_root =
+        Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1").unwrap();
+    let prefix12 = parse_line("3h4g 4f4g 6i5h 4g4f 5g6e S*5g 6h5g 5f5g+ S*4g 5g4g 5h5e 4f5e");
+    let pos13 = apply_line(&z010_root, &prefix12);
     let var_defect_ruleset = ConventionRuleset {
         id: "tsume-convention-var-defect",
         version: "0.1.0-test",
@@ -327,13 +338,15 @@ fn escape_undetermined_non_basic_model_and_general_henbetsu_unknown_contract() {
         variable_length_defence: VariableLengthPolicy::Defect,
         author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
     };
-    let checked = check_composition_with_ruleset(&z076, 200_000, 200_000, &var_defect_ruleset);
+    let checked = check_composition_with_ruleset(&pos13, 200_000, 200_000, &var_defect_ruleset);
     let vc_checked = checked
         .variation_classification
         .as_ref()
-        .expect("z076 must populate variation classification");
+        .expect("z010 ply13 must populate variation classification");
     assert!(!vc_checked.defender_branches.is_empty());
     assert!(vc_checked.all_defender_branches_determined());
+    assert!(vc_checked.same_length_surplus_branches().is_empty());
+    assert!(vc_checked.hencho_branches().is_empty());
     assert!(!checked
         .convention_notes
         .contains(&ConventionNote::VariableLengthNotChecked));
@@ -343,13 +356,192 @@ fn escape_undetermined_non_basic_model_and_general_henbetsu_unknown_contract() {
 
     // When starved (`alt_budget == 0`), defender branches stay Undetermined and
     // both NotChecked notes MUST remain present.
-    let starved = check_composition_with_ruleset(&z076, 200_000, 0, &var_defect_ruleset);
+    let starved = check_composition_with_ruleset(&pos13, 200_000, 0, &var_defect_ruleset);
     assert!(starved
         .convention_notes
         .contains(&ConventionNote::VariableLengthNotChecked));
     assert!(starved
         .convention_notes
         .contains(&ConventionNote::SameLengthSurplusNotChecked));
+}
+
+#[test]
+fn p1_1_basic_model_rejects_mudaai_nominal_line_ending() {
+    // P1-1 regression: on z076, the derived 3-ply nominal line ends in mate
+    // modulo mudaai (not strict checkmate `is_mated`). Under BasicAllLegal
+    // (#222 §2), `classify_variations` MUST reject it (`line_valid == false`)
+    // rather than adopting N=3 as the basic-model baseline.
+    let z076 = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let var_defect_ruleset = ConventionRuleset {
+        id: "tsume-convention-var-defect",
+        version: "0.1.0-test",
+        same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
+        variable_length_defence: VariableLengthPolicy::Defect,
+        author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+    };
+    let checked = check_composition_with_ruleset(&z076, 200_000, 200_000, &var_defect_ruleset);
+    let sol = checked.solution.as_ref().expect("z076 must solve");
+    assert_eq!(sol.nominal_len, 3);
+    assert_eq!(sol.proven_bound_strict, 9);
+    let end_board = apply_line(&z076, &sol.line);
+    assert!(
+        !is_mated(&end_board),
+        "z076 nominal line must not end in strict is_mated"
+    );
+    assert!(
+        rust_tsume::mudaai::is_mate_modulo(&end_board),
+        "z076 nominal line must end in mate modulo mudaai"
+    );
+
+    let direct = classify_variations(&z076, &sol.line, 200_000, 100_000);
+    assert!(!direct.line_valid);
+    assert!(direct.model_supported);
+    assert!(!direct.inspection_completed);
+    assert!(!direct.all_defender_branches_determined());
+    assert!(direct.defender_branches.is_empty());
+
+    // Consequently, check_composition must retain NotChecked notes on z076.
+    assert!(checked
+        .convention_notes
+        .contains(&ConventionNote::SameLengthSurplusNotChecked));
+    assert!(checked
+        .convention_notes
+        .contains(&ConventionNote::VariableLengthNotChecked));
+}
+
+#[test]
+fn p1_2_detected_same_length_surplus_and_hencho_preserve_policy_signal() {
+    let var_defect_ruleset = ConventionRuleset {
+        id: "tsume-convention-var-defect",
+        version: "0.1.0-test",
+        same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
+        variable_length_defence: VariableLengthPolicy::Defect,
+        author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+    };
+    // 3-ply strict mate: `N*6c 5a4b G*3b` (clean), while `5a6b -> 7d7b+` mates
+    // in 3 plies with `G + P` in hand (`SameLengthSurplus`).
+    let surplus_board = Board::from_sfen("2bpkpn2/2p1p4/1B2ppP2/2R3L2/9/9/9/9/9 b GN 1").unwrap();
+    let checked =
+        check_composition_with_ruleset(&surplus_board, 200_000, 200_000, &var_defect_ruleset);
+    let vc = checked
+        .variation_classification
+        .as_ref()
+        .expect("variation classification present");
+    assert!(vc.all_defender_branches_determined());
+    assert!(!vc.same_length_surplus_branches().is_empty());
+    assert!(vc.hencho_branches().is_empty());
+    // Existing defect classification is preserved (no new Defect added for
+    // SameLengthSurplus), while the convention note explicitly signals that
+    // policy evaluation was not applied rather than dropping the signal.
+    assert!(!checked
+        .convention_notes
+        .contains(&ConventionNote::SameLengthSurplusNotChecked));
+    assert!(checked
+        .convention_notes
+        .contains(&ConventionNote::SameLengthSurplusDetectedPolicyNotApplied));
+    assert!(!checked
+        .convention_notes
+        .contains(&ConventionNote::VariableLengthNotChecked));
+    assert!(!checked
+        .convention_notes
+        .contains(&ConventionNote::VariableLengthDetectedPolicyNotApplied));
+}
+
+#[test]
+fn p1_3_zero_alternative_replies_require_supported_model_and_positive_budget() {
+    // 1-ply mate: zero defender plies / zero alternative defender replies.
+    let mate1 = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b G 1").unwrap();
+    let line1 = parse_line("G*5b");
+    let var_defect_ruleset = ConventionRuleset {
+        id: "tsume-convention-var-defect",
+        version: "0.1.0-test",
+        same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
+        variable_length_defence: VariableLengthPolicy::Defect,
+        author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+    };
+
+    // 1. Non-basic model with zero alternative replies must NOT be determined.
+    for model in [
+        CountingModel::MudaaiBranchExclusion,
+        CountingModel::MudaaiZeroCost,
+    ] {
+        let r = classify_variations_with_options(
+            &mate1,
+            &line1,
+            50_000,
+            50_000,
+            model,
+            &var_defect_ruleset,
+        );
+        assert!(r.line_valid);
+        assert!(r.defender_branches.is_empty());
+        assert!(!r.model_supported);
+        assert!(!r.inspection_completed);
+        assert!(!r.all_defender_branches_determined());
+    }
+
+    // 2. Zero budget with zero alternative replies must NOT be determined.
+    for (nl, nb) in [(0, 50_000), (50_000, 0), (0, 0)] {
+        let r = classify_variations(&mate1, &line1, nl, nb);
+        assert!(r.line_valid);
+        assert!(r.defender_branches.is_empty());
+        assert!(r.model_supported);
+        assert!(!r.inspection_completed);
+        assert!(!r.all_defender_branches_determined());
+    }
+    let starved = check_composition_with_ruleset(&mate1, 100_000, 0, &var_defect_ruleset);
+    assert!(starved
+        .convention_notes
+        .contains(&ConventionNote::SameLengthSurplusNotChecked));
+    assert!(starved
+        .convention_notes
+        .contains(&ConventionNote::VariableLengthNotChecked));
+
+    // 3. Basic model + positive budget on 1-ply mate IS legitimately determined.
+    let ok = check_composition_with_ruleset(&mate1, 100_000, 50_000, &var_defect_ruleset);
+    let vc_ok = ok.variation_classification.as_ref().unwrap();
+    assert!(vc_ok.all_defender_branches_determined());
+    assert!(!ok
+        .convention_notes
+        .contains(&ConventionNote::SameLengthSurplusNotChecked));
+    assert!(!ok
+        .convention_notes
+        .contains(&ConventionNote::VariableLengthNotChecked));
+}
+
+#[test]
+fn p2_1_and_p2_2_render_includes_attributes_prefixes_and_clear_counter_scope() {
+    // z010 ply13 long baseline (N=7): verify prefix=[...] and clear counter names.
+    let root =
+        Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1").unwrap();
+    let prefix12 = parse_line("3h4g 4f4g 6i5h 4g4f 5g6e S*5g 6h5g 5f5g+ S*4g 5g4g 5h5e 4f5e");
+    let pos13 = apply_line(&root, &prefix12);
+    let long_line = parse_line("5i7g 7h7g R*5f 5e6e 8i7g 6e7e G*7f");
+    let r_long = classify_variations(&pos13, &long_line, 200_000, 100_000);
+    let rendered_long = render_variation_classification(&r_long);
+    assert!(rendered_long.contains("prefix=["));
+    assert!(rendered_long.contains("defender_branches_undetermined=0"));
+    assert!(rendered_long.contains("undetermined_in_variation_attacker_checks="));
+    assert!(!rendered_long.contains("undetermined_variation_checks="));
+
+    // z010 ply13 short baseline (N=3): verify Hencho two_ply_longer=false is rendered.
+    let short_branch = r_long
+        .defender_branches
+        .iter()
+        .find(|b| {
+            b.branch_ply == 1
+                && matches!(b.kind, DefenderBranchKind::ShortVariation { .. })
+                && b.eval.is_some_and(|v| v.plies == 3)
+        })
+        .unwrap();
+    let short_line = vec![
+        long_line[0],
+        short_branch.reply,
+        short_branch.witness_line[0],
+    ];
+    let r_short = classify_variations(&pos13, &short_line, 200_000, 100_000);
+    let rendered_short = render_variation_classification(&r_short);
+    assert!(rendered_short.contains("two_ply_longer=false"));
 }
 
 #[test]

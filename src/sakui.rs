@@ -1813,8 +1813,21 @@ pub struct VariationClassificationReport {
     pub ruleset: crate::convention::ConventionRuleset,
     /// Presented composed-line total length `N`.
     pub composed_total_plies: usize,
-    /// Whether the presented line itself is valid.
+    /// Whether the presented line itself is valid under `counting_model`.
+    ///
+    /// Under [`CountingModel::BasicAllLegal`], the line must be non-empty,
+    /// legal at every ply, and end in strict checkmate (`is_mated`) with the
+    /// defender to move (mudaai-filtered nominal endings are rejected).
     pub line_valid: bool,
+    /// Whether `counting_model` is supported by the variation classifier
+    /// (currently `true` only for [`CountingModel::BasicAllLegal`]).
+    pub model_supported: bool,
+    /// Whether Phase 1 defender-branch inspection actually ran to completion
+    /// under a supported counting model with positive budgets.
+    ///
+    /// Prevents vacuous "all determined" verdicts on zero-alternative-reply
+    /// lines (e.g. 1-ply mates) when the model is unsupported or budgets are 0.
+    pub inspection_completed: bool,
     /// Five-way classification of every defender alternative along the line.
     pub defender_branches: Vec<DefenderBranchClassification>,
     /// Level 1: `変化内別詰` detections (`|C(x) / ~_x| >= 2`).
@@ -1823,8 +1836,13 @@ pub struct VariationClassificationReport {
     pub one_step_henbetsu: Vec<OneStepHenbetsu>,
     /// Level 2: general `変別` status (`ProvenExists` or `Unknown`).
     pub general_henbetsu: GeneralHenbetsuStatus,
-    /// Number of candidate checks inside variations that stayed undetermined.
-    pub undetermined_variation_checks: usize,
+    /// Number of attacker candidate checks along representative optimal lines
+    /// of short variations (`E < (N, 1)`) that stayed undetermined (Phase 2).
+    ///
+    /// Distinct from the 5-way defender-branch classification
+    /// (`undetermined_defender_branches().len()`): this counter can be positive
+    /// even when `all_defender_branches_determined()` is `true`.
+    pub undetermined_in_variation_attacker_checks: usize,
 }
 
 impl VariationClassificationReport {
@@ -1870,10 +1888,13 @@ impl VariationClassificationReport {
             .collect()
     }
 
-    /// True iff the line is valid and every defender alternative along the line
-    /// was classified without hitting resource limits.
+    /// True iff the line is valid under `counting_model`, the counting model is
+    /// supported, defender-branch inspection actually ran to completion with
+    /// positive budgets, and no defender alternative remained `Undetermined`.
     pub fn all_defender_branches_determined(&self) -> bool {
         self.line_valid
+            && self.model_supported
+            && self.inspection_completed
             && !self
                 .defender_branches
                 .iter()
@@ -2158,6 +2179,30 @@ pub fn classify_variations_with_options(
     classify_variations_inner(board, line, node_limit, nr_budget, counting_model, ruleset)
 }
 
+/// Strict all-legal line verification for [`CountingModel::BasicAllLegal`] (#222 §2):
+/// non-empty, every attacker move is a legal checking move, every defender move
+/// is legal, and the final position has the defender to move in strict checkmate
+/// (`is_mated`). Lines ending only in mate modulo mudaai are rejected so a
+/// shorter nominal length can never be adopted as the basic-model baseline `N`.
+fn verify_line_strict(board: &Board, line: &[Move], attacker: crate::piece::Color) -> bool {
+    if line.is_empty() {
+        return false;
+    }
+    let mut cur = board.clone();
+    for mv in line {
+        let legal = if cur.turn == attacker {
+            checking_moves(&cur)
+        } else {
+            crate::movegen::legal_moves(&cur)
+        };
+        if !legal.contains(mv) {
+            return false;
+        }
+        cur = cur.apply(*mv);
+    }
+    cur.turn == attacker.opp() && is_mated(&cur)
+}
+
 fn classify_variations_inner(
     board: &Board,
     line: &[Move],
@@ -2168,10 +2213,15 @@ fn classify_variations_inner(
 ) -> VariationClassificationReport {
     let composed_total_plies = line.len();
     let attacker = board.turn;
-    let mut ctl = Control::unlimited();
-    let line_valid = match verify_line_modulo_controlled(board, line, attacker, &mut ctl) {
-        Ok(true) => true,
-        Ok(false) | Err(_) => false,
+    let model_supported = counting_model == CountingModel::BasicAllLegal;
+    let line_valid = if model_supported {
+        verify_line_strict(board, line, attacker)
+    } else {
+        let mut ctl = Control::unlimited();
+        matches!(
+            verify_line_modulo_controlled(board, line, attacker, &mut ctl),
+            Ok(true)
+        )
     };
     if !line_valid {
         return VariationClassificationReport {
@@ -2179,11 +2229,13 @@ fn classify_variations_inner(
             ruleset: *ruleset,
             composed_total_plies,
             line_valid: false,
+            model_supported,
+            inspection_completed: false,
             defender_branches: Vec::new(),
             in_variation_alt_mates: Vec::new(),
             one_step_henbetsu: Vec::new(),
             general_henbetsu: GeneralHenbetsuStatus::Unknown,
-            undetermined_variation_checks: 0,
+            undetermined_in_variation_attacker_checks: 0,
         };
     }
 
@@ -2206,7 +2258,7 @@ fn classify_variations_inner(
     let mut defender_branches = Vec::new();
     let mut in_variation_alt_mates = Vec::new();
     let mut one_step_henbetsu = Vec::new();
-    let mut undetermined_variation_checks = 0usize;
+    let mut undetermined_in_variation_attacker_checks = 0usize;
     let mut eval_cache: HashMap<crate::proof::ExactBoardKey, NrEvalOutcome> = HashMap::new();
     let mut solver = Box::new(crate::dfpn::DfpnSolver::new(node_limit));
     solver.set_tt_mb(2);
@@ -2220,17 +2272,18 @@ fn classify_variations_inner(
     let mut short_var_targets: Vec<(usize, Move, Board, crate::proof::MateValue, Vec<Move>)> =
         Vec::new();
 
-    // Non-basic mudaai counting models (#222 §4): until dedicated mudaai `(n, r)`
-    // evaluators are certified, keep branches conservatively Undetermined rather
-    // than conflating BasicAllLegal results with mudaai-excluded semantics.
-    let basic_model = counting_model == CountingModel::BasicAllLegal;
+    // Non-basic mudaai counting models (#222 §4) or zero budgets: until
+    // dedicated mudaai `(n, r)` evaluators are certified (and whenever budgets
+    // are zero), keep branches conservatively Undetermined and mark
+    // `inspection_completed = false` even when zero alternative replies exist.
+    let can_inspect = model_supported && node_limit > 0 && nr_budget > 0;
 
     for p in (1..line.len()).step_by(2) {
         let y = &positions[p];
         let composed_reply = line[p];
         let evasions = crate::derive::defend_moves_sorted(y);
 
-        if !basic_model {
+        if !can_inspect {
             for mv in evasions {
                 if mv == composed_reply {
                     continue;
@@ -2417,7 +2470,7 @@ fn classify_variations_inner(
                     ) {
                         NrEvalOutcome::NoMate => {}
                         NrEvalOutcome::Unknown => {
-                            undetermined_variation_checks += 1;
+                            undetermined_in_variation_attacker_checks += 1;
                         }
                         NrEvalOutcome::Exact {
                             value: sub_val,
@@ -2486,17 +2539,23 @@ fn classify_variations_inner(
     } else {
         GeneralHenbetsuStatus::Unknown
     };
+    let inspection_completed = can_inspect
+        && !defender_branches
+            .iter()
+            .any(|b| matches!(b.kind, DefenderBranchKind::Undetermined));
 
     VariationClassificationReport {
         counting_model,
         ruleset: *ruleset,
         composed_total_plies,
         line_valid: true,
+        model_supported,
+        inspection_completed,
         defender_branches,
         in_variation_alt_mates,
         one_step_henbetsu,
         general_henbetsu,
-        undetermined_variation_checks,
+        undetermined_in_variation_attacker_checks,
     }
 }
 
@@ -2518,18 +2577,21 @@ fn format_hand_summary(hand: &[u8; 7]) -> String {
 }
 
 /// Human-readable report for [`VariationClassificationReport`] including the
-/// counting model, convention ruleset, witness lines, terminal attacker hands
-/// on surplus, and undetermined branches (#220 requirement 3 & 4).
+/// counting model, convention ruleset, witness lines, branch sub-attributes,
+/// variation prefixes, terminal attacker hands on surplus, and undetermined
+/// counts (#220 requirement 3 & 4).
 pub fn render_variation_classification(report: &VariationClassificationReport) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "counting_model={} ruleset={} composed_total_plies={} line_valid={}",
+        "counting_model={} ruleset={} composed_total_plies={} line_valid={} model_supported={} inspection_completed={}",
         report.counting_model.as_str(),
         report.ruleset.label(),
         report.composed_total_plies,
-        report.line_valid
+        report.line_valid,
+        report.model_supported,
+        report.inspection_completed,
     );
     if !report.line_valid {
         return out;
@@ -2539,6 +2601,31 @@ pub fn render_variation_classification(report: &VariationClassificationReport) -
             Some(v) => format!("({}, {})", v.plies, u8::from(v.no_surplus)),
             None => "none".to_string(),
         };
+        let attrs_s = match b.kind {
+            DefenderBranchKind::Hencho {
+                surplus,
+                two_ply_longer,
+            } => format!(" attrs=(surplus={surplus}, two_ply_longer={two_ply_longer})"),
+            DefenderBranchKind::Hendo {
+                is_final_composed_reply,
+                optimal_remaining_two,
+            } => {
+                let opt_rem_s = match optimal_remaining_two {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "unknown",
+                };
+                format!(
+                    " attrs=(is_final_composed_reply={is_final_composed_reply}, optimal_remaining_two={opt_rem_s})"
+                )
+            }
+            DefenderBranchKind::ShortVariation { surplus } => {
+                format!(" attrs=(surplus={surplus})")
+            }
+            DefenderBranchKind::Escape
+            | DefenderBranchKind::SameLengthSurplus
+            | DefenderBranchKind::Undetermined => String::new(),
+        };
         let pv_s: Vec<String> = b.witness_line.iter().map(|m| m.to_usi()).collect();
         let hand_s = b
             .terminal_attacker_hand
@@ -2546,25 +2633,28 @@ pub fn render_variation_classification(report: &VariationClassificationReport) -
             .unwrap_or_default();
         let _ = writeln!(
             out,
-            "branch p={} reply={} vs composed={} (N={}): kind={} eval={} pv=[{}]{}",
+            "branch p={} reply={} vs composed={} (N={}): kind={}{} eval={} pv=[{}]{}",
             b.branch_ply,
             b.reply.to_usi(),
             b.composed_reply.to_usi(),
             b.composed_total_plies,
             b.kind.as_str(),
+            attrs_s,
             eval_s,
             pv_s.join(" "),
             hand_s,
         );
     }
     for m in &report.in_variation_alt_mates {
+        let prefix_s: Vec<String> = m.prefix_from_reply.iter().map(|mv| mv.to_usi()).collect();
         let pv_s: Vec<String> = m.alt_witness_line.iter().map(|mv| mv.to_usi()).collect();
         let _ = writeln!(
             out,
-            "in_variation_alt_mate p={} reply={} delta={} opt={} alt={} eval=({}, {}) pv=[{}] hand=[{}]",
+            "in_variation_alt_mate p={} reply={} delta={} prefix=[{}] opt={} alt={} eval=({}, {}) pv=[{}] hand=[{}]",
             m.branch_ply,
             m.defender_reply.to_usi(),
             m.delta_from_branch,
+            prefix_s.join(" "),
             m.optimal_move.to_usi(),
             m.alt_move.to_usi(),
             m.alt_eval_from_root.plies,
@@ -2574,6 +2664,7 @@ pub fn render_variation_classification(report: &VariationClassificationReport) -
         );
     }
     for h in &report.one_step_henbetsu {
+        let prefix_s: Vec<String> = h.prefix_from_reply.iter().map(|mv| mv.to_usi()).collect();
         let pv_s: Vec<String> = h.witness_line.iter().map(|mv| mv.to_usi()).collect();
         let exc = match h.exceedance {
             HenbetsuExceedance::EqualLengthNoSurplus => "equal_length_no_surplus",
@@ -2586,10 +2677,11 @@ pub fn render_variation_classification(report: &VariationClassificationReport) -
         };
         let _ = writeln!(
             out,
-            "one_step_henbetsu p={} reply={} delta={} opt={} dev={} eval=({}, {}) vs N={} ({}) pv=[{}] hand=[{}]",
+            "one_step_henbetsu p={} reply={} delta={} prefix=[{}] opt={} dev={} eval=({}, {}) vs N={} ({}) pv=[{}] hand=[{}]",
             h.branch_ply,
             h.defender_reply.to_usi(),
             h.delta_from_branch,
+            prefix_s.join(" "),
             h.optimal_move.to_usi(),
             h.deviating_move.to_usi(),
             h.eval_from_root.plies,
@@ -2602,9 +2694,10 @@ pub fn render_variation_classification(report: &VariationClassificationReport) -
     }
     let _ = writeln!(
         out,
-        "general_henbetsu={} undetermined_variation_checks={}",
+        "general_henbetsu={} defender_branches_undetermined={} undetermined_in_variation_attacker_checks={}",
         report.general_henbetsu.as_str(),
-        report.undetermined_variation_checks
+        report.undetermined_defender_branches().len(),
+        report.undetermined_in_variation_attacker_checks,
     );
     out
 }

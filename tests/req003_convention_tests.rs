@@ -84,15 +84,17 @@ fn req003_z076_separates_strict_and_composition_evaluated_lengths_and_certificat
     assert_ne!(strict.observed, eval.observed);
     assert_ne!(strict.certification, eval.certification);
     assert_eq!(sol.nominal_certified, eval.certification.is_certified());
-    // Issue #220 requirement 4: variation classification runs and determines
-    // every defender branch on z076, so `SameLengthSurplusNotChecked` is
-    // cleared while `VariableLengthPolicyUndetermined` stays active.
+    // z076's 3-ply nominal line ends only in mate-modulo-mudaai (not strict
+    // checkmate), so under BasicAllLegal (P1-1) it is rejected as a basic-model
+    // baseline (`line_valid == false`) and `SameLengthSurplusNotChecked` is
+    // conservatively retained rather than cleared against a shorter nominal N.
     let vc = r
         .variation_classification
         .as_ref()
         .expect("variation classification must be populated on ProvenMate");
-    assert!(vc.all_defender_branches_determined());
-    assert!(!r
+    assert!(!vc.line_valid);
+    assert!(!vc.all_defender_branches_determined());
+    assert!(r
         .convention_notes
         .contains(&ConventionNote::SameLengthSurplusNotChecked));
     assert!(r
@@ -102,8 +104,8 @@ fn req003_z076_separates_strict_and_composition_evaluated_lengths_and_certificat
         .convention_notes
         .contains(&ConventionNote::AuthorIntentNotAssertedFromBoard));
 
-    // When budget-starved (`alt_budget == 0`), defender branches stay
-    // Undetermined and `SameLengthSurplusNotChecked` must still be emitted.
+    // When budget-starved (`alt_budget == 0`), `SameLengthSurplusNotChecked`
+    // must also remain present.
     let r_starved = check_composition(&board, 2_000_000, 0);
     assert!(r_starved
         .convention_notes
