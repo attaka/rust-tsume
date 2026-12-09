@@ -17,8 +17,8 @@ use crate::mudaai;
 use crate::piece::Color;
 use crate::proof::{verify_proof_dag_covering, ExactBoardKey, MateValue};
 use crate::sakui::{
-    analyze_line, defender_uniqueness, verify_sakui, DefenderUniqueness, LineAnalysis, SakuiReport,
-    Verdict,
+    analyze_line, classify_variations, defender_uniqueness, verify_sakui, DefenderUniqueness,
+    LineAnalysis, SakuiReport, VariationClassificationReport, Verdict,
 };
 use std::collections::HashMap;
 
@@ -72,6 +72,9 @@ pub struct SakuiDerivation {
     pub flags: SakuiFlags,
     pub report: SakuiReport,
     pub analysis: LineAnalysis,
+    /// Evidence-backed variation classification (`変長`・`変同`・`同手数駒余り`・`変別`,
+    /// Issue #220 / #222 §3).
+    pub variation_classification: VariationClassificationReport,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -87,7 +90,7 @@ pub enum SakuiOutcome {
 /// `(n, r)`-aggregated covering proof line from `verify_proof_dag_covering`.
 const NR_REFINEMENT_MAX_NODES: u64 = 50_000;
 
-fn defend_moves_sorted(board: &Board) -> Vec<Move> {
+pub(crate) fn defend_moves_sorted(board: &Board) -> Vec<Move> {
     if in_check(board, board.turn) {
         let (mut real, inter) = evasion_moves(board);
         real.extend(inter);
@@ -116,7 +119,7 @@ fn defend_moves_sorted(board: &Board) -> Vec<Move> {
 /// Returns `Ok(Some(val))` iff a forced mate exists within `plies_left` plies,
 /// in which case `val` is the exact `(n, r)` value of `board` and `best_move`
 /// records the optimal move at every visited mating state.
-fn eval_nr_rec(
+pub(crate) fn eval_nr_rec(
     board: &mut Board,
     attacker: Color,
     plies_left: usize,
@@ -296,7 +299,7 @@ fn refine_nr_line(
 /// Derive the composed line without consulting the composer's solution.
 pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOutcome {
     let attacker = board.turn;
-    let mut solver = DfpnSolver::new(node_limit);
+    let mut solver = Box::new(DfpnSolver::new(node_limit));
     match solver.solve(board) {
         DfpnResult::NoMate { .. } => SakuiOutcome::NoMate,
         DfpnResult::Unknown { .. } => SakuiOutcome::Unknown,
@@ -359,6 +362,18 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 surplus,
                 surplus_undetermined,
             };
+            let var_node_limit = if alt_budget <= 1 {
+                0
+            } else {
+                node_limit.min(25_000)
+            };
+            let var_nr_budget = if alt_budget <= 1 {
+                0
+            } else {
+                alt_budget.min(40_000)
+            };
+            let variation_classification =
+                classify_variations(board, &line, var_node_limit, var_nr_budget);
             SakuiOutcome::Derived(SakuiDerivation {
                 line,
                 bound: vp.upper_bound.min(value.plies),
@@ -369,6 +384,7 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 flags,
                 report,
                 analysis,
+                variation_classification,
             })
         }
     }

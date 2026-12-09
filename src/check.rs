@@ -14,7 +14,7 @@ use crate::convention::{
 };
 use crate::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome};
 use crate::movegen::is_mated;
-use crate::sakui::DefenderUniqueness;
+use crate::sakui::{DefenderUniqueness, VariationClassificationReport};
 
 /// Three-valued mate outcome preserved independently of completeness
 /// classification so proven `NoMate` is never conflated with `Unknown`
@@ -166,25 +166,46 @@ pub struct CheckResult {
     /// convention criteria, unchecked convention domains, and the board-only
     /// author-intent disclaimer).
     pub convention_notes: Vec<ConventionNote>,
+    /// Evidence-backed variation classification (`変長`・`変同`・`同手数駒余り`・`変別`,
+    /// Issue #220 / #222 §3), populated when a mate solution was derived.
+    pub variation_classification: Option<VariationClassificationReport>,
 }
 
 fn ruleset_notes(ruleset: &ConventionRuleset) -> Vec<ConventionNote> {
+    ruleset_notes_with_classification(ruleset, None)
+}
+
+fn ruleset_notes_with_classification(
+    ruleset: &ConventionRuleset,
+    vc: Option<&VariationClassificationReport>,
+) -> Vec<ConventionNote> {
+    let determined_vc = vc.filter(|r| r.all_defender_branches_determined());
     let mut notes = Vec::new();
     match ruleset.same_length_surplus_hand {
         SameLengthSurplusPolicy::Undetermined => {
             notes.push(ConventionNote::SameLengthSurplusPolicyUndetermined);
         }
         SameLengthSurplusPolicy::Defect | SameLengthSurplusPolicy::AllowedNote => {
-            notes.push(ConventionNote::SameLengthSurplusNotChecked);
+            match determined_vc {
+                None => notes.push(ConventionNote::SameLengthSurplusNotChecked),
+                Some(r) if !r.same_length_surplus_branches().is_empty() => {
+                    notes.push(ConventionNote::SameLengthSurplusDetectedPolicyNotApplied);
+                }
+                Some(_) => {}
+            }
         }
     }
     match ruleset.variable_length_defence {
         VariableLengthPolicy::Undetermined => {
             notes.push(ConventionNote::VariableLengthPolicyUndetermined);
         }
-        VariableLengthPolicy::Defect | VariableLengthPolicy::AllowedNote => {
-            notes.push(ConventionNote::VariableLengthNotChecked);
-        }
+        VariableLengthPolicy::Defect | VariableLengthPolicy::AllowedNote => match determined_vc {
+            None => notes.push(ConventionNote::VariableLengthNotChecked),
+            Some(r) if !r.hencho_branches().is_empty() => {
+                notes.push(ConventionNote::VariableLengthDetectedPolicyNotApplied);
+            }
+            Some(_) => {}
+        },
     }
     notes.push(ConventionNote::AuthorIntentNotAssertedFromBoard);
     notes
@@ -254,6 +275,7 @@ pub fn check_composition_with_ruleset(
             },
             ruleset: *ruleset,
             convention_notes: ruleset_notes(ruleset),
+            variation_classification: None,
         },
         DeriveOutcome::Unknown => CheckResult {
             mate_status: MateStatus::Unknown,
@@ -267,9 +289,14 @@ pub fn check_composition_with_ruleset(
             },
             ruleset: *ruleset,
             convention_notes: ruleset_notes(ruleset),
+            variation_classification: None,
         },
         DeriveOutcome::Derived(d) => {
-            let (defects, convention_notes) = classify_defects_with_ruleset(&d.flags, ruleset);
+            let (defects, _) = classify_defects_with_ruleset(&d.flags, ruleset);
+            let mut variation_classification = d.variation_classification;
+            variation_classification.ruleset = *ruleset;
+            let convention_notes =
+                ruleset_notes_with_classification(ruleset, Some(&variation_classification));
             let completeness = if defects.is_empty() {
                 // No defect proven, but the alternative check is bounded (and
                 // convention rules such as variable-length / same-length
@@ -321,6 +348,7 @@ pub fn check_composition_with_ruleset(
                 },
                 ruleset: *ruleset,
                 convention_notes,
+                variation_classification: Some(variation_classification),
             }
         }
     }
@@ -402,5 +430,108 @@ mod tests {
         let (defects_und, notes_und) = classify_defects_with_ruleset(&f, &undetermined_ruleset);
         assert_eq!(defects_und, vec![Defect::SurplusHand]);
         assert!(notes_und.contains(&ConventionNote::SameLengthSurplusPolicyUndetermined));
+    }
+
+    #[test]
+    fn ruleset_notes_keep_signal_when_detected_or_not_inspected() {
+        use crate::board::{Board, Move};
+        use crate::convention::AuthorIntentPolicy;
+        use crate::sakui::{classify_variations_with_options, CountingModel};
+
+        let ruleset = ConventionRuleset {
+            id: "tsume-convention-test",
+            version: "0.1.0-test",
+            same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
+            variable_length_defence: VariableLengthPolicy::Defect,
+            author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+        };
+
+        // 1-ply mate (zero alternative defender replies): non-basic model and
+        // zero budget must NOT clear NotChecked notes (P1-3).
+        let mate1 = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b G 1").unwrap();
+        let line1 = vec![Move::from_usi("G*5b").unwrap()];
+
+        let vc_non_basic = classify_variations_with_options(
+            &mate1,
+            &line1,
+            50_000,
+            50_000,
+            CountingModel::MudaaiBranchExclusion,
+            &ruleset,
+        );
+        assert!(vc_non_basic.defender_branches.is_empty());
+        assert!(!vc_non_basic.all_defender_branches_determined());
+        let notes_non_basic = ruleset_notes_with_classification(&ruleset, Some(&vc_non_basic));
+        assert!(notes_non_basic.contains(&ConventionNote::SameLengthSurplusNotChecked));
+        assert!(notes_non_basic.contains(&ConventionNote::VariableLengthNotChecked));
+
+        let vc_zero_budget = classify_variations_with_options(
+            &mate1,
+            &line1,
+            0,
+            0,
+            CountingModel::BasicAllLegal,
+            &ruleset,
+        );
+        assert!(vc_zero_budget.defender_branches.is_empty());
+        assert!(!vc_zero_budget.all_defender_branches_determined());
+        let notes_zero = ruleset_notes_with_classification(&ruleset, Some(&vc_zero_budget));
+        assert!(notes_zero.contains(&ConventionNote::SameLengthSurplusNotChecked));
+        assert!(notes_zero.contains(&ConventionNote::VariableLengthNotChecked));
+
+        // 3-ply position with SameLengthSurplus branch detected: must emit
+        // SameLengthSurplusDetectedPolicyNotApplied rather than silently
+        // dropping the signal (P1-2).
+        let surplus_board =
+            Board::from_sfen("2n1k1n2/2p6/1B1pPpP2/2R1P4/9/9/9/9/9 b SG 1").unwrap();
+        let line3: Vec<Move> = "S*5b 5a4b G*3b"
+            .split_whitespace()
+            .map(|s| Move::from_usi(s).unwrap())
+            .collect();
+        let vc_surplus = classify_variations_with_options(
+            &surplus_board,
+            &line3,
+            50_000,
+            50_000,
+            CountingModel::BasicAllLegal,
+            &ruleset,
+        );
+        assert!(vc_surplus.all_defender_branches_determined());
+        assert!(!vc_surplus.same_length_surplus_branches().is_empty());
+        assert!(vc_surplus.hencho_branches().is_empty());
+        let notes_surplus = ruleset_notes_with_classification(&ruleset, Some(&vc_surplus));
+        assert!(!notes_surplus.contains(&ConventionNote::SameLengthSurplusNotChecked));
+        assert!(notes_surplus.contains(&ConventionNote::SameLengthSurplusDetectedPolicyNotApplied));
+        assert!(!notes_surplus.contains(&ConventionNote::VariableLengthNotChecked));
+        assert!(!notes_surplus.contains(&ConventionNote::VariableLengthDetectedPolicyNotApplied));
+
+        // Position with Hencho branch detected: must emit
+        // VariableLengthDetectedPolicyNotApplied rather than silently dropping
+        // the signal (P1-2).
+        let z010_root =
+            Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
+                .unwrap();
+        let prefix12: Vec<Move> = "3h4g 4f4g 6i5h 4g4f 5g6e S*5g 6h5g 5f5g+ S*4g 5g4g 5h5e 4f5e"
+            .split_whitespace()
+            .map(|s| Move::from_usi(s).unwrap())
+            .collect();
+        let pos13 = prefix12.iter().fold(z010_root, |b, &mv| b.apply(mv));
+        let short_line: Vec<Move> = "5i7g 5e6e 7e6f"
+            .split_whitespace()
+            .map(|s| Move::from_usi(s).unwrap())
+            .collect();
+        let vc_hencho = classify_variations_with_options(
+            &pos13,
+            &short_line,
+            200_000,
+            100_000,
+            CountingModel::BasicAllLegal,
+            &ruleset,
+        );
+        assert!(vc_hencho.all_defender_branches_determined());
+        assert!(!vc_hencho.hencho_branches().is_empty());
+        let notes_hencho = ruleset_notes_with_classification(&ruleset, Some(&vc_hencho));
+        assert!(!notes_hencho.contains(&ConventionNote::VariableLengthNotChecked));
+        assert!(notes_hencho.contains(&ConventionNote::VariableLengthDetectedPolicyNotApplied));
     }
 }
