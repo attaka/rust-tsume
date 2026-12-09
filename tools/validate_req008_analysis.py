@@ -176,7 +176,7 @@ def check_evidence_v2(ev, where, errs):
     for k in ("kind", "independently_verified", "artifact", "provenance"):
         if k not in ev:
             errs.append(f"{where}.evidence missing required field: {k}")
-    if ev.get("kind") not in EVIDENCE_KINDS_V2:
+    if not isinstance(ev.get("kind"), str) or ev["kind"] not in EVIDENCE_KINDS_V2:
         errs.append(f"{where}.evidence.kind invalid: {ev.get('kind')!r}")
     if not isinstance(ev.get("independently_verified"), bool):
         errs.append(f"{where}.evidence.independently_verified must be boolean")
@@ -247,7 +247,7 @@ def check_verdict_v2(v, where, errs):
         check_evidence_v2(v.get("evidence"), where, errs)
     elif st == "undetermined":
         reason = v.get("reason")
-        if not isinstance(reason, dict) or reason.get("kind") not in REASON_KINDS_V2:
+        if not isinstance(reason, dict) or (not isinstance(reason.get("kind"), str) or reason["kind"] not in REASON_KINDS_V2):
             errs.append(f"{where}.reason.kind invalid: {reason!r}")
         if not isinstance(v.get("detail"), str) or not v["detail"].strip():
             errs.append(f"{where}.detail must be non-empty")
@@ -279,7 +279,7 @@ def check_record(rec):
             not all(isinstance(m, str) and m for m in line):
         errs.append("line must be a non-empty array of USI strings")
         return errs
-    if rec["outcome"] not in OUTCOMES:
+    if not isinstance(rec["outcome"], str) or rec["outcome"] not in OUTCOMES:
         errs.append(f"outcome must be one of {sorted(OUTCOMES)}")
     plies = rec["plies"]
     if not isinstance(plies, list) or len(plies) != len(line):
@@ -339,7 +339,7 @@ def check_record_v2(rec):
     if not isinstance(rec["tool_commit"], str) or not rec["tool_commit"].strip():
         errs.append("tool_commit must be a non-empty string")
     mode = rec["analysis_mode"]
-    if mode not in ANALYSIS_MODES_V2:
+    if not isinstance(mode, str) or mode not in ANALYSIS_MODES_V2:
         errs.append(f"analysis_mode must be one of {sorted(ANALYSIS_MODES_V2)}")
     if not isinstance(rec["ruleset"], dict) or not rec["ruleset"].get("id"):
         errs.append("ruleset must be an object with id")
@@ -347,10 +347,10 @@ def check_record_v2(rec):
     if not isinstance(line, list) or not line or not all(isinstance(m, str) and m for m in line):
         errs.append("line must be a non-empty array of USI strings")
         return errs
-    if rec["outcome"] not in OUTCOMES:
+    if not isinstance(rec["outcome"], str) or rec["outcome"] not in OUTCOMES:
         errs.append(f"outcome must be one of {sorted(OUTCOMES)}")
     comp = rec["completeness"]
-    if comp not in COMPLETENESS_V2:
+    if not isinstance(comp, str) or comp not in COMPLETENESS_V2:
         errs.append(f"completeness must be one of {sorted(COMPLETENESS_V2)}")
     claimable = rec["completeness_claimable"]
     if not isinstance(claimable, bool):
@@ -388,7 +388,7 @@ def check_record_v2(rec):
                 errs.append(f"{where} is not an object")
                 continue
             item_kind = it.get("kind")
-            if item_kind not in CHECK_ITEM_KINDS_V2:
+            if not isinstance(item_kind, str) or item_kind not in CHECK_ITEM_KINDS_V2:
                 errs.append(f"{where}.kind invalid: {item_kind!r}")
             if it.get("scope") not in ("work", "ply"):
                 errs.append(f"{where}.scope invalid: {it.get('scope')!r}")
@@ -414,7 +414,7 @@ def check_record_v2(rec):
                             f"{bwhere}.proposition must be a known branch proposition: {prop!r}"
                         )
                     elif (
-                        item_kind in ALLOWED_PROPOSITIONS_BY_ITEM_KIND_V2
+                        isinstance(item_kind, str) and item_kind in ALLOWED_PROPOSITIONS_BY_ITEM_KIND_V2
                         and prop not in ALLOWED_PROPOSITIONS_BY_ITEM_KIND_V2[item_kind]
                     ):
                         errs.append(
@@ -433,7 +433,7 @@ def check_record_v2(rec):
                 errs.append(f"{where} is not an object")
                 continue
             r = u.get("reason")
-            if not isinstance(r, dict) or r.get("kind") not in REASON_KINDS_V2:
+            if not isinstance(r, dict) or (not isinstance(r.get("kind"), str) or r["kind"] not in REASON_KINDS_V2):
                 errs.append(f"{where}.reason.kind invalid")
             if not isinstance(u.get("scope"), str) or not u["scope"].strip():
                 errs.append(f"{where}.scope must be non-empty")
@@ -460,7 +460,7 @@ def check_record_v2(rec):
         if u.get("blocks_completeness") is True:
             expected_us["blocking_total"] += 1
         r = u.get("reason")
-        if isinstance(r, dict) and r.get("kind") in REASON_KINDS_V2:
+        if isinstance(r, dict) and isinstance(r.get("kind"), str) and r["kind"] in REASON_KINDS_V2:
             expected_us[r["kind"]] += 1
 
     us = rec["undetermined_summary"]
@@ -484,7 +484,7 @@ def check_record_v2(rec):
         elif oe["any_omitted"] != (oe.get("count", 0) > 0):
             errs.append("omitted_enumerations.any_omitted inconsistent with count")
         elif mode == "rigorous" and any(
-            isinstance(e, dict) and e.get("omission_kind") in FAST_OMISSION_KINDS_V2
+            isinstance(e, dict) and isinstance(e.get("omission_kind"), str) and e["omission_kind"] in FAST_OMISSION_KINDS_V2
             for e in entries
         ):
             errs.append("rigorous mode must never emit fast omission entries")
@@ -568,7 +568,7 @@ def check_record_v2(rec):
                 else:
                     ev = dv.get("evidence") or {}
                     if (
-                        ev.get("independently_verified") is not True
+                        not isinstance(ev, dict) or ev.get("independently_verified") is not True
                         or ev.get("kind") == "operational_decider_complete"
                     ):
                         errs.append(
@@ -577,13 +577,13 @@ def check_record_v2(rec):
                 bjs = it.get("branch_judgments")
                 if isinstance(bjs, list):
                     allowed_props = ALLOWED_PROPOSITIONS_BY_ITEM_KIND_V2.get(
-                        it.get("kind"), set()
+                        it.get("kind") if isinstance(it.get("kind"), str) else "", set()
                     )
                     for bidx, bj in enumerate(bjs):
                         if not isinstance(bj, dict):
                             continue
                         prop = bj.get("proposition")
-                        if prop not in BRANCH_PROPOSITIONS_V2 or prop not in allowed_props:
+                        if not isinstance(prop, str) or prop not in BRANCH_PROPOSITIONS_V2 or prop not in allowed_props:
                             errs.append(
                                 f"proven_complete check_items[{idx}]."
                                 f"branch_judgments[{bidx}] has invalid proposition {prop!r}"
@@ -599,7 +599,7 @@ def check_record_v2(rec):
                             else:
                                 bev = bv.get("evidence") or {}
                                 if (
-                                    bev.get("independently_verified") is not True
+                                    not isinstance(bev, dict) or bev.get("independently_verified") is not True
                                     or bev.get("kind") == "operational_decider_complete"
                                 ):
                                     errs.append(
@@ -608,6 +608,45 @@ def check_record_v2(rec):
                                         f"verification gate"
                                     )
     elif comp == "proven_incomplete":
+        # Match the defects reconstructed by the Rust aggregate, including duplicates.
+        remaining = list(defects)
+        default_kinds = {
+            "valid_init": "invalid_init", "composed_line_validity": "invalid_composed_line",
+            "attacker_uniqueness": "side_solution", "defender_completeness": "defender_escape_or_longer",
+            "defender_equal_length_variation": "non_limited_defence",
+            "mainline_surplus_hand": "mainline_surplus_hand",
+            "convention_extra_same_length_surplus": "convention_violation",
+            "convention_extra_variable_length": "convention_violation",
+            "branch_composed_length_measurement": "convention_violation",
+        }
+        for it in check_items:
+            if not isinstance(it, dict) or it.get("required_for_completeness") is not True:
+                continue
+            verdict = it.get("defect_verdict")
+            if not isinstance(verdict, dict) or verdict.get("state") != "confirmed_present":
+                continue
+            evidence = verdict.get("evidence")
+            kind = it.get("kind")
+            if not isinstance(kind, str) or kind not in default_kinds or not isinstance(evidence, dict):
+                continue
+            artifact = evidence.get("artifact")
+            defect_kind = default_kinds[kind]
+            ply = it.get("ply") if it.get("scope") == "ply" else None
+            alternative = None
+            if isinstance(artifact, dict) and artifact.get("artifact_kind") == "counterexample":
+                defect_kind = artifact.get("defect")
+                ply = artifact.get("ply") if artifact.get("ply") is not None else ply
+                alternative = artifact.get("mv_usi")
+            expected = {"kind": defect_kind, "ply": ply, "alternative": alternative,
+                        "detail": f"defect {defect_kind} confirmed in {kind}", "evidence": evidence}
+            for index, defect in enumerate(remaining):
+                if isinstance(defect, dict) and all(defect.get(k) == v for k, v in expected.items()):
+                    remaining.pop(index)
+                    break
+            else:
+                errs.append("proven_incomplete defect does not match required confirmed_present verdict")
+        if remaining:
+            errs.append("proven_incomplete contains unmatched defects")
         if not defects or claimable:
             errs.append("proven_incomplete requires non-empty defects and claimable=False")
         if not any(
@@ -681,7 +720,7 @@ def check_plies_and_claims(rec, line, plies, errs):
         if p.get("defender") != (ply % 2 == 0):
             errs.append(f"{where}.defender inconsistent with ply parity")
         codes = p.get("codes")
-        if not isinstance(codes, list) or any(c not in CODES for c in codes or []):
+        if not isinstance(codes, list) or any(not isinstance(c, str) or c not in CODES for c in codes or []):
             errs.append(f"{where}.codes must be an array of known R-A/R-D/R-S codes")
             codes = []
         if "R-D1" in codes and p.get("equal_length_variations") is None:
@@ -788,7 +827,7 @@ def check_plies_and_claims(rec, line, plies, errs):
                 errs.append(f"{where}.plies must be a non-empty array")
             elif any(not is_int(x) or x < 1 or x > len(line) for x in cp):
                 errs.append(f"{where}.plies names a ply outside the line")
-            if c.get("backing") not in BACKINGS:
+            if not isinstance(c.get("backing"), str) or c["backing"] not in BACKINGS:
                 errs.append(f"{where}.backing must be one of {sorted(BACKINGS)}")
 
     return any_unknown
@@ -879,7 +918,7 @@ def check_structure_and_cf(rec, line, errs):
                         "mating_net",
                     ):
                         errs.append(f"structure.segments[{j}] has unknown kind")
-                    if s.get("backing") not in BACKINGS:
+                    if not isinstance(s.get("backing"), str) or s["backing"] not in BACKINGS:
                         errs.append(f"structure.segments[{j}].backing invalid")
                     summ = s.get("summary")
                     if not (isinstance(summ, str) and summ.strip()):

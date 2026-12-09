@@ -1248,7 +1248,7 @@ fn aggregate_work_completeness_with_required(
                     alternative_usi: Some(bj.alternative_usi.clone()),
                     scope: format!("{}:{}", item.kind.as_str(), bj.proposition.kind_str()),
                     reason: UndeterminedReason::SearchIncomplete {
-                        cause: SearchIncompleteCause::FilterCountMismatch,
+                        cause: SearchIncompleteCause::InvalidStructure,
                     },
                     partial_lower_bound: bj.composed_length_bounds.lower,
                     partial_upper_bound: bj.composed_length_bounds.upper,
@@ -1325,7 +1325,7 @@ fn aggregate_work_completeness_with_required(
                             alternative_usi: Some(bj.alternative_usi.clone()),
                             scope: format!("{}:{}", item.kind.as_str(), bj.proposition.kind_str()),
                             reason: UndeterminedReason::SearchIncomplete {
-                                cause: SearchIncompleteCause::FilterCountMismatch,
+                                cause: SearchIncompleteCause::InvalidStructure,
                             },
                             partial_lower_bound: bj.composed_length_bounds.lower,
                             partial_upper_bound: bj.composed_length_bounds.upper,
@@ -1483,7 +1483,7 @@ fn aggregate_work_completeness_with_required(
                                 alternative_usi: None,
                                 scope: format!("demoted_required_check:{}", req_kind.as_str()),
                                 reason: UndeterminedReason::SearchIncomplete {
-                                    cause: SearchIncompleteCause::FilterCountMismatch,
+                                    cause: SearchIncompleteCause::InvalidStructure,
                                 },
                                 partial_lower_bound: None,
                                 partial_upper_bound: None,
@@ -2452,6 +2452,23 @@ impl AnalysisRecordV2 {
                 }
                 if self.defects.is_empty() {
                     return Err("ProvenIncomplete requires at least one ProvenDefect".to_string());
+                }
+                let mut expected = aggregate.defects.iter().collect::<Vec<_>>();
+                for defect in &self.defects {
+                    if let Some(index) = expected.iter().position(|candidate| *candidate == defect)
+                    {
+                        expected.remove(index);
+                    } else {
+                        return Err(
+                            "ProvenIncomplete defects must match the confirmed check items"
+                                .to_string(),
+                        );
+                    }
+                }
+                if !expected.is_empty() {
+                    return Err(
+                        "ProvenIncomplete defects must match the confirmed check items".to_string(),
+                    );
                 }
                 if self.completeness_claimable {
                     return Err(

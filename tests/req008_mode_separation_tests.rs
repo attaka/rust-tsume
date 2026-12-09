@@ -1664,7 +1664,7 @@ fn t13_p0_2_aggregation_rejects_unverified_and_contradictory_blocking_branches()
             && matches!(
                 u.reason,
                 UndeterminedReason::SearchIncomplete {
-                    cause: SearchIncompleteCause::FilterCountMismatch
+                    cause: SearchIncompleteCause::InvalidStructure
                 }
             )
     }));
@@ -1711,17 +1711,37 @@ fn t13_p0_2_aggregation_rejects_unverified_and_contradictory_blocking_branches()
             composed_length_bounds: ComposedLengthBounds::default(),
             usage: BudgetUsage::default(),
         });
+    let mismatch_agg = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        3,
+        &rs,
+        &rec_mismatch.check_items,
+        &[],
+    );
     assert_eq!(
-        aggregate_work_completeness_for_work(
-            RecordedAnalysisMode::Rigorous,
-            3,
-            &rs,
-            &rec_mismatch.check_items,
-            &[],
-        )
-        .completeness,
+        mismatch_agg.completeness,
         CompletenessVerdict::Indeterminate
     );
+    assert!(mismatch_agg
+        .undetermined
+        .iter()
+        .any(|u| u.detail.contains("branch proposition")
+            && matches!(
+                u.reason,
+                UndeterminedReason::SearchIncomplete {
+                    cause: SearchIncompleteCause::InvalidStructure
+                }
+            )));
+    assert!(!mismatch_agg
+        .undetermined
+        .iter()
+        .any(|u| u.detail.contains("branch proposition")
+            && matches!(
+                u.reason,
+                UndeterminedReason::SearchIncomplete {
+                    cause: SearchIncompleteCause::FilterCountMismatch
+                }
+            )));
     assert!(rec_mismatch.validate().is_err());
     assert!(validate_with_python(&rec_mismatch.to_json()).is_err());
 }
@@ -2276,6 +2296,138 @@ fn t18_undetermined_required_detection_cannot_produce_confirmed_verdict() {
         assert!(
             validate_with_python(&rec.to_json()).is_err(),
             "present={present}"
+        );
+    }
+}
+
+fn proven_incomplete_fixture() -> AnalysisRecordV2 {
+    let (_, _, mut rec) = proven_complete_3ply_fixture();
+    let item = rec
+        .check_items
+        .iter_mut()
+        .find(|i| i.kind == CheckItemKind::ValidInit)
+        .unwrap();
+    let evidence = item
+        .defect_verdict
+        .as_ref()
+        .unwrap()
+        .evidence()
+        .unwrap()
+        .clone();
+    item.defect_verdict = Some(PropositionVerdict::ConfirmedPresent { evidence });
+    let agg = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        rec.line.len(),
+        &ruleset_resolved(),
+        &rec.check_items,
+        &[],
+    );
+    assert_eq!(agg.completeness, CompletenessVerdict::ProvenIncomplete);
+    rec.completeness = agg.completeness;
+    rec.completeness_claimable = agg.completeness_claimable;
+    rec.display_label = agg.display_label;
+    rec.defects = agg.defects;
+    rec.undetermined = agg.undetermined;
+    rec.undetermined_summary = agg.undetermined_summary;
+    rec.omitted_enumerations = agg.omitted_enumerations;
+    rec
+}
+
+#[test]
+fn t19_incomplete_defects_must_match_confirmed_evidence() {
+    let base = proven_incomplete_fixture();
+    assert!(base.validate().is_ok());
+    assert!(validate_with_python(&base.to_json()).is_ok());
+    for mutation in 0..6 {
+        let mut rec = base.clone();
+        match mutation {
+            0 => rec.defects[0].kind = DefectKind::SideSolution,
+            1 => rec.defects[0].ply = Some(42),
+            2 => rec.defects[0].alternative_usi = Some("5a5b".to_string()),
+            3 => rec.defects[0].detail.push_str(" altered"),
+            4 => rec.defects[0]
+                .evidence
+                .provenance
+                .tool_commit
+                .push_str("-other"),
+            5 => rec.defects.push(rec.defects[0].clone()),
+            _ => unreachable!(),
+        }
+        assert!(rec.validate().is_err(), "Rust accepted mutation {mutation}");
+        assert!(
+            validate_with_python(&rec.to_json()).is_err(),
+            "Python accepted mutation {mutation}"
+        );
+    }
+}
+
+#[test]
+fn t20_incomplete_rejects_malformed_confirmed_present_evidence() {
+    let mut rec = proven_incomplete_fixture();
+    let item = rec
+        .check_items
+        .iter_mut()
+        .find(|i| i.kind == CheckItemKind::ValidInit)
+        .unwrap();
+    if let Some(PropositionVerdict::ConfirmedPresent { evidence }) = &mut item.defect_verdict {
+        evidence.provenance.tool_commit.clear();
+    } else {
+        panic!("fixture must have confirmed present");
+    }
+    let agg = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        rec.line.len(),
+        &ruleset_resolved(),
+        &rec.check_items,
+        &[],
+    );
+    assert_eq!(agg.completeness, CompletenessVerdict::Indeterminate);
+    assert!(rec.validate().is_err());
+    assert!(validate_with_python(&rec.to_json()).is_err());
+}
+
+#[test]
+fn t21_incomplete_python_rejects_wrong_typed_defect_fields() {
+    let json = proven_incomplete_fixture().to_json();
+    for (from, to) in [
+        ("\"kind\": \"invalid_init\"", "\"kind\": 2"),
+        ("\"ply\": null", "\"ply\": \"1\""),
+        ("\"alternative\": null", "\"alternative\": 7"),
+        (
+            "\"detail\": \"defect invalid_init confirmed in valid_init\"",
+            "\"detail\": false",
+        ),
+        ("\"evidence\": {", "\"evidence\": null, \"ignored\": {"),
+    ] {
+        let bad = json.replacen(from, to, 1);
+        assert_ne!(bad, json, "mutation must apply: {from}");
+        assert!(
+            validate_with_python(&bad).is_err(),
+            "wrong type must fail: {from}"
+        );
+    }
+    let evidence_start = json.find("\"evidence\": {").unwrap();
+    let evidence_json = &json[evidence_start..];
+    let kind_start = evidence_json.find("\"kind\": \"").unwrap() + "\"kind\": \"".len();
+    let kind_end = kind_start + evidence_json[kind_start..].find('"').unwrap();
+    let mut bad = json.clone();
+    bad.replace_range(
+        evidence_start + kind_start - 1..=evidence_start + kind_end,
+        "[]",
+    );
+    for bad in [
+        bad,
+        json.replacen("\"outcome\": \"complete\"", "\"outcome\": []", 1),
+    ] {
+        assert_ne!(bad, json, "mutation must apply");
+        let error = validate_with_python(&bad).expect_err("invalid type must fail");
+        assert!(
+            error.contains("INVALID"),
+            "must report a validation error: {error}"
+        );
+        assert!(
+            !error.contains("Traceback"),
+            "must not raise an exception: {error}"
         );
     }
 }
