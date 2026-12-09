@@ -203,34 +203,6 @@ pub enum DfpnResult {
     },
 }
 
-#[derive(Clone, PartialEq)]
-enum NodeState {
-    Unexpanded,
-    /// All legal moves are known; `children` holds the first
-    /// `children.len()` of them, created so far (delayed expansion).
-    Expanded {
-        moves: Vec<Move>,
-        children: Vec<(Move, usize)>,
-    },
-    Terminal,
-}
-
-#[derive(Clone)]
-struct Node {
-    board: Board,
-    attacker: bool,
-    pn: u32,
-    dn: u32,
-    state: NodeState,
-    history_dependent: bool,
-    /// Whether the initial estimation has been applied to this
-    /// node. Always true in eager mode (estimation runs at child
-    /// creation); in lazy mode it stays false until the node is
-    /// first visited, so children that are created but never
-    /// searched cost no estimation at all.
-    estimated: bool,
-}
-
 /// One dominance-index entry: exact board squares, turn, attacker role,
 /// and hands for a disproven (dn = 0) path-independent position, filed
 /// under the board-only key.
@@ -282,10 +254,9 @@ pub enum ProvenBound {
 
 pub struct DfpnSolver {
     frontier: frontier_witness::FrontierHints,
-    nodes: Vec<Node>,
-    /// Graph index: full position hash -> arena index. Every created
-    /// node is registered here except path-repetition leaves.
-    index: HashMap<u64, usize>,
+    /// Compact append-only frontier arena (nodes, moves, child edges,
+    /// and exact-key graph index).
+    arena: frontier_arena::FrontierArena,
     /// On-path marks for arena indices on the current recursion
     /// stack; never selected for descent (cycle guard for the graph
     /// structure). A stamp vector replaces the former
@@ -799,8 +770,8 @@ struct EstWitness {
     proof: Option<Proof>,
 }
 
-// Stage 1 prototype (design: docs/research/muse/FRONTIER_ARENA_DESIGN.md):
-// not yet wired into `DfpnSolver`; exercised by its identity tests.
+// Compact frontier graph arena wired into `DfpnSolver` (Stage 2;
+// design: docs/research/muse/FRONTIER_ARENA_DESIGN.md).
 #[allow(dead_code)]
 pub(crate) mod frontier_arena;
 pub(crate) mod frontier_witness;
@@ -998,8 +969,7 @@ fn estimate(
 impl DfpnSolver {
     pub fn new(visit_budget: u64) -> DfpnSolver {
         DfpnSolver {
-            nodes: Vec::new(),
-            index: HashMap::new(),
+            arena: frontier_arena::FrontierArena::new(),
             path_stamp: Vec::new(),
             tt: HashMap::new(),
             dom: HashMap::new(),
@@ -1180,7 +1150,8 @@ impl DfpnSolver {
     /// rooted at an explicit arena index so strict mode can gate the
     /// live root before `last_arena_root` is finalised.
     fn disproof_touches_history(&self, root: usize) -> bool {
-        let Some(root_node) = self.nodes.get(root) else {
+        use frontier_arena::{NodeId, STATE_EXPANDED};
+        let Some(root_node) = self.arena.get(root) else {
             return false;
         };
         if root_node.dn != 0 {
@@ -1192,14 +1163,15 @@ impl DfpnSolver {
             if !seen.insert(i) {
                 continue;
             }
-            let node = &self.nodes[i];
-            if node.history_dependent {
+            let id = i as NodeId;
+            let node = self.arena.node(id);
+            if node.history_dependent() {
                 return true;
             }
-            if let NodeState::Expanded { children, .. } = &node.state {
-                for &(_, c) in children {
-                    if self.nodes[c].dn == 0 {
-                        stack.push(c);
+            if node.state() == STATE_EXPANDED {
+                for edge in self.arena.children(id) {
+                    if self.arena.node(edge.child).dn == 0 {
+                        stack.push(edge.child as usize);
                     }
                 }
             }
@@ -1526,8 +1498,7 @@ impl DfpnSolver {
         // previous position's verdict. Review P0-4, 2026-12-01.)
         // Configuration (visit budget, arena cap, cancellation) is
         // deliberately preserved.
-        self.nodes.clear();
-        self.index.clear();
+        self.arena.clear();
         self.path_stamp.fill(0);
         self.tt.clear();
         self.dom.clear();
@@ -1706,23 +1677,14 @@ impl DfpnSolver {
         if self.use_tt_engine {
             return self.solve_inner_tt(board);
         }
-        let root = self.nodes.len();
-        self.nodes.push(Node {
-            board: board.clone(),
-            attacker: true,
-            pn: 1,
-            dn: 1,
-            state: NodeState::Unexpanded,
-            history_dependent: false,
-            estimated: false,
-        });
-        self.index.insert(board.hash, root);
+        let (root_id, _) = self.arena.intern(board, true, 1, 1);
+        let root = root_id as usize;
         self.last_arena_root = Some(root);
         let t0 = Instant::now();
         self.dfpn(root, INF, INF);
         let t_proof = t0.elapsed();
         let visits = self.visits;
-        let nodes = self.nodes.len();
+        let nodes = self.arena.len();
         if std::env::var_os("RT_DFPN_TIMING").is_some() {
             eprintln!(
                 "timing: proof={:.3}s (visits={visits}, nodes={nodes})",
@@ -1744,8 +1706,9 @@ impl DfpnSolver {
         if self.aborted {
             return DfpnResult::Unknown { visits, nodes };
         }
-        let root_pn = self.nodes[root].pn;
-        let root_dn = self.nodes[root].dn;
+        let root_node = *self.arena.node(root_id);
+        let root_pn = root_node.pn;
+        let root_dn = root_node.dn;
         let root_disproof_path_dependent = if self.ghi_strict {
             // Strict path-dependence separation (A3): a clean root flag
             // is not enough. The whole `dn == 0` disproof subgraph must
@@ -1753,7 +1716,7 @@ impl DfpnSolver {
             // finished aggregation then downgrades instead of leaking.
             self.disproof_touches_history(root)
         } else {
-            self.nodes[root].history_dependent
+            root_node.history_dependent()
         };
         if root_disproof_path_dependent && root_dn == 0 && !self.ghi_unsafe {
             // GHI stopgap (Phase 0-B): a *disproof* whose value
@@ -2220,9 +2183,8 @@ impl DfpnSolver {
                             Ok(certified) => {
                                 seeded_count = certified.len();
                                 for idx in certified {
-                                    bounds.record_certified_unbounded_disproof(
-                                        &self.nodes[idx].board,
-                                    );
+                                    let b = self.arena.board(idx as frontier_arena::NodeId);
+                                    bounds.record_certified_unbounded_disproof(&b);
                                 }
                             }
                             Err(StopReason::Cancelled | StopReason::Deadline)
@@ -2461,21 +2423,21 @@ impl DfpnSolver {
         self.finish_with_mudaai(board, fallback_pv, false, visits, nodes, &mut post_ctl)
     }
 
-    /// Least-fixed-point acyclic disproof certifier over `self.nodes` (Item 1).
+    /// Least-fixed-point acyclic disproof certifier over `self.arena` (Item 1).
     /// Base `C_0` consists solely of role-consistent attacker-to-move (`OR`) nodes
-    /// (`node.attacker == (node.board.turn == self.attacker_color)`) with `dn == 0`
+    /// (`node.is_attacker() == (board.turn == self.attacker_color)`) with `dn == 0`
     /// whose state has no moves and zero legal checking moves
-    /// (`checking_moves(&node.board).is_empty()`). Inductive steps verify exact
-    /// legal moves (`evasions` / `checking_moves`) and `parent.board.apply(mv) ==
-    /// child.board` lazily as certified nodes propagate:
+    /// (`checking_moves(&board).is_empty()`). Inductive steps verify exact
+    /// legal moves (`evasions` / `checking_moves`) and `parent_board.apply(mv) ==
+    /// self.arena.board(c)` lazily as certified nodes propagate:
     /// - Defender (`AND`) is certified iff an expanded child `(mv, c)` has a legal
-    ///   evasion `mv` and `parent.board.apply(mv) == nodes[c].board` with `c in C`.
+    ///   evasion `mv` and `parent_board.apply(mv) == self.arena.board(c)` with `c in C`.
     /// - Attacker (`OR`) is certified iff every legal checking move `mv` has an
     ///   expanded child `(mv, c)` with `c in C`, opposite role/turn, and
-    ///   `parent.board.apply(mv) == nodes[c].board`.
+    ///   `parent_board.apply(mv) == self.arena.board(c)`.
     ///
-    /// Zero reliance on `history_dependent`, `self.index`, `self.tt`, `self.dom`,
-    /// or `estimate()`.
+    /// Zero reliance on `history_dependent`, `self.arena`'s exact-key lookup index,
+    /// `self.tt`, `self.dom`, or `estimate()`.
     ///
     /// Note: `ctl.check_memory(aux_bytes)` enforces auxiliary certifier buffer caps
     /// when `Control::with_memory_budget` is configured, whereas production
@@ -2485,10 +2447,11 @@ impl DfpnSolver {
         &self,
         ctl: &mut Control,
     ) -> Result<Vec<usize>, StopReason> {
+        use frontier_arena::{NodeId, PackedBoard, STATE_EXPANDED, STATE_TERMINAL};
         use std::collections::VecDeque;
 
         ctl.check_now()?;
-        let n = self.nodes.len();
+        let n = self.arena.len();
         if n == 0 {
             return Ok(Vec::new());
         }
@@ -2500,9 +2463,9 @@ impl DfpnSolver {
         ctl.check_memory(aux_bytes)?;
 
         let role_ok = |idx: usize| -> bool {
-            self.nodes
+            self.arena
                 .get(idx)
-                .is_some_and(|nd| nd.attacker == (nd.board.turn == self.attacker_color))
+                .is_some_and(|nd| nd.attacker() == (nd.board.turn() == self.attacker_color))
         };
 
         let mut certified = vec![false; n];
@@ -2510,30 +2473,33 @@ impl DfpnSolver {
         let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut queue = VecDeque::new();
 
-        for (idx, node) in self.nodes.iter().enumerate() {
+        for (idx, node) in self.arena.nodes.iter().enumerate() {
             ctl.step()?;
             if !role_ok(idx) {
                 continue;
             }
-            if node.attacker
+            if node.attacker()
                 && node.dn == 0
-                && (matches!(&node.state, NodeState::Terminal)
-                    || matches!(&node.state, NodeState::Expanded { moves, .. } if moves.is_empty()))
-                && crate::movegen::checking_moves(&node.board).is_empty()
+                && (node.state() == STATE_TERMINAL
+                    || (node.state() == STATE_EXPANDED && node.moves_len == 0))
+                && crate::movegen::checking_moves(&node.board.decode()).is_empty()
             {
                 certified[idx] = true;
                 queue.push_back(idx);
                 continue;
             }
-            if let NodeState::Expanded { moves, children } = &node.state {
-                if node.attacker {
-                    if !moves.is_empty()
-                        && children.len() == moves.len()
-                        && children
-                            .iter()
-                            .all(|&(_, c)| role_ok(c) && !self.nodes[c].attacker)
+            if node.state() == STATE_EXPANDED {
+                let children = self.arena.children(idx as NodeId);
+                if node.attacker() {
+                    if node.moves_len > 0
+                        && children.len() == node.moves_len as usize
+                        && children.iter().all(|e| {
+                            let c = e.child as usize;
+                            role_ok(c) && !self.arena.node(e.child).attacker()
+                        })
                     {
-                        let mut uniq: Vec<usize> = children.iter().map(|&(_, c)| c).collect();
+                        let mut uniq: Vec<usize> =
+                            children.iter().map(|e| e.child as usize).collect();
                         uniq.sort_unstable();
                         uniq.dedup();
                         remaining_or[idx] = uniq.len();
@@ -2546,8 +2512,8 @@ impl DfpnSolver {
                 } else {
                     let mut uniq_and: Vec<usize> = children
                         .iter()
-                        .map(|&(_, c)| c)
-                        .filter(|&c| role_ok(c) && self.nodes[c].attacker)
+                        .map(|e| e.child as usize)
+                        .filter(|&c| role_ok(c) && self.arena.node(c as NodeId).attacker())
                         .collect();
                     uniq_and.sort_unstable();
                     uniq_and.dedup();
@@ -2566,19 +2532,20 @@ impl DfpnSolver {
                 if certified[parent] {
                     continue;
                 }
-                let parent_node = &self.nodes[parent];
-                if !parent_node.attacker {
+                let parent_id = parent as NodeId;
+                let parent_node = self.arena.node(parent_id);
+                if !parent_node.attacker() {
                     ctl.check_now()?;
-                    let (evs_real, evs_inter) = crate::movegen::evasion_moves(&parent_node.board);
-                    let valid = matches!(
-                        &parent_node.state,
-                        NodeState::Expanded { children, .. }
-                            if children.iter().any(|&(mv, child_idx)| {
-                                child_idx == c
-                                    && (evs_real.contains(&mv) || evs_inter.contains(&mv))
-                                    && parent_node.board.apply(mv) == self.nodes[c].board
-                            })
-                    );
+                    let parent_board = parent_node.board.decode();
+                    let (evs_real, evs_inter) = crate::movegen::evasion_moves(&parent_board);
+                    let target_packed = self.arena.node(c as NodeId).board;
+                    let valid = parent_node.state() == STATE_EXPANDED
+                        && self.arena.children(parent_id).iter().any(|e| {
+                            let mv = e.mv.decode();
+                            e.child as usize == c
+                                && (evs_real.contains(&mv) || evs_inter.contains(&mv))
+                                && PackedBoard::encode(&parent_board.apply(mv)) == target_packed
+                        });
                     if valid {
                         certified[parent] = true;
                         queue.push_back(parent);
@@ -2587,22 +2554,21 @@ impl DfpnSolver {
                     remaining_or[parent] -= 1;
                     if remaining_or[parent] == 0 {
                         ctl.check_now()?;
-                        let legal = crate::movegen::checking_moves(&parent_node.board);
-                        let valid = matches!(
-                            &parent_node.state,
-                            NodeState::Expanded { children, .. }
-                                if legal.iter().all(|&mv| {
-                                    children.iter().any(|&(m, child_idx)| {
-                                        m == mv
-                                            && certified[child_idx]
-                                            && !self.nodes[child_idx].attacker
-                                            && self.nodes[child_idx].board.turn
-                                                == self.attacker_color.opp()
-                                            && parent_node.board.apply(mv)
-                                                == self.nodes[child_idx].board
-                                    })
+                        let parent_board = parent_node.board.decode();
+                        let legal = crate::movegen::checking_moves(&parent_board);
+                        let valid = parent_node.state() == STATE_EXPANDED
+                            && legal.iter().all(|&mv| {
+                                let applied = PackedBoard::encode(&parent_board.apply(mv));
+                                self.arena.children(parent_id).iter().any(|e| {
+                                    let child_idx = e.child as usize;
+                                    let child_node = self.arena.node(e.child);
+                                    e.mv.decode() == mv
+                                        && certified[child_idx]
+                                        && !child_node.attacker()
+                                        && child_node.board.turn() == self.attacker_color.opp()
+                                        && applied == child_node.board
                                 })
-                        );
+                            });
                         if valid {
                             certified[parent] = true;
                             queue.push_back(parent);
@@ -2620,8 +2586,9 @@ impl DfpnSolver {
     }
 
     fn dfpn(&mut self, idx: usize, thpn: u32, thdn: u32) {
+        use frontier_arena::{NodeId, STATE_TERMINAL};
         self.visits += 1;
-        if self.visits > self.visit_budget || self.nodes.len() > self.arena_cap {
+        if self.visits > self.visit_budget || self.arena.len() > self.arena_cap {
             self.aborted = true;
             return;
         }
@@ -2629,10 +2596,11 @@ impl DfpnSolver {
             self.aborted = true;
             return;
         }
-        if self.nodes[idx].state == NodeState::Terminal {
+        let idx_id = idx as NodeId;
+        if self.arena.node(idx_id).state() == STATE_TERMINAL {
             return;
         }
-        let key = self.nodes[idx].board.hash;
+        let key = self.arena.node(idx_id).board.zobrist_hash();
         self.path.push(key);
         if self.path.len() > self.max_depth {
             self.max_depth = self.path.len();
@@ -2641,7 +2609,7 @@ impl DfpnSolver {
             self.path_stamp.resize(idx + 1, 0);
         }
         self.path_stamp[idx] = 1;
-        self.dfpn_inner(idx, thpn, thdn);
+        self.dfpn_inner(idx, key, thpn, thdn);
         self.path_stamp[idx] = 0;
         self.path.pop();
     }
@@ -2802,8 +2770,10 @@ impl DfpnSolver {
     /// its initial (pn, dn) from, in order: path repetition, the
     /// transposition table, dominance (disproof only), and the
     /// initial-estimation search.
-    fn make_child(&mut self, parent: usize, mv: Move) -> usize {
-        let attacker = !self.nodes[parent].attacker;
+    fn make_child(&mut self, parent: usize, parent_board: &Board, mv: Move) -> usize {
+        use frontier_arena::{NodeId, PackedBoard, STATE_TERMINAL, STATE_UNEXPANDED};
+        let parent_id = parent as NodeId;
+        let attacker = !self.arena.node(parent_id).attacker();
         let t_app = if self.prof {
             Some(Instant::now())
         } else {
@@ -2811,11 +2781,12 @@ impl DfpnSolver {
         };
         // Single clone + in-place make_move (L2 P5): `Board::apply`
         // would clone a second time. The resulting board is identical.
-        let mut child_board = self.nodes[parent].board.clone();
+        let mut child_board = parent_board.clone();
         child_board.make_move(mv);
         if let Some(t) = t_app {
             self.t_apply_ns += t.elapsed().as_nanos() as u64;
         }
+        let child_packed = PackedBoard::encode(&child_board);
         // Graph sharing: a position that already has a node reuses
         // it (the path-repetition case is handled below, before this
         // lookup, by the caller-visible order in the checks that
@@ -2829,25 +2800,21 @@ impl DfpnSolver {
         // This does not by itself prove soundness -- see GHI.md for
         // the residual cases and the oracle-based full design.
         let mut share_blocked_hd = false;
-        let mut hash_collision = false;
         if !self.path.contains(&child_board.hash) {
-            if let Some(&existing) = self.index.get(&child_board.hash) {
-                if self.nodes[existing].board != child_board
-                    || self.nodes[existing].attacker != attacker
-                {
-                    hash_collision = true;
-                } else if self.nodes[existing].history_dependent && !self.ghi_unsafe {
-                    if self.nodes[existing].dn == 0 {
+            if let Some(existing_id) = self.arena.lookup_packed(&child_packed, attacker) {
+                let existing_node = self.arena.node(existing_id);
+                if existing_node.history_dependent() && !self.ghi_unsafe {
+                    if existing_node.dn == 0 {
                         // A2: a definite disproof whose value may have
                         // been produced under another path was offered
                         // for reuse; the stopgap refuses it.
                         self.hd_disproof_blocked += 1;
                     }
-                    self.nodes[parent].history_dependent = true;
+                    self.arena.node_mut(parent_id).set_history_dependent(true);
                     self.hd_unshared += 1;
                     share_blocked_hd = true;
                 } else {
-                    if self.nodes[existing].history_dependent && self.nodes[existing].dn == 0 {
+                    if existing_node.history_dependent() && existing_node.dn == 0 {
                         // A2: reachable only through the test-only
                         // unsafe toggle (safe mode took the branch
                         // above). Counted so tests can assert the
@@ -2855,7 +2822,7 @@ impl DfpnSolver {
                         self.hd_disproof_reused += 1;
                     }
                     self.n_links += 1;
-                    return existing;
+                    return existing_id as usize;
                 }
             }
         }
@@ -2894,7 +2861,7 @@ impl DfpnSolver {
                 _ => None,
             }
         };
-        let cidx = self.nodes.len();
+        let cidx = self.arena.len();
         // TT lookup (kept here so strict mode can refuse a `dn == 0`
         // entry before the creation branch chain). A repetition or
         // proof-pieces child never reads the table, exactly as before.
@@ -2906,9 +2873,12 @@ impl DfpnSolver {
         if let Some((_, tdn)) = tt_raw {
             if tdn == 0
                 && self
-                    .index
-                    .get(&child_board.hash)
-                    .is_some_and(|&i| self.nodes[i].history_dependent && self.nodes[i].dn == 0)
+                    .arena
+                    .lookup_packed(&child_packed, attacker)
+                    .is_some_and(|i| {
+                        let n = self.arena.node(i);
+                        n.history_dependent() && n.dn == 0
+                    })
             {
                 // A2: the TT entry was stored before the arena node for
                 // this board was flagged history-dependent (stale-flag
@@ -2936,7 +2906,7 @@ impl DfpnSolver {
         // is registered. A node created because sharing was blocked
         // by the GHI stopgap is per-occurrence too: registering it
         // would replace the shared node in the index.
-        let mut register = !share_blocked_hd && !hash_collision;
+        let mut register = !share_blocked_hd;
         if self.path.contains(&child_board.hash) {
             pn = INF;
             dn = 0;
@@ -3014,20 +2984,12 @@ impl DfpnSolver {
                     dn = INF;
                     terminal = true;
                 } else {
-                    (pn, dn) = static_eval_and(
-                        &self.nodes[parent].board,
-                        mv,
-                        &child_board,
-                        self.attacker_color.opp(),
-                    );
+                    (pn, dn) =
+                        static_eval_and(parent_board, mv, &child_board, self.attacker_color.opp());
                 }
             } else {
-                (pn, dn) = static_eval_or(
-                    &self.nodes[parent].board,
-                    mv,
-                    &child_board,
-                    self.attacker_color.opp(),
-                );
+                (pn, dn) =
+                    static_eval_or(parent_board, mv, &child_board, self.attacker_color.opp());
             }
         } else if self.est_lazy {
             // Lazy estimation: keep pn = dn = 1 for now; the
@@ -3041,25 +3003,20 @@ impl DfpnSolver {
             terminal = t2;
             hist = h2;
         }
-        let child_hash = child_board.hash;
-        self.nodes.push(Node {
-            board: child_board,
-            attacker,
-            pn,
-            dn,
-            state: if terminal {
-                NodeState::Terminal
-            } else {
-                NodeState::Unexpanded
-            },
-            history_dependent: hist,
-            estimated,
-        });
+        let state = if terminal {
+            STATE_TERMINAL
+        } else {
+            STATE_UNEXPANDED
+        };
+        let cidx_id =
+            self.arena
+                .alloc_packed(child_packed, attacker, pn, dn, state, hist, estimated);
+        debug_assert_eq!(cidx_id as usize, cidx);
         if register {
-            self.index.insert(child_hash, cidx);
+            self.arena.register_packed(child_packed, attacker, cidx_id);
         }
         if hist {
-            self.nodes[parent].history_dependent = true;
+            self.arena.node_mut(parent_id).set_history_dependent(true);
         }
         cidx
     }
@@ -3068,11 +3025,15 @@ impl DfpnSolver {
     /// node `idx`, in move order (capped before `and_inter_start`, and 1 at a
     /// time once inside deferred redundant interpositions).
     fn create_batch(&mut self, idx: usize) {
-        let limit = if !self.nodes[idx].attacker {
+        use frontier_arena::{NodeId, STATE_EXPANDED};
+        let idx_id = idx as NodeId;
+        let limit = if !self.arena.node(idx_id).attacker() {
             if let Some(&defer_start) = self.and_inter_start.get(&idx) {
-                let cur_len = match &self.nodes[idx].state {
-                    NodeState::Expanded { children, .. } => children.len(),
-                    _ => 0,
+                let n = self.arena.node(idx_id);
+                let cur_len = if n.state() == STATE_EXPANDED {
+                    n.children_len as usize
+                } else {
+                    0
                 };
                 if cur_len < defer_start {
                     BATCH.min(defer_start - cur_len)
@@ -3085,71 +3046,75 @@ impl DfpnSolver {
         } else {
             BATCH
         };
+        let parent_board = self.arena.board(idx_id);
         for _ in 0..limit {
             if self.aborted {
                 break;
             }
-            let next = match &self.nodes[idx].state {
-                NodeState::Expanded { moves, children } if children.len() < moves.len() => {
-                    Some(moves[children.len()])
+            let next = {
+                let n = self.arena.node(idx_id);
+                if n.state() == STATE_EXPANDED && n.children_len < n.moves_len {
+                    Some(self.arena.move_at(idx_id, n.children_len as usize))
+                } else {
+                    None
                 }
-                _ => None,
             };
             let Some(mv) = next else { break };
-            let cidx = self.make_child(idx, mv);
-            if let NodeState::Expanded { children, .. } = &mut self.nodes[idx].state {
-                children.push((mv, cidx));
-            }
+            let cidx = self.make_child(idx, &parent_board, mv);
+            self.arena.add_child(idx_id, mv, cidx as NodeId);
             if self.aborted {
                 break;
             }
         }
     }
 
-    fn dfpn_inner(&mut self, idx: usize, thpn: u32, thdn: u32) {
+    fn dfpn_inner(&mut self, idx: usize, key: u64, thpn: u32, thdn: u32) {
+        use frontier_arena::{NodeId, STATE_EXPANDED, STATE_TERMINAL, STATE_UNEXPANDED};
+        let idx_id = idx as NodeId;
         // Lazy estimation: run the estimation deferred from child
         // creation now, on first visit. The node's own hash is on
         // the path (pushed by `dfpn`), so the seed path drops it.
-        if self.est_lazy && !self.nodes[idx].estimated {
-            self.nodes[idx].estimated = true;
-            if self.nodes[idx].state == NodeState::Unexpanded {
-                if self.nodes[idx].pn == 0 {
+        if self.est_lazy && !self.arena.node(idx_id).estimated() {
+            self.arena.node_mut(idx_id).set_estimated(true);
+            if self.arena.node(idx_id).state() == STATE_UNEXPANDED {
+                if self.arena.node(idx_id).pn == 0 {
                     // TT-proven at creation; only line recovery is
                     // owed. Failure keeps (0, INF) and lets PV
                     // extraction complete the proof on demand.
-                    let board = self.nodes[idx].board.clone();
-                    let attacker = self.nodes[idx].attacker;
+                    let board = self.arena.board(idx_id);
+                    let attacker = self.arena.node(idx_id).attacker();
                     let seed = self.path[..self.path.len().saturating_sub(1)].to_vec();
                     let r = self.run_estimate(&board, attacker, seed);
                     if r.0 == 0 {
                         if let Some(witness) = r.2 {
                             self.record_estimate_witness(idx, witness);
-                            self.nodes[idx].state = NodeState::Terminal;
+                            self.arena.node_mut(idx_id).set_state(STATE_TERMINAL);
                         }
                     }
                     return;
                 }
-                let board = self.nodes[idx].board.clone();
-                let attacker = self.nodes[idx].attacker;
+                let board = self.arena.board(idx_id);
+                let attacker = self.arena.node(idx_id).attacker();
                 let seed = self.path[..self.path.len().saturating_sub(1)].to_vec();
                 let r = self.run_estimate(&board, attacker, seed);
                 let (pn, dn, terminal, hist) = self.apply_estimate(idx, r);
-                self.nodes[idx].pn = pn;
-                self.nodes[idx].dn = dn;
+                let n = self.arena.node_mut(idx_id);
+                n.pn = pn;
+                n.dn = dn;
                 if hist {
-                    self.nodes[idx].history_dependent = true;
+                    n.set_history_dependent(true);
                 }
                 if terminal {
-                    self.nodes[idx].state = NodeState::Terminal;
+                    n.set_state(STATE_TERMINAL);
                     return;
                 }
             }
         }
 
         // Expansion: generate the move list, create the first batch.
-        if self.nodes[idx].state == NodeState::Unexpanded {
-            let board = self.nodes[idx].board.clone();
-            let attacker = self.nodes[idx].attacker;
+        if self.arena.node(idx_id).state() == STATE_UNEXPANDED {
+            let board = self.arena.board(idx_id);
+            let attacker = self.arena.node(idx_id).attacker();
             let t_exp = if self.prof {
                 Some(Instant::now())
             } else {
@@ -3167,9 +3132,10 @@ impl DfpnSolver {
                     if let Some(t) = t_exp {
                         self.t_expand_ns += t.elapsed().as_nanos() as u64;
                     }
-                    self.nodes[idx].pn = 0;
-                    self.nodes[idx].dn = INF;
-                    self.nodes[idx].state = NodeState::Terminal;
+                    let n = self.arena.node_mut(idx_id);
+                    n.pn = 0;
+                    n.dn = INF;
+                    n.set_state(STATE_TERMINAL);
                     return;
                 }
                 let (ordered, defer_start) = build_delayed_evasions(&board, real, inter);
@@ -3182,23 +3148,21 @@ impl DfpnSolver {
                 self.t_expand_ns += t.elapsed().as_nanos() as u64;
             }
             if moves.is_empty() {
+                let n = self.arena.node_mut(idx_id);
                 if attacker {
-                    self.nodes[idx].pn = INF;
-                    self.nodes[idx].dn = 0;
+                    n.pn = INF;
+                    n.dn = 0;
                 } else {
-                    self.nodes[idx].pn = 0;
-                    self.nodes[idx].dn = INF;
+                    n.pn = 0;
+                    n.dn = INF;
                 }
-                self.nodes[idx].state = NodeState::Terminal;
+                n.set_state(STATE_TERMINAL);
                 return;
             }
             if let Some(ds) = defer_start_opt {
                 self.and_inter_start.insert(idx, ds);
             }
-            self.nodes[idx].state = NodeState::Expanded {
-                moves,
-                children: Vec::new(),
-            };
+            self.arena.expand(idx_id, &moves);
             self.create_batch(idx);
         }
 
@@ -3208,22 +3172,17 @@ impl DfpnSolver {
             if self.aborted {
                 return;
             }
-            let attacker = self.nodes[idx].attacker;
-            let (moves_len, n_children) = match &self.nodes[idx].state {
-                NodeState::Expanded { moves, children } => (moves.len(), children.len()),
-                _ => return,
-            };
-            // Index-based child access (L2 P3): re-borrow the child
-            // list per element instead of cloning it once per
-            // iteration. Within a pass the list cannot change (growth
-            // goes through `create_batch` / `dfpn`, after which the
-            // loop recomputes the lengths), so traversal order and
-            // tie-breaking are unchanged.
-            let child_at = |s: &Self, i: usize| -> usize {
-                match &s.nodes[idx].state {
-                    NodeState::Expanded { children, .. } => children[i].1,
-                    _ => unreachable!(),
+            let (attacker, moves_len, n_children, children_start) = {
+                let n = self.arena.node(idx_id);
+                if n.state() != STATE_EXPANDED {
+                    return;
                 }
+                (
+                    n.attacker(),
+                    n.moves_len as usize,
+                    n.children_len as usize,
+                    n.children_start as usize,
+                )
             };
             let pending = moves_len - n_children;
             let eager_pending = if !attacker {
@@ -3246,12 +3205,13 @@ impl DfpnSolver {
                 let mut pn_min = if pending > 0 { 1 } else { INF };
                 let mut dn_sum = pending as u32;
                 for i in 0..n_children {
-                    let c = child_at(self, i);
-                    if self.nodes[c].pn < pn_min {
-                        pn_min = self.nodes[c].pn;
+                    let c = self.arena.edges[children_start + i].child;
+                    let cn = self.arena.node(c);
+                    if cn.pn < pn_min {
+                        pn_min = cn.pn;
                     }
-                    dn_sum = sat_add(dn_sum, self.nodes[c].dn);
-                    any_hd |= self.nodes[c].history_dependent;
+                    dn_sum = sat_add(dn_sum, cn.dn);
+                    any_hd |= cn.history_dependent();
                 }
                 (pn_min, dn_sum)
             } else {
@@ -3263,27 +3223,31 @@ impl DfpnSolver {
                 };
                 let mut pn_sum = (eager_pending as u32).saturating_add(defer_pen);
                 for i in 0..n_children {
-                    let c = child_at(self, i);
-                    if self.nodes[c].dn < dn_min {
-                        dn_min = self.nodes[c].dn;
+                    let c = self.arena.edges[children_start + i].child;
+                    let cn = self.arena.node(c);
+                    if cn.dn < dn_min {
+                        dn_min = cn.dn;
                     }
-                    pn_sum = sat_add(pn_sum, self.nodes[c].pn);
-                    any_hd |= self.nodes[c].history_dependent;
+                    pn_sum = sat_add(pn_sum, cn.pn);
+                    any_hd |= cn.history_dependent();
                 }
                 if deferred_pending > 0 && dn_min == INF {
                     dn_min = 1;
                 }
                 (pn_sum, dn_min)
             };
-            self.nodes[idx].pn = pn_n;
-            self.nodes[idx].dn = dn_n;
-            // History dependence propagates at every aggregation,
-            // not only along the descended child: a child that became
-            // history-dependent after this node linked it (through
-            // another parent's exploration) marks this node too
-            // (Phase 0-B propagation check).
-            if any_hd {
-                self.nodes[idx].history_dependent = true;
+            {
+                let n = self.arena.node_mut(idx_id);
+                n.pn = pn_n;
+                n.dn = dn_n;
+                // History dependence propagates at every aggregation,
+                // not only along the descended child: a child that became
+                // history-dependent after this node linked it (through
+                // another parent's exploration) marks this node too
+                // (Phase 0-B propagation check).
+                if any_hd {
+                    n.set_history_dependent(true);
+                }
             }
             if pn_n >= thpn || dn_n >= thdn {
                 break;
@@ -3292,24 +3256,19 @@ impl DfpnSolver {
             // Best expandable child by the selection key (OR: pn,
             // AND: dn), and the second-smallest key over all created
             // children and the eager virtual value.
-            let key = |s: &Self, c: usize| {
-                if attacker {
-                    s.nodes[c].pn
-                } else {
-                    s.nodes[c].dn
-                }
-            };
             let mut best = usize::MAX;
             let mut best_key = INF;
             for i in 0..n_children {
-                let c = child_at(self, i);
-                if self.nodes[c].state == NodeState::Terminal {
+                let cid = self.arena.edges[children_start + i].child;
+                let c = cid as usize;
+                let cn = self.arena.node(cid);
+                if cn.state() == STATE_TERMINAL {
                     continue;
                 }
                 if self.path_stamp.get(c).copied().unwrap_or(0) != 0 {
                     continue; // graph cycle guard: never re-enter an ancestor
                 }
-                let k = key(self, c);
+                let k = if attacker { cn.pn } else { cn.dn };
                 if k < best_key {
                     best_key = k;
                     best = c;
@@ -3329,16 +3288,18 @@ impl DfpnSolver {
             }
             let mut second_val = if eager_pending > 0 { 1 } else { INF };
             for i in 0..n_children {
-                let c = child_at(self, i);
-                if c == best {
+                let cid = self.arena.edges[children_start + i].child;
+                if cid as usize == best {
                     continue;
                 }
-                let k = key(self, c);
+                let cn = self.arena.node(cid);
+                let k = if attacker { cn.pn } else { cn.dn };
                 if k < second_val {
                     second_val = k;
                 }
             }
-            let (bpn, bdn) = (self.nodes[best].pn, self.nodes[best].dn);
+            let best_node = self.arena.node(best as NodeId);
+            let (bpn, bdn) = (best_node.pn, best_node.dn);
             let (thpn_c, thdn_c) = if attacker {
                 (
                     thpn.min(second_val.saturating_add(1).min(INF)),
@@ -3369,19 +3330,20 @@ impl DfpnSolver {
                 break;
             }
             self.dfpn(best, thpn_c, thdn_c);
-            if self.nodes[best].history_dependent {
-                self.nodes[idx].history_dependent = true;
+            if self.arena.node(best as NodeId).history_dependent() {
+                self.arena.node_mut(idx_id).set_history_dependent(true);
             }
         }
 
         // Store to the transposition table and the dominance index
         // unless the result depended on the current path (repetition
         // leaves). Only proven disproofs (dn == 0) are filed in `dom`.
-        if !self.nodes[idx].history_dependent {
-            let board = self.nodes[idx].board.clone();
-            let v = (self.nodes[idx].pn, self.nodes[idx].dn);
-            self.tt.insert(board.hash, v);
+        if !self.arena.node(idx_id).history_dependent() {
+            let n = *self.arena.node(idx_id);
+            let v = (n.pn, n.dn);
+            self.tt.insert(key, v);
             if self.use_dominance && !self.ghi_strict && v.1 == 0 {
+                let board = n.board.decode();
                 let entries = self.dom.entry(board_key(&board)).or_default();
                 let entry = DomEntry {
                     squares: board.squares,
@@ -3420,6 +3382,7 @@ impl DfpnSolver {
         visiting: &mut std::collections::HashSet<usize>,
         ctl: &mut Control,
     ) -> Result<usize, StopReason> {
+        use frontier_arena::{NodeId, STATE_EXPANDED};
         ctl.step()?;
         if let Some(&v) = memo.get(&idx) {
             return Ok(v);
@@ -3433,34 +3396,41 @@ impl DfpnSolver {
         let res = if let Some(leaf) = self.proven_leaves.get(&idx) {
             Ok(leaf.upper_bound)
         } else {
-            let node = &self.nodes[idx];
-            match &node.state {
-                NodeState::Expanded { children, .. } => {
-                    if node.attacker {
-                        let mut best = None;
-                        for &(_, c) in children {
-                            if self.nodes[c].pn == 0 {
-                                let cand = 1usize.saturating_add(
-                                    self.pv_selection_bound(c, memo, visiting, ctl)?,
-                                );
-                                best = Some(best.map_or(cand, |b: usize| b.min(cand)));
-                            }
+            let id = idx as NodeId;
+            let node = self.arena.node(id);
+            if node.state() == STATE_EXPANDED {
+                let children = self.arena.children(id);
+                if node.attacker() {
+                    let mut best = None;
+                    for edge in children {
+                        if self.arena.node(edge.child).pn == 0 {
+                            let cand = 1usize.saturating_add(self.pv_selection_bound(
+                                edge.child as usize,
+                                memo,
+                                visiting,
+                                ctl,
+                            )?);
+                            best = Some(best.map_or(cand, |b: usize| b.min(cand)));
                         }
-                        Ok(best.unwrap_or(0))
-                    } else {
-                        let mut best = None;
-                        for &(_, c) in children {
-                            if self.nodes[c].pn == 0 {
-                                let cand = 1usize.saturating_add(
-                                    self.pv_selection_bound(c, memo, visiting, ctl)?,
-                                );
-                                best = Some(best.map_or(cand, |b: usize| b.max(cand)));
-                            }
-                        }
-                        Ok(best.unwrap_or(0))
                     }
+                    Ok(best.unwrap_or(0))
+                } else {
+                    let mut best = None;
+                    for edge in children {
+                        if self.arena.node(edge.child).pn == 0 {
+                            let cand = 1usize.saturating_add(self.pv_selection_bound(
+                                edge.child as usize,
+                                memo,
+                                visiting,
+                                ctl,
+                            )?);
+                            best = Some(best.map_or(cand, |b: usize| b.max(cand)));
+                        }
+                    }
+                    Ok(best.unwrap_or(0))
                 }
-                _ => Ok(0),
+            } else {
+                Ok(0)
             }
         };
         visiting.remove(&idx);
@@ -3480,6 +3450,7 @@ impl DfpnSolver {
         root: usize,
         ctl: &mut Control,
     ) -> Result<ProvenBound, StopReason> {
+        use frontier_arena::{NodeId, STATE_EXPANDED, STATE_TERMINAL, STATE_UNEXPANDED};
         fn rec(
             solver: &DfpnSolver,
             idx: usize,
@@ -3494,63 +3465,71 @@ impl DfpnSolver {
             if !visiting.insert(idx) {
                 return Ok(None);
             }
-            let res: Result<Option<usize>, StopReason> =
-                if let Some(leaf) = solver.proven_leaves.get(&idx) {
-                    Ok(Some(leaf.upper_bound))
+            let res: Result<Option<usize>, StopReason> = if let Some(leaf) =
+                solver.proven_leaves.get(&idx)
+            {
+                Ok(Some(leaf.upper_bound))
+            } else {
+                let id = idx as NodeId;
+                let node = solver.arena.node(id);
+                if node.pn != 0 {
+                    Ok(None)
                 } else {
-                    let node = &solver.nodes[idx];
-                    if node.pn != 0 {
-                        Ok(None)
-                    } else {
-                        match &node.state {
-                            NodeState::Terminal => {
-                                if !node.attacker && is_mated(&node.board) {
-                                    Ok(Some(0))
-                                } else {
-                                    Ok(None)
-                                }
+                    match node.state() {
+                        STATE_TERMINAL => {
+                            if !node.attacker() && is_mated(&node.board.decode()) {
+                                Ok(Some(0))
+                            } else {
+                                Ok(None)
                             }
-                            NodeState::Unexpanded => Ok(None),
-                            NodeState::Expanded { moves, children } => {
-                                if node.attacker {
-                                    let mut best: Option<usize> = None;
-                                    for &(_, c) in children {
-                                        if solver.nodes[c].pn == 0 {
-                                            if let Some(b) = rec(solver, c, memo, visiting, ctl)? {
-                                                let cand = 1usize.saturating_add(b);
-                                                best = Some(best.map_or(cand, |cur| cur.min(cand)));
-                                            }
+                        }
+                        STATE_UNEXPANDED => Ok(None),
+                        STATE_EXPANDED => {
+                            let children = solver.arena.children(id);
+                            if node.attacker() {
+                                let mut best: Option<usize> = None;
+                                for edge in children {
+                                    if solver.arena.node(edge.child).pn == 0 {
+                                        if let Some(b) =
+                                            rec(solver, edge.child as usize, memo, visiting, ctl)?
+                                        {
+                                            let cand = 1usize.saturating_add(b);
+                                            best = Some(best.map_or(cand, |cur| cur.min(cand)));
                                         }
                                     }
-                                    Ok(best)
-                                } else if children.len() != moves.len() {
-                                    Ok(None)
+                                }
+                                Ok(best)
+                            } else if children.len() != node.moves_len as usize {
+                                Ok(None)
+                            } else {
+                                let mut max_b = 0usize;
+                                let mut all_ok = true;
+                                for edge in children {
+                                    if solver.arena.node(edge.child).pn != 0 {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                    let Some(b) =
+                                        rec(solver, edge.child as usize, memo, visiting, ctl)?
+                                    else {
+                                        all_ok = false;
+                                        break;
+                                    };
+                                    if b > max_b {
+                                        max_b = b;
+                                    }
+                                }
+                                if all_ok {
+                                    Ok(Some(1usize.saturating_add(max_b)))
                                 } else {
-                                    let mut max_b = 0usize;
-                                    let mut all_ok = true;
-                                    for &(_, c) in children {
-                                        if solver.nodes[c].pn != 0 {
-                                            all_ok = false;
-                                            break;
-                                        }
-                                        let Some(b) = rec(solver, c, memo, visiting, ctl)? else {
-                                            all_ok = false;
-                                            break;
-                                        };
-                                        if b > max_b {
-                                            max_b = b;
-                                        }
-                                    }
-                                    if all_ok {
-                                        Ok(Some(1usize.saturating_add(max_b)))
-                                    } else {
-                                        Ok(None)
-                                    }
+                                    Ok(None)
                                 }
                             }
                         }
+                        _ => Ok(None),
                     }
-                };
+                }
+            };
             visiting.remove(&idx);
             if let Ok(val) = res {
                 memo.insert(idx, val);
@@ -3573,6 +3552,7 @@ impl DfpnSolver {
     /// still skip `history_dependent` entries. Falls back to the bounded
     /// exhaustive `ProofDag` builder only when direct extraction fails.
     fn populate_proof_pieces(&mut self) {
+        use frontier_arena::NodeId;
         let pool = self.visit_budget.min(2_000_000);
         let stop_arc = self.stop.clone();
         let deadline = self.deadline;
@@ -3583,8 +3563,8 @@ impl DfpnSolver {
         // First extract root (idx = 0) directly — do NOT skip if
         // `history_dependent` is set, because independent DAG validation
         // proves soundness without reliance on path history.
-        let root_board = self.nodes[0].board.clone();
-        if self.nodes[0].pn == 0 && walk_ctl.check_now().is_ok() {
+        let root_board = self.arena.board(0);
+        if self.arena.node(0).pn == 0 && walk_ctl.check_now().is_ok() {
             let t_ext = Instant::now();
             let extracted = self.extract_arena_proof_dag(0, &mut walk_ctl);
             self.last_timings.pp_harvest_extract_us += t_ext.elapsed().as_micros() as u64;
@@ -3619,14 +3599,17 @@ impl DfpnSolver {
         }
 
         // Harvest proven non-root internal nodes into proof-pieces cache.
-        for idx in 1..self.nodes.len() {
+        for idx in 1..self.arena.len() {
             if inserted >= 256 || walk_ctl.check_now().is_err() {
                 break;
             }
-            if self.nodes[idx].pn != 0
-                || self.nodes[idx].history_dependent
-                || self.ppt.has(&self.nodes[idx].board, self.attacker_color)
-            {
+            let id = idx as NodeId;
+            let node = self.arena.node(id);
+            if node.pn != 0 || node.history_dependent() {
+                continue;
+            }
+            let board = node.board.decode();
+            if self.ppt.has(&board, self.attacker_color) {
                 continue;
             }
             let t_ext = Instant::now();
@@ -3637,7 +3620,6 @@ impl DfpnSolver {
                 Ok(None) => continue,
                 Err(_) => break,
             };
-            let board = self.nodes[idx].board.clone();
             let t_ver = Instant::now();
             let checked =
                 check_proof_dag_for_controlled(&board, &dag, self.attacker_color, &mut walk_ctl);
@@ -3746,6 +3728,7 @@ impl DfpnSolver {
         root_idx: usize,
         ctl: &mut Control,
     ) -> Result<Option<ProofDag>, StopReason> {
+        use frontier_arena::{NodeId, STATE_EXPANDED, STATE_TERMINAL, STATE_UNEXPANDED};
         #[allow(clippy::too_many_arguments)]
         fn extract_node(
             solver: &DfpnSolver,
@@ -3764,16 +3747,17 @@ impl DfpnSolver {
             if let Some(&pid) = arena_cache.get(&idx) {
                 return Ok(Some(pid));
             }
-            let node = &solver.nodes[idx];
+            let id = idx as NodeId;
+            let node = solver.arena.node(id);
             if node.pn != 0 {
                 return Ok(None);
             }
             if !visiting.insert(idx) {
                 return Ok(None);
             }
-            let res = match &node.state {
-                NodeState::Terminal | NodeState::Unexpanded => {
-                    if !node.attacker && is_mated(&node.board) {
+            let res = match node.state() {
+                STATE_TERMINAL | STATE_UNEXPANDED => {
+                    if !node.attacker() && is_mated(&node.board.decode()) {
                         Ok(Some(ProofDag::MATED_ID))
                     } else if let Some(leaf) = solver.proven_leaves.get(&idx) {
                         match &leaf.proof {
@@ -3789,8 +3773,9 @@ impl DfpnSolver {
                                 )
                             }
                             Some(LeafProof::Cached(dag)) => {
+                                let board = node.board.decode();
                                 match specialize_proof_dag_for_controlled(
-                                    &node.board,
+                                    &board,
                                     dag.as_ref(),
                                     solver.attacker_color,
                                     ctl,
@@ -3807,12 +3792,15 @@ impl DfpnSolver {
                             }
                             None => Ok(None),
                         }
-                    } else if matches!(node.state, NodeState::Unexpanded) {
-                        if let Some(&sib) = solver.index.get(&node.board.hash) {
+                    } else if node.state() == STATE_UNEXPANDED {
+                        if let Some(sib_id) =
+                            solver.arena.lookup_packed(&node.board, node.attacker())
+                        {
+                            let sib = sib_id as usize;
+                            let sib_node = solver.arena.node(sib_id);
                             if sib != idx
-                                && solver.nodes[sib].pn == 0
-                                && solver.nodes[sib].board == node.board
-                                && (!matches!(solver.nodes[sib].state, NodeState::Unexpanded)
+                                && sib_node.pn == 0
+                                && (sib_node.state() != STATE_UNEXPANDED
                                     || solver.proven_leaves.contains_key(&sib))
                             {
                                 extract_node(
@@ -3835,18 +3823,19 @@ impl DfpnSolver {
                         Ok(None)
                     }
                 }
-                NodeState::Expanded { moves, children } => {
-                    if !node.attacker && moves.is_empty() && is_mated(&node.board) {
+                STATE_EXPANDED => {
+                    let children = solver.arena.children(id);
+                    if !node.attacker() && node.moves_len == 0 && is_mated(&node.board.decode()) {
                         Ok(Some(ProofDag::MATED_ID))
-                    } else if !node.attacker && children.len() != moves.len() {
+                    } else if !node.attacker() && children.len() != node.moves_len as usize {
                         Ok(None)
-                    } else if node.attacker {
+                    } else if node.attacker() {
                         let mut found = None;
-                        for &(mv, c) in children {
-                            if solver.nodes[c].pn == 0 {
+                        for edge in children {
+                            if solver.arena.node(edge.child).pn == 0 {
                                 if let Some(sub_id) = extract_node(
                                     solver,
-                                    c,
+                                    edge.child as usize,
                                     depth + 1,
                                     out,
                                     arena_cache,
@@ -3854,7 +3843,7 @@ impl DfpnSolver {
                                     visiting,
                                     ctl,
                                 )? {
-                                    found = Some(out.add_attack(mv, sub_id));
+                                    found = Some(out.add_attack(edge.mv.decode(), sub_id));
                                     break;
                                 }
                             }
@@ -3863,14 +3852,14 @@ impl DfpnSolver {
                     } else {
                         let mut replies = Vec::with_capacity(children.len());
                         let mut ok = true;
-                        for &(mv, c) in children {
-                            if solver.nodes[c].pn != 0 {
+                        for edge in children {
+                            if solver.arena.node(edge.child).pn != 0 {
                                 ok = false;
                                 break;
                             }
                             match extract_node(
                                 solver,
-                                c,
+                                edge.child as usize,
                                 depth + 1,
                                 out,
                                 arena_cache,
@@ -3878,7 +3867,7 @@ impl DfpnSolver {
                                 visiting,
                                 ctl,
                             )? {
-                                Some(sub_id) => replies.push((mv, sub_id)),
+                                Some(sub_id) => replies.push((edge.mv.decode(), sub_id)),
                                 None => {
                                     ok = false;
                                     break;
@@ -3892,6 +3881,7 @@ impl DfpnSolver {
                         }
                     }
                 }
+                _ => Ok(None),
             };
             visiting.remove(&idx);
             if let Ok(Some(pid)) = res {
@@ -3927,6 +3917,7 @@ impl DfpnSolver {
         root: usize,
         ctl: &mut Control,
     ) -> Result<Option<Vec<Move>>, StopReason> {
+        use frontier_arena::{NodeId, STATE_EXPANDED, STATE_TERMINAL, STATE_UNEXPANDED};
         let mut out = Vec::new();
         let mut idx = root;
         let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -3939,7 +3930,8 @@ impl DfpnSolver {
                 out.extend(leaf.pv.iter().copied());
                 return Ok(Some(out));
             }
-            if self.nodes[idx].state == NodeState::Unexpanded && self.nodes[idx].pn == 0 {
+            let id = idx as NodeId;
+            if self.arena.node(id).state() == STATE_UNEXPANDED && self.arena.node(id).pn == 0 {
                 // Proven via a transposition-table value but never
                 // expanded here: complete the proof on demand.
                 self.dfpn(idx, INF, INF);
@@ -3950,15 +3942,19 @@ impl DfpnSolver {
             }
             let mut memo = HashMap::new();
             let mut visiting = std::collections::HashSet::new();
-            let node = &self.nodes[idx];
-            match &node.state {
-                NodeState::Expanded { children, .. } => {
-                    let cands: Vec<(Move, usize)> = children
+            let node = *self.arena.node(id);
+            match node.state() {
+                STATE_EXPANDED => {
+                    let cands: Vec<(Move, usize)> = self
+                        .arena
+                        .children(id)
                         .iter()
-                        .copied()
-                        .filter(|&(_, c)| self.nodes[c].pn == 0 && !seen.contains(&c))
+                        .filter(|e| {
+                            self.arena.node(e.child).pn == 0 && !seen.contains(&(e.child as usize))
+                        })
+                        .map(|e| (e.mv.decode(), e.child as usize))
                         .collect();
-                    let attacker = node.attacker;
+                    let attacker = node.attacker();
                     let mut chosen: Option<(Move, usize, usize)> = None;
                     for (mv, c) in cands {
                         let score = self.pv_selection_bound(c, &mut memo, &mut visiting, ctl)?;
@@ -3982,13 +3978,14 @@ impl DfpnSolver {
                     out.push(mv);
                     idx = c;
                 }
-                NodeState::Terminal => {
-                    if node.attacker {
+                STATE_TERMINAL => {
+                    if node.attacker() {
                         return Ok(None);
                     }
                     return Ok(Some(out));
                 }
-                NodeState::Unexpanded => return Ok(None),
+                STATE_UNEXPANDED => return Ok(None),
+                _ => return Ok(None),
             }
         }
     }
@@ -4047,45 +4044,68 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_test_node(
+        solver: &mut DfpnSolver,
+        board: &Board,
+        attacker: bool,
+        pn: u32,
+        dn: u32,
+        terminal: bool,
+        moves: &[Move],
+        children: &[(Move, usize)],
+    ) -> usize {
+        use frontier_arena::{NodeId, PackedBoard, STATE_TERMINAL, STATE_UNEXPANDED};
+        let state = if terminal {
+            STATE_TERMINAL
+        } else {
+            STATE_UNEXPANDED
+        };
+        let id = solver.arena.alloc_packed(
+            PackedBoard::encode(board),
+            attacker,
+            pn,
+            dn,
+            state,
+            false,
+            true,
+        );
+        if !terminal && !moves.is_empty() {
+            solver.arena.expand(id, moves);
+            for &(mv, c) in children {
+                solver.arena.add_child(id, mv, c as NodeId);
+            }
+        }
+        id as usize
+    }
+
     #[test]
     fn proven_upper_bound_uses_leaf_bound_not_pv_len() {
         let b = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
         let mut solver = DfpnSolver::new(1000);
-        // Node 0: attacker expanded -> child 1 (defender expanded) -> child 2 (proven leaf: pv len 2, bound 8)
-        // Expected root bound: 1 + 1 + 8 = 10, even though extracted pv len is 4.
-        solver.nodes.push(Node {
-            board: b.clone(),
-            attacker: true,
-            pn: 0,
-            dn: INF,
-            state: NodeState::Expanded {
-                moves: vec![dummy_move()],
-                children: vec![(dummy_move(), 1)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        solver.nodes.push(Node {
-            board: b.clone(),
-            attacker: false,
-            pn: 0,
-            dn: INF,
-            state: NodeState::Expanded {
-                moves: vec![dummy_move()],
-                children: vec![(dummy_move(), 2)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        solver.nodes.push(Node {
-            board: b,
-            attacker: true,
-            pn: 0,
-            dn: INF,
-            state: NodeState::Terminal,
-            history_dependent: false,
-            estimated: true,
-        });
+        // Node 0: attacker expanded -> child 1 (defender expanded) -> child 2 (proven leaf: pv len 3, bound 9)
+        // Expected root bound: 1 + 1 + 9 = 11.
+        push_test_node(
+            &mut solver,
+            &b,
+            true,
+            0,
+            INF,
+            false,
+            &[dummy_move()],
+            &[(dummy_move(), 1)],
+        );
+        push_test_node(
+            &mut solver,
+            &b,
+            false,
+            0,
+            INF,
+            false,
+            &[dummy_move()],
+            &[(dummy_move(), 2)],
+        );
+        push_test_node(&mut solver, &b, true, 0, INF, true, &[], &[]);
         solver.proven_leaves.insert(
             2,
             ProvenLeaf {
@@ -4123,27 +4143,17 @@ mod tests {
             promote: false,
             drop_kind: None,
         };
-        solver.nodes.push(Node {
-            board: b.clone(),
-            attacker: false,
-            pn: 0,
-            dn: INF,
-            state: NodeState::Expanded {
-                moves: vec![mv1, mv2],
-                children: vec![(mv1, 1)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        solver.nodes.push(Node {
-            board: b,
-            attacker: true,
-            pn: 0,
-            dn: INF,
-            state: NodeState::Terminal,
-            history_dependent: false,
-            estimated: true,
-        });
+        push_test_node(
+            &mut solver,
+            &b,
+            false,
+            0,
+            INF,
+            false,
+            &[mv1, mv2],
+            &[(mv1, 1)],
+        );
+        push_test_node(&mut solver, &b, true, 0, INF, true, &[], &[]);
         solver.proven_leaves.insert(
             1,
             ProvenLeaf {
@@ -4171,27 +4181,17 @@ mod tests {
             drop_kind: None,
         };
         // Defender node with 2 replies: child 1 is proven leaf, child 2 is TT-proven Unexpanded
-        solver.nodes.push(Node {
-            board: b.clone(),
-            attacker: false,
-            pn: 0,
-            dn: INF,
-            state: NodeState::Expanded {
-                moves: vec![mv1, mv2],
-                children: vec![(mv1, 1), (mv2, 2)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        solver.nodes.push(Node {
-            board: b.clone(),
-            attacker: true,
-            pn: 0,
-            dn: INF,
-            state: NodeState::Terminal,
-            history_dependent: false,
-            estimated: true,
-        });
+        push_test_node(
+            &mut solver,
+            &b,
+            false,
+            0,
+            INF,
+            false,
+            &[mv1, mv2],
+            &[(mv1, 1), (mv2, 2)],
+        );
+        push_test_node(&mut solver, &b, true, 0, INF, true, &[], &[]);
         solver.proven_leaves.insert(
             1,
             ProvenLeaf {
@@ -4200,15 +4200,7 @@ mod tests {
                 proof: None,
             },
         );
-        solver.nodes.push(Node {
-            board: b,
-            attacker: true,
-            pn: 0,
-            dn: INF,
-            state: NodeState::Unexpanded,
-            history_dependent: false,
-            estimated: true,
-        });
+        push_test_node(&mut solver, &b, true, 0, INF, false, &[], &[]);
         let mut ctl = Control::unlimited();
         assert_eq!(
             solver.proven_upper_bound(0, &mut ctl),
@@ -4216,10 +4208,8 @@ mod tests {
         );
 
         // Cycle in attacker-defender graph must also yield Unknown
-        solver.nodes[2].state = NodeState::Expanded {
-            moves: vec![mv1],
-            children: vec![(mv1, 0)],
-        };
+        solver.arena.expand(2, &[mv1]);
+        solver.arena.add_child(2, mv1, 0);
         assert_eq!(
             solver.proven_upper_bound(0, &mut ctl),
             Ok(ProvenBound::Unknown)
@@ -4278,39 +4268,27 @@ mod tests {
 
         // 1. Positive Shogi case: OR 0 -> AND 1 -> checkless OR 2 with exact transitions.
         let mut pos = DfpnSolver::new(1000);
-        pos.nodes.push(Node {
-            board: root_single.clone(),
-            attacker: true,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5f5e],
-                children: vec![(mv_5f5e, 1)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        pos.nodes.push(Node {
-            board: and_after_5f5e.clone(),
-            attacker: false,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5d5e],
-                children: vec![(mv_5d5e, 2)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        pos.nodes.push(Node {
-            board: checkless_leaf.clone(),
-            attacker: true,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Terminal,
-            history_dependent: false,
-            estimated: true,
-        });
+        push_test_node(
+            &mut pos,
+            &root_single,
+            true,
+            INF,
+            0,
+            false,
+            &[mv_5f5e],
+            &[(mv_5f5e, 1)],
+        );
+        push_test_node(
+            &mut pos,
+            &and_after_5f5e,
+            false,
+            INF,
+            0,
+            false,
+            &[mv_5d5e],
+            &[(mv_5d5e, 2)],
+        );
+        push_test_node(&mut pos, &checkless_leaf, true, INF, 0, true, &[], &[]);
         let mut ctl = Control::unlimited();
         assert_eq!(
             pos.certify_acyclic_unbounded_disproofs(&mut ctl).unwrap(),
@@ -4319,30 +4297,26 @@ mod tests {
 
         // 2. Negative (cycle-only): OR 0 -> AND 1 -> OR 0, even with dn=0 and !history_dependent.
         let mut cyc = DfpnSolver::new(1000);
-        cyc.nodes.push(Node {
-            board: root_single.clone(),
-            attacker: true,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5f5e],
-                children: vec![(mv_5f5e, 1)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        cyc.nodes.push(Node {
-            board: and_after_5f5e.clone(),
-            attacker: false,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5d5e],
-                children: vec![(mv_5d5e, 0)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
+        push_test_node(
+            &mut cyc,
+            &root_single,
+            true,
+            INF,
+            0,
+            false,
+            &[mv_5f5e],
+            &[(mv_5f5e, 1)],
+        );
+        push_test_node(
+            &mut cyc,
+            &and_after_5f5e,
+            false,
+            INF,
+            0,
+            false,
+            &[mv_5d5e],
+            &[(mv_5d5e, 0)],
+        );
         assert!(cyc
             .certify_acyclic_unbounded_disproofs(&mut ctl)
             .unwrap()
@@ -4359,39 +4333,27 @@ mod tests {
         let leaf_5b5c = and_5d5c.apply(mv_5b5c);
 
         let mut partial = DfpnSolver::new(1000);
-        partial.nodes.push(Node {
-            board: or_two_checks.clone(),
-            attacker: true,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5d5c, mv_5d5cp],
-                children: vec![(mv_5d5c, 1)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        partial.nodes.push(Node {
-            board: and_5d5c.clone(),
-            attacker: false,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5b5c],
-                children: vec![(mv_5b5c, 2)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        partial.nodes.push(Node {
-            board: leaf_5b5c.clone(),
-            attacker: true,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Terminal,
-            history_dependent: false,
-            estimated: true,
-        });
+        push_test_node(
+            &mut partial,
+            &or_two_checks,
+            true,
+            INF,
+            0,
+            false,
+            &[mv_5d5c, mv_5d5cp],
+            &[(mv_5d5c, 1)],
+        );
+        push_test_node(
+            &mut partial,
+            &and_5d5c,
+            false,
+            INF,
+            0,
+            false,
+            &[mv_5b5c],
+            &[(mv_5b5c, 2)],
+        );
+        push_test_node(&mut partial, &leaf_5b5c, true, INF, 0, true, &[], &[]);
         assert_eq!(
             partial
                 .certify_acyclic_unbounded_disproofs(&mut ctl)
@@ -4402,27 +4364,17 @@ mod tests {
         // 4a. Negative (AND board.apply(mv) != child.board, simulating hash-shared collision).
         let wrong_leaf = Board::from_sfen("9/9/9/9/3k5/9/9/9/9 b - 1").unwrap();
         let mut and_mismatch = DfpnSolver::new(1000);
-        and_mismatch.nodes.push(Node {
-            board: and_after_5f5e.clone(),
-            attacker: false,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5d5e],
-                children: vec![(mv_5d5e, 1)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        and_mismatch.nodes.push(Node {
-            board: wrong_leaf,
-            attacker: true,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Terminal,
-            history_dependent: false,
-            estimated: true,
-        });
+        push_test_node(
+            &mut and_mismatch,
+            &and_after_5f5e,
+            false,
+            INF,
+            0,
+            false,
+            &[mv_5d5e],
+            &[(mv_5d5e, 1)],
+        );
+        push_test_node(&mut and_mismatch, &wrong_leaf, true, INF, 0, true, &[], &[]);
         assert_eq!(
             and_mismatch
                 .certify_acyclic_unbounded_disproofs(&mut ctl)
@@ -4432,39 +4384,27 @@ mod tests {
 
         // 4b. Negative (OR `moves` omits a real legal checking move even when children.len() == moves.len()).
         let mut or_omitted = DfpnSolver::new(1000);
-        or_omitted.nodes.push(Node {
-            board: or_two_checks,
-            attacker: true,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5d5c],
-                children: vec![(mv_5d5c, 1)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        or_omitted.nodes.push(Node {
-            board: and_5d5c,
-            attacker: false,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5b5c],
-                children: vec![(mv_5b5c, 2)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        or_omitted.nodes.push(Node {
-            board: leaf_5b5c,
-            attacker: true,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Terminal,
-            history_dependent: false,
-            estimated: true,
-        });
+        push_test_node(
+            &mut or_omitted,
+            &or_two_checks,
+            true,
+            INF,
+            0,
+            false,
+            &[mv_5d5c],
+            &[(mv_5d5c, 1)],
+        );
+        push_test_node(
+            &mut or_omitted,
+            &and_5d5c,
+            false,
+            INF,
+            0,
+            false,
+            &[mv_5b5c],
+            &[(mv_5b5c, 2)],
+        );
+        push_test_node(&mut or_omitted, &leaf_5b5c, true, INF, 0, true, &[], &[]);
         assert_eq!(
             or_omitted
                 .certify_acyclic_unbounded_disproofs(&mut ctl)
@@ -4477,40 +4417,37 @@ mod tests {
         let mv_5c5d = Move::from_usi("5c5d").unwrap();
         let other_leaf = other_and.apply(mv_5c5d);
         let mut or_wrong_child = DfpnSolver::new(1000);
-        or_wrong_child.nodes.push(Node {
-            board: root_single,
-            attacker: true,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5f5e],
-                children: vec![(mv_5f5e, 1)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
+        push_test_node(
+            &mut or_wrong_child,
+            &root_single,
+            true,
+            INF,
+            0,
+            false,
+            &[mv_5f5e],
+            &[(mv_5f5e, 1)],
+        );
         // Node 1 is a valid certified AND node, but NOT for `root_single.apply(mv_5f5e)`.
-        or_wrong_child.nodes.push(Node {
-            board: other_and,
-            attacker: false,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Expanded {
-                moves: vec![mv_5c5d],
-                children: vec![(mv_5c5d, 2)],
-            },
-            history_dependent: false,
-            estimated: true,
-        });
-        or_wrong_child.nodes.push(Node {
-            board: other_leaf,
-            attacker: true,
-            pn: INF,
-            dn: 0,
-            state: NodeState::Terminal,
-            history_dependent: false,
-            estimated: true,
-        });
+        push_test_node(
+            &mut or_wrong_child,
+            &other_and,
+            false,
+            INF,
+            0,
+            false,
+            &[mv_5c5d],
+            &[(mv_5c5d, 2)],
+        );
+        push_test_node(
+            &mut or_wrong_child,
+            &other_leaf,
+            true,
+            INF,
+            0,
+            true,
+            &[],
+            &[],
+        );
         assert_eq!(
             or_wrong_child
                 .certify_acyclic_unbounded_disproofs(&mut ctl)

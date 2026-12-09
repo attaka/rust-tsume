@@ -524,6 +524,57 @@ impl Board {
         Ok(())
     }
 
+    /// Construct a `Board` directly from canonical `(squares, hand_black,
+    /// hand_white, turn)` with zero heap allocations, computing `occ`,
+    /// `king_sq_cache`, `hash`, `board_hash`, and `board_hash2` in a single
+    /// pass. Used by `PackedBoard::decode()`.
+    pub(crate) fn from_parts(
+        squares: [Option<Piece>; 81],
+        hand_black: [u8; 7],
+        hand_white: [u8; 7],
+        turn: Color,
+    ) -> Board {
+        let mut occ = [0u128; 2];
+        let mut king_sq_cache = [None; 2];
+        let mut h = 0u64;
+        let mut bh1 = 0u64;
+        let mut bh2 = 0u64;
+        for sq in 0..81u8 {
+            if let Some(p) = squares[sq as usize] {
+                let c_idx = (p.color == Color::White) as usize;
+                occ[c_idx] |= 1u128 << sq;
+                if p.kind == PieceKind::King && king_sq_cache[c_idx].is_none() {
+                    king_sq_cache[c_idx] = Some(sq);
+                }
+                let pk1 = piece_key(p, sq);
+                h ^= pk1;
+                bh1 ^= pk1;
+                bh2 ^= piece_key2(p, sq);
+            }
+        }
+        for hk in HandKind::ALL {
+            let i = hk as usize;
+            h ^= hand_key(Color::Black, hk, hand_black[i]);
+            h ^= hand_key(Color::White, hk, hand_white[i]);
+        }
+        if turn == Color::White {
+            h ^= Z_TURN;
+            bh1 ^= Z_TURN;
+            bh2 ^= Z_TURN2;
+        }
+        Board {
+            squares,
+            hand_black,
+            hand_white,
+            turn,
+            hash: h,
+            board_hash: bh1,
+            board_hash2: bh2,
+            king_sq_cache,
+            occ,
+        }
+    }
+
     pub fn from_sfen(sfen: &str) -> Result<Board, String> {
         Self::from_sfen_impl(sfen, true)
     }
