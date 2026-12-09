@@ -402,6 +402,25 @@ fn check_distinguishes_nomate_and_budget_unknown_in_cli() {
         "stdout: {nomate_out}"
     );
     assert!(
+        nomate_out.contains("[mate_proof]")
+            && nomate_out.contains("[convention_candidate]")
+            && nomate_out.contains("[candidate_certification]")
+            && nomate_out.contains("[completeness]"),
+        "stdout: {nomate_out}"
+    );
+    assert!(
+        nomate_out.contains("proof_line: none (no mate)"),
+        "stdout: {nomate_out}"
+    );
+    assert!(
+        nomate_out.contains("candidate_line: none (no mate)"),
+        "stdout: {nomate_out}"
+    );
+    assert!(
+        nomate_out.contains("candidate_status: none (no mate)"),
+        "stdout: {nomate_out}"
+    );
+    assert!(
         nomate_out.contains("solution: none (no mate)"),
         "stdout: {nomate_out}"
     );
@@ -419,7 +438,79 @@ fn check_distinguishes_nomate_and_budget_unknown_in_cli() {
         "stdout: {unknown_out}"
     );
     assert!(
+        unknown_out.contains("[mate_proof]")
+            && unknown_out.contains("[convention_candidate]")
+            && unknown_out.contains("[candidate_certification]")
+            && unknown_out.contains("[completeness]"),
+        "stdout: {unknown_out}"
+    );
+    assert!(
+        unknown_out.contains("proof_line: none (unknown)"),
+        "stdout: {unknown_out}"
+    );
+    assert!(
+        unknown_out.contains("candidate_line: none (unknown)"),
+        "stdout: {unknown_out}"
+    );
+    assert!(
+        unknown_out.contains("candidate_status: undetermined (mate_unknown)"),
+        "stdout: {unknown_out}"
+    );
+    assert!(
         unknown_out.contains("solution: none (unknown)"),
         "stdout: {unknown_out}"
+    );
+}
+
+#[test]
+fn check_prints_four_separated_sections_for_mudaai_position() {
+    let out = run(&[
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+        "--check",
+        "--node-limit",
+        "2000000",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let idx_proof = stdout
+        .find("[mate_proof]")
+        .expect("missing [mate_proof] section");
+    let idx_cand = stdout
+        .find("[convention_candidate]")
+        .expect("missing [convention_candidate] section");
+    let idx_cert = stdout
+        .find("[candidate_certification]")
+        .expect("missing [candidate_certification] section");
+    let idx_comp = stdout
+        .find("[completeness]")
+        .expect("missing [completeness] section");
+    assert!(
+        idx_proof < idx_cand && idx_cand < idx_cert && idx_cert < idx_comp,
+        "sections out of order: {stdout}"
+    );
+    assert!(
+        stdout.contains("proof_line: strict mate in 9:"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("(proven_bound_strict=9)"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("candidate_line: operational shortened line (candidate, status=not_certified): 3 plies:"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("candidate_status: not_certified (reason="),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("solution: nominal mate in 3:"),
+        "stdout: {stdout}"
     );
 }

@@ -8,6 +8,7 @@
 //! never be confused with the (already certified) solve result.
 
 use crate::board::{Board, Move};
+pub use crate::convention::{CandidateStatus, CandidateStatusReason};
 use crate::convention::{
     CertificateRef, ConventionNote, ConventionRuleset, LengthBreakdown, NonLimitedDefencePolicy,
     SameLengthSurplusPolicy, UniquenessPolicy, VariableLengthPolicy,
@@ -87,9 +88,17 @@ pub enum Defect {
 /// The solve result, reported independently of the completeness assessment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Solution {
-    /// Nominal (mudaai-filtered) longest-defence line.
+    /// Operational shortened candidate line after post-hoc `mudaai::filter_pv`
+    /// on `strict_line` (kept for compatibility; not a certified
+    /// convention-optimal line).
     pub line: Vec<Move>,
-    /// Nominal mate length (`== line.len()`), the composed value. This is an
+    /// Strict mate proof representative line prior to `mudaai::filter_pv`
+    /// (corresponding to `proven_bound_strict`).
+    pub strict_line: Vec<Move>,
+    /// Certification status of the operational candidate (`line`) under
+    /// composition evaluation conventions, separated from the strict mate proof.
+    pub candidate_status: CandidateStatus,
+    /// Operational shortened candidate length (`== line.len()`). This is an
     /// operational derivation (not certified); reported as
     /// `nominal_certified=uncertified` at the CLI.
     pub nominal_len: usize,
@@ -153,6 +162,9 @@ pub struct CheckResult {
     pub mate_status: MateStatus,
     /// Solve result, when a mate was proven.
     pub solution: Option<Solution>,
+    /// Certification status of the composition-convention candidate (`Some` iff
+    /// a mate was proven; mirrors `solution.candidate_status`).
+    pub candidate_status: Option<CandidateStatus>,
     /// Completeness assessment.
     pub completeness: Completeness,
     /// Proven defects (non-empty iff `completeness == Incomplete`).
@@ -301,10 +313,10 @@ fn classify_defects(flags: &SakuiFlags) -> Vec<Defect> {
 
 /// Check the completeness of a position under [`ConventionRuleset::DEFAULT`].
 ///
-/// This reuses the solver-derived composed line and alternative verdicts
-/// ([`crate::derive::derive_sakui`]) and reclassifies them under the
-/// completeness contract above. The solve result and the completeness
-/// assessment are returned separately.
+/// This reuses the strict mate proof, operational shortened candidate line,
+/// and alternative verdicts ([`crate::derive::derive_sakui`]) and reclassifies
+/// them under the completeness contract above. The solve result and the
+/// completeness assessment are returned separately.
 pub fn check_composition(board: &Board, node_limit: u64, alt_budget: u64) -> CheckResult {
     check_composition_with_ruleset(board, node_limit, alt_budget, &ConventionRuleset::DEFAULT)
 }
@@ -334,6 +346,7 @@ pub fn classify_check_outcome(
         DeriveOutcome::NoMate => CheckResult {
             mate_status: MateStatus::NoMate,
             solution: None,
+            candidate_status: None,
             completeness: Completeness::Unknown,
             defects: Vec::new(),
             variations: false,
@@ -349,6 +362,7 @@ pub fn classify_check_outcome(
         DeriveOutcome::Unknown => CheckResult {
             mate_status: MateStatus::Unknown,
             solution: None,
+            candidate_status: None,
             completeness: Completeness::Unknown,
             defects: Vec::new(),
             variations: false,
@@ -392,16 +406,20 @@ pub fn classify_check_outcome(
                 ruleset,
             );
             let nominal_certified = lengths.composition_evaluated.certification.is_certified();
+            let candidate_status = d.candidate_status;
             CheckResult {
                 mate_status: MateStatus::ProvenMate,
                 solution: Some(Solution {
                     nominal_len,
                     nominal_certified,
                     line: d.line,
+                    strict_line: d.strict_line,
+                    candidate_status,
                     proven_bound_strict: d.bound,
                     lengths,
                     author_intent_asserted: ruleset.author_intent.asserts_intent(),
                 }),
+                candidate_status: Some(candidate_status),
                 completeness,
                 defects,
                 variations: d.flags.variations,

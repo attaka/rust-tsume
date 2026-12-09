@@ -302,12 +302,12 @@ fn main() {
         die("--sakui cannot be combined with --dfpn, --proof-only, or --explain");
     }
     if check {
-        // REQ-001: report the solve result and the completeness assessment
-        // separately. The solve result is the derived line and its proven
-        // bound; the completeness assessment (Complete/CompleteWithNotes/
-        // Incomplete/Unknown) is a distinct determination. C2 naming (PR #107):
-        // the strict bound is `proven_bound_strict` and the operational
-        // nominal length is `nominal_certified=uncertified`.
+        // REQ-001 / Issue #233 Stage 1: report the mate proof, convention
+        // candidate, candidate certification status, and completeness assessment
+        // in four separated sections while preserving existing compatibility
+        // lines. C2 naming (PR #107): the strict bound is
+        // `proven_bound_strict` and the operational candidate length is
+        // `nominal_certified=uncertified`.
         use rust_tsume::check::{check_composition, MateStatus};
         use rust_tsume::convention::LengthBreakdown;
         let r = check_composition(&board, node_limit, 2_000_000);
@@ -315,12 +315,39 @@ fn main() {
         println!("mate_status: {}", r.mate_status.as_str());
         match r.solution {
             Some(sol) => {
+                let strict_usi: Vec<String> = sol.strict_line.iter().map(|m| m.to_usi()).collect();
                 let usi: Vec<String> = sol.line.iter().map(|m| m.to_usi()).collect();
                 let certified = if sol.nominal_certified {
                     "certified"
                 } else {
                     "uncertified"
                 };
+
+                println!("[mate_proof]");
+                println!(
+                    "proof_line: strict mate in {}: {} (proven_bound_strict={})",
+                    sol.strict_line.len(),
+                    strict_usi.join(" "),
+                    sol.proven_bound_strict
+                );
+                println!("length.strict: {}", sol.lengths.strict);
+
+                println!("[convention_candidate]");
+                if sol.line.len() < sol.strict_line.len() {
+                    println!(
+                        "candidate_line: operational shortened line (candidate, status={}): {} plies: {}",
+                        sol.candidate_status.kind_str(),
+                        sol.nominal_len,
+                        usi.join(" ")
+                    );
+                } else {
+                    println!(
+                        "candidate_line: operational candidate line (status={}): {} plies: {}",
+                        sol.candidate_status.kind_str(),
+                        sol.nominal_len,
+                        usi.join(" ")
+                    );
+                }
                 println!(
                     "solution: nominal mate in {}: {} (proven_bound_strict={}, nominal_certified={})",
                     sol.nominal_len,
@@ -328,31 +355,47 @@ fn main() {
                     sol.proven_bound_strict,
                     certified
                 );
-                println!("length.strict: {}", sol.lengths.strict);
                 println!("length.mudaai_excluded: {}", sol.lengths.mudaai_excluded);
                 println!(
                     "length.composition_evaluated: {}",
                     sol.lengths.composition_evaluated
                 );
                 println!("author_intent_asserted: {}", sol.author_intent_asserted);
+
+                println!("[candidate_certification]");
+                println!("candidate_status: {}", sol.candidate_status);
             }
             None => {
-                match r.mate_status {
-                    MateStatus::NoMate => println!("solution: none (no mate)"),
-                    MateStatus::Unknown | MateStatus::ProvenMate => {
-                        println!("solution: none (unknown)")
-                    }
-                }
                 let unknown = LengthBreakdown::unknown(&r.ruleset);
+                let none_label = match r.mate_status {
+                    MateStatus::NoMate => "none (no mate)",
+                    MateStatus::Unknown | MateStatus::ProvenMate => "none (unknown)",
+                };
+
+                println!("[mate_proof]");
+                println!("proof_line: {none_label}");
                 println!("length.strict: {}", unknown.strict);
+
+                println!("[convention_candidate]");
+                println!("candidate_line: {none_label}");
+                println!("solution: {none_label}");
                 println!("length.mudaai_excluded: {}", unknown.mudaai_excluded);
                 println!(
                     "length.composition_evaluated: {}",
                     unknown.composition_evaluated
                 );
                 println!("author_intent_asserted: false");
+
+                println!("[candidate_certification]");
+                match r.mate_status {
+                    MateStatus::NoMate => println!("candidate_status: none (no mate)"),
+                    MateStatus::Unknown | MateStatus::ProvenMate => {
+                        println!("candidate_status: undetermined (mate_unknown)")
+                    }
+                }
             }
         }
+        println!("[completeness]");
         println!("completeness: {:?}", r.completeness);
         if r.defects.is_empty() {
             println!("defects: none");
@@ -593,7 +636,7 @@ fn main() {
                     if removed > 0 {
                         let usi_f: Vec<String> = filtered.iter().map(|m| m.to_usi()).collect();
                         println!(
-                            "without mudaai ({} pair(s) removed): {} plies (modulo line length; nominal value not certified): {}",
+                            "without mudaai ({} pair(s) removed): {} plies (operational shortened candidate line; nominal value not certified): {}",
                             removed,
                             filtered.len(),
                             usi_f.join(" ")
@@ -632,7 +675,7 @@ fn main() {
             if removed > 0 {
                 let usi_f: Vec<String> = filtered.iter().map(|m| m.to_usi()).collect();
                 println!(
-                    "without mudaai ({} pair(s) removed): {} plies (modulo line length; nominal value not certified): {}",
+                    "without mudaai ({} pair(s) removed): {} plies (operational shortened candidate line; nominal value not certified): {}",
                     removed,
                     filtered.len(),
                     usi_f.join(" ")

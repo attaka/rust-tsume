@@ -4,13 +4,16 @@
 //! `(n, r)` values (#222 §2: attacker minimizes `(plies, no_surplus)`,
 //! defender maximizes `(plies, no_surplus)`), refines attacker branches
 //! within budget when alternative checking moves can improve `(n, r)`,
-//! removes futile interposition pairs (nominal line), checks unbounded
-//! side solutions `C(x)` across `P_star^A` under #222 §3・§5 (`R_0` and
-//! `R_strict`), and checks the composed line and defender variations.
+//! applies `mudaai::filter_pv` post-hoc to produce an operational shortened
+//! candidate line (while preserving the strict proof line separately), checks
+//! unbounded side solutions `C(x)` across `P_star^A` under #222 §3・§5
+//! (`R_0` and `R_strict`), and checks the operational candidate line and
+//! defender variations.
 
 use crate::board::{Board, Move};
 use crate::control::{Control, StopReason};
 use crate::convention::UniquenessPolicy;
+pub use crate::convention::{CandidateStatus, CandidateStatusReason};
 use crate::dfpn::{DfpnResult, DfpnSolver};
 use crate::movegen::{checking_moves, evasion_moves, in_check, is_mated, legal_moves};
 use crate::mudaai;
@@ -134,11 +137,21 @@ impl YozumeReport {
     }
 }
 
-/// A derived composed line and its independent checks.
+/// A derived strict mate line, operational shortened candidate line, and
+/// independent checks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SakuiDerivation {
-    /// Nominal (mudaai-filtered) longest-defence line.
+    /// Operational shortened candidate line produced by post-hoc
+    /// `mudaai::filter_pv` on `strict_line` (kept for compatibility; not a
+    /// certified convention-optimal line).
     pub line: Vec<Move>,
+    /// Representative strict PV prior to `mudaai::filter_pv`, derived from
+    /// the verified covering `ProofDag` (and refined under basic-model `(n, r)`
+    /// when `value_refined == true`).
+    pub strict_line: Vec<Move>,
+    /// Certification status of the composition-convention candidate (`line`),
+    /// kept separate from the strict mate proof (`strict_line` / `bound`).
+    pub candidate_status: CandidateStatus,
     /// Proven forced-mate upper bound of the covering proof.
     pub bound: usize,
     /// Aggregated `(n, r)` value under #222 §2 carried across branches.
@@ -473,8 +486,8 @@ fn refine_nr_line(
     }
 }
 
-/// Build fallback attacker states along the derived nominal representative line
-/// when full `P_star^A` enumeration could not finish within budget.
+/// Build fallback attacker states along the operational shortened candidate
+/// line when full `P_star^A` enumeration could not finish within budget.
 ///
 /// These states have `proven_in_p_star = false`: any alternative detected here
 /// is recorded in `YozumeReport::provisional_witnesses` and NEVER promotes to
@@ -629,7 +642,8 @@ fn check_yozume_on_p_star(
     report
 }
 
-/// Derive the composed line without consulting the composer's solution.
+/// Derive the strict proof line and operational shortened candidate line without
+/// consulting the composer's solution.
 pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOutcome {
     let attacker = board.turn;
     let mut solver = DfpnSolver::new(node_limit);
@@ -656,6 +670,7 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                     NrRefinement::Fallback { value, pv } => (value, false, pv, None),
                 };
             let (line, dropped) = mudaai::filter_pv(board, &raw_pv);
+            let candidate_status = CandidateStatus::from_stage1_derivation(value_refined, dropped);
             let report = verify_sakui(board, &line);
             let analysis = analyze_line(board, &line, alt_budget);
 
@@ -722,6 +737,8 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
             };
             SakuiOutcome::Derived(SakuiDerivation {
                 line,
+                strict_line: raw_pv,
+                candidate_status,
                 bound: vp.upper_bound.min(value.plies),
                 value,
                 value_refined,

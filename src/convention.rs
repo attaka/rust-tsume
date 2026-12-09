@@ -455,6 +455,119 @@ impl CertificationStatus {
     }
 }
 
+/// Reason explaining why a composition-convention candidate line is not
+/// certified or remains undetermined (Issue #233 Stage 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateStatusReason {
+    /// Basic-model `(n, r)` refinement completed (`value_refined == true`) and
+    /// `mudaai::filter_pv` post-hoc shortened the representative PV
+    /// (`dropped > 0`); no composition-convention `(n, r)` candidate comparison
+    /// was performed.
+    PostHocShortenedOnly,
+    /// Basic-model `(n, r)` refinement did not complete within budget
+    /// (`value_refined == false`) and `mudaai::filter_pv` post-hoc shortened
+    /// the covering-proof fallback PV (`dropped > 0`).
+    RefinementIncompleteAndPostHocShortened,
+    /// Basic-model `(n, r)` refinement did not complete within budget
+    /// (`value_refined == false`) and `dropped == 0`.
+    RefinementIncomplete,
+    /// Basic-model `(n, r)` refinement completed (`value_refined == true`) with
+    /// `dropped == 0`, but composition-convention `(n, r)` candidate
+    /// comparison was not performed (Stage 1 separation only).
+    ConventionComparisonNotPerformed,
+    /// Reserved for Stage 2 when convention-level candidate comparison runs out
+    /// of budget.
+    BudgetExhausted,
+    /// Reserved for Stage 2 when the composition evaluation convention or
+    /// futile-interposition classification is undetermined.
+    ConventionUndetermined,
+}
+
+impl CandidateStatusReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PostHocShortenedOnly => "post_hoc_shortened_only",
+            Self::RefinementIncompleteAndPostHocShortened => {
+                "refinement_incomplete_and_post_hoc_shortened"
+            }
+            Self::RefinementIncomplete => "refinement_incomplete",
+            Self::ConventionComparisonNotPerformed => "convention_comparison_not_performed",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::ConventionUndetermined => "convention_undetermined",
+        }
+    }
+}
+
+impl fmt::Display for CandidateStatusReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Certification status of the composition-convention candidate (`line`)
+/// separated from the strict mate proof (`strict_line` / `bound`)
+/// (Issue #233 Stage 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateStatus {
+    /// Operational candidate only (e.g., post-hoc `filter_pv` shortened line
+    /// from the basic-model representative PV); NOT a certification of the
+    /// convention-optimal value or optimal move set.
+    NotCertified(CandidateStatusReason),
+    /// Convention-optimal value and optimal candidate range certified under
+    /// the applied composition evaluation convention (never produced in Stage 1).
+    Certified,
+    /// Convention-level candidate comparison could not close (reserved for
+    /// Stage 2).
+    Undetermined(CandidateStatusReason),
+}
+
+impl CandidateStatus {
+    /// Deterministically classify the Stage 1 candidate status from existing
+    /// `value_refined` and `dropped` counts without additional search.
+    pub const fn from_stage1_derivation(value_refined: bool, dropped_pairs: usize) -> Self {
+        match (value_refined, dropped_pairs > 0) {
+            (true, true) => Self::NotCertified(CandidateStatusReason::PostHocShortenedOnly),
+            (false, true) => {
+                Self::NotCertified(CandidateStatusReason::RefinementIncompleteAndPostHocShortened)
+            }
+            (true, false) => {
+                Self::NotCertified(CandidateStatusReason::ConventionComparisonNotPerformed)
+            }
+            (false, false) => Self::NotCertified(CandidateStatusReason::RefinementIncomplete),
+        }
+    }
+
+    pub const fn kind_str(self) -> &'static str {
+        match self {
+            Self::NotCertified(_) => "not_certified",
+            Self::Certified => "certified",
+            Self::Undetermined(_) => "undetermined",
+        }
+    }
+
+    pub const fn reason(self) -> Option<CandidateStatusReason> {
+        match self {
+            Self::NotCertified(r) | Self::Undetermined(r) => Some(r),
+            Self::Certified => None,
+        }
+    }
+
+    /// True iff the convention-optimal value and candidate range are certified.
+    pub const fn is_certified(self) -> bool {
+        matches!(self, Self::Certified)
+    }
+}
+
+impl fmt::Display for CandidateStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotCertified(r) => write!(f, "not_certified (reason={r})"),
+            Self::Certified => f.write_str("certified"),
+            Self::Undetermined(r) => write!(f, "undetermined (reason={r})"),
+        }
+    }
+}
+
 /// One length measurement with its claim kind, semantics/rule, operational
 /// observation, certified bounds, certification status, and certificate
 /// reference (REQ-003).
@@ -818,6 +931,62 @@ mod tests {
         assert_eq!(
             bad.composition_evaluated.certification,
             CertificationStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn candidate_status_stage1_derivation_distinguishes_all_four_cases() {
+        let cases = [
+            (
+                true,
+                2usize,
+                CandidateStatusReason::PostHocShortenedOnly,
+                "not_certified (reason=post_hoc_shortened_only)",
+            ),
+            (
+                false,
+                1usize,
+                CandidateStatusReason::RefinementIncompleteAndPostHocShortened,
+                "not_certified (reason=refinement_incomplete_and_post_hoc_shortened)",
+            ),
+            (
+                true,
+                0usize,
+                CandidateStatusReason::ConventionComparisonNotPerformed,
+                "not_certified (reason=convention_comparison_not_performed)",
+            ),
+            (
+                false,
+                0usize,
+                CandidateStatusReason::RefinementIncomplete,
+                "not_certified (reason=refinement_incomplete)",
+            ),
+        ];
+
+        for (value_refined, dropped, expected_reason, expected_display) in cases {
+            let status = CandidateStatus::from_stage1_derivation(value_refined, dropped);
+            assert_eq!(status, CandidateStatus::NotCertified(expected_reason));
+            assert!(!status.is_certified());
+            assert_eq!(status.kind_str(), "not_certified");
+            assert_eq!(status.reason(), Some(expected_reason));
+            assert_eq!(status.to_string(), expected_display);
+        }
+
+        assert!(CandidateStatus::Certified.is_certified());
+        assert_eq!(CandidateStatus::Certified.kind_str(), "certified");
+        assert_eq!(CandidateStatus::Certified.reason(), None);
+        assert_eq!(CandidateStatus::Certified.to_string(), "certified");
+
+        let und = CandidateStatus::Undetermined(CandidateStatusReason::BudgetExhausted);
+        assert!(!und.is_certified());
+        assert_eq!(und.kind_str(), "undetermined");
+        assert_eq!(und.reason(), Some(CandidateStatusReason::BudgetExhausted));
+        assert_eq!(und.to_string(), "undetermined (reason=budget_exhausted)");
+
+        let und_conv = CandidateStatus::Undetermined(CandidateStatusReason::ConventionUndetermined);
+        assert_eq!(
+            und_conv.to_string(),
+            "undetermined (reason=convention_undetermined)"
         );
     }
 }
