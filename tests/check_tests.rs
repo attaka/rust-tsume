@@ -15,7 +15,7 @@ fn unique_mate_is_solved_without_defect() {
     let r = check_composition(&board, 100_000, 2_000_000);
     let sol = r.solution.expect("mate must be solved");
     assert_eq!(sol.line.len(), 1, "mate in one");
-    assert_eq!(sol.nominal_len, 1);
+    assert_eq!(sol.nominal_len, Some(1));
     assert!(!sol.nominal_certified, "nominal length is not certified");
     assert!(sol.proven_bound_strict >= 1);
     // No defect proven, but the alternative check is bounded, so we can only
@@ -85,11 +85,11 @@ fn z076_reports_nominal_strict_and_equal_length_variation() {
     let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
     let r = check_composition(&board, 2_000_000, 2_000_000);
     let sol = r.solution.expect("z076 must solve");
-    assert_eq!(sol.nominal_len, 3, "nominal length");
+    assert_eq!(sol.nominal_len, Some(3), "nominal length");
     assert_eq!(sol.line.len(), 3);
     assert_eq!(sol.proven_bound_strict, 9, "strict bound");
     assert!(
-        sol.proven_bound_strict > sol.nominal_len,
+        sol.proven_bound_strict > sol.nominal_len.unwrap(),
         "strict > nominal"
     );
     assert!(
@@ -121,7 +121,7 @@ fn z147_short_variation_is_not_a_defect() {
     let board = Board::from_sfen("9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1").unwrap();
     let r = check_composition(&board, 3_000_000, 2_000_000);
     let sol = r.solution.expect("z147 must solve");
-    assert_eq!(sol.nominal_len, 7, "nominal length");
+    assert_eq!(sol.nominal_len, Some(7), "nominal length");
     assert_eq!(sol.proven_bound_strict, 29, "strict bound");
     // Short variations are a detection fact, not a defect.
     assert!(r.variations, "short variations must be reported as a fact");
@@ -168,7 +168,11 @@ fn req001_eleven_ply_solution_and_longer_side_solution_reported_separately() {
     let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
     let r = check_composition(&board, 2_000_000, 2_000_000);
     let sol = r.solution.expect("11-ply mate must still be solved");
-    assert_eq!(sol.nominal_len, 11, "intended shortest mate is 11 plies");
+    assert_eq!(
+        sol.nominal_len,
+        Some(11),
+        "intended shortest mate is 11 plies"
+    );
     assert_eq!(sol.proven_bound_strict, 11);
     assert_eq!(sol.line.len(), 11);
     assert_eq!(sol.line[0], Move::from_usi("9a8b+").unwrap());

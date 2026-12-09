@@ -17,9 +17,11 @@ use crate::mudaai;
 use crate::piece::Color;
 use crate::proof::{verify_proof_dag_covering, ExactBoardKey, MateValue};
 use crate::sakui::{
-    analyze_line_controlled, defender_uniqueness, evaluate_unbounded_check_candidate_controlled,
-    same_solution_r0_among_checks, verify_sakui_controlled, AltBudgetPlan, DeciderCascadeConfig,
-    DefenderUniqueness, LineAnalysis, PlyBudget, ProofBound, SakuiReport, Verdict,
+    analyze_line_controlled_with_usage, defender_uniqueness,
+    evaluate_unbounded_check_candidate_controlled, executed_nodes_from_step_control,
+    same_solution_r0_among_checks, verify_sakui_controlled_with_usage, AltBudgetPlan,
+    DeciderCascadeConfig, DefenderUniqueness, LineAnalysis, PlyBudget, ProofBound, SakuiReport,
+    Verdict,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicBool;
@@ -137,11 +139,45 @@ impl YozumeReport {
     }
 }
 
+/// Cumulative executed-node consumption across Stages 4–7 of [`derive_sakui`]
+/// / [`derive_sakui_controlled`], accounted under the shared `alt_budget` cap
+/// (executed nodes only, excluding rejected over-budget probe attempts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stage4To7Usage {
+    /// Executed nodes in Stage 4 (`mudaai::filter_pv_controlled`).
+    pub stage4_filter_nodes: u64,
+    /// Executed nodes in Stage 5 (`verify_sakui_controlled`).
+    pub stage5_verify_sakui_nodes: u64,
+    /// Executed nodes in Stage 6 (`analyze_line_controlled`).
+    pub stage6_analyze_line_nodes: u64,
+    /// Executed nodes in Stage 7 (`check_yozume_on_p_star`).
+    pub stage7_yozume_nodes: u64,
+}
+
+impl Stage4To7Usage {
+    /// Sum of executed nodes across Stages 4–7 (`<= alt_budget`).
+    pub const fn total(&self) -> u64 {
+        self.stage4_filter_nodes
+            .saturating_add(self.stage5_verify_sakui_nodes)
+            .saturating_add(self.stage6_analyze_line_nodes)
+            .saturating_add(self.stage7_yozume_nodes)
+    }
+}
+
 /// A derived composed line and its independent checks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SakuiDerivation {
-    /// Nominal (mudaai-filtered) longest-defence line.
+    /// Nominal (mudaai-filtered) longest-defence line. Empty when
+    /// [`SakuiDerivation::filter_aborted`] is `true` so an unfiltered raw PV
+    /// is never presented as a post-filtering nominal/sakui line.
     pub line: Vec<Move>,
+    /// Raw (unfiltered) proven line from the covering proof / `(n, r)`
+    /// refinement, preserved even when Stage 4 filtering aborts.
+    pub raw_line: Vec<Move>,
+    /// True when Stage 4 (`mudaai::filter_pv_controlled`) aborted due to
+    /// budget, deadline, or cancellation; in that case `line` is empty and
+    /// nominal length / filtering-dependent classifications are undetermined.
+    pub filter_aborted: bool,
     /// Proven forced-mate upper bound of the covering proof.
     pub bound: usize,
     /// Aggregated `(n, r)` value under #222 §2 carried across branches.
@@ -161,6 +197,9 @@ pub struct SakuiDerivation {
     pub yozume: YozumeReport,
     pub report: SakuiReport,
     pub analysis: LineAnalysis,
+    /// Cumulative executed-node consumption across Stages 4–7 under the shared
+    /// `alt_budget` cap.
+    pub stage4_to_7_usage: Stage4To7Usage,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -502,21 +541,8 @@ fn fallback_line_attacker_states(board: &Board, line: &[Move]) -> Vec<PStarAttac
     states
 }
 
-/// Check unbounded attacker side solutions `C(x) / ~_x` across `states`
-/// (`P_star^A`, or representative line on fallback) under #222 §3・§5.
-///
-/// Shares a single overall [`Control`] capped at `alt_budget` (plus `stop` and
-/// `deadline`) across all states and candidate moves, and exits early on any
-/// candidate as soon as an evasion becomes `Unknown`.
-fn check_yozume_on_p_star(
-    states: &[PStarAttackerState],
-    p_star_complete: bool,
-    alt_budget: u64,
-    stop: Option<Arc<AtomicBool>>,
-    deadline: Option<Instant>,
-) -> YozumeReport {
-    check_yozume_on_p_star_with_usage(states, p_star_complete, alt_budget, stop, deadline).0
-}
+// Controlled Stage 7 helpers over `P_star^A` / representative lines share a
+// single `Control` capped at `alt_budget`.
 
 /// Controlled Stage 7 helper over all attacker states along `line`, returning
 /// both the [`YozumeReport`] and the total nodes charged to the shared
@@ -623,6 +649,7 @@ fn check_yozume_on_p_star_with_usage(
                     continue;
                 }
                 let bound = if solver_candidates_used >= YOZUME_MAX_SOLVER_CANDIDATES
+                    || total_ctl.remaining_budget() == Some(0)
                     || total_ctl.check_now().is_err()
                 {
                     ProofBound::unknown()
@@ -680,6 +707,15 @@ fn check_yozume_on_p_star_with_usage(
 }
 
 /// Derive the composed line without consulting the composer's solution.
+///
+/// `node_limit` bounds Stage 1 solving; `alt_budget` is the cumulative
+/// executed-node budget shared across Stages 4–7 (`filter_pv_controlled`,
+/// `verify_sakui_controlled`, `check_yozume_on_p_star`, and
+/// `analyze_line_controlled`). Each stage's executed nodes are subtracted from
+/// the remaining budget, with anti-starvation caps (`remaining / 4` for
+/// Stage 5 and `remaining / 3` for Stage 7, leaving the entire remaining
+/// budget for Stage 6) so earlier stages cannot starve downstream variation
+/// and yozume checks.
 pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOutcome {
     derive_sakui_controlled(board, node_limit, alt_budget, None, None)
 }
@@ -687,6 +723,13 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
 /// Controlled form of [`derive_sakui`] that propagates `node_limit`,
 /// `alt_budget`, cancellation (`stop`), and wall-clock `deadline` across
 /// Stages 1–7 so every sub-stage terminates deterministically within budget.
+///
+/// `alt_budget` is a single cumulative executed-node budget shared across
+/// Stages 4–7 (excluding rejected over-budget probes), so
+/// `stage4 + stage5 + stage6 + stage7 <= alt_budget` strictly. Stage 5
+/// (`verify_sakui`) is capped at `remaining / 4` and Stage 7
+/// (`check_yozume_on_p_star`) runs before Stage 6 with a `remaining / 3` cap,
+/// giving Stage 6 (`analyze_line`) all remaining budget without dead reserve.
 pub fn derive_sakui_controlled(
     board: &Board,
     node_limit: u64,
@@ -741,20 +784,30 @@ fn derive_sakui_impl(
                 } => (value, true, pv, Some((p_star_attacker, p_star_complete))),
                 NrRefinement::Fallback { value, pv } => (value, false, pv, None),
             };
-            // Stage 4: futile-interposition filtering under the caller's
+            // Stages 4–7 share `alt_budget` cumulatively (executed nodes only,
+            // subtracting each stage's actual usage sequentially).
+            let mut stage_usage = Stage4To7Usage::default();
+            let mut remaining_alt = alt_budget;
+
+            // Stage 4: futile-interposition filtering under the shared
             // `alt_budget`, stop flag, and deadline. An interruption here
             // (`Err(_)`) means removable futile interpositions may still remain
-            // in `raw_pv`, so we MUST NOT treat it as `dropped == 0` (success).
-            // Keep the already-proven mate (`SakuiOutcome::Derived`), but force
-            // every downstream classification that depends on nominal filtering
-            // (surplus, yozume, line verification, defender uniqueness) to
-            // `Unknown` / `Undetermined`.
-            let mut filter_ctl = Control::new(stop.as_deref(), deadline, Some(filter_budget));
+            // in `raw_pv`, so we MUST NOT treat it as `dropped == 0` (success)
+            // and MUST NOT expose `raw_pv` as the filtered nominal `line`.
+            // Keep the already-proven mate (`SakuiOutcome::Derived`) and
+            // `raw_line`, leave `line` empty, and force every filtering-dependent
+            // classification to `Unknown` / `Undetermined`.
+            let stage4_cap = filter_budget.min(remaining_alt);
+            let mut filter_ctl = Control::new(stop.as_deref(), deadline, Some(stage4_cap));
             let (line, dropped, filter_aborted) =
                 match mudaai::filter_pv_controlled(board, &raw_pv, &mut filter_ctl) {
                     Ok((line, dropped)) => (line, dropped, false),
-                    Err(_) => (raw_pv.clone(), 0, true),
+                    Err(_) => (Vec::new(), 0, true),
                 };
+            stage_usage.stage4_filter_nodes =
+                executed_nodes_from_step_control(&filter_ctl, Some(stage4_cap));
+            remaining_alt = remaining_alt.saturating_sub(stage_usage.stage4_filter_nodes);
+
             let (report, analysis, yozume) = if filter_aborted {
                 (
                     SakuiReport {
@@ -777,10 +830,13 @@ fn derive_sakui_impl(
                     },
                 )
             } else {
-                let sakui_fast_nodes = if alt_budget == 0 {
+                // Stage 5: anti-starvation cap `remaining_alt / 4` so Stage 5
+                // cannot exhaust the shared pool and starve Stages 6 & 7.
+                let stage5_cap = remaining_alt / 4;
+                let sakui_fast_nodes = if stage5_cap == 0 {
                     0
                 } else {
-                    (alt_budget / 8).clamp(1, 250_000)
+                    (stage5_cap / 8).clamp(1, 250_000)
                 };
                 let sakui_plan = AltBudgetPlan {
                     default: PlyBudget {
@@ -789,40 +845,65 @@ fn derive_sakui_impl(
                     },
                     per_ply: Vec::new(),
                     cascade: DeciderCascadeConfig::default(),
-                    total_node_budget: Some(alt_budget),
+                    total_node_budget: Some(stage5_cap),
                 };
-                let report =
-                    verify_sakui_controlled(board, &line, &sakui_plan, stop.clone(), deadline);
-                let analyze_per_query = if alt_budget == 0 {
-                    0
-                } else {
-                    (alt_budget / 4).clamp(1, 500_000)
-                };
-                let analysis = analyze_line_controlled(
+                let (report, stage5_usage) = verify_sakui_controlled_with_usage(
                     board,
                     &line,
-                    analyze_per_query,
-                    Some(alt_budget),
-                    stop.as_deref(),
+                    &sakui_plan,
+                    stop.clone(),
                     deadline,
                 );
+                stage_usage.stage5_verify_sakui_nodes = stage5_usage.total();
+                remaining_alt = remaining_alt.saturating_sub(stage_usage.stage5_verify_sakui_nodes);
 
-                // #222 §3・§5: check unbounded `C(x) / ~_x` across `P_star^A`
-                // (falling back to the derived line when full `P_star^A` could not
-                // be enumerated, while marking `p_star_complete = false`).
-                let yozume = match p_star_opt {
-                    Some((states, complete)) if dropped == 0 => check_yozume_on_p_star(
+                // Stage 7: #222 §3・§5 unbounded `C(x) / ~_x` across `P_star^A`,
+                // capped at `remaining_alt / 3` (anti-starvation for Stage 6).
+                // Running Stage 7 before Stage 6 guarantees Stage 7 is never
+                // starved while allowing Stage 6 to use 100% of any unspent
+                // budget from Stages 4, 5, and 7 without leaving dead reserve.
+                let stage7_cap = remaining_alt / 3;
+                let (yozume, stage7_nodes) = match p_star_opt {
+                    Some((states, complete)) if dropped == 0 => check_yozume_on_p_star_with_usage(
                         &states,
                         complete,
-                        alt_budget,
+                        stage7_cap,
                         stop.clone(),
                         deadline,
                     ),
                     _ => {
                         let states = fallback_line_attacker_states(board, &line);
-                        check_yozume_on_p_star(&states, false, alt_budget, stop.clone(), deadline)
+                        check_yozume_on_p_star_with_usage(
+                            &states,
+                            false,
+                            stage7_cap,
+                            stop.clone(),
+                            deadline,
+                        )
                     }
                 };
+                stage_usage.stage7_yozume_nodes = stage7_nodes;
+                remaining_alt = remaining_alt.saturating_sub(stage_usage.stage7_yozume_nodes);
+
+                // Stage 6: `analyze_line` receives the entire remaining shared
+                // budget (at least 50% of `alt_budget` even if Stages 5 and 7
+                // both saturate their caps, and up to ~100% when they finish
+                // cheaply).
+                let stage6_cap = remaining_alt;
+                let analyze_per_query = if stage6_cap == 0 {
+                    0
+                } else {
+                    (stage6_cap / 4).clamp(1, 500_000)
+                };
+                let (analysis, stage6_usage) = analyze_line_controlled_with_usage(
+                    board,
+                    &line,
+                    analyze_per_query,
+                    Some(stage6_cap),
+                    stop.as_deref(),
+                    deadline,
+                );
+                stage_usage.stage6_analyze_line_nodes = stage6_usage.total();
                 (report, analysis, yozume)
             };
 
@@ -843,8 +924,8 @@ fn derive_sakui_impl(
             // - When `(n, r)` refinement did NOT complete (`!value_refined`) or
             //   mudaai filtering was interrupted (`filter_aborted`), we cannot
             //   certify nominal-line surplus (removable interpositions may
-            //   remain in `line`). Conservatively leave `surplus = false` and
-            //   mark `surplus_undetermined = true`.
+            //   remain in `raw_line`). Conservatively leave `surplus = false`
+            //   and mark `surplus_undetermined = true`.
             // - When refinement and filtering both completed and no futile
             //   interpositions were stripped (`dropped == 0`), surplus comes
             //   directly from the certified `(n, r)` value. When mudaai
@@ -882,6 +963,8 @@ fn derive_sakui_impl(
             };
             SakuiOutcome::Derived(SakuiDerivation {
                 line,
+                raw_line: raw_pv,
+                filter_aborted,
                 bound: vp.upper_bound.min(value.plies),
                 value,
                 value_refined,
@@ -891,6 +974,7 @@ fn derive_sakui_impl(
                 yozume,
                 report,
                 analysis,
+                stage4_to_7_usage: stage_usage,
             })
         }
     }
@@ -927,6 +1011,19 @@ mod filter_abort_tests {
                     d.value.has_surplus(),
                     "raw 3-ply value must have surplus so pre-fix dropped==0 would falsely emit SurplusHand"
                 );
+                assert!(
+                    d.filter_aborted,
+                    "filter_aborted must be set on Stage 4 abort"
+                );
+                assert!(
+                    d.line.is_empty(),
+                    "aborted filter must not return raw 3-ply PV as filtered nominal line"
+                );
+                assert_eq!(
+                    d.raw_line.len(),
+                    3,
+                    "raw proof line must be preserved separately"
+                );
                 assert!(!d.flags.surplus, "aborted filter must not certify surplus");
                 assert!(d.flags.surplus_undetermined);
                 assert!(d.flags.yozume_undetermined);
@@ -941,8 +1038,22 @@ mod filter_abort_tests {
         }
         let checked = classify_check_outcome(&board, outcome, &ConventionRuleset::DEFAULT);
         assert_eq!(checked.mate_status, MateStatus::ProvenMate);
-        assert!(checked.solution.is_some());
+        let sol = checked
+            .solution
+            .as_ref()
+            .expect("proven mate must be preserved");
+        assert_eq!(
+            sol.nominal_len, None,
+            "aborted filter must never report raw 3-ply length as nominal_len"
+        );
+        assert!(!sol.nominal_filtered);
+        assert!(sol.line.is_empty());
+        assert_eq!(sol.raw_line.len(), 3);
+        assert_eq!(sol.proven_bound_strict, 3);
+        assert_eq!(sol.lengths.mudaai_excluded.observed, None);
+        assert_eq!(sol.lengths.composition_evaluated.observed, None);
         assert!(checked.defects.is_empty());
+        assert!(checked.unverified.nominal_filter_undetermined);
         assert!(checked.unverified.surplus_undetermined);
         assert!(checked.unverified.yozume_undetermined);
         assert!(checked.unverified.defender_uniqueness_undetermined);

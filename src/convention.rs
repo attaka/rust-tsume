@@ -536,13 +536,16 @@ impl LengthBreakdown {
     ///
     ///   Otherwise `strict` is `CertifiedUpperBound` (`bounds = [?, ub]`),
     ///   never overclaiming an uncertified lower bound.
-    /// - If `mudaai_len > proven_bound_strict` (which cannot happen for a
-    ///   valid mudaai reduction since `D_nominal <= D_strict`), the
-    ///   operational lengths degrade defensively to `Unknown` (`observed: None`)
-    ///   instead of emitting an inconsistent breakdown.
+    /// - If `mudaai_len` is `None` (e.g., Stage 4 mudaai filtering was
+    ///   interrupted before completion) or `mudaai_len > proven_bound_strict`
+    ///   (which cannot happen for a valid mudaai reduction since
+    ///   `D_nominal <= D_strict`), `strict` retains its certified bound while
+    ///   `mudaai_excluded` and `composition_evaluated` degrade to `Unknown`
+    ///   (`observed: None`) so an unfiltered raw PV length is never reported
+    ///   as a post-filtering nominal length.
     pub(crate) fn from_derived(
         proven_bound_strict: usize,
-        mudaai_len: usize,
+        mudaai_len: Option<usize>,
         root_is_attacker_not_mated: bool,
         cert_ref: CertificateRef,
         ruleset: &ConventionRuleset,
@@ -568,13 +571,13 @@ impl LengthBreakdown {
                 ClaimKind::StrictMateUpperBound,
             )
         };
-        let (mudaai_excluded, composition_evaluated) = if mudaai_len <= proven_bound_strict {
-            (
+        let (mudaai_excluded, composition_evaluated) = match mudaai_len {
+            Some(len) if len <= proven_bound_strict => (
                 LengthMeasurement {
                     kind: LengthKind::MudaaiExcluded,
                     claim_kind: ClaimKind::OperationalMudaaiLength,
                     applied_rule: MUDAAI_OPERATIONAL_RULE.to_string(),
-                    observed: Some(mudaai_len),
+                    observed: Some(len),
                     bounds: LengthBounds::unknown(),
                     certification: CertificationStatus::Uncertified,
                     certificate_ref: None,
@@ -583,14 +586,13 @@ impl LengthBreakdown {
                     kind: LengthKind::CompositionEvaluated,
                     claim_kind: ClaimKind::CompositionEvaluatedCandidate,
                     applied_rule: ruleset.label(),
-                    observed: Some(mudaai_len),
+                    observed: Some(len),
                     bounds: LengthBounds::unknown(),
                     certification: CertificationStatus::Uncertified,
                     certificate_ref: None,
                 },
-            )
-        } else {
-            (
+            ),
+            _ => (
                 LengthMeasurement {
                     kind: LengthKind::MudaaiExcluded,
                     claim_kind: ClaimKind::Unknown,
@@ -609,7 +611,7 @@ impl LengthBreakdown {
                     certification: CertificationStatus::Unknown,
                     certificate_ref: None,
                 },
-            )
+            ),
         };
         Self {
             strict: LengthMeasurement {
@@ -726,7 +728,7 @@ mod tests {
     fn length_breakdown_separates_strict_mudaai_and_composition_eval() {
         let r = ConventionRuleset::DEFAULT;
         let cert = CertificateRef::covering_proof_dag(42);
-        let b = LengthBreakdown::from_derived(9, 3, true, cert, &r);
+        let b = LengthBreakdown::from_derived(9, Some(3), true, cert, &r);
 
         assert_eq!(b.strict.kind, LengthKind::StrictRedundant);
         assert_eq!(b.strict.claim_kind, ClaimKind::StrictMateUpperBound);
@@ -768,20 +770,42 @@ mod tests {
         );
         assert_eq!(b.composition_evaluated.certificate_ref, None);
         assert_eq!(b.composition_evaluated.applied_rule, r.label());
+
+        // When mudaai filtering aborted (`None`), strict stays certified while
+        // mudaai_excluded and composition_evaluated become Unknown.
+        let u = LengthBreakdown::from_derived(3, None, true, cert, &r);
+        assert_eq!(u.strict.observed, Some(3));
+        assert_eq!(u.strict.bounds, LengthBounds::upper_only(3));
+        assert_eq!(
+            u.strict.certification,
+            CertificationStatus::CertifiedUpperBound
+        );
+        assert_eq!(u.mudaai_excluded.observed, None);
+        assert_eq!(u.mudaai_excluded.claim_kind, ClaimKind::Unknown);
+        assert_eq!(
+            u.mudaai_excluded.certification,
+            CertificationStatus::Unknown
+        );
+        assert_eq!(u.composition_evaluated.observed, None);
+        assert_eq!(u.composition_evaluated.claim_kind, ClaimKind::Unknown);
+        assert_eq!(
+            u.composition_evaluated.certification,
+            CertificationStatus::Unknown
+        );
     }
 
     #[test]
     fn exactness_gate_requires_root_state_consistency() {
         let cert = CertificateRef::covering_proof_dag(2);
         // 1-ply mate from an unmated attacker-to-move root -> CertifiedExact.
-        let b1 = LengthBreakdown::from_derived(1, 1, true, cert, &ConventionRuleset::DEFAULT);
+        let b1 = LengthBreakdown::from_derived(1, Some(1), true, cert, &ConventionRuleset::DEFAULT);
         assert_eq!(b1.strict.bounds, LengthBounds::exact(1));
         assert_eq!(b1.strict.certification, CertificationStatus::CertifiedExact);
         assert_eq!(b1.strict.claim_kind, ClaimKind::StrictMateExact);
 
         // If root_is_attacker_not_mated is false, bound=1 is NOT promoted to CertifiedExact.
         let b1_mated =
-            LengthBreakdown::from_derived(1, 1, false, cert, &ConventionRuleset::DEFAULT);
+            LengthBreakdown::from_derived(1, Some(1), false, cert, &ConventionRuleset::DEFAULT);
         assert_eq!(b1_mated.strict.bounds, LengthBounds::upper_only(1));
         assert_eq!(
             b1_mated.strict.certification,
@@ -791,7 +815,7 @@ mod tests {
         // Contradictory bound=0 on an unmated attacker root degrades to Unknown
         // (never certifies `<= 0`).
         let b0_unmated =
-            LengthBreakdown::from_derived(0, 0, true, cert, &ConventionRuleset::DEFAULT);
+            LengthBreakdown::from_derived(0, Some(0), true, cert, &ConventionRuleset::DEFAULT);
         assert_eq!(b0_unmated.strict.observed, None);
         assert_eq!(b0_unmated.strict.bounds, LengthBounds::unknown());
         assert_eq!(
@@ -803,12 +827,13 @@ mod tests {
         // Empty certificate (0 nodes) also degrades to Unknown.
         let zero_cert = CertificateRef::covering_proof_dag(0);
         let b_empty =
-            LengthBreakdown::from_derived(1, 1, true, zero_cert, &ConventionRuleset::DEFAULT);
+            LengthBreakdown::from_derived(1, Some(1), true, zero_cert, &ConventionRuleset::DEFAULT);
         assert_eq!(b_empty.strict.certification, CertificationStatus::Unknown);
         assert_eq!(b_empty.strict.certificate_ref, None);
 
         // Inconsistent mudaai_len > proven_bound_strict degrades operational lengths to Unknown.
-        let bad = LengthBreakdown::from_derived(3, 5, true, cert, &ConventionRuleset::DEFAULT);
+        let bad =
+            LengthBreakdown::from_derived(3, Some(5), true, cert, &ConventionRuleset::DEFAULT);
         assert_eq!(bad.mudaai_excluded.observed, None);
         assert_eq!(
             bad.mudaai_excluded.certification,

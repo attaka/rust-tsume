@@ -42,8 +42,29 @@
 //! compatibility and means exactly `outcome == Complete`.
 
 use crate::board::{Board, Move};
-use crate::control::Control;
+use crate::control::{Control, StopReason};
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
+
+/// Extract the number of *executed* nodes from a `Control::step()`-driven
+/// [`Control`], excluding any single rejected over-budget probe attempt.
+///
+/// `Control::step()` increments `nodes_used` before checking
+/// `nodes_used > node_budget`, so when `stop_reason() == Some(StopReason::NodeBudget)`
+/// the final increment represents a rejected probe that did not execute a node.
+/// Subtracting that rejected probe (and clamping to `limit`) guarantees that
+/// cumulative executed-node accounting satisfies `used <= limit` strictly.
+pub(crate) fn executed_nodes_from_step_control(ctl: &Control, limit: Option<u64>) -> u64 {
+    let raw = ctl.nodes_used();
+    let executed = if ctl.stop_reason() == Some(StopReason::NodeBudget) {
+        raw.saturating_sub(1)
+    } else {
+        raw
+    };
+    match limit {
+        Some(cap) => executed.min(cap),
+        None => executed,
+    }
+}
 
 fn all_evasions(board: &Board) -> Vec<Move> {
     debug_assert!(crate::movegen::in_check(board, board.turn));
@@ -261,14 +282,24 @@ pub fn evaluate_unbounded_check_candidate_controlled(
         solver.set_cancellation(stop_arc.clone(), ctl.deadline());
         match solver.solve(&grandchild) {
             crate::dfpn::DfpnResult::NoMate { visits, .. } => {
-                ctl.charge_nodes(visits.saturating_add(solver.est_nodes()).max(1));
+                // Charge executed nodes clamped to `eff_budget` (at least 1
+                // since `eff_budget >= 1`), keeping `ctl.nodes_used() <= budget`.
+                let executed = visits
+                    .saturating_add(solver.est_nodes())
+                    .min(eff_budget)
+                    .max(1);
+                ctl.charge_nodes(executed);
                 // Independently verified unbounded disproof for this evasion.
                 return ProofBound::proven_no_mate();
             }
             crate::dfpn::DfpnResult::Mate {
                 visits, pv_minimal, ..
             } => {
-                ctl.charge_nodes(visits.saturating_add(solver.est_nodes()).max(1));
+                let executed = visits
+                    .saturating_add(solver.est_nodes())
+                    .min(eff_budget)
+                    .max(1);
+                ctl.charge_nodes(executed);
                 if let Some(ub) = solver.last_proven_upper_bound() {
                     max_ub = max_ub.max(2 + ub);
                     if !pv_minimal {
@@ -279,7 +310,16 @@ pub fn evaluate_unbounded_check_candidate_controlled(
                 }
             }
             crate::dfpn::DfpnResult::Unknown { visits, .. } => {
-                ctl.charge_nodes(visits.saturating_add(solver.est_nodes()).max(1));
+                // `TtSolver::search_node` increments `visits` before checking
+                // `visits > visit_budget`, so a budget-exhausted probe reports
+                // `visits == eff_budget + 1` (1 rejected over-budget probe).
+                // Clamping to `eff_budget` charges executed nodes only and
+                // guarantees `ctl.nodes_used() <= budget` strictly.
+                let executed = visits
+                    .saturating_add(solver.est_nodes())
+                    .min(eff_budget)
+                    .max(1);
+                ctl.charge_nodes(executed);
                 // Early exit on Unknown: do not keep spawning fresh solvers
                 // for remaining evasions once this candidate is already undecided.
                 return ProofBound::unknown();
@@ -449,14 +489,17 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Charge one *executed* node against `self.budget`.
+    ///
+    /// Budget exhaustion is checked *before* incrementing `self.nodes` and
+    /// latches `self.aborted = true`, so rejected over-budget probe attempts
+    /// are never counted and `self.nodes <= self.budget` holds strictly.
     fn step(&mut self) -> bool {
-        if self.aborted {
+        if self.aborted || self.nodes >= self.budget {
+            self.aborted = true;
             return false;
         }
         self.nodes = self.nodes.saturating_add(1);
-        if self.nodes > self.budget {
-            return false;
-        }
         if self.nodes == 1 || self.nodes.is_multiple_of(64) {
             if let Some(s) = self.stop {
                 if s.load(Ordering::Relaxed) {
@@ -477,20 +520,22 @@ impl<'a> Ctx<'a> {
     }
 
     /// Run `is_mate_modulo_controlled` under this context's remaining node
-    /// budget, stop flag, and deadline, charging every consumed modulo node
-    /// back into `self.nodes`.
+    /// budget, stop flag, and deadline, charging executed modulo nodes back
+    /// into `self.nodes` so `self.nodes <= self.budget` holds strictly.
     fn check_mate_modulo(&mut self, board: &Board) -> Option<bool> {
         if self.aborted {
             return None;
         }
         let rem = self.budget.saturating_sub(self.nodes);
         if rem == 0 {
+            self.aborted = true;
             return None;
         }
         let mut sub_ctl = Control::new(self.stop, self.deadline, Some(rem));
         let res = is_mate_modulo_controlled(board, &mut sub_ctl);
-        self.nodes = self.nodes.saturating_add(sub_ctl.nodes_used());
-        if sub_ctl.is_aborted_externally() {
+        let used = executed_nodes_from_step_control(&sub_ctl, Some(rem));
+        self.nodes = self.nodes.saturating_add(used);
+        if sub_ctl.stop_reason().is_some() {
             self.aborted = true;
         }
         res.ok()
@@ -989,7 +1034,7 @@ fn decide_defender_node(
     }
     let mut mod_ctl = Control::new(cascade.stop.as_deref(), cascade.deadline, Some(*pool));
     let mod_res = is_mate_modulo_controlled(board, &mut mod_ctl);
-    let mod_used = mod_ctl.nodes_used().min(*pool);
+    let mod_used = executed_nodes_from_step_control(&mod_ctl, Some(*pool));
     *pool = pool.saturating_sub(mod_used);
     *fast_used = fast_used.saturating_add(mod_used);
     match mod_res {
@@ -1080,7 +1125,7 @@ fn nominal_remaining_controlled(
     } else {
         ctl.check_now().map(|()| 0)
     };
-    let used = ctl.nodes_used();
+    let used = executed_nodes_from_step_control(&ctl, *remaining_total);
     if let Some(rem) = remaining_total.as_mut() {
         *rem = rem.saturating_sub(used);
     }
@@ -1311,6 +1356,17 @@ pub fn verify_sakui_controlled(
     verify_sakui_impl(board, line, plan, stop, deadline).0
 }
 
+pub(crate) fn verify_sakui_controlled_with_usage(
+    board: &Board,
+    line: &[Move],
+    plan: &AltBudgetPlan,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> (SakuiReport, VerifySakuiUsage) {
+    let (report, _records, usage) = verify_sakui_impl(board, line, plan, stop, deadline);
+    (report, usage)
+}
+
 /// [`verify_sakui`] with a per-ply budget plan and per-ply records
 /// (REQ-008 stage 0-1). The verdicts are produced by the same
 /// two-stage contract as [`verify_sakui_with_budget`]; the plan
@@ -1404,7 +1460,7 @@ fn verify_sakui_impl(
     let mut usage = VerifySakuiUsage::default();
     let mut ctl = Control::new(stop.as_deref(), deadline, plan.total_node_budget);
     let line_check = verify_line_modulo_controlled(board, line, board.turn, &mut ctl);
-    usage.line_verify_nodes = ctl.nodes_used();
+    usage.line_verify_nodes = executed_nodes_from_step_control(&ctl, plan.total_node_budget);
     match line_check {
         Ok(true) => {}
         Ok(false) => {
@@ -2061,7 +2117,7 @@ pub fn analyze_line_controlled_with_usage(
         verify_line_modulo_controlled(board, line, board.turn, &mut line_ctl),
         Ok(true)
     );
-    usage.line_verify_nodes = line_ctl.nodes_used();
+    usage.line_verify_nodes = executed_nodes_from_step_control(&line_ctl, total_budget);
     if !line_ok {
         return (
             LineAnalysis {

@@ -315,19 +315,34 @@ fn main() {
         println!("mate_status: {}", r.mate_status.as_str());
         match r.solution {
             Some(sol) => {
-                let usi: Vec<String> = sol.line.iter().map(|m| m.to_usi()).collect();
                 let certified = if sol.nominal_certified {
                     "certified"
                 } else {
                     "uncertified"
                 };
-                println!(
-                    "solution: nominal mate in {}: {} (proven_bound_strict={}, nominal_certified={})",
-                    sol.nominal_len,
-                    usi.join(" "),
-                    sol.proven_bound_strict,
-                    certified
-                );
+                match sol.nominal_len {
+                    Some(n) => {
+                        let usi: Vec<String> = sol.line.iter().map(|m| m.to_usi()).collect();
+                        println!(
+                            "solution: nominal mate in {}: {} (proven_bound_strict={}, nominal_certified={})",
+                            n,
+                            usi.join(" "),
+                            sol.proven_bound_strict,
+                            certified
+                        );
+                    }
+                    None => {
+                        let raw_usi: Vec<String> =
+                            sol.raw_line.iter().map(|m| m.to_usi()).collect();
+                        println!(
+                            "solution: raw mate (nominal undetermined, raw_len={}): {} (proven_bound_strict={}, nominal_certified={})",
+                            sol.raw_line.len(),
+                            raw_usi.join(" "),
+                            sol.proven_bound_strict,
+                            certified
+                        );
+                    }
+                }
                 println!("length.strict: {}", sol.lengths.strict);
                 println!("length.mudaai_excluded: {}", sol.lengths.mudaai_excluded);
                 println!(

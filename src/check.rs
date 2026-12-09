@@ -12,7 +12,9 @@ use crate::convention::{
     CertificateRef, ConventionNote, ConventionRuleset, LengthBreakdown, NonLimitedDefencePolicy,
     SameLengthSurplusPolicy, UniquenessPolicy, VariableLengthPolicy,
 };
-use crate::derive::{derive_sakui_controlled, SakuiFlags, SakuiOutcome as DeriveOutcome};
+use crate::derive::{
+    derive_sakui_controlled, SakuiFlags, SakuiOutcome as DeriveOutcome, Stage4To7Usage,
+};
 use crate::movegen::is_mated;
 use crate::sakui::DefenderUniqueness;
 use std::sync::atomic::AtomicBool;
@@ -90,12 +92,22 @@ pub enum Defect {
 /// The solve result, reported independently of the completeness assessment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Solution {
-    /// Nominal (mudaai-filtered) longest-defence line.
+    /// Nominal (mudaai-filtered) longest-defence line. Empty when
+    /// [`Solution::nominal_filtered`] is `false` (Stage 4 filtering aborted),
+    /// so an unfiltered raw PV is never presented as the post-filtering
+    /// nominal/sakui line.
     pub line: Vec<Move>,
-    /// Nominal mate length (`== line.len()`), the composed value. This is an
-    /// operational derivation (not certified); reported as
-    /// `nominal_certified=uncertified` at the CLI.
-    pub nominal_len: usize,
+    /// Raw (unfiltered) proven line from the covering proof / `(n, r)`
+    /// refinement, preserved even when Stage 4 filtering aborts.
+    pub raw_line: Vec<Move>,
+    /// Nominal mate length (`Some(line.len())`) when Stage 4 mudaai filtering
+    /// completed; `None` when Stage 4 filtering aborted so an unfiltered raw
+    /// PV length is never returned as the post-filtering nominal length. Even
+    /// when `Some`, this is an operational derivation (not certified); reported
+    /// as `nominal_certified=uncertified` at the CLI.
+    pub nominal_len: Option<usize>,
+    /// True iff Stage 4 mudaai filtering completed (`nominal_len.is_some()`).
+    pub nominal_filtered: bool,
     /// Whether [`Solution::nominal_len`] is certified, derived directly from
     /// [`LengthBreakdown::composition_evaluated`]. Always `false` for the
     /// current operational derivation (C2 naming: `nominal_certified`).
@@ -127,6 +139,10 @@ pub struct Unverified {
     /// Total alternative moves whose mate / non-mate status could not be
     /// proven (sum of `AltCheck::unknown_alternatives`).
     pub unknown_alternatives: usize,
+    /// True when Stage 4 (`mudaai::filter_pv_controlled`) aborted due to
+    /// budget, deadline, or cancellation, leaving the nominal line and
+    /// nominal length undetermined.
+    pub nominal_filter_undetermined: bool,
     /// True when the equal-length variation check did not finish within
     /// `alt_budget` (`SakuiFlags::defender_uniqueness == Undetermined`). In
     /// that case the absence of [`Defect::NonLimitedDefence`] is not proven.
@@ -308,12 +324,21 @@ fn classify_defects(flags: &SakuiFlags) -> Vec<Defect> {
 /// ([`crate::derive::derive_sakui`]) and reclassifies them under the
 /// completeness contract above. The solve result and the completeness
 /// assessment are returned separately.
+///
+/// `alt_budget` is the cumulative executed-node budget shared across
+/// Stages 4–7 (`filter_pv_controlled`, `verify_sakui_controlled`,
+/// `analyze_line_controlled`, and `check_yozume_on_p_star`), with sequential
+/// subtraction and anti-starvation caps (`remaining / 4` for Stage 5 and
+/// `remaining / 3` for Stage 7, leaving the entire remainder for Stage 6).
 pub fn check_composition(board: &Board, node_limit: u64, alt_budget: u64) -> CheckResult {
     check_composition_with_ruleset(board, node_limit, alt_budget, &ConventionRuleset::DEFAULT)
 }
 
 /// Check the completeness of a position under an explicit, versioned
 /// [`ConventionRuleset`] separated from search (REQ-003).
+///
+/// `alt_budget` is shared cumulatively across Stages 4–7 (see
+/// [`check_composition`]).
 pub fn check_composition_with_ruleset(
     board: &Board,
     node_limit: u64,
@@ -326,6 +351,10 @@ pub fn check_composition_with_ruleset(
 /// Controlled form of [`check_composition_with_ruleset`] that propagates
 /// cancellation (`stop`) and a wall-clock `deadline` through all derivation
 /// and verification stages (Stages 1–7).
+///
+/// `alt_budget` is the cumulative executed-node budget shared across
+/// Stages 4–7 (`stage4 + stage5 + stage6 + stage7 <= alt_budget` strictly,
+/// excluding rejected over-budget probe attempts).
 pub fn check_composition_with_control(
     board: &Board,
     node_limit: u64,
@@ -334,11 +363,27 @@ pub fn check_composition_with_control(
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
 ) -> CheckResult {
-    classify_check_outcome(
-        board,
-        derive_sakui_controlled(board, node_limit, alt_budget, stop, deadline),
-        ruleset,
-    )
+    check_composition_with_control_and_usage(board, node_limit, alt_budget, ruleset, stop, deadline)
+        .0
+}
+
+/// Controlled form of [`check_composition_with_ruleset`] that also returns
+/// the cumulative Stages 4–7 executed-node usage accounted against
+/// `alt_budget`.
+pub fn check_composition_with_control_and_usage(
+    board: &Board,
+    node_limit: u64,
+    alt_budget: u64,
+    ruleset: &ConventionRuleset,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> (CheckResult, Stage4To7Usage) {
+    let outcome = derive_sakui_controlled(board, node_limit, alt_budget, stop, deadline);
+    let usage = match &outcome {
+        DeriveOutcome::Derived(d) => d.stage4_to_7_usage,
+        DeriveOutcome::NoMate | DeriveOutcome::Unknown => Stage4To7Usage::default(),
+    };
+    (classify_check_outcome(board, outcome, ruleset), usage)
 }
 
 /// Classify a [`DeriveOutcome`] for `board` under an explicit, versioned
@@ -383,17 +428,17 @@ pub fn classify_check_outcome(
             convention_notes: ruleset_notes(ruleset),
         },
         DeriveOutcome::Derived(d) => {
-            let nominal_len = d.line.len();
+            let nominal_len = (!d.filter_aborted).then_some(d.line.len());
             let (defects, convention_notes) = classify_defects_with_ruleset(&d.flags, ruleset);
-            let yozume_undetermined = d
-                .yozume
-                .is_undetermined_under(nominal_len, ruleset.uniqueness);
+            let yozume_undetermined = d.filter_aborted
+                || d.yozume
+                    .is_undetermined_under(d.line.len(), ruleset.uniqueness);
             let extra_undetermined =
                 extra_conditions_undetermined(ruleset, d.flags.defender_uniqueness);
             let completeness = classify_completeness_with_extra(
                 &defects,
                 yozume_undetermined,
-                d.flags.surplus_undetermined,
+                d.flags.surplus_undetermined || d.filter_aborted,
                 extra_undetermined,
             );
             let unknown_alternatives: usize = d
@@ -416,9 +461,11 @@ pub fn classify_check_outcome(
             CheckResult {
                 mate_status: MateStatus::ProvenMate,
                 solution: Some(Solution {
-                    nominal_len,
-                    nominal_certified,
                     line: d.line,
+                    raw_line: d.raw_line,
+                    nominal_len,
+                    nominal_filtered: !d.filter_aborted,
+                    nominal_certified,
                     proven_bound_strict: d.bound,
                     lengths,
                     author_intent_asserted: ruleset.author_intent.asserts_intent(),
@@ -431,6 +478,7 @@ pub fn classify_check_outcome(
                 unverified: Unverified {
                     report_holds: Some(d.report.holds),
                     unknown_alternatives,
+                    nominal_filter_undetermined: d.filter_aborted,
                     defender_uniqueness_undetermined: d.flags.defender_uniqueness
                         == DefenderUniqueness::Undetermined,
                     surplus_undetermined: d.flags.surplus_undetermined,

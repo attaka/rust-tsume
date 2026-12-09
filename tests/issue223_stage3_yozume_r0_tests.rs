@@ -215,7 +215,7 @@ fn stage3_one_ply_yozume_is_rejected_even_under_r0() {
 
     let r_r0 = check_composition(&board, 100_000, 2_000_000);
     assert_eq!(r_r0.mate_status, MateStatus::ProvenMate);
-    assert_eq!(r_r0.solution.as_ref().unwrap().nominal_len, 1);
+    assert_eq!(r_r0.solution.as_ref().unwrap().nominal_len, Some(1));
     assert_eq!(r_r0.completeness, Completeness::Incomplete);
     assert_eq!(r_r0.defects, vec![Defect::SideSolution]);
     assert!(r_r0.final_move_yozume);

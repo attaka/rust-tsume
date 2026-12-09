@@ -131,7 +131,10 @@ fn attacker_plies_do_not_gate_defender_uniqueness() {
 #[test]
 fn budget_starved_derivation_never_claims_defender_uniqueness() {
     let board = Board::from_sfen("8k/9/9/9/9/9/9/9/4R1L2 b G 1").unwrap();
-    match derive_sakui(&board, 200_000, 2_000_000) {
+    // `alt_budget` is shared cumulatively across Stages 4–7, so give a
+    // full cumulative budget (3_000_000) ensuring Stage 6 retains enough
+    // nodes after Stages 4, 5, and 7 to reach the equal-length variation.
+    match derive_sakui(&board, 200_000, 3_000_000) {
         SakuiOutcome::Derived(d) => {
             assert_eq!(
                 d.flags.defender_uniqueness,

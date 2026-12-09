@@ -3,9 +3,12 @@
 //! (PR #229 z140 `--check` timeout fix and Codex re-review fixes).
 
 use rust_tsume::board::{Board, Move};
-use rust_tsume::check::{check_composition_with_control, Completeness, MateStatus};
+use rust_tsume::check::{
+    check_composition_with_control, check_composition_with_control_and_usage, Completeness,
+    MateStatus,
+};
 use rust_tsume::control::Control;
-use rust_tsume::convention::{ConventionRuleset, UniquenessPolicy};
+use rust_tsume::convention::{CertificationStatus, ClaimKind, ConventionRuleset, UniquenessPolicy};
 use rust_tsume::derive::{
     check_yozume_on_line_controlled_with_usage, derive_sakui_controlled,
     SakuiOutcome as DeriveOutcome,
@@ -107,16 +110,18 @@ fn filter_pv_interruption_never_certifies_surplus_or_completeness() {
     assert_eq!(full.mate_status, MateStatus::ProvenMate);
     let full_sol = full.solution.expect("full budget must preserve mate");
     assert_eq!(
-        full_sol.nominal_len, 1,
+        full_sol.nominal_len,
+        Some(1),
         "futile interposition pair must be stripped under full budget"
     );
+    assert!(full_sol.nominal_filtered);
     assert!(
         full.defects.is_empty(),
         "filtered nominal line has no surplus defect, got {:?}",
         full.defects
     );
+    assert!(!full.unverified.nominal_filter_undetermined);
     assert!(!full.unverified.surplus_undetermined);
-    assert_eq!(full_sol.nominal_len, 1);
 
     // Measure the exact node cost of `filter_pv_controlled` on the raw 3-ply PV
     // so we can verify that a budget below it aborts filtering cleanly.
@@ -139,10 +144,15 @@ fn filter_pv_interruption_never_certifies_surplus_or_completeness() {
     let d_starved = derive_sakui_controlled(&board, 100_000, starved_alt_budget, None, None);
     match d_starved {
         DeriveOutcome::Derived(d) => {
+            assert!(d.filter_aborted, "Stage 4 abort must set filter_aborted");
+            assert!(
+                d.line.is_empty(),
+                "aborted filter must not expose raw 3-ply PV as filtered nominal line"
+            );
             assert_eq!(
-                d.line.len(),
+                d.raw_line.len(),
                 3,
-                "aborted filter must leave raw 3-ply PV unfiltered (not silently run with 50_000 floor)"
+                "raw proof line must be preserved separately"
             );
             assert!(
                 !d.flags.surplus,
@@ -167,6 +177,10 @@ fn filter_pv_interruption_never_certifies_surplus_or_completeness() {
         other => panic!("proven mate must be preserved on filter abort, got {other:?}"),
     }
 
+    // Final-API regression check (PR #229 review #3 P0): on the 3-ply/1-ply
+    // futile-interposition position, an aborted Stage 4 filter MUST NOT return
+    // the unfiltered raw length `3` as `nominal_len` or in `LengthBreakdown`'s
+    // mudaai-excluded / composition-evaluated entries.
     let r_starved = check_composition_with_control(
         &board,
         100_000,
@@ -176,15 +190,43 @@ fn filter_pv_interruption_never_certifies_surplus_or_completeness() {
         None,
     );
     assert_eq!(r_starved.mate_status, MateStatus::ProvenMate);
-    assert!(
-        r_starved.solution.is_some(),
-        "already-proven mate must be retained"
+    let starved_sol = r_starved
+        .solution
+        .as_ref()
+        .expect("already-proven mate must be retained");
+    assert_eq!(
+        starved_sol.nominal_len, None,
+        "aborted filter must never report raw 3-ply length as nominal_len"
+    );
+    assert!(!starved_sol.nominal_filtered);
+    assert!(starved_sol.line.is_empty());
+    assert_eq!(starved_sol.raw_line.len(), 3);
+    assert_eq!(starved_sol.proven_bound_strict, 3);
+    assert_eq!(starved_sol.lengths.strict.observed, Some(3));
+    assert_eq!(starved_sol.lengths.mudaai_excluded.observed, None);
+    assert_eq!(
+        starved_sol.lengths.mudaai_excluded.claim_kind,
+        ClaimKind::Unknown
+    );
+    assert_eq!(
+        starved_sol.lengths.mudaai_excluded.certification,
+        CertificationStatus::Unknown
+    );
+    assert_eq!(starved_sol.lengths.composition_evaluated.observed, None);
+    assert_eq!(
+        starved_sol.lengths.composition_evaluated.claim_kind,
+        ClaimKind::Unknown
+    );
+    assert_eq!(
+        starved_sol.lengths.composition_evaluated.certification,
+        CertificationStatus::Unknown
     );
     assert!(
         r_starved.defects.is_empty(),
         "interrupted filter must not emit defects, got {:?}",
         r_starved.defects
     );
+    assert!(r_starved.unverified.nominal_filter_undetermined);
     assert!(r_starved.unverified.surplus_undetermined);
     assert!(r_starved.unverified.yozume_undetermined);
     assert!(r_starved.unverified.defender_uniqueness_undetermined);
@@ -204,27 +246,29 @@ fn verify_sakui_controlled_enforces_total_budget_and_stays_unknown() {
     };
 
     // 1. `total_node_budget = Some(0)` MUST NOT become unlimited: initial line
-    // verification must abort immediately with `Unknown` and <= 1 node.
+    // verification must abort immediately with `Unknown` and 0 executed nodes.
     let plan_zero = AltBudgetPlan::uniform(100_000).with_total_budget(0);
     let (rep_zero, usage_zero) =
         verify_sakui_budgeted_controlled_with_usage(&board, &line, &plan_zero, None, None);
     assert!(!rep_zero.line_valid);
     assert_eq!(rep_zero.outcome, SakuiOutcome::Unknown);
-    assert!(
-        usage_zero.total() <= 1,
-        "Some(0) total budget must not run unbounded line verification, got {usage_zero:?}"
+    assert_eq!(
+        usage_zero.total(),
+        0,
+        "Some(0) total budget must execute 0 nodes, got {usage_zero:?}"
     );
 
     // 2. Positive tiny budget smaller than line verification cost MUST NOT be
-    // inflated to MATE_MODULO_NODE_BUDGET (50,000).
+    // inflated to MATE_MODULO_NODE_BUDGET (50,000), and executed nodes must
+    // satisfy `<= 2` strictly.
     let plan_tiny = AltBudgetPlan::uniform(100_000).with_total_budget(2);
     let (rep_tiny, usage_tiny) =
         verify_sakui_budgeted_controlled_with_usage(&board, &line, &plan_tiny, None, None);
     assert!(!rep_tiny.line_valid);
     assert_eq!(rep_tiny.outcome, SakuiOutcome::Unknown);
     assert!(
-        usage_tiny.total() <= 3,
-        "positive small budget must not be inflated to 50_000, got {usage_tiny:?}"
+        usage_tiny.total() > 0 && usage_tiny.total() <= 2,
+        "positive small budget must execute within <= 2 strictly, got {usage_tiny:?}"
     );
 
     // 3. Mid-run exhaustion: budget large enough to pass line verification and
@@ -261,13 +305,11 @@ fn verify_sakui_controlled_enforces_total_budget_and_stays_unknown() {
         usage.nominal_remaining_nodes > 0,
         "nominal_remaining consumption must be observed"
     );
-    // Each sub-call (`Control::step` / `Ctx::step`) stops at most 1 step past
-    // its remaining budget, so total consumption across all sub-stages stays
-    // tightly bounded by `total_cap` (+ tiny step granularity), nowhere near
-    // the old `+2_000` / `50_000` inflation.
+    // Counting contract (executed nodes only, excluding rejected over-budget
+    // probes): total Stage 5 consumption must satisfy `<= total_cap` strictly.
     assert!(
-        usage.total() <= total_cap + 16,
-        "total Stage 5 nodes ({usage:?}, total={}) must stay within shared total_node_budget={total_cap}",
+        usage.total() <= total_cap,
+        "total Stage 5 executed nodes ({usage:?}, total={}) must be <= total_node_budget={total_cap}",
         usage.total()
     );
 }
@@ -324,8 +366,8 @@ fn defender_fails_modulo_charging_bounds_interposition_heavy_node() {
         "ply 1 must be marked undecided when modulo budget exhausts"
     );
     assert!(
-        usage.total() <= total_cap + 8,
-        "total Stage 5 usage including modulo charging must respect total_cap={total_cap}, got {usage:?}"
+        usage.total() <= total_cap,
+        "total Stage 5 executed usage including modulo charging must be <= total_cap={total_cap}, got {usage:?}"
     );
 }
 
@@ -349,9 +391,10 @@ fn analyze_line_controlled_respects_total_budget_stop_and_deadline() {
         defender_uniqueness(&a_zero),
         DefenderUniqueness::Undetermined
     );
-    assert!(
-        u_zero.total() <= 1,
-        "Some(0) total_budget must not run unbounded line verification, got {u_zero:?}"
+    assert_eq!(
+        u_zero.total(),
+        0,
+        "Some(0) total_budget must execute 0 nodes, got {u_zero:?}"
     );
 
     // 2. Positive small budget that passes line verification and exhausts
@@ -370,9 +413,10 @@ fn analyze_line_controlled_respects_total_budget_stop_and_deadline() {
         DefenderUniqueness::Undetermined,
         "mid-run exhaustion must leave defender_uniqueness Undetermined"
     );
+    // Counting contract (executed nodes only): strictly `<= total_cap`.
     assert!(
-        u_mid.total() <= total_cap + 16,
-        "total Stage 6 usage ({u_mid:?}, total={}) must respect shared total_budget={total_cap}",
+        u_mid.total() <= total_cap,
+        "total Stage 6 executed usage ({u_mid:?}, total={}) must be <= total_budget={total_cap}",
         u_mid.total()
     );
 
@@ -475,14 +519,15 @@ fn evaluate_unbounded_check_candidate_controlled_exits_early_on_unknown_and_resp
     assert_eq!(b_stop, ProofBound::unknown());
     assert_eq!(ctl_stop.nodes_used(), 0);
 
-    // Tiny total budget: stops on the first Unknown evasion and charges nodes
-    // back to the shared Control instead of spawning unbounded fresh solvers.
+    // Tiny total budget: stops on the first Unknown evasion and charges
+    // executed nodes (clamped to `per_evasion_budget = 10`, excluding the +1
+    // rejected over-budget probe) back to the shared Control.
     let mut ctl_tiny = Control::new(None, None, Some(20));
     let b_tiny = evaluate_unbounded_check_candidate_controlled(&board, mv, 10, &mut ctl_tiny, None);
     assert_eq!(b_tiny, ProofBound::unknown());
     assert!(
-        ctl_tiny.nodes_used() <= 100,
-        "shared Control must stay bounded after early exit on Unknown, got {}",
+        ctl_tiny.nodes_used() > 0 && ctl_tiny.nodes_used() <= 10,
+        "early exit on Unknown must charge executed nodes in 1..=10, got {}",
         ctl_tiny.nodes_used()
     );
 }
@@ -494,8 +539,9 @@ fn stage7_yozume_enforces_shared_budget_across_states_and_propagates_undetermine
     // `p_star_complete = true` and a tight shared budget `alt_budget = 40`.
     // Verifies:
     // 1. Multiple attacker states are inspected under a single shared budget.
-    // 2. Total node consumption across ALL states and ALL candidates stays
-    //    bounded by the shared budget.
+    // 2. Actual search consumption occurs (`nodes_used > 0`) AND total
+    //    executed nodes across ALL states and ALL candidates strictly satisfy
+    //    `nodes_used <= shared_budget` (zero slack).
     // 3. Exhausted candidates propagate into `unknown_non_final_states > 0`
     //    and `yozume.is_undetermined_under(line.len(), UniquenessPolicy::R0) == true`.
     let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
@@ -514,8 +560,12 @@ fn stage7_yozume_enforces_shared_budget_across_states_and_propagates_undetermine
         yozume.checked_attacker_states
     );
     assert!(
-        nodes_used <= shared_budget + 80,
-        "shared Stage 7 budget must cap total nodes across all states/candidates, got {nodes_used}"
+        nodes_used > 0,
+        "Stage 7 test must prove actual search consumption occurred"
+    );
+    assert!(
+        nodes_used <= shared_budget,
+        "shared Stage 7 budget must strictly cap executed nodes across all states/candidates: {nodes_used} > {shared_budget}"
     );
     assert!(
         yozume.unknown_non_final_states > 0 && yozume.unknown_candidates > 0,
@@ -595,4 +645,66 @@ fn check_composition_with_control_propagates_stop_deadline_and_midrun_exhaustion
         }
         other => panic!("expected Derived with Unknown completeness, got {other:?}"),
     }
+}
+
+#[test]
+fn check_composition_shares_alt_budget_cumulatively_across_stages_4_to_7() {
+    // Cross-stage final-API regression test (PR #229 review #3 P1-3 Option A):
+    // Verify through `check_composition_with_control_and_usage` on the 11-ply
+    // corridor position that:
+    // 1. Stages 4–7 share `alt_budget` cumulatively so
+    //    `stage4 + stage5 + stage6 + stage7 <= alt_budget` strictly.
+    // 2. Anti-starvation caps Stage 5 at `<= alt_budget / 4` (and Stage 7 at
+    //    `remaining / 3`) so Stages 6 and 7 both receive and consume budget.
+    // 3. Mid-run exhaustion across Stages 4–7 preserves `MateStatus::ProvenMate`,
+    //    never fabricates defects, and stays `Completeness::Unknown`.
+    let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
+    let shared_alt_budget = 200u64;
+    let (res, usage) = check_composition_with_control_and_usage(
+        &board,
+        200_000,
+        shared_alt_budget,
+        &ConventionRuleset::DEFAULT,
+        None,
+        None,
+    );
+    assert_eq!(res.mate_status, MateStatus::ProvenMate);
+    assert!(res.solution.is_some());
+    assert!(
+        usage.stage4_filter_nodes > 0,
+        "Stage 4 filter must consume nodes: {usage:?}"
+    );
+    assert!(
+        usage.stage5_verify_sakui_nodes > 0,
+        "Stage 5 verify_sakui must consume nodes: {usage:?}"
+    );
+    assert!(
+        usage.stage5_verify_sakui_nodes <= shared_alt_budget / 4,
+        "Stage 5 anti-starvation cap must hold (<= {}): {usage:?}",
+        shared_alt_budget / 4
+    );
+    assert!(
+        usage.stage6_analyze_line_nodes > 0,
+        "Stage 6 analyze_line must receive budget and consume nodes: {usage:?}"
+    );
+    assert!(
+        usage.stage7_yozume_nodes > 0,
+        "Stage 7 yozume must receive budget and consume nodes: {usage:?}"
+    );
+    assert!(
+        usage.total() <= shared_alt_budget,
+        "cumulative Stages 4–7 executed nodes ({usage:?}, total={}) must be <= alt_budget={shared_alt_budget}",
+        usage.total()
+    );
+    assert!(
+        res.defects.is_empty(),
+        "mid-run exhaustion must not fabricate defects: {:?}",
+        res.defects
+    );
+    assert_eq!(res.completeness, Completeness::Unknown);
+    assert!(
+        res.unverified.yozume_undetermined || res.unverified.surplus_undetermined,
+        "mid-run exhaustion must surface unverified flags: {:?}",
+        res.unverified
+    );
 }
