@@ -12,12 +12,13 @@ use rust_tsume::analysis_mode::{
     aggregate_child_evidences_for_parent, aggregate_work_completeness,
     aggregate_work_completeness_for_work, evidence_satisfies_completeness_gate,
     import_legacy_branch_cache_tsv, is_l6_complete_record, verify_sound_pruning_proof,
-    AnalysisRecordV2, CacheAssumptions, CacheBoardKey, CheckItemJudgment, CheckItemKind,
-    CheckScope, CompletenessVerdict, EvidenceArtifact, EvidenceKind, EvidenceRef,
+    AnalysisRecordV2, BranchJudgment, BranchProposition, BudgetUsage, CacheAssumptions,
+    CacheBoardKey, CheckItemJudgment, CheckItemKind, CheckScope, CompletenessVerdict,
+    ComposedLengthBounds, DefectKind, EvidenceArtifact, EvidenceKind, EvidenceRef,
     FastAnalysisConfig, FastExactBranchPolicy, FastSessionCache, ModeConfig, OmissionKind,
     ProofCache, ProofCacheKey, ProofCacheProposition, PropositionVerdict, ProvenanceStamp,
     RecordedAnalysisMode, RigorousAnalysisConfig, SearchIncompleteCause, SoundPruningProof,
-    StructuredUndecidedItem, UndeterminedReason, UndeterminedSummary,
+    StructuredUndecidedItem, UndeterminedInfo, UndeterminedReason, UndeterminedSummary,
 };
 use rust_tsume::board::{Board, Move};
 use rust_tsume::control::Control;
@@ -1364,3 +1365,488 @@ const Z034_STAGE3_V1_RECORD: &str = r#"{
   "causal_claims": [],
   "undecided": []
 }"#;
+
+#[test]
+fn t12_p0_1_public_aggregation_rejects_missing_tail_ply_and_convention_checks() {
+    let (_b, _l, base) = proven_complete_3ply_fixture();
+    let rs = ruleset_resolved();
+
+    // Baseline work-aware aggregation on complete 3-ply fixture succeeds.
+    let base_agg = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        3,
+        &rs,
+        &base.check_items,
+        &[],
+    );
+    assert_eq!(base_agg.completeness, CompletenessVerdict::ProvenComplete);
+    assert!(base_agg.completeness_claimable);
+
+    // (a) Remove tail ply (Ply(3)) from a valid 3-ply check set.
+    let mut without_tail = base.check_items.clone();
+    without_tail.retain(|it| it.scope != CheckScope::Ply(3));
+
+    let agg_ctx_free_tail =
+        aggregate_work_completeness(RecordedAnalysisMode::Rigorous, &without_tail, &[]);
+    assert_eq!(
+        agg_ctx_free_tail.completeness,
+        CompletenessVerdict::Indeterminate,
+        "aggregate_work_completeness must never claim completeness when tail ply is removed"
+    );
+    assert!(!agg_ctx_free_tail.completeness_claimable);
+
+    let agg_work_tail = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        3,
+        &rs,
+        &without_tail,
+        &[],
+    );
+    assert_eq!(
+        agg_work_tail.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!agg_work_tail.completeness_claimable);
+
+    // (b) Even with all 3-ply items present, aggregate_work_completeness without
+    //     line_len & ruleset must NEVER claim ProvenComplete in Rigorous mode.
+    let agg_ctx_free_full =
+        aggregate_work_completeness(RecordedAnalysisMode::Rigorous, &base.check_items, &[]);
+    assert_eq!(
+        agg_ctx_free_full.completeness,
+        CompletenessVerdict::Indeterminate,
+        "aggregate_work_completeness lacks line_len and ruleset so it must never return ProvenComplete"
+    );
+    assert!(!agg_ctx_free_full.completeness_claimable);
+    assert!(agg_ctx_free_full
+        .undetermined
+        .iter()
+        .any(|u| u.scope == "missing_work_context:line_len_and_ruleset" && u.blocks_completeness));
+
+    // Kleene 3-valued logic: confirmed defect still yields ProvenIncomplete even without work context.
+    let mut with_defect = base.check_items.clone();
+    let defect_ev = EvidenceRef {
+        kind: EvidenceKind::CoveringProofDag,
+        independently_verified: true,
+        artifact: EvidenceArtifact::Counterexample {
+            defect: DefectKind::SideSolution,
+            ply: Some(1),
+            mv_usi: Some("G*5b".to_string()),
+            witness_line_usi: Some(vec!["G*5b".to_string()]),
+            composed_bound: Some(1),
+        },
+        provenance: ProvenanceStamp::current(&rs),
+    };
+    with_defect[3].defect_verdict = Some(PropositionVerdict::ConfirmedPresent {
+        evidence: defect_ev,
+    });
+    let agg_defect = aggregate_work_completeness(RecordedAnalysisMode::Rigorous, &with_defect, &[]);
+    assert_eq!(
+        agg_defect.completeness,
+        CompletenessVerdict::ProvenIncomplete
+    );
+    assert!(!agg_defect.completeness_claimable);
+
+    // (c) Omit ruleset-derived required convention checks.
+    let mut var_len_rs = rs;
+    var_len_rs.variable_length_defence = VariableLengthPolicy::Defect;
+    assert_eq!(
+        aggregate_work_completeness(RecordedAnalysisMode::Rigorous, &base.check_items, &[])
+            .completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    let agg_missing_varlen = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        3,
+        &var_len_rs,
+        &base.check_items,
+        &[],
+    );
+    assert_eq!(
+        agg_missing_varlen.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!agg_missing_varlen.completeness_claimable);
+
+    let mut same_len_rs = rs;
+    same_len_rs.same_length_surplus_hand = SameLengthSurplusPolicy::Defect;
+    assert_eq!(
+        aggregate_work_completeness(RecordedAnalysisMode::Rigorous, &base.check_items, &[])
+            .completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    let agg_missing_samelen = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        3,
+        &same_len_rs,
+        &base.check_items,
+        &[],
+    );
+    assert_eq!(
+        agg_missing_samelen.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!agg_missing_samelen.completeness_claimable);
+
+    // Empty line_len (0) in Rigorous mode must also return Indeterminate.
+    let agg_zero_len = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        0,
+        &rs,
+        &base.check_items,
+        &[],
+    );
+    assert_eq!(
+        agg_zero_len.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!agg_zero_len.completeness_claimable);
+
+    // (d) Duplicate required item where one copy has required_for_completeness=false.
+    let mut demoted_dup = base.check_items.clone();
+    let mut extra_demoted = demoted_dup[0].clone();
+    extra_demoted.required_for_completeness = false;
+    demoted_dup.push(extra_demoted);
+    let agg_demoted = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        3,
+        &rs,
+        &demoted_dup,
+        &[],
+    );
+    assert_eq!(agg_demoted.completeness, CompletenessVerdict::Indeterminate);
+    assert!(!agg_demoted.completeness_claimable);
+}
+
+#[test]
+fn t13_p0_2_aggregation_rejects_unverified_and_contradictory_blocking_branches() {
+    let (_b, _l, base) = proven_complete_3ply_fixture();
+    let rs = ruleset_resolved();
+    let prov = ProvenanceStamp::current(&rs);
+
+    let op_ev = EvidenceRef {
+        kind: EvidenceKind::OperationalDeciderComplete,
+        independently_verified: false,
+        artifact: EvidenceArtifact::DeciderSummary {
+            ply: Some(1),
+            checked_count: 1,
+            decider_mode: "operational_only".to_string(),
+        },
+        provenance: prov.clone(),
+    };
+
+    // (a) Gate-passing parent ConfirmedAbsent + operational-only blocking branch ConfirmedAbsent
+    //     on AttackerUniqueness (Ply(1)).
+    let mut rec_op_att = base.clone();
+    let ply1_att = rec_op_att
+        .check_items
+        .iter_mut()
+        .find(|it| it.kind == CheckItemKind::AttackerUniqueness && it.scope == CheckScope::Ply(1))
+        .expect("Ply(1) AttackerUniqueness present");
+    assert!(matches!(
+        ply1_att.defect_verdict,
+        Some(PropositionVerdict::ConfirmedAbsent { ref evidence })
+            if evidence_satisfies_completeness_gate(evidence)
+    ));
+    ply1_att.branch_judgments.push(BranchJudgment {
+        ply: 1,
+        defender: false,
+        alternative_usi: "G*5b".to_string(),
+        proposition: BranchProposition::AttackerAltMatesWithin {
+            nominal_remaining: 3,
+        },
+        verdict: PropositionVerdict::ConfirmedAbsent {
+            evidence: op_ev.clone(),
+        },
+        composed_length_bounds: ComposedLengthBounds::default(),
+        usage: BudgetUsage::default(),
+    });
+
+    let agg_work_op_att = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        3,
+        &rs,
+        &rec_op_att.check_items,
+        &[],
+    );
+    assert_eq!(
+        agg_work_op_att.completeness,
+        CompletenessVerdict::Indeterminate,
+        "operational-only blocking branch must prevent ProvenComplete even when parent passed gate"
+    );
+    assert!(!agg_work_op_att.completeness_claimable);
+    assert!(agg_work_op_att.undetermined.iter().any(|u| {
+        u.blocks_completeness
+            && matches!(
+                u.reason,
+                UndeterminedReason::IndependentVerificationPending {
+                    backing_kind: EvidenceKind::OperationalDeciderComplete,
+                    ..
+                }
+            )
+    }));
+    assert_eq!(
+        aggregate_work_completeness(RecordedAnalysisMode::Rigorous, &rec_op_att.check_items, &[])
+            .completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    // 3-way parity: forged ProvenComplete record is rejected by validate() and Python.
+    assert!(rec_op_att.validate().is_err());
+    assert!(validate_with_python(&rec_op_att.to_json()).is_err());
+
+    // Also test operational-only blocking branch on DefenderCompleteness (Ply(2)).
+    let mut rec_op_def = base.clone();
+    let ply2_def = rec_op_def
+        .check_items
+        .iter_mut()
+        .find(|it| it.kind == CheckItemKind::DefenderCompleteness && it.scope == CheckScope::Ply(2))
+        .expect("Ply(2) DefenderCompleteness present");
+    ply2_def.branch_judgments.push(BranchJudgment {
+        ply: 2,
+        defender: true,
+        alternative_usi: "4a5b".to_string(),
+        proposition: BranchProposition::DefenderAltExceedsOrEscapes { chosen_total: 2 },
+        verdict: PropositionVerdict::ConfirmedAbsent { evidence: op_ev },
+        composed_length_bounds: ComposedLengthBounds::default(),
+        usage: BudgetUsage::default(),
+    });
+    let agg_work_op_def = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        3,
+        &rs,
+        &rec_op_def.check_items,
+        &[],
+    );
+    assert_eq!(
+        agg_work_op_def.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!agg_work_op_def.completeness_claimable);
+    assert!(rec_op_def.validate().is_err());
+    assert!(validate_with_python(&rec_op_def.to_json()).is_err());
+
+    // (b) Gate-passing parent ConfirmedAbsent + ConfirmedPresent blocking branch.
+    let mut rec_present = base.clone();
+    let ply1_att = rec_present
+        .check_items
+        .iter_mut()
+        .find(|it| it.kind == CheckItemKind::AttackerUniqueness && it.scope == CheckScope::Ply(1))
+        .unwrap();
+    ply1_att.branch_judgments.push(BranchJudgment {
+        ply: 1,
+        defender: false,
+        alternative_usi: "G*5b".to_string(),
+        proposition: BranchProposition::AttackerAltMatesWithin {
+            nominal_remaining: 3,
+        },
+        verdict: PropositionVerdict::ConfirmedPresent {
+            evidence: EvidenceRef {
+                kind: EvidenceKind::CoveringProofDag,
+                independently_verified: true,
+                artifact: EvidenceArtifact::Counterexample {
+                    defect: DefectKind::SideSolution,
+                    ply: Some(1),
+                    mv_usi: Some("G*5b".to_string()),
+                    witness_line_usi: Some(vec!["G*5b".to_string()]),
+                    composed_bound: Some(1),
+                },
+                provenance: prov,
+            },
+        },
+        composed_length_bounds: ComposedLengthBounds::default(),
+        usage: BudgetUsage::default(),
+    });
+    let agg_present = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        3,
+        &rs,
+        &rec_present.check_items,
+        &[],
+    );
+    assert_eq!(
+        agg_present.completeness,
+        CompletenessVerdict::Indeterminate,
+        "ConfirmedPresent blocking branch contradicting non-defect parent must not yield ProvenComplete"
+    );
+    assert!(!agg_present.completeness_claimable);
+    assert!(agg_present.undetermined.iter().any(|u| {
+        u.blocks_completeness
+            && matches!(
+                u.reason,
+                UndeterminedReason::SearchIncomplete {
+                    cause: SearchIncompleteCause::FilterCountMismatch
+                }
+            )
+    }));
+    assert_eq!(
+        aggregate_work_completeness(
+            RecordedAnalysisMode::Rigorous,
+            &rec_present.check_items,
+            &[]
+        )
+        .completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(rec_present.validate().is_err());
+    assert!(validate_with_python(&rec_present.to_json()).is_err());
+
+    // (c) Disallowed proposition inside AttackerUniqueness rejected across all 3 paths.
+    let mut rec_mismatch = base.clone();
+    let verified_ev = rec_mismatch
+        .check_items
+        .iter()
+        .find(|it| it.kind == CheckItemKind::ValidInit)
+        .unwrap()
+        .defect_verdict
+        .as_ref()
+        .and_then(|v| match v {
+            PropositionVerdict::ConfirmedAbsent { evidence } => Some(evidence.clone()),
+            _ => None,
+        })
+        .unwrap();
+    rec_mismatch
+        .check_items
+        .iter_mut()
+        .find(|it| it.kind == CheckItemKind::AttackerUniqueness && it.scope == CheckScope::Ply(1))
+        .unwrap()
+        .branch_judgments
+        .push(BranchJudgment {
+            ply: 1,
+            defender: false,
+            alternative_usi: "G*5b".to_string(),
+            proposition: BranchProposition::DefenderAltEqualLength { chosen_total: 2 },
+            verdict: PropositionVerdict::ConfirmedAbsent {
+                evidence: verified_ev,
+            },
+            composed_length_bounds: ComposedLengthBounds::default(),
+            usage: BudgetUsage::default(),
+        });
+    assert_eq!(
+        aggregate_work_completeness_for_work(
+            RecordedAnalysisMode::Rigorous,
+            3,
+            &rs,
+            &rec_mismatch.check_items,
+            &[],
+        )
+        .completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(rec_mismatch.validate().is_err());
+    assert!(validate_with_python(&rec_mismatch.to_json()).is_err());
+}
+
+#[test]
+fn t14_p1_1_python_validator_rejects_missing_unknown_and_mismatched_branch_proposition() {
+    let (_b, _l, mut base) = proven_complete_3ply_fixture();
+    let rs = ruleset_resolved();
+    let prov = ProvenanceStamp::current(&rs);
+    let base_json = base.to_json();
+    validate_with_python(&base_json).expect("baseline passes python validator");
+
+    assert!(
+        base_json.contains("\"proposition\": \"defender_alt_exceeds_or_escapes\""),
+        "fixture must contain a blocking DefenderCompleteness branch"
+    );
+
+    // (a1) Delete "proposition" key from a blocking DefenderCompleteness branch in ProvenComplete JSON.
+    let missing_prop_json = base_json.replacen(
+        "\"proposition\": \"defender_alt_exceeds_or_escapes\", ",
+        "",
+        1,
+    );
+    assert_ne!(missing_prop_json, base_json);
+    assert!(
+        validate_with_python(&missing_prop_json).is_err(),
+        "Python validator must reject missing branch proposition"
+    );
+
+    // (b1) Replace "proposition" with an unknown string on ConfirmedAbsent branch.
+    let unknown_prop_json = base_json.replacen(
+        "\"proposition\": \"defender_alt_exceeds_or_escapes\"",
+        "\"proposition\": \"unknown_blocking_prop\"",
+        1,
+    );
+    assert!(
+        validate_with_python(&unknown_prop_json).is_err(),
+        "Python validator must reject unknown branch proposition string"
+    );
+
+    // (c) Replace blocking proposition with valid-enum-but-wrong-kind proposition
+    //     ("defender_alt_equal_length" inside defender_completeness).
+    let wrong_kind_prop_json = base_json.replacen(
+        "\"proposition\": \"defender_alt_exceeds_or_escapes\"",
+        "\"proposition\": \"defender_alt_equal_length\"",
+        1,
+    );
+    assert!(
+        validate_with_python(&wrong_kind_prop_json).is_err(),
+        "Python validator must reject proposition invalid for defender_completeness"
+    );
+
+    // (a2/b2) Attach an Undetermined blocking branch and confirm deleting or
+    //         replacing its proposition with an unknown string is STILL rejected
+    //         even when undetermined verdict would otherwise bypass a known-only check.
+    base.check_items
+        .iter_mut()
+        .find(|it| it.kind == CheckItemKind::DefenderCompleteness && it.scope == CheckScope::Ply(2))
+        .unwrap()
+        .branch_judgments
+        .push(BranchJudgment {
+            ply: 2,
+            defender: true,
+            alternative_usi: "4a5b".to_string(),
+            proposition: BranchProposition::DefenderAltExceedsOrEscapes { chosen_total: 2 },
+            verdict: PropositionVerdict::Undetermined(UndeterminedInfo {
+                reason: UndeterminedReason::SearchIncomplete {
+                    cause: SearchIncompleteCause::SolverReturnedUnknown,
+                },
+                partial_lower_bound: None,
+                partial_upper_bound: None,
+                detail: "undetermined blocking branch".to_string(),
+            }),
+            composed_length_bounds: ComposedLengthBounds::default(),
+            usage: BudgetUsage::default(),
+        });
+    // Also verify operational-backed branch with unknown proposition in Indeterminate record is rejected.
+    let mut indet = base.clone();
+    indet.completeness = CompletenessVerdict::Indeterminate;
+    indet.completeness_claimable = false;
+    indet.undetermined.push(StructuredUndecidedItem {
+        ply: Some(2),
+        alternative_usi: Some("4a5b".to_string()),
+        scope: "defender_completeness:defender_alt_exceeds_or_escapes".to_string(),
+        reason: UndeterminedReason::SearchIncomplete {
+            cause: SearchIncompleteCause::SolverReturnedUnknown,
+        },
+        partial_lower_bound: None,
+        partial_upper_bound: None,
+        detail: "undetermined blocking branch".to_string(),
+        blocks_completeness: true,
+    });
+    indet.undetermined_summary = UndeterminedSummary::from_items(&indet.undetermined);
+    indet.validate().expect("consistent indeterminate base");
+    let indet_json = indet.to_json();
+    validate_with_python(&indet_json).expect("consistent indeterminate passes python validator");
+
+    let indet_missing_prop = indet_json.replacen(
+        "\"proposition\": \"defender_alt_exceeds_or_escapes\", ",
+        "",
+        1,
+    );
+    assert!(
+        validate_with_python(&indet_missing_prop).is_err(),
+        "Python validator must reject missing proposition even on Indeterminate records"
+    );
+
+    let indet_unknown_prop = indet_json.replacen(
+        "\"proposition\": \"defender_alt_exceeds_or_escapes\"",
+        "\"proposition\": \"nonexistent_proposition\"",
+        1,
+    );
+    assert!(
+        validate_with_python(&indet_unknown_prop).is_err(),
+        "Python validator must reject unknown proposition even on Indeterminate records"
+    );
+    let _ = prov;
+}

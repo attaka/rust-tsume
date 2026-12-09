@@ -51,6 +51,42 @@ FAST_OMISSION_KINDS_V2 = {
     "fast_exact_branch_capped",
     "fast_alternative_cutoff",
 }
+CHECK_ITEM_KINDS_V2 = {
+    "valid_init",
+    "composed_line_validity",
+    "attacker_uniqueness",
+    "defender_completeness",
+    "defender_equal_length_variation",
+    "mainline_surplus_hand",
+    "convention_extra_same_length_surplus",
+    "convention_extra_variable_length",
+    "branch_composed_length_measurement",
+}
+BRANCH_PROPOSITIONS_V2 = {
+    "attacker_alt_mates_within",
+    "defender_alt_exceeds_or_escapes",
+    "defender_alt_equal_length",
+    "defender_alt_exact_composed_length",
+    "defender_alt_futile_interposition",
+}
+BLOCKING_BRANCH_PROPOSITIONS_V2 = {
+    "attacker_alt_mates_within",
+    "defender_alt_exceeds_or_escapes",
+}
+ALLOWED_PROPOSITIONS_BY_ITEM_KIND_V2 = {
+    "valid_init": set(),
+    "composed_line_validity": set(),
+    "attacker_uniqueness": {"attacker_alt_mates_within"},
+    "defender_completeness": {"defender_alt_exceeds_or_escapes"},
+    "defender_equal_length_variation": {
+        "defender_alt_equal_length",
+        "defender_alt_futile_interposition",
+    },
+    "mainline_surplus_hand": set(),
+    "convention_extra_same_length_surplus": set(),
+    "convention_extra_variable_length": set(),
+    "branch_composed_length_measurement": {"defender_alt_exact_composed_length"},
+}
 
 
 def is_int(v):
@@ -224,6 +260,11 @@ def check_record_v2(rec):
             if not isinstance(it, dict):
                 errs.append(f"{where} is not an object")
                 continue
+            item_kind = it.get("kind")
+            if item_kind not in CHECK_ITEM_KINDS_V2:
+                errs.append(f"{where}.kind invalid: {item_kind!r}")
+            if it.get("scope") not in ("work", "ply"):
+                errs.append(f"{where}.scope invalid: {it.get('scope')!r}")
             if not isinstance(it.get("required_for_completeness"), bool):
                 errs.append(f"{where}.required_for_completeness must be boolean")
             check_verdict_v2(it.get("detection"), f"{where}.detection", errs)
@@ -240,6 +281,18 @@ def check_record_v2(rec):
                         continue
                     if not isinstance(bj.get("alternative"), str) or not bj["alternative"].strip():
                         errs.append(f"{bwhere}.alternative must be non-empty")
+                    prop = bj.get("proposition")
+                    if not isinstance(prop, str) or prop not in BRANCH_PROPOSITIONS_V2:
+                        errs.append(
+                            f"{bwhere}.proposition must be a known branch proposition: {prop!r}"
+                        )
+                    elif (
+                        item_kind in ALLOWED_PROPOSITIONS_BY_ITEM_KIND_V2
+                        and prop not in ALLOWED_PROPOSITIONS_BY_ITEM_KIND_V2[item_kind]
+                    ):
+                        errs.append(
+                            f"{bwhere}.proposition '{prop}' is not allowed for check_item kind '{item_kind}'"
+                        )
                     check_verdict_v2(bj.get("verdict"), f"{bwhere}.verdict", errs)
 
     und = rec["undetermined"]
@@ -390,13 +443,20 @@ def check_record_v2(rec):
                         )
                 bjs = it.get("branch_judgments")
                 if isinstance(bjs, list):
+                    allowed_props = ALLOWED_PROPOSITIONS_BY_ITEM_KIND_V2.get(
+                        it.get("kind"), set()
+                    )
                     for bidx, bj in enumerate(bjs):
                         if not isinstance(bj, dict):
                             continue
-                        if bj.get("proposition") in (
-                            "attacker_alt_mates_within",
-                            "defender_alt_exceeds_or_escapes",
-                        ):
+                        prop = bj.get("proposition")
+                        if prop not in BRANCH_PROPOSITIONS_V2 or prop not in allowed_props:
+                            errs.append(
+                                f"proven_complete check_items[{idx}]."
+                                f"branch_judgments[{bidx}] has invalid proposition {prop!r}"
+                            )
+                            continue
+                        if prop in BLOCKING_BRANCH_PROPOSITIONS_V2:
                             bv = bj.get("verdict")
                             if not isinstance(bv, dict) or bv.get("state") != "confirmed_absent":
                                 errs.append(

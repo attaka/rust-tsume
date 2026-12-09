@@ -969,6 +969,43 @@ where
     }
 }
 
+/// Returns true iff `prop` is a completeness-blocking branch proposition.
+pub const fn is_blocking_branch_proposition(prop: BranchProposition) -> bool {
+    matches!(
+        prop,
+        BranchProposition::AttackerAltMatesWithin { .. }
+            | BranchProposition::DefenderAltExceedsOrEscapes { .. }
+    )
+}
+
+/// Returns true iff `prop` is structurally valid for `kind`.
+pub const fn is_branch_proposition_allowed_for_item(
+    kind: CheckItemKind,
+    prop: BranchProposition,
+) -> bool {
+    match kind {
+        CheckItemKind::AttackerUniqueness => {
+            matches!(prop, BranchProposition::AttackerAltMatesWithin { .. })
+        }
+        CheckItemKind::DefenderCompleteness => {
+            matches!(prop, BranchProposition::DefenderAltExceedsOrEscapes { .. })
+        }
+        CheckItemKind::DefenderEqualLengthVariation => matches!(
+            prop,
+            BranchProposition::DefenderAltEqualLength { .. }
+                | BranchProposition::DefenderAltFutileInterposition
+        ),
+        CheckItemKind::BranchComposedLengthMeasurement => {
+            matches!(prop, BranchProposition::DefenderAltExactComposedLength)
+        }
+        CheckItemKind::ValidInit
+        | CheckItemKind::ComposedLineValidity
+        | CheckItemKind::MainlineSurplusHand
+        | CheckItemKind::ConventionExtraSameLengthSurplus
+        | CheckItemKind::ConventionExtraVariableLength => false,
+    }
+}
+
 /// Enumerate the mandatory `(CheckItemKind, CheckScope)` slots required to
 /// claim `ProvenComplete` for a composed line of length `line_len` under
 /// `ruleset`.
@@ -1055,22 +1092,39 @@ fn scope_ply(scope: CheckScope) -> Option<usize> {
 }
 
 /// Aggregate Tier 2 check items and Tier 1 branch judgments into Tier 3 work
-/// completeness, enforcing:
+/// completeness without work-level `line_len` or `ruleset` context.
+///
+/// Enforces:
 /// 1. Any confirmed required defect => `ProvenIncomplete`, while preserving all
 ///    remaining undetermined items (Kleene 3-valued conjunction).
 /// 2. `Fast` mode => NEVER `ProvenComplete` and NEVER `completeness_claimable`.
 /// 3. `LegacyUnknown` => NEVER `ProvenComplete` and NEVER `completeness_claimable`.
-/// 4. `Rigorous` => `ProvenComplete` (`completeness_claimable = true`) ONLY when
-///    all mandatory check items are present with `required_for_completeness = true`,
-///    zero required defects, and zero blocking undetermined items (including D4
-///    gate checks via [`evidence_satisfies_completeness_gate`]).
+/// 4. `Rigorous` without `line_len` and `ruleset` => NEVER `ProvenComplete` and
+///    NEVER `completeness_claimable` because tail-ply and ruleset-derived
+///    mandatory checks cannot be verified. Callers that can supply full work
+///    context must call [`aggregate_work_completeness_for_work`].
 pub fn aggregate_work_completeness(
     mode: RecordedAnalysisMode,
     check_items: &[CheckItemJudgment],
     extra_undetermined: &[StructuredUndecidedItem],
 ) -> CompletenessAggregation {
     let required = baseline_required_completeness_checks(check_items);
-    aggregate_work_completeness_with_required(mode, &required, check_items, extra_undetermined)
+    let mut extras = extra_undetermined.to_vec();
+    if mode == RecordedAnalysisMode::Rigorous {
+        extras.push(StructuredUndecidedItem {
+            ply: None,
+            alternative_usi: None,
+            scope: "missing_work_context:line_len_and_ruleset".to_string(),
+            reason: UndeterminedReason::SearchIncomplete {
+                cause: SearchIncompleteCause::SolverReturnedUnknown,
+            },
+            partial_lower_bound: None,
+            partial_upper_bound: None,
+            detail: "completeness cannot be claimed without composed line length and convention ruleset; use aggregate_work_completeness_for_work".to_string(),
+            blocks_completeness: true,
+        });
+    }
+    aggregate_work_completeness_with_required(mode, &required, check_items, &extras)
 }
 
 /// Work-aware completeness aggregation that verifies the exact mandatory check
@@ -1082,7 +1136,11 @@ pub fn aggregate_work_completeness_for_work(
     check_items: &[CheckItemJudgment],
     extra_undetermined: &[StructuredUndecidedItem],
 ) -> CompletenessAggregation {
-    let required = required_completeness_checks(line_len, ruleset);
+    let required = if line_len == 0 {
+        Vec::new()
+    } else {
+        required_completeness_checks(line_len, ruleset)
+    };
     aggregate_work_completeness_with_required(mode, &required, check_items, extra_undetermined)
 }
 
@@ -1110,36 +1168,105 @@ fn aggregate_work_completeness_with_required(
         let ply = scope_ply(item.scope);
         let scope_name = item.kind.as_str().to_string();
 
-        // Collect branch-level omissions and undetermined records.
+        // Collect branch-level omissions, undetermined records, and completeness
+        // gate / contradiction checks (aligned with AnalysisRecordV2::validate).
         for bj in &item.branch_judgments {
-            if let PropositionVerdict::Undetermined(info) = &bj.verdict {
-                if let UndeterminedReason::EnumerationOmitted { omission_kind } = info.reason {
-                    omitted_entries.push(OmittedEntry {
-                        ply: Some(bj.ply),
-                        alternative_usi: Some(bj.alternative_usi.clone()),
-                        omission_kind,
-                    });
-                }
-                let blocks = item.required_for_completeness
-                    && matches!(
-                        bj.proposition,
-                        BranchProposition::AttackerAltMatesWithin { .. }
-                            | BranchProposition::DefenderAltExceedsOrEscapes { .. }
-                    );
+            if !is_branch_proposition_allowed_for_item(item.kind, bj.proposition) {
                 undetermined.push(StructuredUndecidedItem {
                     ply: Some(bj.ply),
                     alternative_usi: Some(bj.alternative_usi.clone()),
                     scope: format!("{}:{}", item.kind.as_str(), bj.proposition.kind_str()),
-                    reason: info.reason.clone(),
-                    partial_lower_bound: info
-                        .partial_lower_bound
-                        .or(bj.composed_length_bounds.lower),
-                    partial_upper_bound: info
-                        .partial_upper_bound
-                        .or(bj.composed_length_bounds.upper),
-                    detail: info.detail.clone(),
-                    blocks_completeness: blocks,
+                    reason: UndeterminedReason::SearchIncomplete {
+                        cause: SearchIncompleteCause::FilterCountMismatch,
+                    },
+                    partial_lower_bound: bj.composed_length_bounds.lower,
+                    partial_upper_bound: bj.composed_length_bounds.upper,
+                    detail: format!(
+                        "branch proposition {} is not valid for check item {}",
+                        bj.proposition.kind_str(),
+                        item.kind.as_str()
+                    ),
+                    blocks_completeness: true,
                 });
+            }
+            let is_blocking_branch =
+                item.required_for_completeness && is_blocking_branch_proposition(bj.proposition);
+            match &bj.verdict {
+                PropositionVerdict::Undetermined(info) => {
+                    if let UndeterminedReason::EnumerationOmitted { omission_kind } = info.reason {
+                        omitted_entries.push(OmittedEntry {
+                            ply: Some(bj.ply),
+                            alternative_usi: Some(bj.alternative_usi.clone()),
+                            omission_kind,
+                        });
+                    }
+                    undetermined.push(StructuredUndecidedItem {
+                        ply: Some(bj.ply),
+                        alternative_usi: Some(bj.alternative_usi.clone()),
+                        scope: format!("{}:{}", item.kind.as_str(), bj.proposition.kind_str()),
+                        reason: info.reason.clone(),
+                        partial_lower_bound: info
+                            .partial_lower_bound
+                            .or(bj.composed_length_bounds.lower),
+                        partial_upper_bound: info
+                            .partial_upper_bound
+                            .or(bj.composed_length_bounds.upper),
+                        detail: info.detail.clone(),
+                        blocks_completeness: is_blocking_branch,
+                    });
+                }
+                PropositionVerdict::ConfirmedAbsent { evidence } => {
+                    if is_blocking_branch && !evidence_satisfies_completeness_gate(evidence) {
+                        undetermined.push(StructuredUndecidedItem {
+                            ply: Some(bj.ply),
+                            alternative_usi: Some(bj.alternative_usi.clone()),
+                            scope: format!("{}:{}", item.kind.as_str(), bj.proposition.kind_str()),
+                            reason: UndeterminedReason::IndependentVerificationPending {
+                                backing_kind: evidence.kind,
+                                detail: format!(
+                                    "branch {} in {} is backed by {}; awaiting independent verification under D4",
+                                    bj.alternative_usi,
+                                    item.kind.as_str(),
+                                    evidence.kind.as_str()
+                                ),
+                            },
+                            partial_lower_bound: bj.composed_length_bounds.lower,
+                            partial_upper_bound: bj.composed_length_bounds.upper,
+                            detail: format!(
+                                "independent verification pending for blocking branch {} in {} (backed only by {})",
+                                bj.alternative_usi,
+                                item.kind.as_str(),
+                                evidence.kind.as_str()
+                            ),
+                            blocks_completeness: true,
+                        });
+                    }
+                }
+                PropositionVerdict::ConfirmedPresent { .. } => {
+                    if is_blocking_branch
+                        && !matches!(
+                            item.defect_verdict,
+                            Some(PropositionVerdict::ConfirmedPresent { .. })
+                        )
+                    {
+                        undetermined.push(StructuredUndecidedItem {
+                            ply: Some(bj.ply),
+                            alternative_usi: Some(bj.alternative_usi.clone()),
+                            scope: format!("{}:{}", item.kind.as_str(), bj.proposition.kind_str()),
+                            reason: UndeterminedReason::SearchIncomplete {
+                                cause: SearchIncompleteCause::FilterCountMismatch,
+                            },
+                            partial_lower_bound: bj.composed_length_bounds.lower,
+                            partial_upper_bound: bj.composed_length_bounds.upper,
+                            detail: format!(
+                                "blocking branch {} in {} is confirmed_present while parent defect_verdict is not confirmed_present",
+                                bj.alternative_usi,
+                                item.kind.as_str()
+                            ),
+                            blocks_completeness: true,
+                        });
+                    }
+                }
             }
         }
 
@@ -1269,10 +1396,32 @@ fn aggregate_work_completeness_with_required(
             });
         } else {
             for &(req_kind, req_scope) in required_slots {
-                let present = check_items.iter().any(|it| {
-                    it.kind == req_kind && it.scope == req_scope && it.required_for_completeness
-                });
-                if !present {
+                let mut found_required = false;
+                for it in check_items {
+                    if it.kind == req_kind && it.scope == req_scope {
+                        if it.required_for_completeness {
+                            found_required = true;
+                        } else {
+                            undetermined.push(StructuredUndecidedItem {
+                                ply: scope_ply(req_scope),
+                                alternative_usi: None,
+                                scope: format!("demoted_required_check:{}", req_kind.as_str()),
+                                reason: UndeterminedReason::SearchIncomplete {
+                                    cause: SearchIncompleteCause::FilterCountMismatch,
+                                },
+                                partial_lower_bound: None,
+                                partial_upper_bound: None,
+                                detail: format!(
+                                    "required completeness check {} ({:?}) has required_for_completeness=false",
+                                    req_kind.as_str(),
+                                    req_scope
+                                ),
+                                blocks_completeness: true,
+                            });
+                        }
+                    }
+                }
+                if !found_required {
                     undetermined.push(StructuredUndecidedItem {
                         ply: scope_ply(req_scope),
                         alternative_usi: None,
@@ -2047,6 +2196,13 @@ impl AnalysisRecordV2 {
                 validate_verdict(dv, &format!("check_items[{idx}].defect_verdict"))?;
             }
             for (bidx, bj) in item.branch_judgments.iter().enumerate() {
+                if !is_branch_proposition_allowed_for_item(item.kind, bj.proposition) {
+                    return Err(format!(
+                        "check_items[{idx}].branch_judgments[{bidx}] proposition {} is not valid for {}",
+                        bj.proposition.kind_str(),
+                        item.kind.as_str()
+                    ));
+                }
                 if bj.alternative_usi.trim().is_empty() {
                     return Err(format!(
                         "check_items[{idx}].branch_judgments[{bidx}] alternative_usi empty"
@@ -2172,11 +2328,7 @@ impl AnalysisRecordV2 {
                         ));
                     }
                     for (bidx, bj) in item.branch_judgments.iter().enumerate() {
-                        if matches!(
-                            bj.proposition,
-                            BranchProposition::AttackerAltMatesWithin { .. }
-                                | BranchProposition::DefenderAltExceedsOrEscapes { .. }
-                        ) {
+                        if is_blocking_branch_proposition(bj.proposition) {
                             let PropositionVerdict::ConfirmedAbsent { evidence: bev } = &bj.verdict
                             else {
                                 return Err(format!(
