@@ -93,6 +93,64 @@ def is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _is_nonempty_str(v):
+    return isinstance(v, str) and bool(v.strip())
+
+
+def _is_nonempty_str_list(v):
+    return isinstance(v, list) and len(v) > 0 and all(_is_nonempty_str(x) for x in v)
+
+
+def check_sound_pruning_proof_v2(proof, where, errs):
+    if not isinstance(proof, dict):
+        errs.append(f"{where}.evidence.artifact.proof must be an object")
+        return
+    pk = proof.get("pruning_kind")
+    if pk == "upper_bound_strictly_below_target":
+        target = proof.get("target_total")
+        bound = proof.get("proven_bound_strict")
+        nodes = proof.get("proof_dag_nodes")
+        cert_id = proof.get("proof_dag_cert_id")
+        if (
+            not _is_nonempty_str(cert_id)
+            or not is_int(nodes)
+            or nodes <= 0
+            or not is_int(target)
+            or not is_int(bound)
+            or target < 0
+            or bound < 0
+            or 1 + bound >= target
+        ):
+            errs.append(f"{where}.evidence.artifact.proof invalid upper_bound_strictly_below_target")
+    elif pk == "floor_attained":
+        floor = proof.get("floor")
+        wline = proof.get("witness_line_usi")
+        if floor not in (1, 2) or not is_int(floor) or not _is_nonempty_str_list(wline):
+            errs.append(f"{where}.evidence.artifact.proof invalid floor_attained")
+    elif pk == "futile_interposition_dominated":
+        cap = proof.get("capture_move_usi")
+        wline = proof.get("witness_line_usi")
+        if not _is_nonempty_str(cap) or not _is_nonempty_str_list(wline):
+            errs.append(f"{where}.evidence.artifact.proof invalid futile_interposition_dominated")
+    elif pk == "two_sided_bound_closed":
+        plies = proof.get("exact_composed_plies")
+        ucert = proof.get("upper_cert_id")
+        lcert = proof.get("lower_cert_id")
+        if (
+            not is_int(plies)
+            or plies <= 0
+            or not _is_nonempty_str(ucert)
+            or not _is_nonempty_str(lcert)
+        ):
+            errs.append(f"{where}.evidence.artifact.proof invalid two_sided_bound_closed")
+    elif pk == "unbounded_disproof_certified":
+        dcert = proof.get("disproof_cert_id")
+        if not _is_nonempty_str(dcert):
+            errs.append(f"{where}.evidence.artifact.proof invalid unbounded_disproof_certified")
+    else:
+        errs.append(f"{where}.evidence.artifact.proof.pruning_kind invalid: {pk!r}")
+
+
 def check_evidence_v2(ev, where, errs):
     if not isinstance(ev, dict):
         errs.append(f"{where}.evidence must be a non-null object")
@@ -105,8 +163,34 @@ def check_evidence_v2(ev, where, errs):
     if not isinstance(ev.get("independently_verified"), bool):
         errs.append(f"{where}.evidence.independently_verified must be boolean")
     art = ev.get("artifact")
-    if not isinstance(art, dict) or not art.get("artifact_kind"):
+    if not isinstance(art, dict) or not _is_nonempty_str(art.get("artifact_kind")):
         errs.append(f"{where}.evidence.artifact must be an object with artifact_kind")
+    else:
+        ak = art.get("artifact_kind")
+        if ak == "witness_line":
+            if (
+                not _is_nonempty_str_list(art.get("line_usi"))
+                or not is_int(art.get("composed_plies"))
+                or art["composed_plies"] <= 0
+            ):
+                errs.append(
+                    f"{where}.evidence.artifact witness_line needs non-empty line_usi and composed_plies > 0"
+                )
+        elif ak == "certificate":
+            if (
+                not _is_nonempty_str(art.get("cert_id"))
+                or not is_int(art.get("node_count"))
+                or art["node_count"] <= 0
+            ):
+                errs.append(
+                    f"{where}.evidence.artifact certificate needs non-empty cert_id and node_count > 0"
+                )
+        elif ak == "sound_pruning_proof":
+            check_sound_pruning_proof_v2(art.get("proof"), where, errs)
+        elif ak in ("counterexample", "decider_summary"):
+            pass
+        else:
+            errs.append(f"{where}.evidence.artifact.artifact_kind invalid: {ak!r}")
     prov = ev.get("provenance")
     if not isinstance(prov, dict):
         errs.append(f"{where}.evidence.provenance must be an object")

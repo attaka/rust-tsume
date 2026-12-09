@@ -1168,9 +1168,78 @@ fn aggregate_work_completeness_with_required(
         let ply = scope_ply(item.scope);
         let scope_name = item.kind.as_str().to_string();
 
+        if let Err(err) = validate_verdict(&item.detection, &format!("{scope_name}.detection")) {
+            undetermined.push(StructuredUndecidedItem {
+                ply,
+                alternative_usi: None,
+                scope: format!("invalid_evidence:{scope_name}:detection"),
+                reason: UndeterminedReason::SearchIncomplete {
+                    cause: SearchIncompleteCause::FilterCountMismatch,
+                },
+                partial_lower_bound: None,
+                partial_upper_bound: None,
+                detail: err,
+                blocks_completeness: true,
+            });
+        }
+        if let Some(dv) = &item.defect_verdict {
+            if let Err(err) = validate_verdict(dv, &format!("{scope_name}.defect_verdict")) {
+                undetermined.push(StructuredUndecidedItem {
+                    ply,
+                    alternative_usi: None,
+                    scope: format!("invalid_evidence:{scope_name}:defect_verdict"),
+                    reason: UndeterminedReason::SearchIncomplete {
+                        cause: SearchIncompleteCause::FilterCountMismatch,
+                    },
+                    partial_lower_bound: None,
+                    partial_upper_bound: None,
+                    detail: err,
+                    blocks_completeness: true,
+                });
+            }
+        }
+
         // Collect branch-level omissions, undetermined records, and completeness
         // gate / contradiction checks (aligned with AnalysisRecordV2::validate).
         for bj in &item.branch_judgments {
+            if bj.alternative_usi.trim().is_empty() {
+                undetermined.push(StructuredUndecidedItem {
+                    ply: Some(bj.ply),
+                    alternative_usi: Some(bj.alternative_usi.clone()),
+                    scope: format!("{}:{}", item.kind.as_str(), bj.proposition.kind_str()),
+                    reason: UndeterminedReason::SearchIncomplete {
+                        cause: SearchIncompleteCause::FilterCountMismatch,
+                    },
+                    partial_lower_bound: bj.composed_length_bounds.lower,
+                    partial_upper_bound: bj.composed_length_bounds.upper,
+                    detail: format!(
+                        "branch judgment in {} has empty alternative_usi",
+                        item.kind.as_str()
+                    ),
+                    blocks_completeness: true,
+                });
+            }
+            if let Err(err) = validate_verdict(
+                &bj.verdict,
+                &format!("{}:{}", item.kind.as_str(), bj.proposition.kind_str()),
+            ) {
+                undetermined.push(StructuredUndecidedItem {
+                    ply: Some(bj.ply),
+                    alternative_usi: Some(bj.alternative_usi.clone()),
+                    scope: format!(
+                        "invalid_evidence:{}:{}",
+                        item.kind.as_str(),
+                        bj.proposition.kind_str()
+                    ),
+                    reason: UndeterminedReason::SearchIncomplete {
+                        cause: SearchIncompleteCause::FilterCountMismatch,
+                    },
+                    partial_lower_bound: bj.composed_length_bounds.lower,
+                    partial_upper_bound: bj.composed_length_bounds.upper,
+                    detail: err,
+                    blocks_completeness: true,
+                });
+            }
             if !is_branch_proposition_allowed_for_item(item.kind, bj.proposition) {
                 undetermined.push(StructuredUndecidedItem {
                     ply: Some(bj.ply),
@@ -2026,7 +2095,10 @@ fn validate_evidence(ev: &EvidenceRef, where_label: &str) -> Result<(), String> 
             composed_plies,
             ..
         } => {
-            if line_usi.is_empty() || *composed_plies == 0 {
+            if line_usi.is_empty()
+                || line_usi.iter().any(|m| m.trim().is_empty())
+                || *composed_plies == 0
+            {
                 return Err(format!(
                     "{where_label}: WitnessLine needs non-empty line and composed_plies > 0"
                 ));
@@ -2063,7 +2135,10 @@ fn validate_evidence(ev: &EvidenceRef, where_label: &str) -> Result<(), String> 
                 floor,
                 witness_line_usi,
             } => {
-                if (*floor != 1 && *floor != 2) || witness_line_usi.is_empty() {
+                if (*floor != 1 && *floor != 2)
+                    || witness_line_usi.is_empty()
+                    || witness_line_usi.iter().any(|m| m.trim().is_empty())
+                {
                     return Err(format!(
                         "{where_label}: invalid FloorAttained pruning proof"
                     ));
@@ -2074,7 +2149,10 @@ fn validate_evidence(ev: &EvidenceRef, where_label: &str) -> Result<(), String> 
                 witness_line_usi,
                 ..
             } => {
-                if capture_move_usi.trim().is_empty() || witness_line_usi.is_empty() {
+                if capture_move_usi.trim().is_empty()
+                    || witness_line_usi.is_empty()
+                    || witness_line_usi.iter().any(|m| m.trim().is_empty())
+                {
                     return Err(format!(
                         "{where_label}: invalid FutileInterpositionDominated pruning proof"
                     ));

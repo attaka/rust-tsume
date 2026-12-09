@@ -1829,24 +1829,294 @@ fn t14_p1_1_python_validator_rejects_missing_unknown_and_mismatched_branch_propo
     let indet_json = indet.to_json();
     validate_with_python(&indet_json).expect("consistent indeterminate passes python validator");
 
-    let indet_missing_prop = indet_json.replacen(
-        "\"proposition\": \"defender_alt_exceeds_or_escapes\", ",
-        "",
-        1,
+    // Verify the appended "4a5b" branch is present and has state "undetermined".
+    let target_4a5b =
+        "\"alternative\": \"4a5b\", \"proposition\": \"defender_alt_exceeds_or_escapes\", ";
+    assert!(
+        indet_json.contains(target_4a5b),
+        "indet_json must contain the appended 4a5b branch"
+    );
+    assert!(
+        indet_json.contains(
+            "\"alternative\": \"4a5b\", \"proposition\": \"defender_alt_exceeds_or_escapes\", \"threshold\": 2, \"verdict\": {\"state\": \"undetermined\""
+        ),
+        "4a5b branch must have undetermined verdict"
+    );
+
+    let indet_missing_prop = indet_json.replacen(target_4a5b, "\"alternative\": \"4a5b\", ", 1);
+    assert_ne!(indet_missing_prop, indet_json);
+    assert!(
+        indet_missing_prop.contains("\"alternative\": \"4a5b\", \"threshold\": 2"),
+        "mutation must target the 4a5b undetermined branch specifically"
     );
     assert!(
         validate_with_python(&indet_missing_prop).is_err(),
-        "Python validator must reject missing proposition even on Indeterminate records"
+        "Python validator must reject missing proposition on 4a5b undetermined branch"
     );
 
     let indet_unknown_prop = indet_json.replacen(
-        "\"proposition\": \"defender_alt_exceeds_or_escapes\"",
-        "\"proposition\": \"nonexistent_proposition\"",
+        target_4a5b,
+        "\"alternative\": \"4a5b\", \"proposition\": \"nonexistent_proposition\", ",
         1,
+    );
+    assert_ne!(indet_unknown_prop, indet_json);
+    assert!(
+        indet_unknown_prop
+            .contains("\"alternative\": \"4a5b\", \"proposition\": \"nonexistent_proposition\""),
+        "mutation must target the 4a5b undetermined branch specifically"
     );
     assert!(
         validate_with_python(&indet_unknown_prop).is_err(),
-        "Python validator must reject unknown proposition even on Indeterminate records"
+        "Python validator must reject unknown proposition on 4a5b undetermined branch"
     );
     let _ = prov;
+}
+
+fn check_rejected_across_all_three_paths(
+    rec: &AnalysisRecordV2,
+    rs: &ConventionRuleset,
+    label: &str,
+) {
+    let agg = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        rec.line.len(),
+        rs,
+        &rec.check_items,
+        &[],
+    );
+    assert_ne!(
+        agg.completeness,
+        CompletenessVerdict::ProvenComplete,
+        "[{label}] aggregate_work_completeness_for_work must not return ProvenComplete"
+    );
+    assert!(
+        !agg.completeness_claimable,
+        "[{label}] aggregate_work_completeness_for_work must set completeness_claimable=false"
+    );
+    assert!(
+        rec.validate().is_err(),
+        "[{label}] AnalysisRecordV2::validate() must reject"
+    );
+    assert!(
+        validate_with_python(&rec.to_json()).is_err(),
+        "[{label}] Python validator must reject"
+    );
+}
+
+#[test]
+fn t15_p0_1_p1_1_evidence_and_alternative_validation_across_all_three_paths() {
+    let (_b, _l, base) = proven_complete_3ply_fixture();
+    let rs = ruleset_resolved();
+    let prov = ProvenanceStamp::current(&rs);
+
+    // 1) Empty provenance.tool_commit on required check_item defect_verdict.
+    {
+        let mut r = base.clone();
+        let it = r
+            .check_items
+            .iter_mut()
+            .find(|it| it.kind == CheckItemKind::ValidInit)
+            .unwrap();
+        if let Some(PropositionVerdict::ConfirmedAbsent { ref mut evidence }) = it.defect_verdict {
+            evidence.provenance.tool_commit = "   ".to_string();
+        }
+        check_rejected_across_all_three_paths(&r, &rs, "empty tool_commit on defect_verdict");
+    }
+
+    // 2) Empty provenance.ruleset_label on blocking branch_judgment.
+    {
+        let mut r = base.clone();
+        let bj = r
+            .check_items
+            .iter_mut()
+            .find(|it| {
+                it.kind == CheckItemKind::DefenderCompleteness && it.scope == CheckScope::Ply(2)
+            })
+            .unwrap()
+            .branch_judgments
+            .first_mut()
+            .unwrap();
+        if let PropositionVerdict::ConfirmedAbsent { ref mut evidence } = bj.verdict {
+            evidence.provenance.ruleset_label = "".to_string();
+        }
+        check_rejected_across_all_three_paths(&r, &rs, "empty ruleset_label on branch_judgment");
+    }
+
+    // 3) Empty alternative_usi on branch_judgment.
+    {
+        let mut r = base.clone();
+        let bj = r
+            .check_items
+            .iter_mut()
+            .find(|it| {
+                it.kind == CheckItemKind::DefenderCompleteness && it.scope == CheckScope::Ply(2)
+            })
+            .unwrap()
+            .branch_judgments
+            .first_mut()
+            .unwrap();
+        bj.alternative_usi = "  ".to_string();
+        check_rejected_across_all_three_paths(&r, &rs, "empty alternative_usi");
+    }
+
+    // 4) Malformed WitnessLine (empty line_usi / composed_plies == 0 / empty element).
+    for (label, line_usi, composed_plies) in [
+        ("witness_line empty vec", vec![], 2),
+        ("witness_line zero plies", vec!["5a4b".to_string()], 0),
+        ("witness_line blank move", vec!["  ".to_string()], 1),
+    ] {
+        let mut r = base.clone();
+        let it = r
+            .check_items
+            .iter_mut()
+            .find(|it| it.kind == CheckItemKind::ValidInit)
+            .unwrap();
+        it.defect_verdict = Some(PropositionVerdict::ConfirmedAbsent {
+            evidence: EvidenceRef {
+                kind: EvidenceKind::VerifiedWitnessLine,
+                independently_verified: true,
+                artifact: EvidenceArtifact::WitnessLine {
+                    ply: 1,
+                    alternative: None,
+                    line_usi,
+                    composed_plies,
+                },
+                provenance: prov.clone(),
+            },
+        });
+        check_rejected_across_all_three_paths(&r, &rs, label);
+    }
+
+    // 5) Malformed Certificate (empty cert_id / node_count == 0).
+    for (label, cert_id, node_count) in [
+        ("certificate empty cert_id", "  ", 10),
+        ("certificate zero node_count", "cert:ok", 0),
+    ] {
+        let mut r = base.clone();
+        let it = r
+            .check_items
+            .iter_mut()
+            .find(|it| it.kind == CheckItemKind::ValidInit)
+            .unwrap();
+        it.defect_verdict = Some(PropositionVerdict::ConfirmedAbsent {
+            evidence: EvidenceRef {
+                kind: EvidenceKind::CoveringProofDag,
+                independently_verified: true,
+                artifact: EvidenceArtifact::Certificate {
+                    cert_id: cert_id.to_string(),
+                    node_count,
+                    proven_bound_strict: Some(1),
+                },
+                provenance: prov.clone(),
+            },
+        });
+        check_rejected_across_all_three_paths(&r, &rs, label);
+    }
+
+    // 6) Malformed SoundPruningProof variants (all 5).
+    let invalid_pruning_proofs = [
+        (
+            "pruning UpperBoundStrictlyBelowTarget bound not below target",
+            SoundPruningProof::UpperBoundStrictlyBelowTarget {
+                target_total: 2,
+                proven_bound_strict: 1,
+                proof_dag_nodes: 3,
+                proof_dag_cert_id: "dag:1".to_string(),
+            },
+        ),
+        (
+            "pruning UpperBoundStrictlyBelowTarget empty cert_id",
+            SoundPruningProof::UpperBoundStrictlyBelowTarget {
+                target_total: 5,
+                proven_bound_strict: 1,
+                proof_dag_nodes: 3,
+                proof_dag_cert_id: "".to_string(),
+            },
+        ),
+        (
+            "pruning FloorAttained invalid floor",
+            SoundPruningProof::FloorAttained {
+                floor: 3,
+                witness_line_usi: vec!["5a4b".to_string()],
+            },
+        ),
+        (
+            "pruning FloorAttained empty witness",
+            SoundPruningProof::FloorAttained {
+                floor: 1,
+                witness_line_usi: vec![],
+            },
+        ),
+        (
+            "pruning FutileInterpositionDominated empty capture",
+            SoundPruningProof::FutileInterpositionDominated {
+                capture_move_usi: " ".to_string(),
+                witness_line_usi: vec!["5a4b".to_string()],
+                shortened_composed_plies: 1,
+            },
+        ),
+        (
+            "pruning TwoSidedBoundClosed zero plies",
+            SoundPruningProof::TwoSidedBoundClosed {
+                exact_composed_plies: 0,
+                upper_cert_id: "u".to_string(),
+                lower_cert_id: "l".to_string(),
+            },
+        ),
+        (
+            "pruning TwoSidedBoundClosed empty lower_cert_id",
+            SoundPruningProof::TwoSidedBoundClosed {
+                exact_composed_plies: 3,
+                upper_cert_id: "u".to_string(),
+                lower_cert_id: "  ".to_string(),
+            },
+        ),
+        (
+            "pruning UnboundedDisproofCertified empty cert_id",
+            SoundPruningProof::UnboundedDisproofCertified {
+                disproof_cert_id: "".to_string(),
+            },
+        ),
+    ];
+    for (label, proof) in invalid_pruning_proofs {
+        let mut r = base.clone();
+        let it = r
+            .check_items
+            .iter_mut()
+            .find(|it| it.kind == CheckItemKind::ValidInit)
+            .unwrap();
+        it.defect_verdict = Some(PropositionVerdict::ConfirmedAbsent {
+            evidence: EvidenceRef {
+                kind: EvidenceKind::SoundPruning,
+                independently_verified: true,
+                artifact: EvidenceArtifact::SoundPruningProof(proof),
+                provenance: prov.clone(),
+            },
+        });
+        check_rejected_across_all_three_paths(&r, &rs, label);
+    }
+
+    // 7) Python-only JSON tampering: unknown artifact_kind and unknown pruning_kind.
+    let base_json = base.to_json();
+    let bad_art_kind = base_json.replacen(
+        "\"artifact_kind\": \"decider_summary\"",
+        "\"artifact_kind\": \"bogus_artifact\"",
+        1,
+    );
+    assert_ne!(bad_art_kind, base_json);
+    assert!(
+        validate_with_python(&bad_art_kind).is_err(),
+        "Python validator must reject unknown artifact_kind"
+    );
+
+    let bad_prune_kind = base_json.replacen(
+        "\"pruning_kind\": \"floor_attained\"",
+        "\"pruning_kind\": \"bogus_pruning\"",
+        1,
+    );
+    assert_ne!(bad_prune_kind, base_json);
+    assert!(
+        validate_with_python(&bad_prune_kind).is_err(),
+        "Python validator must reject unknown pruning_kind"
+    );
 }
