@@ -46,6 +46,11 @@ REASON_KINDS_V2 = {
     "convention_policy_undetermined",
     "legacy_metadata_missing",
 }
+DEFECT_KINDS_V2 = {
+    "invalid_init", "invalid_composed_line", "side_solution",
+    "defender_escape_or_longer", "non_limited_defence",
+    "mainline_surplus_hand", "convention_violation",
+}
 FAST_OMISSION_KINDS_V2 = {
     "fast_exact_branch_skipped",
     "fast_exact_branch_capped",
@@ -93,6 +98,20 @@ def is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+# Rust's usize is pointer-sized. Python integers are arbitrary precision, so
+# reject values Rust could not construct on the same host.
+def _is_usize(v):
+    return is_int(v) and 0 <= v <= 2 * sys.maxsize + 1
+
+
+def _has_typed_field(obj, key, predicate, optional=False):
+    return key in obj and ((optional and obj[key] is None) or predicate(obj[key]))
+
+
+def _is_string_list(v):
+    return isinstance(v, list) and all(isinstance(item, str) for item in v)
+
+
 def _is_nonempty_str(v):
     return isinstance(v, str) and bool(v.strip())
 
@@ -113,12 +132,10 @@ def check_sound_pruning_proof_v2(proof, where, errs):
         cert_id = proof.get("proof_dag_cert_id")
         if (
             not _is_nonempty_str(cert_id)
-            or not is_int(nodes)
+            or not _is_usize(nodes)
             or nodes <= 0
-            or not is_int(target)
-            or not is_int(bound)
-            or target < 0
-            or bound < 0
+            or not _is_usize(target)
+            or not _is_usize(bound)
             or 1 + bound >= target
         ):
             errs.append(f"{where}.evidence.artifact.proof invalid upper_bound_strictly_below_target")
@@ -130,14 +147,15 @@ def check_sound_pruning_proof_v2(proof, where, errs):
     elif pk == "futile_interposition_dominated":
         cap = proof.get("capture_move_usi")
         wline = proof.get("witness_line_usi")
-        if not _is_nonempty_str(cap) or not _is_nonempty_str_list(wline):
+        if (not _is_nonempty_str(cap) or not _is_nonempty_str_list(wline)
+                or not _is_usize(proof.get("shortened_composed_plies"))):
             errs.append(f"{where}.evidence.artifact.proof invalid futile_interposition_dominated")
     elif pk == "two_sided_bound_closed":
         plies = proof.get("exact_composed_plies")
         ucert = proof.get("upper_cert_id")
         lcert = proof.get("lower_cert_id")
         if (
-            not is_int(plies)
+            not _is_usize(plies)
             or plies <= 0
             or not _is_nonempty_str(ucert)
             or not _is_nonempty_str(lcert)
@@ -169,8 +187,10 @@ def check_evidence_v2(ev, where, errs):
         ak = art.get("artifact_kind")
         if ak == "witness_line":
             if (
-                not _is_nonempty_str_list(art.get("line_usi"))
-                or not is_int(art.get("composed_plies"))
+                not _is_usize(art.get("ply"))
+                or not _has_typed_field(art, "alternative", lambda v: isinstance(v, str), optional=True)
+                or not _is_nonempty_str_list(art.get("line_usi"))
+                or not _is_usize(art.get("composed_plies"))
                 or art["composed_plies"] <= 0
             ):
                 errs.append(
@@ -179,16 +199,31 @@ def check_evidence_v2(ev, where, errs):
         elif ak == "certificate":
             if (
                 not _is_nonempty_str(art.get("cert_id"))
-                or not is_int(art.get("node_count"))
+                or not _is_usize(art.get("node_count"))
                 or art["node_count"] <= 0
+                or not _has_typed_field(art, "proven_bound_strict", _is_usize, optional=True)
             ):
                 errs.append(
                     f"{where}.evidence.artifact certificate needs non-empty cert_id and node_count > 0"
                 )
         elif ak == "sound_pruning_proof":
             check_sound_pruning_proof_v2(art.get("proof"), where, errs)
-        elif ak in ("counterexample", "decider_summary"):
-            pass
+        elif ak == "counterexample":
+            if (
+                not isinstance(art.get("defect"), str) or art["defect"] not in DEFECT_KINDS_V2
+                or not _has_typed_field(art, "ply", _is_usize, optional=True)
+                or not _has_typed_field(art, "mv_usi", lambda v: isinstance(v, str), optional=True)
+                or not _has_typed_field(art, "witness_line_usi", _is_string_list, optional=True)
+                or not _has_typed_field(art, "composed_bound", _is_usize, optional=True)
+            ):
+                errs.append(f"{where}.evidence.artifact invalid counterexample fields")
+        elif ak == "decider_summary":
+            if (
+                not _has_typed_field(art, "ply", _is_usize, optional=True)
+                or not _is_usize(art.get("checked_count"))
+                or not isinstance(art.get("decider_mode"), str)
+            ):
+                errs.append(f"{where}.evidence.artifact invalid decider_summary fields")
         else:
             errs.append(f"{where}.evidence.artifact.artifact_kind invalid: {ak!r}")
     prov = ev.get("provenance")
@@ -197,6 +232,8 @@ def check_evidence_v2(ev, where, errs):
     else:
         if not isinstance(prov.get("tool_commit"), str) or not prov["tool_commit"].strip():
             errs.append(f"{where}.evidence.provenance.tool_commit must be non-empty")
+        if not isinstance(prov.get("mudaai_model"), str):
+            errs.append(f"{where}.evidence.provenance.mudaai_model must be a string")
         if not isinstance(prov.get("ruleset_label"), str) or not prov["ruleset_label"].strip():
             errs.append(f"{where}.evidence.provenance.ruleset_label must be non-empty")
 
@@ -330,6 +367,12 @@ def check_record_v2(rec):
             if not isinstance(d, dict):
                 errs.append(f"defects[{idx}] is not an object")
                 continue
+            if not isinstance(d.get("kind"), str) or d["kind"] not in DEFECT_KINDS_V2:
+                errs.append(f"defects[{idx}].kind invalid")
+            if not _has_typed_field(d, "ply", _is_usize, optional=True):
+                errs.append(f"defects[{idx}].ply must be an integer or null")
+            if not _has_typed_field(d, "alternative", lambda v: isinstance(v, str), optional=True):
+                errs.append(f"defects[{idx}].alternative must be a string or null")
             if not isinstance(d.get("detail"), str) or not d["detail"].strip():
                 errs.append(f"defects[{idx}].detail must be non-empty")
             check_evidence_v2(d.get("evidence"), f"defects[{idx}]", errs)
@@ -464,13 +507,16 @@ def check_record_v2(rec):
         ):
             errs.append("legacy_unknown must include legacy_metadata_missing in undetermined")
 
-    if comp == "proven_complete":
-        if mode != "rigorous" or not claimable or defects:
-            errs.append("proven_complete requires rigorous mode, claimable=True, defects=[]")
+    if comp in ("proven_complete", "proven_incomplete"):
+        for idx, it in enumerate(check_items):
+            if isinstance(it, dict) and it.get("required_for_completeness") is True:
+                detection = it.get("detection")
+                if isinstance(detection, dict) and detection.get("state") == "undetermined":
+                    errs.append(f"{comp} requires check_items[{idx}].detection to be determined")
         if expected_us["blocking_total"] != 0 or any(
             isinstance(u, dict) and u.get("blocks_completeness") is True for u in und
         ):
-            errs.append("proven_complete requires zero blocking undetermined items")
+            errs.append(f"{comp} requires zero blocking undetermined items")
         ruleset = rec["ruleset"] if isinstance(rec["ruleset"], dict) else {}
         required_slots = [
             ("valid_init", "work", None),
@@ -499,7 +545,7 @@ def check_record_v2(rec):
                 ):
                     if it.get("required_for_completeness") is not True:
                         errs.append(
-                            f"proven_complete requires check_items[{idx}] "
+                            f"{comp} requires check_items[{idx}] "
                             f"({req_kind}, {req_scope}, {req_ply}) to have "
                             f"required_for_completeness=True"
                         )
@@ -507,10 +553,13 @@ def check_record_v2(rec):
                         found_required = True
             if not found_required:
                 errs.append(
-                    f"proven_complete is missing required check "
+                    f"{comp} is missing required check "
                     f"({req_kind}, {req_scope}, {req_ply})"
                 )
 
+    if comp == "proven_complete":
+        if mode != "rigorous" or not claimable or defects:
+            errs.append("proven_complete requires rigorous mode, claimable=True, defects=[]")
         for idx, it in enumerate(check_items):
             if isinstance(it, dict) and it.get("required_for_completeness"):
                 dv = it.get("defect_verdict")
@@ -561,6 +610,42 @@ def check_record_v2(rec):
     elif comp == "proven_incomplete":
         if not defects or claimable:
             errs.append("proven_incomplete requires non-empty defects and claimable=False")
+        if not any(
+            isinstance(it, dict)
+            and it.get("required_for_completeness") is True
+            and isinstance(it.get("defect_verdict"), dict)
+            and it["defect_verdict"].get("state") == "confirmed_present"
+            for it in check_items
+        ):
+            errs.append("proven_incomplete requires a required confirmed_present defect verdict")
+        for idx, it in enumerate(check_items):
+            if not isinstance(it, dict) or not it.get("required_for_completeness"):
+                continue
+            dv = it.get("defect_verdict")
+            state = dv.get("state") if isinstance(dv, dict) else None
+            where = f"check_items[{idx}]"
+            if state not in ("confirmed_present", "confirmed_absent"):
+                errs.append(f"proven_incomplete requires {where} to have a determined defect verdict")
+            elif state == "confirmed_absent":
+                ev = dv.get("evidence") or {}
+                if not isinstance(ev, dict) or ev.get("independently_verified") is not True or ev.get("kind") == "operational_decider_complete":
+                    errs.append(f"proven_incomplete {where} fails independent verification gate")
+            branches = it.get("branch_judgments")
+            for bidx, bj in enumerate(branches if isinstance(branches, list) else []):
+                if (not isinstance(bj, dict) or not isinstance(bj.get("proposition"), str)
+                        or bj["proposition"] not in BLOCKING_BRANCH_PROPOSITIONS_V2):
+                    continue
+                bv = bj.get("verdict")
+                bstate = bv.get("state") if isinstance(bv, dict) else None
+                bwhere = f"{where}.branch_judgments[{bidx}]"
+                if bstate not in ("confirmed_present", "confirmed_absent"):
+                    errs.append(f"proven_incomplete requires {bwhere} to be determined")
+                elif bstate == "confirmed_present" and state != "confirmed_present":
+                    errs.append(f"proven_incomplete {bwhere} contradicts parent defect verdict")
+                elif bstate == "confirmed_absent":
+                    ev = bv.get("evidence") or {}
+                    if not isinstance(ev, dict) or ev.get("independently_verified") is not True or ev.get("kind") == "operational_decider_complete":
+                        errs.append(f"proven_incomplete {bwhere} fails independent verification gate")
     elif comp == "indeterminate":
         if defects or claimable:
             errs.append("indeterminate requires empty defects and claimable=False")

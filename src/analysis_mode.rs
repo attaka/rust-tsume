@@ -269,6 +269,7 @@ pub enum SearchIncompleteCause {
     SolverReturnedUnknown,
     PvReplayVerificationFailed,
     FilterCountMismatch,
+    InvalidStructure,
     ModuloCheckExhausted,
     Cancelled,
 }
@@ -280,6 +281,7 @@ impl SearchIncompleteCause {
             Self::SolverReturnedUnknown => "solver_returned_unknown",
             Self::PvReplayVerificationFailed => "pv_replay_verification_failed",
             Self::FilterCountMismatch => "filter_count_mismatch",
+            Self::InvalidStructure => "invalid_structure",
             Self::ModuloCheckExhausted => "modulo_check_exhausted",
             Self::Cancelled => "cancelled",
         }
@@ -1095,8 +1097,8 @@ fn scope_ply(scope: CheckScope) -> Option<usize> {
 /// completeness without work-level `line_len` or `ruleset` context.
 ///
 /// Enforces:
-/// 1. Any confirmed required defect => `ProvenIncomplete`, while preserving all
-///    remaining undetermined items (Kleene 3-valued conjunction).
+/// 1. A confirmed required defect yields `ProvenIncomplete` only when no
+///    blocking checks remain unresolved.
 /// 2. `Fast` mode => NEVER `ProvenComplete` and NEVER `completeness_claimable`.
 /// 3. `LegacyUnknown` => NEVER `ProvenComplete` and NEVER `completeness_claimable`.
 /// 4. `Rigorous` without `line_len` and `ruleset` => NEVER `ProvenComplete` and
@@ -1174,7 +1176,7 @@ fn aggregate_work_completeness_with_required(
                 alternative_usi: None,
                 scope: format!("invalid_evidence:{scope_name}:detection"),
                 reason: UndeterminedReason::SearchIncomplete {
-                    cause: SearchIncompleteCause::FilterCountMismatch,
+                    cause: SearchIncompleteCause::InvalidStructure,
                 },
                 partial_lower_bound: None,
                 partial_upper_bound: None,
@@ -1189,7 +1191,7 @@ fn aggregate_work_completeness_with_required(
                     alternative_usi: None,
                     scope: format!("invalid_evidence:{scope_name}:defect_verdict"),
                     reason: UndeterminedReason::SearchIncomplete {
-                        cause: SearchIncompleteCause::FilterCountMismatch,
+                        cause: SearchIncompleteCause::InvalidStructure,
                     },
                     partial_lower_bound: None,
                     partial_upper_bound: None,
@@ -1208,7 +1210,7 @@ fn aggregate_work_completeness_with_required(
                     alternative_usi: Some(bj.alternative_usi.clone()),
                     scope: format!("{}:{}", item.kind.as_str(), bj.proposition.kind_str()),
                     reason: UndeterminedReason::SearchIncomplete {
-                        cause: SearchIncompleteCause::FilterCountMismatch,
+                        cause: SearchIncompleteCause::InvalidStructure,
                     },
                     partial_lower_bound: bj.composed_length_bounds.lower,
                     partial_upper_bound: bj.composed_length_bounds.upper,
@@ -1232,7 +1234,7 @@ fn aggregate_work_completeness_with_required(
                         bj.proposition.kind_str()
                     ),
                     reason: UndeterminedReason::SearchIncomplete {
-                        cause: SearchIncompleteCause::FilterCountMismatch,
+                        cause: SearchIncompleteCause::InvalidStructure,
                     },
                     partial_lower_bound: bj.composed_length_bounds.lower,
                     partial_upper_bound: bj.composed_length_bounds.upper,
@@ -1339,7 +1341,7 @@ fn aggregate_work_completeness_with_required(
             }
         }
 
-        if !item.required_for_completeness {
+        {
             if let PropositionVerdict::Undetermined(info) = &item.detection {
                 if let UndeterminedReason::EnumerationOmitted { omission_kind } = info.reason {
                     omitted_entries.push(OmittedEntry {
@@ -1351,19 +1353,24 @@ fn aggregate_work_completeness_with_required(
                 undetermined.push(StructuredUndecidedItem {
                     ply,
                     alternative_usi: None,
-                    scope: scope_name,
+                    scope: scope_name.clone(),
                     reason: info.reason.clone(),
                     partial_lower_bound: info.partial_lower_bound,
                     partial_upper_bound: info.partial_upper_bound,
                     detail: info.detail.clone(),
-                    blocks_completeness: false,
+                    blocks_completeness: item.required_for_completeness,
                 });
             }
+        }
+        if !item.required_for_completeness {
             continue;
         }
 
         match &item.defect_verdict {
             Some(PropositionVerdict::ConfirmedPresent { evidence }) => {
+                if validate_evidence(evidence, "defect_verdict").is_err() {
+                    continue;
+                }
                 let kind = defect_kind_for_check_item(item.kind, evidence);
                 let (d_ply, d_alt) = match &evidence.artifact {
                     EvidenceArtifact::Counterexample {
@@ -1449,7 +1456,7 @@ fn aggregate_work_completeness_with_required(
         }
     }
 
-    if mode == RecordedAnalysisMode::Rigorous {
+    {
         if required_slots.is_empty() {
             undetermined.push(StructuredUndecidedItem {
                 ply: None,
@@ -1515,6 +1522,9 @@ fn aggregate_work_completeness_with_required(
     let undetermined_summary = UndeterminedSummary::from_items(&undetermined);
     let omitted_enumerations = OmissionSummary::from_entries(omitted_entries);
 
+    if undetermined_summary.blocking_total > 0 {
+        defects.clear();
+    }
     let (completeness, completeness_claimable, display_label) = if !defects.is_empty() {
         let mode_tag = match mode {
             RecordedAnalysisMode::Rigorous => "厳密解析",
@@ -2124,7 +2134,9 @@ fn validate_evidence(ev: &EvidenceRef, where_label: &str) -> Result<(), String> 
             } => {
                 if proof_dag_cert_id.trim().is_empty()
                     || *proof_dag_nodes == 0
-                    || 1 + *proven_bound_strict >= *target_total
+                    || proven_bound_strict
+                        .checked_add(1)
+                        .is_none_or(|bound| bound >= *target_total)
                 {
                     return Err(format!(
                         "{where_label}: invalid UpperBoundStrictlyBelowTarget pruning proof"
@@ -2393,6 +2405,11 @@ impl AnalysisRecordV2 {
                     if !item.required_for_completeness {
                         continue;
                     }
+                    if matches!(item.detection, PropositionVerdict::Undetermined(_)) {
+                        return Err(format!(
+                            "ProvenComplete requires check_items[{idx}].detection to be determined"
+                        ));
+                    }
                     let Some(PropositionVerdict::ConfirmedAbsent { evidence }) =
                         &item.defect_verdict
                     else {
@@ -2423,6 +2440,16 @@ impl AnalysisRecordV2 {
                 }
             }
             CompletenessVerdict::ProvenIncomplete => {
+                let aggregate = aggregate_work_completeness_for_work(
+                    self.analysis_mode,
+                    self.line.len(),
+                    &self.ruleset,
+                    &self.check_items,
+                    &self.undetermined,
+                );
+                if aggregate.completeness != CompletenessVerdict::ProvenIncomplete {
+                    return Err("ProvenIncomplete requires a confirmed defect with no blocking or missing checks".to_string());
+                }
                 if self.defects.is_empty() {
                     return Err("ProvenIncomplete requires at least one ProvenDefect".to_string());
                 }

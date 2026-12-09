@@ -276,7 +276,7 @@ fn t2_undetermined_work_never_claims_completeness_and_d4_gate() {
 }
 
 #[test]
-fn t3_defect_confirmed_plus_undetermined_keeps_proven_incomplete() {
+fn t3_defect_confirmed_plus_blocking_undetermined_is_indeterminate() {
     // Issue #221 dual-mate position: 9a8b+ is a 11-ply mate while 9b8a+ is an
     // alternative checking mate (余詰). Use a short composed line where ply 1
     // has a proven side-solution defect, and ply 3 has 0 budget (Rigorous)
@@ -328,12 +328,12 @@ fn t3_defect_confirmed_plus_undetermined_keeps_proven_incomplete() {
     validate_with_python(&res_fast.record.to_json()).expect("python validator accepts");
     assert_eq!(
         res_fast.record.completeness,
-        CompletenessVerdict::ProvenIncomplete
+        CompletenessVerdict::Indeterminate
     );
     assert!(!res_fast.record.completeness_claimable);
-    assert!(!res_fast.record.defects.is_empty());
+    assert!(res_fast.record.defects.is_empty());
     // ConventionRuleset::DEFAULT has VariableLengthPolicy::Undetermined, so
-    // undetermined items remain preserved alongside ProvenIncomplete!
+    // undetermined items remain preserved alongside the defect.
     assert!(!res_fast.record.undetermined.is_empty());
     assert!(res_fast.record.undetermined.iter().any(|u| matches!(
         u.reason,
@@ -370,17 +370,10 @@ fn t3_defect_confirmed_plus_undetermined_keeps_proven_incomplete() {
     validate_with_python(&res_rig.record.to_json()).expect("python validator accepts");
     assert_eq!(
         res_rig.record.completeness,
-        CompletenessVerdict::ProvenIncomplete
+        CompletenessVerdict::Indeterminate
     );
     assert!(!res_rig.record.completeness_claimable);
-    assert!(
-        res_rig
-            .record
-            .defects
-            .iter()
-            .any(|d| d.ply == Some(1)
-                && d.kind == rust_tsume::analysis_mode::DefectKind::SideSolution)
-    );
+    assert!(res_rig.record.defects.is_empty());
     assert!(
         res_rig
             .record
@@ -1423,7 +1416,7 @@ fn t12_p0_1_public_aggregation_rejects_missing_tail_ply_and_convention_checks() 
         .iter()
         .any(|u| u.scope == "missing_work_context:line_len_and_ruleset" && u.blocks_completeness));
 
-    // Kleene 3-valued logic: confirmed defect still yields ProvenIncomplete even without work context.
+    // A confirmed defect cannot resolve the missing work context.
     let mut with_defect = base.check_items.clone();
     let defect_ev = EvidenceRef {
         kind: EvidenceKind::CoveringProofDag,
@@ -1441,10 +1434,7 @@ fn t12_p0_1_public_aggregation_rejects_missing_tail_ply_and_convention_checks() 
         evidence: defect_ev,
     });
     let agg_defect = aggregate_work_completeness(RecordedAnalysisMode::Rigorous, &with_defect, &[]);
-    assert_eq!(
-        agg_defect.completeness,
-        CompletenessVerdict::ProvenIncomplete
-    );
+    assert_eq!(agg_defect.completeness, CompletenessVerdict::Indeterminate);
     assert!(!agg_defect.completeness_claimable);
 
     // (c) Omit ruleset-derived required convention checks.
@@ -1846,7 +1836,7 @@ fn t14_p1_1_python_validator_rejects_missing_unknown_and_mismatched_branch_propo
     let indet_missing_prop = indet_json.replacen(target_4a5b, "\"alternative\": \"4a5b\", ", 1);
     assert_ne!(indet_missing_prop, indet_json);
     assert!(
-        indet_missing_prop.contains("\"alternative\": \"4a5b\", \"threshold\": 2"),
+        indet_missing_prop.contains("\"alternative\": \"4a5b\", \"threshold\": 2, \"verdict\": {\"state\": \"undetermined\""),
         "mutation must target the 4a5b undetermined branch specifically"
     );
     assert!(
@@ -1862,7 +1852,7 @@ fn t14_p1_1_python_validator_rejects_missing_unknown_and_mismatched_branch_propo
     assert_ne!(indet_unknown_prop, indet_json);
     assert!(
         indet_unknown_prop
-            .contains("\"alternative\": \"4a5b\", \"proposition\": \"nonexistent_proposition\""),
+            .contains("\"alternative\": \"4a5b\", \"proposition\": \"nonexistent_proposition\", \"threshold\": 2, \"verdict\": {\"state\": \"undetermined\""),
         "mutation must target the 4a5b undetermined branch specifically"
     );
     assert!(
@@ -1889,10 +1879,16 @@ fn check_rejected_across_all_three_paths(
         CompletenessVerdict::ProvenComplete,
         "[{label}] aggregate_work_completeness_for_work must not return ProvenComplete"
     );
+    assert_eq!(
+        agg.completeness,
+        CompletenessVerdict::Indeterminate,
+        "[{label}] malformed input cannot yield either confirmed verdict"
+    );
     assert!(
         !agg.completeness_claimable,
         "[{label}] aggregate_work_completeness_for_work must set completeness_claimable=false"
     );
+    assert!(agg.undetermined.iter().any(|u| matches!(u.reason, UndeterminedReason::SearchIncomplete { cause } if cause.as_str() == "invalid_structure")), "[{label}] must classify invalid input as invalid_structure");
     assert!(
         rec.validate().is_err(),
         "[{label}] AnalysisRecordV2::validate() must reject"
@@ -2025,6 +2021,15 @@ fn t15_p0_1_p1_1_evidence_and_alternative_validation_across_all_three_paths() {
             },
         ),
         (
+            "pruning UpperBoundStrictlyBelowTarget overflow",
+            SoundPruningProof::UpperBoundStrictlyBelowTarget {
+                target_total: 2,
+                proven_bound_strict: usize::MAX,
+                proof_dag_nodes: 3,
+                proof_dag_cert_id: "dag:1".to_string(),
+            },
+        ),
+        (
             "pruning UpperBoundStrictlyBelowTarget empty cert_id",
             SoundPruningProof::UpperBoundStrictlyBelowTarget {
                 target_total: 5,
@@ -2119,4 +2124,158 @@ fn t15_p0_1_p1_1_evidence_and_alternative_validation_across_all_three_paths() {
         validate_with_python(&bad_prune_kind).is_err(),
         "Python validator must reject unknown pruning_kind"
     );
+}
+
+#[test]
+fn t16_malformed_present_and_valid_defect_never_confirm_incomplete() {
+    let (_, _, base) = proven_complete_3ply_fixture();
+    let rs = ruleset_resolved();
+    for with_valid_defect in [false, true] {
+        let mut rec = base.clone();
+        let invalid = rec
+            .check_items
+            .iter_mut()
+            .find(|it| it.kind == CheckItemKind::ValidInit)
+            .unwrap();
+        let mut evidence = invalid
+            .defect_verdict
+            .as_ref()
+            .unwrap()
+            .evidence()
+            .unwrap()
+            .clone();
+        evidence.provenance.tool_commit.clear();
+        invalid.defect_verdict = Some(PropositionVerdict::ConfirmedPresent { evidence });
+        if with_valid_defect {
+            rec.check_items[3].defect_verdict = Some(PropositionVerdict::ConfirmedPresent {
+                evidence: EvidenceRef {
+                    kind: EvidenceKind::VerifiedWitnessLine,
+                    independently_verified: true,
+                    artifact: EvidenceArtifact::Counterexample {
+                        defect: DefectKind::SideSolution,
+                        ply: Some(1),
+                        mv_usi: Some("G*5b".to_string()),
+                        witness_line_usi: Some(vec!["G*5b".to_string()]),
+                        composed_bound: Some(1),
+                    },
+                    provenance: ProvenanceStamp::current(&rs),
+                },
+            });
+        }
+        check_rejected_across_all_three_paths(&rec, &rs, "malformed ConfirmedPresent");
+        let agg = aggregate_work_completeness_for_work(
+            RecordedAnalysisMode::Rigorous,
+            rec.line.len(),
+            &rs,
+            &rec.check_items,
+            &[],
+        );
+        assert!(agg.undetermined.iter().any(|u| matches!(u.reason, UndeterminedReason::SearchIncomplete { cause } if cause.as_str() == "invalid_structure")));
+    }
+}
+
+#[test]
+fn t17_python_rejects_missing_and_wrong_typed_artifact_fields() {
+    let (_, _, base) = proven_complete_3ply_fixture();
+    let json = base.to_json();
+    let start = json.find("\"artifact\": ").unwrap() + "\"artifact\": ".len();
+    let end = start + json[start..].find(", \"provenance\": ").unwrap();
+    let cases = [
+        (
+            r#"{"artifact_kind": "decider_summary", "ply": null, "checked_count": 17, "decider_mode": "test"}"#,
+            vec![
+                (r#", "checked_count": 17"#, ""),
+                (r#""checked_count": 17"#, r#""checked_count": "17""#),
+                (r#", "decider_mode": "test""#, ""),
+                (r#""decider_mode": "test""#, r#""decider_mode": 3"#),
+            ],
+        ),
+        (
+            r#"{"artifact_kind": "counterexample", "defect": "side_solution", "ply": null, "mv_usi": null, "witness_line_usi": null, "composed_bound": null}"#,
+            vec![
+                (r#", "defect": "side_solution""#, ""),
+                (r#""defect": "side_solution""#, r#""defect": 4"#),
+                (r#""ply": null"#, r#""ply": "1""#),
+                (r#""mv_usi": null"#, r#""mv_usi": 1"#),
+                (r#""witness_line_usi": null"#, r#""witness_line_usi": [1]"#),
+                (r#""composed_bound": null"#, r#""composed_bound": -1"#),
+            ],
+        ),
+        (
+            r#"{"artifact_kind": "witness_line", "ply": 1, "alternative": null, "line_usi": ["5a4b"], "composed_plies": 1}"#,
+            vec![(r#", "ply": 1"#, ""), (r#""ply": 1"#, r#""ply": "1""#)],
+        ),
+        (
+            r#"{"artifact_kind": "sound_pruning_proof", "proof": {"pruning_kind": "futile_interposition_dominated", "capture_move_usi": "5a4b", "witness_line_usi": ["5a4b"], "shortened_composed_plies": 1}}"#,
+            vec![
+                (r#", "shortened_composed_plies": 1"#, ""),
+                (
+                    r#""shortened_composed_plies": 1"#,
+                    r#""shortened_composed_plies": "1""#,
+                ),
+            ],
+        ),
+    ];
+    for (artifact, mutations) in cases {
+        let good = format!("{}{}{}", &json[..start], artifact, &json[end..]);
+        validate_with_python(&good).expect("well-formed artifact must pass");
+        for (from, to) in mutations {
+            let bad = good.replacen(from, to, 1);
+            assert_ne!(bad, good, "mutation must apply: {from}");
+            assert!(
+                validate_with_python(&bad).is_err(),
+                "must reject malformed artifact: {bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn t18_undetermined_required_detection_cannot_produce_confirmed_verdict() {
+    let (_, _, base) = proven_complete_3ply_fixture();
+    let rs = ruleset_resolved();
+    for present in [false, true] {
+        let mut rec = base.clone();
+        let item = rec
+            .check_items
+            .iter_mut()
+            .find(|item| item.kind == CheckItemKind::ValidInit)
+            .unwrap();
+        item.detection = PropositionVerdict::Undetermined(UndeterminedInfo {
+            reason: UndeterminedReason::SearchIncomplete {
+                cause: SearchIncompleteCause::SolverReturnedUnknown,
+            },
+            partial_lower_bound: None,
+            partial_upper_bound: None,
+            detail: "required detection not resolved".to_string(),
+        });
+        if present {
+            let evidence = item
+                .defect_verdict
+                .as_ref()
+                .unwrap()
+                .evidence()
+                .unwrap()
+                .clone();
+            item.defect_verdict = Some(PropositionVerdict::ConfirmedPresent { evidence });
+        }
+        let agg = aggregate_work_completeness_for_work(
+            RecordedAnalysisMode::Rigorous,
+            rec.line.len(),
+            &rs,
+            &rec.check_items,
+            &[],
+        );
+        assert_eq!(
+            agg.completeness,
+            CompletenessVerdict::Indeterminate,
+            "present={present}"
+        );
+        assert!(!agg.completeness_claimable);
+        assert!(rec.validate().is_err(), "present={present}");
+        assert!(
+            validate_with_python(&rec.to_json()).is_err(),
+            "present={present}"
+        );
+    }
 }
