@@ -661,41 +661,93 @@ impl DeciderCascade {
     }
 }
 
+/// Three-valued status of whether a defender-ply geometric interposition
+/// collapses to 0 plies via checking capture under REQ-002.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FutileStatus {
+    /// Proven to collapse via a checking capture that mates within
+    /// `nominal_at_parent` nominal plies.
+    Futile,
+    /// Proven not to collapse (either not a geometric interposition, or every
+    /// checking capture was proven not to mate within `nominal_at_parent`).
+    NotFutile,
+    /// At least one checking capture stayed undecided within budget, so
+    /// collapse could neither be proven nor refuted.
+    Undetermined,
+}
+
+/// Decide whether a geometric interposition (already applied to produce
+/// `after_inter`, landing on `inter_to`) collapses to 0 plies under REQ-002.
+fn check_interposition_collapse(
+    cascade: &mut DeciderCascade,
+    after_inter: &Board,
+    inter_to: crate::board::Square,
+    nominal_at_parent: usize,
+    fast_budget: u64,
+    pool: &mut u64,
+) -> FutileStatus {
+    let mut saw_unknown = false;
+    for cap in checking_moves(after_inter) {
+        if cap.from.is_none() || cap.to != inter_to {
+            continue;
+        }
+        let cap_child = after_inter.apply(cap);
+        let mut ctx = Ctx::new(fast_budget);
+        match defender_fails_fast(&cap_child, nominal_at_parent, &mut ctx) {
+            FastVerdict::Yes => return FutileStatus::Futile,
+            FastVerdict::NominalNo => continue,
+            FastVerdict::StrictOnlyNo | FastVerdict::Unknown => {}
+        }
+        match cascade.decide_mate_within_nominal(&cap_child, nominal_at_parent, false, pool) {
+            Verdict::Yes => return FutileStatus::Futile,
+            Verdict::No => {}
+            Verdict::Unknown => saw_unknown = true,
+        }
+    }
+    if saw_unknown {
+        FutileStatus::Undetermined
+    } else {
+        FutileStatus::NotFutile
+    }
+}
+
 /// Decide one alternative defence `alt` at the defender node
 /// `parent`, where `nominal_at_parent` is the nominal plies
 /// remaining counted *from that node* (the chosen defence's
 /// remaining plus the one ply the defence itself occupies).
 ///
-/// Returns `(verdict, collapsed_as_futile)`: `collapsed_as_futile` is `true`
-/// iff `alt` is a geometric interposition whose capture collapsed to 0 plies
-/// under REQ-002 (leaving a defender node proven to mate within
-/// `nominal_at_parent`).
+/// Returns `(verdict, futile_status)`: `FutileStatus::Futile` iff `alt` is a
+/// geometric interposition whose capture collapsed to 0 plies under REQ-002
+/// (leaving a defender node proven to mate within `nominal_at_parent`),
+/// `FutileStatus::Undetermined` if a capture check stayed undecided, and
+/// `FutileStatus::NotFutile` otherwise.
 fn decide_defence_alternative(
     cascade: &mut DeciderCascade,
     parent: &Board,
     alt: Move,
     nominal_at_parent: usize,
     pool: &mut u64,
-) -> (Verdict, bool) {
+) -> (Verdict, FutileStatus) {
     let child = parent.apply(alt);
     if !crate::mudaai::is_interposition(parent, alt) {
         return (
             cascade.decide_mate_within_nominal(&child, nominal_at_parent - 1, true, pool),
-            false,
+            FutileStatus::NotFutile,
         );
     }
-    let mut saw_unknown = false;
+    let mut collapse_unknown = false;
     for cap in checking_moves(&child) {
         if cap.from.is_none() || cap.to != alt.to {
             continue;
         }
         match cascade.decide_mate_within_nominal(&child.apply(cap), nominal_at_parent, false, pool)
         {
-            Verdict::Yes => return (Verdict::Yes, true),
+            Verdict::Yes => return (Verdict::Yes, FutileStatus::Futile),
             Verdict::No => {}
-            Verdict::Unknown => saw_unknown = true,
+            Verdict::Unknown => collapse_unknown = true,
         }
     }
+    let mut non_collapse_unknown = false;
     if nominal_at_parent >= 2 {
         for mv in checking_moves(&child) {
             match cascade.decide_mate_within_nominal(
@@ -704,16 +756,23 @@ fn decide_defence_alternative(
                 false,
                 pool,
             ) {
-                Verdict::Yes => return (Verdict::Yes, false),
+                Verdict::Yes => {
+                    let status = if collapse_unknown {
+                        FutileStatus::Undetermined
+                    } else {
+                        FutileStatus::NotFutile
+                    };
+                    return (Verdict::Yes, status);
+                }
                 Verdict::No => {}
-                Verdict::Unknown => saw_unknown = true,
+                Verdict::Unknown => non_collapse_unknown = true,
             }
         }
     }
-    if saw_unknown {
-        (Verdict::Unknown, false)
+    if collapse_unknown || non_collapse_unknown {
+        (Verdict::Unknown, FutileStatus::Undetermined)
     } else {
-        (Verdict::No, false)
+        (Verdict::No, FutileStatus::NotFutile)
     }
 }
 
@@ -999,28 +1058,41 @@ pub fn verify_sakui_budgeted(
     line: &[Move],
     plan: &AltBudgetPlan,
 ) -> BudgetedSakuiReport {
-    let (report, plies) = verify_sakui_impl(board, line, plan);
+    verify_sakui_budgeted_with_candidates(board, line, plan).0
+}
+
+/// [`verify_sakui_budgeted`] plus the authoritative per-candidate
+/// `(ply, move, verdict)` list produced by the two-stage decider contract.
+pub fn verify_sakui_budgeted_with_candidates(
+    board: &Board,
+    line: &[Move],
+    plan: &AltBudgetPlan,
+) -> (BudgetedSakuiReport, Vec<(usize, Move, Verdict)>) {
+    let (report, plies, candidates) = verify_sakui_impl(board, line, plan);
     let undecided_plies = plies
         .iter()
         .filter(|r| !r.decided())
         .map(|r| r.ply)
         .collect();
-    BudgetedSakuiReport {
-        line_valid: report.line_valid,
-        outcome: report.outcome,
-        counterexample: report.counterexample,
-        plies,
-        undecided_plies,
-        cache_stats: report.cache_stats,
-        cascade_stats: report.cascade_stats,
-    }
+    (
+        BudgetedSakuiReport {
+            line_valid: report.line_valid,
+            outcome: report.outcome,
+            counterexample: report.counterexample,
+            plies,
+            undecided_plies,
+            cache_stats: report.cache_stats,
+            cascade_stats: report.cascade_stats,
+        },
+        candidates,
+    )
 }
 
 fn verify_sakui_impl(
     board: &Board,
     line: &[Move],
     plan: &AltBudgetPlan,
-) -> (SakuiReport, Vec<PlyAltRecord>) {
+) -> (SakuiReport, Vec<PlyAltRecord>, Vec<(usize, Move, Verdict)>) {
     // The summary must distinguish a refuted line from a line whose
     // verification merely ran out of budget, so use the controlled
     // form of the line check: `Ok(false)` is a refutation, `Err` is
@@ -1048,6 +1120,7 @@ fn verify_sakui_impl(
                     cascade_stats: CascadeStats::default(),
                 },
                 Vec::new(),
+                Vec::new(),
             );
         }
         Err(_) => {
@@ -1063,6 +1136,7 @@ fn verify_sakui_impl(
                     cascade_stats: CascadeStats::default(),
                 },
                 Vec::new(),
+                Vec::new(),
             );
         }
     }
@@ -1076,6 +1150,7 @@ fn verify_sakui_impl(
     let mut defences = Vec::new();
     let mut attackers = Vec::new();
     let mut records: Vec<PlyAltRecord> = Vec::new();
+    let mut candidates: Vec<(usize, Move, Verdict)> = Vec::new();
     let mut counterexample: Option<SakuiCounterexample> = None;
     for i in 0..line.len() {
         let pos = &positions[i];
@@ -1110,7 +1185,7 @@ fn verify_sakui_impl(
                     Verdict::Yes => Verdict::Yes,
                     _ => {
                         let mut pool = ply_budget.decider_pool();
-                        let (v, collapsed_as_futile) = decide_defence_alternative(
+                        let (v, futile_status) = decide_defence_alternative(
                             &mut cascade,
                             pos,
                             *alt,
@@ -1124,7 +1199,7 @@ fn verify_sakui_impl(
                         // decider's verdict is adopted; the
                         // disagreement is recorded (stage 2-1).
                         if fast_verdict == Verdict::No && v == Verdict::Yes {
-                            let kind = if collapsed_as_futile {
+                            let kind = if futile_status == FutileStatus::Futile {
                                 DiscrepancyKind::FutileInterpositionFold
                             } else {
                                 DiscrepancyKind::NominalOverturn
@@ -1139,6 +1214,7 @@ fn verify_sakui_impl(
                         v
                     }
                 };
+                candidates.push((i + 1, *alt, decided));
                 match decided {
                     Verdict::Yes => mating += 1,
                     Verdict::No => {
@@ -1223,6 +1299,7 @@ fn verify_sakui_impl(
                         v
                     }
                 };
+                candidates.push((i + 1, *alt, decided));
                 match decided {
                     Verdict::Yes => {
                         mating += 1;
@@ -1296,6 +1373,7 @@ fn verify_sakui_impl(
             cascade_stats: cascade.stats,
         },
         records,
+        candidates,
     )
 }
 
@@ -1744,31 +1822,46 @@ pub fn analyze_line_budgeted(board: &Board, line: &[Move], plan: &AltBudgetPlan)
                 let mut ctx = Ctx::new(budget);
                 let fast_verdict = attacker_mates(&child, remaining, &mut ctx);
                 let mut pool = ply_budget.decider_pool();
-                let (verdict, futile_interposition) = match fast_verdict {
-                    Verdict::Yes => (Verdict::Yes, false),
+                let (verdict, futile_status) = match fast_verdict {
+                    Verdict::Yes => {
+                        let status = if crate::mudaai::is_interposition(pos, mv) {
+                            check_interposition_collapse(
+                                &mut cascade,
+                                &child,
+                                mv.to,
+                                remaining + 1,
+                                budget,
+                                &mut pool,
+                            )
+                        } else {
+                            FutileStatus::NotFutile
+                        };
+                        (Verdict::Yes, status)
+                    }
                     _ => {
                         decide_defence_alternative(&mut cascade, pos, mv, remaining + 1, &mut pool)
                     }
                 };
+                let futile_interposition = futile_status == FutileStatus::Futile;
                 let mate_in = if verdict == Verdict::Yes {
-                    if futile_interposition {
-                        nominal_min_mate_after_futile_interposition(
+                    match futile_status {
+                        FutileStatus::Futile => nominal_min_mate_after_futile_interposition(
                             &mut cascade,
                             &child,
                             mv.to,
                             remaining + 1,
                             budget,
                             &mut pool,
-                        )
-                    } else {
-                        nominal_min_mate_after_defender(
+                        ),
+                        FutileStatus::NotFutile => nominal_min_mate_after_defender(
                             &mut cascade,
                             &child,
                             remaining,
                             budget,
                             &mut pool,
                         )
-                        .into_mate()
+                        .into_mate(),
+                        FutileStatus::Undetermined => None,
                     }
                 } else {
                     None
