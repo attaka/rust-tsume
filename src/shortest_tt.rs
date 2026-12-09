@@ -508,6 +508,10 @@ impl BoundedTt {
         guard: BudgetReservationGuard,
     ) -> Self {
         let tt = Self::with_clusters_op_and_budget(num_clusters, s2a_config(), mem_budget);
+        #[cfg(test)]
+        if INJECT_TT_CTOR_PANIC.with(|f| f.replace(false)) {
+            panic!("injected BoundedTt constructor panic");
+        }
         guard.disarm();
         tt
     }
@@ -602,6 +606,10 @@ impl BoundedTt {
         peak_guard.release(old_bytes);
         peak_guard.disarm();
         self.clusters.resize(new_n, BCluster::default());
+        #[cfg(test)]
+        if INJECT_TT_GROW_PANIC.with(|f| f.replace(false)) {
+            panic!("injected BoundedTt grow_in_place panic");
+        }
         self.mask = new_n - 1;
         for i in 0..old_n {
             let old = self.clusters[i];
@@ -3337,13 +3345,14 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
     ) -> Result<Option<ProofDag>, StopReason> {
         let mut dag = ProofDag::new();
         let mut memo: HashMap<ExactBoardKey, (ProofId, usize)> = HashMap::new();
-        let mut subdag_maps: HashMap<usize, HashMap<ProofId, ProofId>> = HashMap::new();
+        let mut subdag_maps: HashMap<
+            usize,
+            (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker),
+        > = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+        let mut trackers = ExtractTrackers::new();
         let mut guard = ExtractMemGuard::new(self.mem_budget.clone());
-        guard.sync_and_reserve(
-            extraction_footprint_bytes(&dag, &memo, &subdag_maps, &on_stack),
-            0,
-        )?;
+        guard.sync_and_reserve(trackers.footprint(&dag, &subdag_maps), 0)?;
         let mut work = board.clone();
         let root_opt = self.extract_rec(
             &mut work,
@@ -3353,6 +3362,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             &mut memo,
             &mut subdag_maps,
             &mut on_stack,
+            &mut trackers,
             0,
             &mut guard,
         )?;
@@ -3381,21 +3391,20 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
     ) -> Result<Option<(ProofDag, ExtractMemGuard)>, StopReason> {
         let mut dag = ProofDag::new();
         let mut memo: HashMap<ExactBoardKey, (ProofId, usize)> = HashMap::new();
-        let mut subdag_maps: HashMap<usize, HashMap<ProofId, ProofId>> = HashMap::new();
+        let mut subdag_maps: HashMap<
+            usize,
+            (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker),
+        > = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+        let mut trackers = ExtractTrackers::new();
         let mut guard = ExtractMemGuard::new(self.mem_budget.clone());
-        let init_on_stack = extract_hash_growth_peak::<ExactBoardKey>(0, 0);
-        guard.sync_and_reserve(
-            extraction_footprint_bytes(&dag, &memo, &subdag_maps, &on_stack),
-            init_on_stack,
-        )?;
+        let init_on_stack = trackers.on_stack.growth_peak::<ExactBoardKey>(0, 0);
+        guard.sync_and_reserve(trackers.footprint(&dag, &subdag_maps), init_on_stack)?;
         on_stack.insert(ExactBoardKey::from_board(root_board));
-        guard.sync_exact(extraction_footprint_bytes(
-            &dag,
-            &memo,
-            &subdag_maps,
-            &on_stack,
-        ));
+        trackers
+            .on_stack
+            .observe::<ExactBoardKey>(on_stack.capacity());
+        guard.sync_exact(trackers.footprint(&dag, &subdag_maps));
         let mut work = child_board.clone();
         let child_opt = self.extract_rec(
             &mut work,
@@ -3405,16 +3414,14 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             &mut memo,
             &mut subdag_maps,
             &mut on_stack,
+            &mut trackers,
             0,
             &mut guard,
         )?;
         match child_opt {
             Some((child_pid, _)) => {
                 let add_node = dag_node_growth_peak_bytes(&dag);
-                guard.sync_and_reserve(
-                    extraction_footprint_bytes(&dag, &memo, &subdag_maps, &on_stack),
-                    add_node,
-                )?;
+                guard.sync_and_reserve(trackers.footprint(&dag, &subdag_maps), add_node)?;
                 let root_pid = dag.add_attack(root_mv, child_pid);
                 dag.set_root(root_pid);
                 drop(memo);
@@ -3553,8 +3560,9 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         rem: MateLen,
         dag: &mut ProofDag,
         memo: &mut HashMap<ExactBoardKey, (ProofId, usize)>,
-        subdag_maps: &mut HashMap<usize, HashMap<ProofId, ProofId>>,
+        subdag_maps: &mut HashMap<usize, (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker)>,
         on_stack: &mut HashSet<ExactBoardKey>,
+        trackers: &mut ExtractTrackers,
         temp_bytes: usize,
         guard: &mut ExtractMemGuard,
     ) -> Result<Option<(ProofId, usize)>, StopReason> {
@@ -3568,15 +3576,23 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         if on_stack.contains(&key) {
             return Ok(None);
         }
-        let on_stack_growth =
-            extract_hash_growth_peak::<ExactBoardKey>(on_stack.len(), on_stack.capacity());
+        let on_stack_growth = trackers
+            .on_stack
+            .growth_peak::<ExactBoardKey>(on_stack.len(), on_stack.capacity());
         guard.sync_and_reserve(
-            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack).saturating_add(temp_bytes),
+            trackers
+                .footprint(dag, subdag_maps)
+                .saturating_add(temp_bytes),
             on_stack_growth,
         )?;
         on_stack.insert(key);
+        trackers
+            .on_stack
+            .observe::<ExactBoardKey>(on_stack.capacity());
         guard.sync_exact(
-            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack).saturating_add(temp_bytes),
+            trackers
+                .footprint(dag, subdag_maps)
+                .saturating_add(temp_bytes),
         );
 
         let rem_c = rem.sub_plies(1);
@@ -3589,7 +3605,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 const EV_PAIR_PRE_RESERVE: usize =
                     2 * BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP * std::mem::size_of::<Move>();
                 guard.sync_and_reserve(
-                    extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                    trackers
+                        .footprint(dag, subdag_maps)
                         .saturating_add(temp_bytes),
                     EV_PAIR_PRE_RESERVE,
                 )?;
@@ -3602,7 +3619,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     .saturating_add(inter.v.capacity())
                     .saturating_mul(std::mem::size_of::<Move>());
                 guard.sync_and_reserve(
-                    extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                    trackers
+                        .footprint(dag, subdag_maps)
                         .saturating_add(temp_bytes),
                     evs_bytes,
                 )?;
@@ -3612,7 +3630,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         .max(evs.v.capacity().saturating_mul(2))
                         .saturating_mul(std::mem::size_of::<Move>());
                     guard.sync_and_reserve(
-                        extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                        trackers
+                            .footprint(dag, subdag_maps)
                             .saturating_add(temp_bytes)
                             .saturating_add(evs_bytes),
                         grow_peak,
@@ -3626,13 +3645,15 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 evs_bytes = evs.v.capacity().saturating_mul(std::mem::size_of::<Move>());
                 let ev_temp_bytes = temp_bytes.saturating_add(evs_bytes);
                 guard.sync_exact(
-                    extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                    trackers
+                        .footprint(dag, subdag_maps)
                         .saturating_add(ev_temp_bytes),
                 );
                 if evs.is_empty() {
                     drop(evs);
                     guard.sync_exact(
-                        extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                        trackers
+                            .footprint(dag, subdag_maps)
                             .saturating_add(temp_bytes),
                     );
                     Ok(Some((ProofDag::MATED_ID, 0)))
@@ -3641,7 +3662,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         .len()
                         .saturating_mul(std::mem::size_of::<(Move, ProofId)>());
                     guard.sync_and_reserve(
-                        extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                        trackers
+                            .footprint(dag, subdag_maps)
                             .saturating_add(ev_temp_bytes),
                         req_replies,
                     )?;
@@ -3651,7 +3673,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         .saturating_mul(std::mem::size_of::<(Move, ProofId)>());
                     let child_temp_bytes = ev_temp_bytes.saturating_add(replies_bytes);
                     guard.sync_exact(
-                        extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                        trackers
+                            .footprint(dag, subdag_maps)
                             .saturating_add(child_temp_bytes),
                     );
                     let mut max_sub = 0usize;
@@ -3666,6 +3689,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             memo,
                             subdag_maps,
                             on_stack,
+                            trackers,
                             child_temp_bytes,
                             guard,
                         );
@@ -3688,20 +3712,23 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     if all_ok {
                         let add_bytes = dag_node_growth_peak_bytes(dag);
                         guard.sync_and_reserve(
-                            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                            trackers
+                                .footprint(dag, subdag_maps)
                                 .saturating_add(post_ev_temp),
                             add_bytes,
                         )?;
                         let pid = dag.add_defend(replies);
                         guard.sync_exact(
-                            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                            trackers
+                                .footprint(dag, subdag_maps)
                                 .saturating_add(temp_bytes),
                         );
                         Ok(Some((pid, 1 + max_sub)))
                     } else {
                         drop(replies);
                         guard.sync_exact(
-                            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                            trackers
+                                .footprint(dag, subdag_maps)
                                 .saturating_add(temp_bytes),
                         );
                         Ok(None)
@@ -3720,57 +3747,52 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         let exact_plies = ip.exact_plies;
                         let subdag_outer_growth =
                             if !subdag_maps.contains_key(&(Arc::as_ptr(&src) as usize)) {
-                                extract_hash_growth_peak::<(usize, HashMap<ProofId, ProofId>)>(
-                                    subdag_maps.len(),
-                                    subdag_maps.capacity(),
+                                trackers.subdag_outer.growth_peak::<(
+                                    usize,
+                                    (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker),
+                                )>(
+                                    subdag_maps.len(), subdag_maps.capacity()
                                 )
                             } else {
                                 0
                             };
                         guard.sync_and_reserve(
-                            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                            trackers
+                                .footprint(dag, subdag_maps)
                                 .saturating_add(temp_bytes),
                             subdag_outer_growth,
                         )?;
-                        let base_other_bytes =
-                            memo_bytes(memo).saturating_add(on_stack_bytes(on_stack));
                         let src_ptr = Arc::as_ptr(&src) as usize;
                         let _ = subdag_maps.entry(src_ptr).or_default();
-                        let outer_map_bytes = crate::proof::hash_physical_bytes::<(
+                        trackers.subdag_outer.observe::<(
                             usize,
-                            HashMap<ProofId, ProofId>,
+                            (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker),
                         )>(subdag_maps.capacity());
+                        let base_other_bytes = trackers
+                            .memo
+                            .bytes()
+                            .saturating_add(trackers.on_stack.bytes())
+                            .saturating_add(trackers.subdag_outer.bytes());
                         let other_subdag_bytes: usize = subdag_maps
                             .iter()
                             .filter(|&(&ptr, _)| ptr != src_ptr)
-                            .map(|(_, m)| {
-                                crate::proof::hash_physical_bytes::<(ProofId, ProofId)>(
-                                    m.capacity(),
-                                )
-                            })
+                            .map(|(_, (_, t))| t.bytes())
                             .sum();
-                        let map = subdag_maps.get_mut(&src_ptr).expect("entry just inserted");
+                        let (map, map_tracker) =
+                            subdag_maps.get_mut(&src_ptr).expect("entry just inserted");
                         let mut lv = HashSet::new();
                         let mut reserve_fn =
                             |cur_dag: &ProofDag,
-                             cur_map: &HashMap<ProofId, ProofId>,
-                             cur_lv: &HashSet<ProofId>,
+                             cur_map_bytes: usize,
+                             cur_lv_bytes: usize,
                              copy_temp: usize,
                              add_bytes: usize| {
                                 let cur_bytes = cur_dag
                                     .estimated_bytes()
                                     .saturating_add(base_other_bytes)
-                                    .saturating_add(outer_map_bytes)
                                     .saturating_add(other_subdag_bytes)
-                                    .saturating_add(crate::proof::hash_physical_bytes::<(
-                                        ProofId,
-                                        ProofId,
-                                    )>(
-                                        cur_map.capacity()
-                                    ))
-                                    .saturating_add(crate::proof::hash_physical_bytes::<ProofId>(
-                                        cur_lv.capacity(),
-                                    ))
+                                    .saturating_add(cur_map_bytes)
+                                    .saturating_add(cur_lv_bytes)
                                     .saturating_add(temp_bytes)
                                     .saturating_add(copy_temp);
                                 if add_bytes == 0 {
@@ -3785,6 +3807,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             src_id,
                             dag,
                             map,
+                            map_tracker,
                             &mut lv,
                             self.ctl,
                             &mut reserve_fn,
@@ -3793,14 +3816,16 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         }
                         drop(lv);
                         guard.sync_exact(
-                            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                            trackers
+                                .footprint(dag, subdag_maps)
                                 .saturating_add(temp_bytes),
                         );
                     }
                 }
             }
             if found.is_none() {
-                let base_bytes = extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                let base_bytes = trackers
+                    .footprint(dag, subdag_maps)
                     .saturating_add(temp_bytes);
                 let cands = self.ordered_or_proof_candidates(board, rem, base_bytes, guard)?;
                 let cands_bytes = cands.capacity().saturating_mul(std::mem::size_of::<Move>());
@@ -3815,6 +3840,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         memo,
                         subdag_maps,
                         on_stack,
+                        trackers,
                         child_temp_bytes,
                         guard,
                     );
@@ -3822,7 +3848,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     if let Some((cid, cp)) = sub? {
                         let add_bytes = dag_node_growth_peak_bytes(dag);
                         guard.sync_and_reserve(
-                            extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                            trackers
+                                .footprint(dag, subdag_maps)
                                 .saturating_add(child_temp_bytes),
                             add_bytes,
                         )?;
@@ -3831,7 +3858,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     }
                 }
                 guard.sync_exact(
-                    extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                    trackers
+                        .footprint(dag, subdag_maps)
                         .saturating_add(temp_bytes),
                 );
             }
@@ -3848,7 +3876,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     return Err(r);
                 }
                 if res.pn == 0 {
-                    let base_bytes = extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                    let base_bytes = trackers
+                        .footprint(dag, subdag_maps)
                         .saturating_add(temp_bytes);
                     let cands = self.ordered_or_proof_candidates(board, rem, base_bytes, guard)?;
                     let cands_bytes = cands.capacity().saturating_mul(std::mem::size_of::<Move>());
@@ -3863,6 +3892,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             memo,
                             subdag_maps,
                             on_stack,
+                            trackers,
                             child_temp_bytes,
                             guard,
                         );
@@ -3870,7 +3900,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         if let Some((cid, cp)) = sub? {
                             let add_bytes = dag_node_growth_peak_bytes(dag);
                             guard.sync_and_reserve(
-                                extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                                trackers
+                                    .footprint(dag, subdag_maps)
                                     .saturating_add(child_temp_bytes),
                                 add_bytes,
                             )?;
@@ -3879,7 +3910,8 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         }
                     }
                     guard.sync_exact(
-                        extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                        trackers
+                            .footprint(dag, subdag_maps)
                             .saturating_add(temp_bytes),
                     );
                 }
@@ -3890,15 +3922,15 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         on_stack.remove(&key);
         if let Ok(Some((pid, plies))) = out {
             let memo_growth = if !memo.contains_key(&key) {
-                extract_hash_growth_peak::<(ExactBoardKey, (ProofId, usize))>(
-                    memo.len(),
-                    memo.capacity(),
-                )
+                trackers
+                    .memo
+                    .growth_peak::<(ExactBoardKey, (ProofId, usize))>(memo.len(), memo.capacity())
             } else {
                 0
             };
             guard.sync_and_reserve(
-                extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                trackers
+                    .footprint(dag, subdag_maps)
                     .saturating_add(temp_bytes),
                 memo_growth,
             )?;
@@ -3909,8 +3941,12 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     }
                 })
                 .or_insert((pid, plies));
+            trackers
+                .memo
+                .observe::<(ExactBoardKey, (ProofId, usize))>(memo.capacity());
             guard.sync_exact(
-                extraction_footprint_bytes(dag, memo, subdag_maps, on_stack)
+                trackers
+                    .footprint(dag, subdag_maps)
                     .saturating_add(temp_bytes),
             );
         }
@@ -3968,9 +4004,36 @@ impl Drop for ExtractMemGuard {
     }
 }
 
-#[inline]
-fn extract_hash_growth_peak<T>(len: usize, cap: usize) -> usize {
-    crate::proof::hash_growth_peak_bytes::<T>(len, cap)
+#[cfg(test)]
+thread_local! {
+    static INJECT_TT_CTOR_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INJECT_TT_GROW_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Default)]
+struct ExtractTrackers {
+    memo: crate::proof::HashMemTracker,
+    subdag_outer: crate::proof::HashMemTracker,
+    on_stack: crate::proof::HashMemTracker,
+}
+
+impl ExtractTrackers {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn footprint(
+        &self,
+        dag: &ProofDag,
+        subdag_maps: &HashMap<usize, (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker)>,
+    ) -> usize {
+        let subdag_inner: usize = subdag_maps.values().map(|(_, t)| t.bytes()).sum();
+        dag.estimated_bytes()
+            .saturating_add(self.memo.bytes())
+            .saturating_add(self.on_stack.bytes())
+            .saturating_add(self.subdag_outer.bytes())
+            .saturating_add(subdag_inner)
+    }
 }
 
 fn dag_node_growth_peak_bytes(dag: &ProofDag) -> usize {
@@ -3983,34 +4046,6 @@ fn dag_node_growth_peak_bytes(dag: &ProofDag) -> usize {
     } else {
         0
     }
-}
-
-fn memo_bytes(memo: &HashMap<ExactBoardKey, (ProofId, usize)>) -> usize {
-    crate::proof::hash_physical_bytes::<(ExactBoardKey, (ProofId, usize))>(memo.capacity())
-}
-
-fn on_stack_bytes(on_stack: &HashSet<ExactBoardKey>) -> usize {
-    crate::proof::hash_physical_bytes::<ExactBoardKey>(on_stack.capacity())
-}
-
-fn extraction_footprint_bytes(
-    dag: &ProofDag,
-    memo: &HashMap<ExactBoardKey, (ProofId, usize)>,
-    subdag_maps: &HashMap<usize, HashMap<ProofId, ProofId>>,
-    on_stack: &HashSet<ExactBoardKey>,
-) -> usize {
-    let subdag_outer = crate::proof::hash_physical_bytes::<(usize, HashMap<ProofId, ProofId>)>(
-        subdag_maps.capacity(),
-    );
-    let subdag_inner: usize = subdag_maps
-        .values()
-        .map(|m| crate::proof::hash_physical_bytes::<(ProofId, ProofId)>(m.capacity()))
-        .sum();
-    dag.estimated_bytes()
-        .saturating_add(memo_bytes(memo))
-        .saturating_add(on_stack_bytes(on_stack))
-        .saturating_add(subdag_outer)
-        .saturating_add(subdag_inner)
 }
 
 pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use_guidance: bool) {
@@ -5047,6 +5082,45 @@ mod s2a_tests {
         assert_eq!(
             mb_ok.used_bytes.load(std::sync::atomic::Ordering::Acquire),
             0
+        );
+    }
+
+    #[test]
+    fn bounded_tt_ctor_and_grow_panics_release_mem_budget() {
+        let max_clusters = INITIAL_TT_CLUSTERS * 2;
+        let init_bytes = INITIAL_TT_CLUSTERS * CLUSTER_BYTES;
+
+        // 1. Panic inside `with_clusters_and_guard` before `guard.disarm()`.
+        let mb_ctor = Arc::new(SharedMemBudget::new(0, init_bytes * 4));
+        let guard = BudgetReservationGuard::try_reserve(Some(Arc::clone(&mb_ctor)), init_bytes)
+            .expect("initial reservation must succeed");
+        INJECT_TT_CTOR_PANIC.with(|f| f.set(true));
+        let res_ctor = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            BoundedTt::with_clusters_and_guard(max_clusters, Some(Arc::clone(&mb_ctor)), guard)
+        }));
+        assert!(res_ctor.is_err(), "injected ctor panic should unwind");
+        assert_eq!(
+            mb_ctor
+                .used_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "BudgetReservationGuard must release initial TT reservation on ctor panic"
+        );
+
+        // 2. Panic inside `grow_in_place` after `peak_guard.disarm()` and `resize(new_n)`.
+        let mb_grow = Arc::new(SharedMemBudget::new(0, init_bytes * 4));
+        let mut tt = BoundedTt::with_clusters_and_budget(max_clusters, Some(Arc::clone(&mb_grow)));
+        INJECT_TT_GROW_PANIC.with(|f| f.set(true));
+        let res_grow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            tt.grow_in_place();
+        }));
+        assert!(res_grow.is_err(), "injected grow panic should unwind");
+        assert_eq!(
+            mb_grow
+                .used_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "BoundedTt::drop must release new_n * CLUSTER_BYTES on grow panic"
         );
     }
 }

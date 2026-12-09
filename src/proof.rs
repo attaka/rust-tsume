@@ -1918,24 +1918,37 @@ pub(crate) fn copy_subdag_into(
     local_visiting: &mut std::collections::HashSet<ProofId>,
     ctl: &mut Control,
 ) -> Result<Option<ProofId>, StopReason> {
-    let mut no_budget = |_out: &ProofDag,
-                         _map: &HashMap<ProofId, ProofId>,
-                         _lv: &HashSet<ProofId>,
-                         _temp: usize,
-                         _add: usize| Ok(());
-    copy_subdag_into_budgeted(src, src_id, out, map, local_visiting, ctl, &mut no_budget)
+    let mut map_tracker = HashMemTracker::from_cap::<(ProofId, ProofId)>(map.capacity());
+    let mut no_budget =
+        |_out: &ProofDag, _map_bytes: usize, _lv_bytes: usize, _temp: usize, _add: usize| Ok(());
+    copy_subdag_into_budgeted(
+        src,
+        src_id,
+        out,
+        map,
+        &mut map_tracker,
+        local_visiting,
+        ctl,
+        &mut no_budget,
+    )
 }
 
 #[inline]
-pub(crate) fn hash_physical_bytes<T>(cap: usize) -> usize {
+pub(crate) fn hash_buckets_for_cap(cap: usize) -> usize {
     if cap == 0 {
-        return 0;
-    }
-    let buckets = if cap <= 3 {
+        0
+    } else if cap <= 3 {
         4
     } else {
         cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4)
-    };
+    }
+}
+
+#[inline]
+pub(crate) fn hash_bucket_bytes<T>(buckets: usize) -> usize {
+    if buckets == 0 {
+        return 0;
+    }
     let elem_bytes = buckets.saturating_mul(std::mem::size_of::<T>());
     let ctrl_and_pad = buckets
         .saturating_add(32)
@@ -1944,29 +1957,77 @@ pub(crate) fn hash_physical_bytes<T>(cap: usize) -> usize {
 }
 
 #[inline]
-pub(crate) fn hash_growth_peak_bytes<T>(len: usize, cap: usize) -> usize {
-    if cap == 0 {
-        hash_physical_bytes::<T>(3)
+pub(crate) fn hash_physical_bytes<T>(cap: usize) -> usize {
+    hash_bucket_bytes::<T>(hash_buckets_for_cap(cap))
+}
+
+#[inline]
+pub(crate) fn hash_growth_peak_bytes_with_hwm<T>(
+    len: usize,
+    cap: usize,
+    hwm_bytes: usize,
+) -> usize {
+    if cap == 0 && hwm_bytes == 0 {
+        hash_bucket_bytes::<T>(4)
     } else if len >= cap {
-        let cur_buckets = if cap <= 3 {
-            4
-        } else {
-            cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4)
-        };
-        let next_buckets = cur_buckets.saturating_mul(2);
-        let elem_bytes = next_buckets.saturating_mul(std::mem::size_of::<T>());
-        let ctrl_and_pad = next_buckets
-            .saturating_add(32)
-            .saturating_add(std::mem::align_of::<T>());
-        elem_bytes.saturating_add(ctrl_and_pad)
+        let cur_from_cap = hash_bucket_bytes::<T>(hash_buckets_for_cap(cap));
+        let cur_bytes = hwm_bytes.max(cur_from_cap);
+        cur_bytes.saturating_mul(2)
     } else {
         0
     }
 }
 
-#[inline]
-fn hash_table_growth_peak_bytes<T>(len: usize, cap: usize) -> usize {
-    hash_growth_peak_bytes::<T>(len, cap)
+/// Monotonic high-water mark tracker for `HashMap` / `HashSet` physical
+/// bucket allocations. Never decreases on `remove()` (covering hashbrown
+/// tombstones and retained buckets), and only resets/shrinks when a table is
+/// replaced or explicitly shrunk.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HashMemTracker {
+    hwm_bytes: usize,
+}
+
+impl HashMemTracker {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { hwm_bytes: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn from_cap<T>(cap: usize) -> Self {
+        Self {
+            hwm_bytes: hash_physical_bytes::<T>(cap),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        self.hwm_bytes
+    }
+
+    #[inline]
+    pub(crate) fn observe<T>(&mut self, cap: usize) -> usize {
+        let cur = hash_physical_bytes::<T>(cap);
+        if cur > self.hwm_bytes {
+            self.hwm_bytes = cur;
+        }
+        self.hwm_bytes
+    }
+
+    #[inline]
+    pub(crate) fn growth_peak<T>(&self, len: usize, cap: usize) -> usize {
+        hash_growth_peak_bytes_with_hwm::<T>(len, cap, self.hwm_bytes)
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.hwm_bytes = 0;
+    }
+
+    #[inline]
+    pub(crate) fn set_after_shrink<T>(&mut self, cap: usize) {
+        self.hwm_bytes = hash_physical_bytes::<T>(cap);
+    }
 }
 
 #[inline]
@@ -1981,27 +2042,35 @@ fn vec_growth_peak_bytes<T>(len: usize, cap: usize) -> usize {
 }
 
 /// Budget-aware variant of [`copy_subdag_into`] that invokes
-/// `reserve(out, map, local_visiting, temp_bytes, additional_bytes)` before
-/// every allocation/growth and reconciles with `additional_bytes == 0` afterward.
+/// `reserve(out, map_hwm_bytes, lv_hwm_bytes, temp_bytes, additional_bytes)`
+/// before every allocation/growth and reconciles with `additional_bytes == 0` afterward.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_subdag_into_budgeted<F>(
     src: &ProofDag,
     src_id: ProofId,
     out: &mut ProofDag,
     map: &mut HashMap<ProofId, ProofId>,
+    map_tracker: &mut HashMemTracker,
     local_visiting: &mut std::collections::HashSet<ProofId>,
     ctl: &mut Control,
     reserve: &mut F,
 ) -> Result<Option<ProofId>, StopReason>
 where
-    F: FnMut(
-        &ProofDag,
-        &HashMap<ProofId, ProofId>,
-        &HashSet<ProofId>,
-        usize,
-        usize,
-    ) -> Result<(), StopReason>,
+    F: FnMut(&ProofDag, usize, usize, usize, usize) -> Result<(), StopReason>,
 {
-    copy_subdag_into_budgeted_rec(src, src_id, out, map, local_visiting, 0, ctl, reserve)
+    let mut lv_tracker = HashMemTracker::from_cap::<ProofId>(local_visiting.capacity());
+    copy_subdag_into_budgeted_rec(
+        src,
+        src_id,
+        out,
+        map,
+        map_tracker,
+        local_visiting,
+        &mut lv_tracker,
+        0,
+        ctl,
+        reserve,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2010,19 +2079,15 @@ fn copy_subdag_into_budgeted_rec<F>(
     src_id: ProofId,
     out: &mut ProofDag,
     map: &mut HashMap<ProofId, ProofId>,
+    map_tracker: &mut HashMemTracker,
     local_visiting: &mut std::collections::HashSet<ProofId>,
+    lv_tracker: &mut HashMemTracker,
     temp_bytes: usize,
     ctl: &mut Control,
     reserve: &mut F,
 ) -> Result<Option<ProofId>, StopReason>
 where
-    F: FnMut(
-        &ProofDag,
-        &HashMap<ProofId, ProofId>,
-        &HashSet<ProofId>,
-        usize,
-        usize,
-    ) -> Result<(), StopReason>,
+    F: FnMut(&ProofDag, usize, usize, usize, usize) -> Result<(), StopReason>,
 {
     ctl.step()?;
     if src_id == ProofDag::MATED_ID {
@@ -2035,10 +2100,17 @@ where
         return Ok(None);
     }
     let lv_growth =
-        hash_table_growth_peak_bytes::<ProofId>(local_visiting.len(), local_visiting.capacity());
-    reserve(out, map, local_visiting, temp_bytes, lv_growth)?;
+        lv_tracker.growth_peak::<ProofId>(local_visiting.len(), local_visiting.capacity());
+    reserve(
+        out,
+        map_tracker.bytes(),
+        lv_tracker.bytes(),
+        temp_bytes,
+        lv_growth,
+    )?;
     local_visiting.insert(src_id);
-    reserve(out, map, local_visiting, temp_bytes, 0)?;
+    lv_tracker.observe::<ProofId>(local_visiting.capacity());
+    reserve(out, map_tracker.bytes(), lv_tracker.bytes(), temp_bytes, 0)?;
 
     let Some(node) = src.nodes.get(src_id.0 as usize) else {
         local_visiting.remove(&src_id);
@@ -2052,7 +2124,9 @@ where
                 *child,
                 out,
                 map,
+                map_tracker,
                 local_visiting,
+                lv_tracker,
                 temp_bytes,
                 ctl,
                 reserve,
@@ -2062,9 +2136,15 @@ where
                         out.nodes.len(),
                         out.nodes.capacity(),
                     );
-                    reserve(out, map, local_visiting, temp_bytes, add_node)?;
+                    reserve(
+                        out,
+                        map_tracker.bytes(),
+                        lv_tracker.bytes(),
+                        temp_bytes,
+                        add_node,
+                    )?;
                     let pid = out.add_attack(*mv, mapped_child);
-                    reserve(out, map, local_visiting, temp_bytes, 0)?;
+                    reserve(out, map_tracker.bytes(), lv_tracker.bytes(), temp_bytes, 0)?;
                     Ok(Some(pid))
                 }
                 None => Ok(None),
@@ -2074,13 +2154,25 @@ where
             let req_replies_bytes = replies
                 .len()
                 .saturating_mul(std::mem::size_of::<(Move, ProofId)>());
-            reserve(out, map, local_visiting, temp_bytes, req_replies_bytes)?;
+            reserve(
+                out,
+                map_tracker.bytes(),
+                lv_tracker.bytes(),
+                temp_bytes,
+                req_replies_bytes,
+            )?;
             let mut out_replies = Vec::with_capacity(replies.len());
             let actual_replies_bytes = out_replies
                 .capacity()
                 .saturating_mul(std::mem::size_of::<(Move, ProofId)>());
             let child_temp_bytes = temp_bytes.saturating_add(actual_replies_bytes);
-            reserve(out, map, local_visiting, child_temp_bytes, 0)?;
+            reserve(
+                out,
+                map_tracker.bytes(),
+                lv_tracker.bytes(),
+                child_temp_bytes,
+                0,
+            )?;
             let mut ok = true;
             for &(mv, cid) in replies {
                 match copy_subdag_into_budgeted_rec(
@@ -2088,7 +2180,9 @@ where
                     cid,
                     out,
                     map,
+                    map_tracker,
                     local_visiting,
+                    lv_tracker,
                     child_temp_bytes,
                     ctl,
                     reserve,
@@ -2103,13 +2197,19 @@ where
             if ok {
                 let add_node =
                     vec_growth_peak_bytes::<ProofDagNode>(out.nodes.len(), out.nodes.capacity());
-                reserve(out, map, local_visiting, child_temp_bytes, add_node)?;
+                reserve(
+                    out,
+                    map_tracker.bytes(),
+                    lv_tracker.bytes(),
+                    child_temp_bytes,
+                    add_node,
+                )?;
                 let pid = out.add_defend(out_replies);
-                reserve(out, map, local_visiting, temp_bytes, 0)?;
+                reserve(out, map_tracker.bytes(), lv_tracker.bytes(), temp_bytes, 0)?;
                 Ok(Some(pid))
             } else {
                 drop(out_replies);
-                reserve(out, map, local_visiting, temp_bytes, 0)?;
+                reserve(out, map_tracker.bytes(), lv_tracker.bytes(), temp_bytes, 0)?;
                 Ok(None)
             }
         }
@@ -2117,13 +2217,20 @@ where
     local_visiting.remove(&src_id);
     if let Ok(Some(mapped)) = res {
         let map_growth = if !map.contains_key(&src_id) {
-            hash_table_growth_peak_bytes::<(ProofId, ProofId)>(map.len(), map.capacity())
+            map_tracker.growth_peak::<(ProofId, ProofId)>(map.len(), map.capacity())
         } else {
             0
         };
-        reserve(out, map, local_visiting, temp_bytes, map_growth)?;
+        reserve(
+            out,
+            map_tracker.bytes(),
+            lv_tracker.bytes(),
+            temp_bytes,
+            map_growth,
+        )?;
         map.insert(src_id, mapped);
-        reserve(out, map, local_visiting, temp_bytes, 0)?;
+        map_tracker.observe::<(ProofId, ProofId)>(map.capacity());
+        reserve(out, map_tracker.bytes(), lv_tracker.bytes(), temp_bytes, 0)?;
     }
     res
 }
