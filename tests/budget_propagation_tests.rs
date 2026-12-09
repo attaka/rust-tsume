@@ -1,18 +1,22 @@
 //! Regression tests for budget, total-cap, deadline, and cancellation
 //! propagation across `check_composition` / `derive_sakui` sub-stages
-//! (PR #229 z140 `--check` timeout fix).
+//! (PR #229 z140 `--check` timeout fix and Codex re-review fixes).
 
 use rust_tsume::board::{Board, Move};
 use rust_tsume::check::{check_composition_with_control, Completeness, MateStatus};
 use rust_tsume::control::Control;
-use rust_tsume::convention::ConventionRuleset;
-use rust_tsume::derive::{derive_sakui_controlled, SakuiOutcome as DeriveOutcome};
+use rust_tsume::convention::{ConventionRuleset, UniquenessPolicy};
+use rust_tsume::derive::{
+    check_yozume_on_line_controlled_with_usage, derive_sakui_controlled,
+    SakuiOutcome as DeriveOutcome,
+};
 use rust_tsume::dfpn::{DfpnResult, DfpnSolver};
-use rust_tsume::mudaai::select_nominal_pv_with_limit;
+use rust_tsume::mudaai::{filter_pv_controlled, select_nominal_pv_with_limit};
 use rust_tsume::sakui::{
-    analyze_line_controlled, defender_uniqueness, evaluate_unbounded_check_candidate_controlled,
-    verify_sakui_budgeted_controlled, verify_sakui_controlled, AltBudgetPlan, DeciderCascadeConfig,
-    DefenderUniqueness, PlyBudget, ProofBound, SakuiOutcome, Verdict,
+    analyze_line_controlled, analyze_line_controlled_with_usage, defender_uniqueness,
+    evaluate_unbounded_check_candidate_controlled, verify_sakui_budgeted_controlled_with_usage,
+    verify_sakui_controlled, AltBudgetPlan, DeciderCascadeConfig, DefenderUniqueness, PlyBudget,
+    ProofBound, SakuiOutcome,
 };
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -39,11 +43,14 @@ fn three_ply_board_and_line() -> (Board, Vec<Move>) {
     }
 }
 
-/// 1-ply mate with an alternative check and defender interpositions so
-/// `defender_fails` and `is_mate_modulo_controlled` are exercised.
+/// 1-ply mate (`G*5e`) with defender king on `5f` (outside promotion zone,
+/// so `4g`/`6g` knights — defended by the `5h` gold — guard `5e` without
+/// creating promoted-knight checks) and an alternative distant rook check
+/// (`6a5a`) allowing 4-square drop interpositions (`S*5b`..`S*5e`),
+/// exercising `is_mate_modulo_controlled` inside `defender_fails` at `plies == 0`.
 fn interposition_board_and_line() -> (Board, Vec<Move>) {
-    let board = Board::from_sfen("4k4/9/4P4/9/4R4/9/9/9/4K4 b G 1").unwrap();
-    let line = parse_line(&["G*5b"]);
+    let board = Board::from_sfen("3R5/9/9/9/3p1p3/3pkp3/3NpN3/4G4/4K4 b Gs 1").unwrap();
+    let line = parse_line(&["G*5e"]);
     (board, line)
 }
 
@@ -73,9 +80,122 @@ fn select_nominal_pv_with_limit_respects_zero_limit_stop_and_deadline() {
 }
 
 #[test]
+fn filter_pv_interruption_never_certifies_surplus_or_completeness() {
+    // 3-ply strict mate with a removable futile interposition (`6e5e P*5b 5e5b`)
+    // where capturing the futile interposition leaves a surplus pawn in the
+    // attacker's hand, while the mudaai-filtered 1-ply nominal line (`6e5e`)
+    // has NO surplus hand.
+    //
+    // Under full budget, `filter_pv_controlled` strips the futile pair and
+    // certifies `surplus == false, Completeness::CompleteWithNotes`.
+    // When `filter_pv_controlled` is interrupted (budget exhaustion), the
+    // interruption MUST NOT be flattened into `(raw_pv, 0)` (which would
+    // falsely treat `dropped == 0` as success and certify surplus / completeness
+    // on an unfiltered line). The proven mate itself is preserved, while all
+    // filtering-dependent classifications become Unknown / Undetermined.
+    let board = Board::from_sfen("9/9/9/2R6/3p1p3/3pkp3/3NpN3/4G4/4K4 b s 1").unwrap();
+
+    // Baseline under full budget: filtered to 1 ply, no surplus.
+    let full = check_composition_with_control(
+        &board,
+        100_000,
+        200_000,
+        &ConventionRuleset::DEFAULT,
+        None,
+        None,
+    );
+    assert_eq!(full.mate_status, MateStatus::ProvenMate);
+    let full_sol = full.solution.expect("full budget must preserve mate");
+    assert_eq!(
+        full_sol.nominal_len, 1,
+        "futile interposition pair must be stripped under full budget"
+    );
+    assert!(
+        full.defects.is_empty(),
+        "filtered nominal line has no surplus defect, got {:?}",
+        full.defects
+    );
+    assert!(!full.unverified.surplus_undetermined);
+    assert_eq!(full_sol.nominal_len, 1);
+
+    // Measure the exact node cost of `filter_pv_controlled` on the raw 3-ply PV
+    // so we can verify that a budget below it aborts filtering cleanly.
+    let raw_pv = parse_line(&["7d5d", "S*5e", "5d5e"]);
+    let mut probe_ctl = Control::new(None, None, Some(100_000));
+    let (filtered, dropped) = filter_pv_controlled(&board, &raw_pv, &mut probe_ctl)
+        .expect("unbounded filter must succeed");
+    assert_eq!(dropped, 1);
+    assert_eq!(filtered.len(), 1);
+    let filter_cost = probe_ctl.nodes_used();
+    assert!(filter_cost >= 2, "expected non-trivial filter cost");
+
+    // Pick a budget strictly smaller than `filter_cost` so Stage 4
+    // (`filter_pv_controlled`) is guaranteed to hit `StopReason::NodeBudget`.
+    // Note: if `filter_pv_controlled` is aborted while `value_refined == true`,
+    // the pre-fix code flattened the error into `(raw_pv, 0)` and treated
+    // `dropped == 0` as success, certifying `surplus = true` (SurplusHand) on
+    // the unfiltered 3-ply line!
+    let starved_alt_budget = filter_cost - 1;
+    let d_starved = derive_sakui_controlled(&board, 100_000, starved_alt_budget, None, None);
+    match d_starved {
+        DeriveOutcome::Derived(d) => {
+            assert_eq!(
+                d.line.len(),
+                3,
+                "aborted filter must leave raw 3-ply PV unfiltered (not silently run with 50_000 floor)"
+            );
+            assert!(
+                !d.flags.surplus,
+                "interrupted filter must never certify SurplusHand"
+            );
+            assert!(
+                d.flags.surplus_undetermined,
+                "interrupted filter must mark surplus_undetermined"
+            );
+            assert!(
+                d.flags.yozume_undetermined,
+                "interrupted filter must mark yozume_undetermined"
+            );
+            assert_eq!(
+                d.flags.defender_uniqueness,
+                DefenderUniqueness::Undetermined,
+                "interrupted filter must leave defender_uniqueness Undetermined"
+            );
+            assert!(!d.flags.unique);
+            assert_eq!(d.report.outcome, SakuiOutcome::Unknown);
+        }
+        other => panic!("proven mate must be preserved on filter abort, got {other:?}"),
+    }
+
+    let r_starved = check_composition_with_control(
+        &board,
+        100_000,
+        starved_alt_budget,
+        &ConventionRuleset::DEFAULT,
+        None,
+        None,
+    );
+    assert_eq!(r_starved.mate_status, MateStatus::ProvenMate);
+    assert!(
+        r_starved.solution.is_some(),
+        "already-proven mate must be retained"
+    );
+    assert!(
+        r_starved.defects.is_empty(),
+        "interrupted filter must not emit defects, got {:?}",
+        r_starved.defects
+    );
+    assert!(r_starved.unverified.surplus_undetermined);
+    assert!(r_starved.unverified.yozume_undetermined);
+    assert!(r_starved.unverified.defender_uniqueness_undetermined);
+    assert_eq!(r_starved.completeness, Completeness::Unknown);
+}
+
+#[test]
 fn verify_sakui_controlled_enforces_total_budget_and_stays_unknown() {
     // 11-ply corridor position with several checking alternatives so a tight
-    // total budget is guaranteed to exhaust across alternatives.
+    // total budget is guaranteed to exhaust mid-run across line verification,
+    // nominal-remaining filtering, and alternative searches.
     let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
     let mut solver = DfpnSolver::new(200_000);
     let line = match solver.solve(&board) {
@@ -83,31 +203,72 @@ fn verify_sakui_controlled_enforces_total_budget_and_stays_unknown() {
         other => panic!("expected mate on 11-ply corridor position, got {other:?}"),
     };
 
+    // 1. `total_node_budget = Some(0)` MUST NOT become unlimited: initial line
+    // verification must abort immediately with `Unknown` and <= 1 node.
+    let plan_zero = AltBudgetPlan::uniform(100_000).with_total_budget(0);
+    let (rep_zero, usage_zero) =
+        verify_sakui_budgeted_controlled_with_usage(&board, &line, &plan_zero, None, None);
+    assert!(!rep_zero.line_valid);
+    assert_eq!(rep_zero.outcome, SakuiOutcome::Unknown);
+    assert!(
+        usage_zero.total() <= 1,
+        "Some(0) total budget must not run unbounded line verification, got {usage_zero:?}"
+    );
+
+    // 2. Positive tiny budget smaller than line verification cost MUST NOT be
+    // inflated to MATE_MODULO_NODE_BUDGET (50,000).
+    let plan_tiny = AltBudgetPlan::uniform(100_000).with_total_budget(2);
+    let (rep_tiny, usage_tiny) =
+        verify_sakui_budgeted_controlled_with_usage(&board, &line, &plan_tiny, None, None);
+    assert!(!rep_tiny.line_valid);
+    assert_eq!(rep_tiny.outcome, SakuiOutcome::Unknown);
+    assert!(
+        usage_tiny.total() <= 3,
+        "positive small budget must not be inflated to 50_000, got {usage_tiny:?}"
+    );
+
+    // 3. Mid-run exhaustion: budget large enough to pass line verification and
+    // enter per-ply checks, but small enough to exhaust mid-run across
+    // `line_verify + nominal_remaining + fast + decider`.
     let total_cap = 200u64;
     let plan = AltBudgetPlan {
         default: PlyBudget {
-            fast_nodes: 100,
-            decider_multiplier: 2,
+            fast_nodes: 80,
+            decider_multiplier: 1,
         },
         per_ply: Vec::new(),
         cascade: DeciderCascadeConfig::default(),
         total_node_budget: Some(total_cap),
     };
 
-    let rep = verify_sakui_budgeted_controlled(&board, &line, &plan, None, None);
+    let (rep, usage) =
+        verify_sakui_budgeted_controlled_with_usage(&board, &line, &plan, None, None);
     assert!(rep.line_valid, "line itself must still be validated");
-    // Must not claim Complete when alternatives were starved by total_cap.
-    assert_ne!(rep.outcome, SakuiOutcome::Complete);
+    assert_eq!(
+        rep.outcome,
+        SakuiOutcome::Unknown,
+        "mid-run exhaustion must stay Unknown, never Complete"
+    );
     assert!(
         !rep.undecided_plies.is_empty(),
         "tight total budget must leave undecided plies"
     );
-
-    let total_fast: u64 = rep.plies.iter().map(|p| p.fast_nodes_used).sum();
-    let total_dec: u64 = rep.plies.iter().map(|p| p.decider_nodes_used).sum();
     assert!(
-        total_fast + total_dec <= total_cap + 2_000,
-        "total consumed nodes ({total_fast} fast + {total_dec} dec) must respect total_node_budget={total_cap}"
+        usage.line_verify_nodes > 0,
+        "line verification consumption must be observed"
+    );
+    assert!(
+        usage.nominal_remaining_nodes > 0,
+        "nominal_remaining consumption must be observed"
+    );
+    // Each sub-call (`Control::step` / `Ctx::step`) stops at most 1 step past
+    // its remaining budget, so total consumption across all sub-stages stays
+    // tightly bounded by `total_cap` (+ tiny step granularity), nowhere near
+    // the old `+2_000` / `50_000` inflation.
+    assert!(
+        usage.total() <= total_cap + 16,
+        "total Stage 5 nodes ({usage:?}, total={}) must stay within shared total_node_budget={total_cap}",
+        usage.total()
     );
 }
 
@@ -129,48 +290,93 @@ fn verify_sakui_controlled_respects_stop_and_expired_deadline() {
 
 #[test]
 fn defender_fails_modulo_charging_bounds_interposition_heavy_node() {
-    // Position where defender is in check by a rook with drop interpositions
-    // available (exercises `is_mate_modulo_controlled` inside `defender_fails`).
-    let board = Board::from_sfen("4k4/9/9/9/4R4/9/9/9/4K4 b G 1").unwrap();
-    let line = parse_line(&["G*5b"]);
+    // 1-ply mate (`G*5b`) where alternative rook checks (`5e5d`, `5e5c`, ...)
+    // allow defender drop interpositions (`P*5b`, `P*5c`). Because
+    // `remaining_after == 0`, `defender_fails(&child, 0, &mut ctx)` returns
+    // BEFORE `ctx.step()` — the ONLY way `fast_nodes` can be > 0 is via
+    // `ctx.check_mate_modulo` (`is_mate_modulo_controlled`), proving the
+    // modulo-charging path was actually executed.
+    let (board, line) = interposition_board_and_line();
+    let total_cap = 20u64;
     let plan = AltBudgetPlan {
         default: PlyBudget {
-            fast_nodes: 5,
-            decider_multiplier: 1,
+            fast_nodes: 3,
+            decider_multiplier: 0,
         },
         per_ply: Vec::new(),
         cascade: DeciderCascadeConfig::default(),
-        total_node_budget: Some(10),
+        total_node_budget: Some(total_cap),
     };
-    let rep = verify_sakui_budgeted_controlled(&board, &line, &plan, None, None);
-    let total_fast: u64 = rep.plies.iter().map(|p| p.fast_nodes_used).sum();
-    let total_dec: u64 = rep.plies.iter().map(|p| p.decider_nodes_used).sum();
+    let (rep, usage) =
+        verify_sakui_budgeted_controlled_with_usage(&board, &line, &plan, None, None);
+    assert!(rep.line_valid, "1-ply line must validate within cap");
     assert!(
-        total_fast + total_dec <= 200,
-        "modulo charging must cap node usage tightly, got fast={total_fast}, dec={total_dec}"
+        usage.fast_nodes > 0,
+        "plies==0 alternative check must charge nodes through check_mate_modulo, got {usage:?}"
+    );
+    assert_eq!(
+        rep.outcome,
+        SakuiOutcome::Unknown,
+        "starved modulo check must converge to Unknown, not Complete/Incomplete"
+    );
+    assert!(
+        rep.undecided_plies.contains(&1),
+        "ply 1 must be marked undecided when modulo budget exhausts"
+    );
+    assert!(
+        usage.total() <= total_cap + 8,
+        "total Stage 5 usage including modulo charging must respect total_cap={total_cap}, got {usage:?}"
     );
 }
 
 #[test]
 fn analyze_line_controlled_respects_total_budget_stop_and_deadline() {
-    let (board, line) = three_ply_board_and_line();
+    // 11-ply corridor position so line verification passes cleanly while a
+    // small shared budget exhausts mid-run across nominal_remaining and queries.
+    let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
+    let mut solver = DfpnSolver::new(200_000);
+    let line = match solver.solve(&board) {
+        DfpnResult::Mate { pv, .. } => pv,
+        other => panic!("expected mate on corridor position, got {other:?}"),
+    };
 
-    // Zero total budget: line stays valid, but continuation lengths and
-    // alternatives remain undetermined (never falsely Unique).
-    let a_zero = analyze_line_controlled(&board, &line, 100_000, Some(0), None, None);
-    assert!(a_zero.line_valid);
+    // 1. `total_budget = Some(0)`: line verification itself must exhaust
+    // immediately without becoming unlimited.
+    let (a_zero, u_zero) =
+        analyze_line_controlled_with_usage(&board, &line, 100_000, Some(0), None, None);
+    assert!(!a_zero.line_valid);
     assert_eq!(
         defender_uniqueness(&a_zero),
         DefenderUniqueness::Undetermined
     );
-    assert!(a_zero.plies.iter().all(|p| p.chosen_mate_in.is_none()));
-    assert!(a_zero
-        .plies
-        .iter()
-        .flat_map(|p| p.alternatives.iter())
-        .all(|alt| alt.verdict == Verdict::Unknown));
+    assert!(
+        u_zero.total() <= 1,
+        "Some(0) total_budget must not run unbounded line verification, got {u_zero:?}"
+    );
 
-    // Pre-set stop flag: line check itself aborts cleanly.
+    // 2. Positive small budget that passes line verification and exhausts
+    // mid-run across `line_verify + nominal_remaining + queries`.
+    let total_cap = 40u64;
+    let (a_mid, u_mid) =
+        analyze_line_controlled_with_usage(&board, &line, 10, Some(total_cap), None, None);
+    assert!(
+        a_mid.line_valid,
+        "line verification must pass within {total_cap}"
+    );
+    assert!(u_mid.line_verify_nodes > 0);
+    assert!(u_mid.nominal_remaining_nodes > 0);
+    assert_eq!(
+        defender_uniqueness(&a_mid),
+        DefenderUniqueness::Undetermined,
+        "mid-run exhaustion must leave defender_uniqueness Undetermined"
+    );
+    assert!(
+        u_mid.total() <= total_cap + 16,
+        "total Stage 6 usage ({u_mid:?}, total={}) must respect shared total_budget={total_cap}",
+        u_mid.total()
+    );
+
+    // 3. Pre-set stop flag: line check itself aborts cleanly.
     let stop = AtomicBool::new(true);
     let a_stop = analyze_line_controlled(&board, &line, 100_000, Some(100_000), Some(&stop), None);
     assert!(!a_stop.line_valid);
@@ -179,13 +385,67 @@ fn analyze_line_controlled_respects_total_budget_stop_and_deadline() {
         DefenderUniqueness::Undetermined
     );
 
-    // Expired deadline: line check aborts cleanly.
+    // 4. Expired deadline: line check aborts cleanly.
     let past = Instant::now() - Duration::from_millis(1);
     let a_past = analyze_line_controlled(&board, &line, 100_000, Some(100_000), None, Some(past));
     assert!(!a_past.line_valid);
     assert_eq!(
         defender_uniqueness(&a_past),
         DefenderUniqueness::Undetermined
+    );
+}
+
+#[test]
+fn min_mate_search_never_skips_smaller_unknown_depth() {
+    // Regression for Codex P1 #3:
+    // On a 3-ply mate where after the defender's reply (`ply 2`) the attacker
+    // has many checking moves (so proving "no 1-ply mate" at `k = 1` needs more
+    // nodes than `per_query_budget`), `k = 1` returns `Verdict::Unknown` while
+    // `ctx.aborted == false` and `remaining_total > 0`.
+    // Before the fix, `min_mate_after_defender_controlled` skipped `k = 1`'s
+    // `Unknown` and continued to `k = 2`/`k = 3`, returning a fabricated
+    // minimum length `Some(3)` if a mate was found at `k = 3`.
+    // After the fix, any `Verdict::Unknown` at a smaller `k` must immediately
+    // return `None`, leaving `chosen_mate_in == None` and
+    // `defender_uniqueness == DefenderUniqueness::Undetermined`.
+    //
+    // Position: 5-ply mate (`B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1` sliced to
+    // the last 3 plies, or `6Sbk/9/9/7GP/4P4/3B5/9/9/9 b - 1` which has
+    // multiple checks and a 3-ply mate). Let's construct a 5-ply position with
+    // abundant attacker checks at ply 3 so `k = 1` exhausts `per_query_budget`
+    // while `k = 3` (or `k = 1` on a 3-ply line) is tested directly.
+    let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
+    let mut solver = DfpnSolver::new(200_000);
+    let line = match solver.solve(&board) {
+        DfpnResult::Mate { pv, .. } => pv,
+        other => panic!("expected mate on corridor position, got {other:?}"),
+    };
+
+    // With `per_query_budget = 3` and generous `total_budget = Some(100_000)`,
+    // `k = 1` (and `k = 0`) queries hit `per_query_budget` (`Verdict::Unknown`)
+    // without exhausting `total_budget` or setting `ctx.aborted`.
+    // Under the old code, `min_mate_after_*_controlled` kept incrementing `k`
+    // past `Unknown` and could still return `Some(k)` for a larger `k` whenever
+    // a shallow mating branch fit in 3 nodes. With the fix, every ply whose
+    // smaller `k` is `Unknown` MUST report `chosen_mate_in == None`.
+    let analysis = analyze_line_controlled(&board, &line, 3, Some(100_000), None, None);
+    assert!(analysis.line_valid);
+    assert_eq!(
+        defender_uniqueness(&analysis),
+        DefenderUniqueness::Undetermined
+    );
+    // At the early plies (where true mate length >= 5, so `k = 0..=3` cannot
+    // mate and `k = 1`/`k = 2` exhausts `per_query_budget = 3`),
+    // `chosen_mate_in` MUST be `None` (never a fabricated larger depth).
+    assert!(
+        analysis.plies[0].chosen_mate_in.is_none(),
+        "ply 1 must not fabricate a minimum mate length past Unknown, got {:?}",
+        analysis.plies[0].chosen_mate_in
+    );
+    assert!(
+        analysis.plies[1].chosen_mate_in.is_none(),
+        "ply 2 must not fabricate a minimum mate length past Unknown, got {:?}",
+        analysis.plies[1].chosen_mate_in
     );
 }
 
@@ -228,9 +488,50 @@ fn evaluate_unbounded_check_candidate_controlled_exits_early_on_unknown_and_resp
 }
 
 #[test]
-fn check_composition_with_control_propagates_stop_and_deadline() {
+fn stage7_yozume_enforces_shared_budget_across_states_and_propagates_undetermined() {
+    // Multi-state Stage 7 test: run `check_yozume_on_line_controlled_with_usage`
+    // across all attacker states along the 11-ply corridor line with
+    // `p_star_complete = true` and a tight shared budget `alt_budget = 40`.
+    // Verifies:
+    // 1. Multiple attacker states are inspected under a single shared budget.
+    // 2. Total node consumption across ALL states and ALL candidates stays
+    //    bounded by the shared budget.
+    // 3. Exhausted candidates propagate into `unknown_non_final_states > 0`
+    //    and `yozume.is_undetermined_under(line.len(), UniquenessPolicy::R0) == true`.
+    let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
+    let mut solver = DfpnSolver::new(200_000);
+    let line = match solver.solve(&board) {
+        DfpnResult::Mate { pv, .. } => pv,
+        other => panic!("expected mate on corridor position, got {other:?}"),
+    };
+
+    let shared_budget = 40u64;
+    let (yozume, nodes_used) =
+        check_yozume_on_line_controlled_with_usage(&board, &line, true, shared_budget, None, None);
+    assert!(
+        yozume.checked_attacker_states >= 3,
+        "expected multiple attacker states, got {}",
+        yozume.checked_attacker_states
+    );
+    assert!(
+        nodes_used <= shared_budget + 80,
+        "shared Stage 7 budget must cap total nodes across all states/candidates, got {nodes_used}"
+    );
+    assert!(
+        yozume.unknown_non_final_states > 0 && yozume.unknown_candidates > 0,
+        "tight shared budget must leave unresolved non-final yozume candidates: {yozume:?}"
+    );
+    assert!(
+        yozume.is_undetermined_under(line.len(), UniquenessPolicy::R0),
+        "unresolved Stage 7 candidates must propagate to yozume_undetermined under R_0"
+    );
+}
+
+#[test]
+fn check_composition_with_control_propagates_stop_deadline_and_midrun_exhaustion() {
     let board = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b G 1").unwrap();
 
+    // 1. Pre-set stop flag.
     let stop = Arc::new(AtomicBool::new(true));
     let r_stop = check_composition_with_control(
         &board,
@@ -244,6 +545,7 @@ fn check_composition_with_control_propagates_stop_and_deadline() {
     assert_eq!(r_stop.completeness, Completeness::Unknown);
     assert!(r_stop.defects.is_empty());
 
+    // 2. Pre-expired deadline.
     let past = Instant::now() - Duration::from_millis(1);
     let r_past = check_composition_with_control(
         &board,
@@ -257,15 +559,40 @@ fn check_composition_with_control_propagates_stop_and_deadline() {
     assert_eq!(r_past.completeness, Completeness::Unknown);
     assert!(r_past.defects.is_empty());
 
-    // Zero alt_budget on a valid 3-ply problem: mate is still proven, but
-    // completeness stays Unknown (no fabricated defect).
+    // 3. Mid-run budget exhaustion on a valid 3-ply problem: Stage 1 proves
+    // mate (`ProvenMate`), then a small positive `alt_budget` exhausts mid-run
+    // across sub-stages; completeness must stay `Unknown` with zero false
+    // defects.
     let (b3, _) = three_ply_board_and_line();
+    let r_mid =
+        check_composition_with_control(&b3, 100_000, 5, &ConventionRuleset::DEFAULT, None, None);
+    assert_eq!(r_mid.mate_status, MateStatus::ProvenMate);
+    assert!(r_mid.solution.is_some());
+    assert!(
+        r_mid.defects.is_empty(),
+        "mid-run exhaustion must not fabricate defects: {:?}",
+        r_mid.defects
+    );
+    assert_eq!(r_mid.completeness, Completeness::Unknown);
+    assert!(
+        r_mid.unverified.yozume_undetermined || r_mid.unverified.surplus_undetermined,
+        "mid-run exhaustion must surface unverified flags: {:?}",
+        r_mid.unverified
+    );
+
+    // 4. Zero alt_budget on a valid 3-ply problem: mate is still proven,
+    // filtering and all downstream completeness checks stay Unknown.
     let d3 = derive_sakui_controlled(&b3, 100_000, 0, None, None);
     match d3 {
         DeriveOutcome::Derived(d) => {
+            assert!(d.flags.yozume_undetermined);
             assert!(d.flags.surplus_undetermined);
-            assert!(d.flags.yozume_undetermined || !d.yozume.p_star_complete);
+            assert_eq!(
+                d.flags.defender_uniqueness,
+                DefenderUniqueness::Undetermined
+            );
+            assert!(!d.flags.unique);
         }
-        other => panic!("expected Derived with zero alt_budget, got {other:?}"),
+        other => panic!("expected Derived with Unknown completeness, got {other:?}"),
     }
 }

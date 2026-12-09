@@ -515,6 +515,36 @@ fn check_yozume_on_p_star(
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
 ) -> YozumeReport {
+    check_yozume_on_p_star_with_usage(states, p_star_complete, alt_budget, stop, deadline).0
+}
+
+/// Controlled Stage 7 helper over all attacker states along `line`, returning
+/// both the [`YozumeReport`] and the total nodes charged to the shared
+/// Stage 7 [`Control`] across all states and candidates.
+pub fn check_yozume_on_line_controlled_with_usage(
+    board: &Board,
+    line: &[Move],
+    p_star_complete: bool,
+    alt_budget: u64,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> (YozumeReport, u64) {
+    let mut states = fallback_line_attacker_states(board, line);
+    if p_star_complete {
+        for st in &mut states {
+            st.proven_in_p_star = true;
+        }
+    }
+    check_yozume_on_p_star_with_usage(&states, p_star_complete, alt_budget, stop, deadline)
+}
+
+fn check_yozume_on_p_star_with_usage(
+    states: &[PStarAttackerState],
+    p_star_complete: bool,
+    alt_budget: u64,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> (YozumeReport, u64) {
     let mut report = YozumeReport {
         p_star_complete,
         checked_attacker_states: states.len(),
@@ -646,7 +676,7 @@ fn check_yozume_on_p_star(
         }
     }
 
-    report
+    (report, total_ctl.nodes_used())
 }
 
 /// Derive the composed line without consulting the composer's solution.
@@ -661,6 +691,17 @@ pub fn derive_sakui_controlled(
     board: &Board,
     node_limit: u64,
     alt_budget: u64,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> SakuiOutcome {
+    derive_sakui_impl(board, node_limit, alt_budget, alt_budget, stop, deadline)
+}
+
+fn derive_sakui_impl(
+    board: &Board,
+    node_limit: u64,
+    alt_budget: u64,
+    filter_budget: u64,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
 ) -> SakuiOutcome {
@@ -700,77 +741,117 @@ pub fn derive_sakui_controlled(
                 } => (value, true, pv, Some((p_star_attacker, p_star_complete))),
                 NrRefinement::Fallback { value, pv } => (value, false, pv, None),
             };
-            let mut filter_ctl =
-                Control::new(stop.as_deref(), deadline, Some(node_limit.max(50_000)));
-            let (line, dropped) = mudaai::filter_pv_controlled(board, &raw_pv, &mut filter_ctl)
-                .unwrap_or_else(|_| (raw_pv.clone(), 0));
-            let sakui_fast_nodes = if alt_budget == 0 {
-                0
+            // Stage 4: futile-interposition filtering under the caller's
+            // `alt_budget`, stop flag, and deadline. An interruption here
+            // (`Err(_)`) means removable futile interpositions may still remain
+            // in `raw_pv`, so we MUST NOT treat it as `dropped == 0` (success).
+            // Keep the already-proven mate (`SakuiOutcome::Derived`), but force
+            // every downstream classification that depends on nominal filtering
+            // (surplus, yozume, line verification, defender uniqueness) to
+            // `Unknown` / `Undetermined`.
+            let mut filter_ctl = Control::new(stop.as_deref(), deadline, Some(filter_budget));
+            let (line, dropped, filter_aborted) =
+                match mudaai::filter_pv_controlled(board, &raw_pv, &mut filter_ctl) {
+                    Ok((line, dropped)) => (line, dropped, false),
+                    Err(_) => (raw_pv.clone(), 0, true),
+                };
+            let (report, analysis, yozume) = if filter_aborted {
+                (
+                    SakuiReport {
+                        line_valid: false,
+                        defences: Vec::new(),
+                        attackers: Vec::new(),
+                        holds: false,
+                        outcome: crate::sakui::SakuiOutcome::Unknown,
+                        counterexample: None,
+                        cache_stats: crate::solver::SolverCacheStats::default(),
+                        cascade_stats: crate::sakui::CascadeStats::default(),
+                    },
+                    LineAnalysis {
+                        line_valid: false,
+                        plies: Vec::new(),
+                    },
+                    YozumeReport {
+                        p_star_complete: false,
+                        ..YozumeReport::default()
+                    },
+                )
             } else {
-                (alt_budget / 8).clamp(1, 250_000)
-            };
-            let sakui_plan = AltBudgetPlan {
-                default: PlyBudget {
-                    fast_nodes: sakui_fast_nodes,
-                    decider_multiplier: 2,
-                },
-                per_ply: Vec::new(),
-                cascade: DeciderCascadeConfig::default(),
-                total_node_budget: Some(alt_budget),
-            };
-            let report = verify_sakui_controlled(board, &line, &sakui_plan, stop.clone(), deadline);
-            let analyze_per_query = if alt_budget == 0 {
-                0
-            } else {
-                (alt_budget / 4).clamp(1, 500_000)
-            };
-            let analysis = analyze_line_controlled(
-                board,
-                &line,
-                analyze_per_query,
-                Some(alt_budget),
-                stop.as_deref(),
-                deadline,
-            );
+                let sakui_fast_nodes = if alt_budget == 0 {
+                    0
+                } else {
+                    (alt_budget / 8).clamp(1, 250_000)
+                };
+                let sakui_plan = AltBudgetPlan {
+                    default: PlyBudget {
+                        fast_nodes: sakui_fast_nodes,
+                        decider_multiplier: 2,
+                    },
+                    per_ply: Vec::new(),
+                    cascade: DeciderCascadeConfig::default(),
+                    total_node_budget: Some(alt_budget),
+                };
+                let report =
+                    verify_sakui_controlled(board, &line, &sakui_plan, stop.clone(), deadline);
+                let analyze_per_query = if alt_budget == 0 {
+                    0
+                } else {
+                    (alt_budget / 4).clamp(1, 500_000)
+                };
+                let analysis = analyze_line_controlled(
+                    board,
+                    &line,
+                    analyze_per_query,
+                    Some(alt_budget),
+                    stop.as_deref(),
+                    deadline,
+                );
 
-            // #222 §3・§5: check unbounded `C(x) / ~_x` across `P_star^A`
-            // (falling back to the derived line when full `P_star^A` could not
-            // be enumerated, while marking `p_star_complete = false`).
-            let yozume = match p_star_opt {
-                Some((states, complete)) if dropped == 0 => {
-                    check_yozume_on_p_star(&states, complete, alt_budget, stop.clone(), deadline)
-                }
-                _ => {
-                    let states = fallback_line_attacker_states(board, &line);
-                    check_yozume_on_p_star(&states, false, alt_budget, stop.clone(), deadline)
-                }
+                // #222 §3・§5: check unbounded `C(x) / ~_x` across `P_star^A`
+                // (falling back to the derived line when full `P_star^A` could not
+                // be enumerated, while marking `p_star_complete = false`).
+                let yozume = match p_star_opt {
+                    Some((states, complete)) if dropped == 0 => check_yozume_on_p_star(
+                        &states,
+                        complete,
+                        alt_budget,
+                        stop.clone(),
+                        deadline,
+                    ),
+                    _ => {
+                        let states = fallback_line_attacker_states(board, &line);
+                        check_yozume_on_p_star(&states, false, alt_budget, stop.clone(), deadline)
+                    }
+                };
+                (report, analysis, yozume)
             };
 
             let total_plies = line.len();
-            let tsumekawari = yozume.has_defect_under(total_plies, UniquenessPolicy::R0);
-            let final_move_yozume = !yozume.final_move_witnesses.is_empty();
+            let tsumekawari =
+                !filter_aborted && yozume.has_defect_under(total_plies, UniquenessPolicy::R0);
+            let final_move_yozume = !filter_aborted && !yozume.final_move_witnesses.is_empty();
             let yozume_undetermined =
-                yozume.is_undetermined_under(total_plies, UniquenessPolicy::R0);
+                filter_aborted || yozume.is_undetermined_under(total_plies, UniquenessPolicy::R0);
 
-            let variations = analysis
-                .plies
-                .iter()
-                .filter(|p| !p.attacker)
-                .any(|p| p.alternatives.iter().any(|a| a.verdict == Verdict::Yes));
+            let variations = !filter_aborted
+                && analysis
+                    .plies
+                    .iter()
+                    .filter(|p| !p.attacker)
+                    .any(|p| p.alternatives.iter().any(|a| a.verdict == Verdict::Yes));
             // Surplus classification (#222 §2 / §5):
-            // - When `(n, r)` refinement did NOT complete (`!value_refined`),
-            //   the covering-proof fallback only proves a forced mate for one
-            //   chosen attacker line and does not certify `(n, r)` optimality
-            //   across alternative attacker moves. Conservatively leave
-            //   `surplus = false` (do not emit `Defect::SurplusHand`) and mark
-            //   `surplus_undetermined = true`.
-            // - When refinement completed (`value_refined`) and no futile
+            // - When `(n, r)` refinement did NOT complete (`!value_refined`) or
+            //   mudaai filtering was interrupted (`filter_aborted`), we cannot
+            //   certify nominal-line surplus (removable interpositions may
+            //   remain in `line`). Conservatively leave `surplus = false` and
+            //   mark `surplus_undetermined = true`.
+            // - When refinement and filtering both completed and no futile
             //   interpositions were stripped (`dropped == 0`), surplus comes
             //   directly from the certified `(n, r)` value. When mudaai
             //   filtering stripped futile interposition-capture pairs, measure
             //   the filtered nominal line's terminal hand so stripped
             //   interpositions are not reported as nominal main-line surplus.
-            let (surplus, surplus_undetermined) = if !value_refined {
+            let (surplus, surplus_undetermined) = if !value_refined || filter_aborted {
                 (false, true)
             } else if dropped == 0 {
                 (value.has_surplus(), false)
@@ -778,11 +859,16 @@ pub fn derive_sakui_controlled(
                 let final_board = line.iter().fold(board.clone(), |b, mv| b.apply(*mv));
                 (final_board.hand(attacker).iter().any(|&n| n > 0), false)
             };
-            let unique = report.line_valid
+            let unique = !filter_aborted
+                && report.line_valid
                 && report.defences.iter().all(|d| d.ok)
                 && !tsumekawari
                 && !yozume_undetermined;
-            let defender_uniqueness = defender_uniqueness(&analysis);
+            let defender_uniqueness = if filter_aborted {
+                DefenderUniqueness::Undetermined
+            } else {
+                defender_uniqueness(&analysis)
+            };
             let flags = SakuiFlags {
                 unique,
                 defender_uniqueness,
@@ -807,5 +893,59 @@ pub fn derive_sakui_controlled(
                 analysis,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod filter_abort_tests {
+    use super::*;
+    use crate::check::{classify_check_outcome, Completeness, MateStatus};
+    use crate::convention::ConventionRuleset;
+
+    #[test]
+    fn filter_pv_abort_alone_with_refined_nr_never_certifies_surplus_or_completeness() {
+        // Futile-interposition 3-ply strict mate (`7d5d S*5e 5d5e`, surplus silver)
+        // whose filtered nominal line is 1 ply (`7d5d`, NO surplus).
+        // Give Stage 3 (`refine_nr_line`) full budget (`alt_budget = 200_000`) so
+        // `value_refined == true` and `value.has_surplus() == true`, while
+        // starving ONLY Stage 4 (`filter_budget = 1`) so `filter_pv_controlled`
+        // aborts with `StopReason::NodeBudget`.
+        // Before the fix, `filter_pv_controlled`'s `Err` was flattened into
+        // `(raw_pv, 0)` -> `dropped == 0` -> `surplus = value.has_surplus() == true`
+        // (`Defect::SurplusHand` / `Completeness::Incomplete`).
+        // After the fix, the proven mate is preserved while all filtering-dependent
+        // classifications stay Unknown / Undetermined with zero defects.
+        let board = Board::from_sfen("9/9/9/2R6/3p1p3/3pkp3/3NpN3/4G4/4K4 b s 1").unwrap();
+        let outcome = derive_sakui_impl(&board, 100_000, 200_000, 1, None, None);
+        match &outcome {
+            SakuiOutcome::Derived(d) => {
+                assert!(
+                    d.value_refined,
+                    "Stage 3 must be refined to isolate Stage 4 abort"
+                );
+                assert!(
+                    d.value.has_surplus(),
+                    "raw 3-ply value must have surplus so pre-fix dropped==0 would falsely emit SurplusHand"
+                );
+                assert!(!d.flags.surplus, "aborted filter must not certify surplus");
+                assert!(d.flags.surplus_undetermined);
+                assert!(d.flags.yozume_undetermined);
+                assert_eq!(
+                    d.flags.defender_uniqueness,
+                    DefenderUniqueness::Undetermined
+                );
+                assert!(!d.flags.unique);
+                assert_eq!(d.report.outcome, crate::sakui::SakuiOutcome::Unknown);
+            }
+            other => panic!("expected Derived preserving proven mate, got {other:?}"),
+        }
+        let checked = classify_check_outcome(&board, outcome, &ConventionRuleset::DEFAULT);
+        assert_eq!(checked.mate_status, MateStatus::ProvenMate);
+        assert!(checked.solution.is_some());
+        assert!(checked.defects.is_empty());
+        assert!(checked.unverified.surplus_undetermined);
+        assert!(checked.unverified.yozume_undetermined);
+        assert!(checked.unverified.defender_uniqueness_undetermined);
+        assert_eq!(checked.completeness, Completeness::Unknown);
     }
 }

@@ -1048,30 +1048,43 @@ pub fn verify_sakui(board: &Board, line: &[Move]) -> SakuiReport {
 /// (`crate::counterfactual`) measure an order change against the
 /// same nominal remaining as the alternative checks here.
 pub(crate) fn nominal_remaining(positions: &[Board], line: &[Move], i: usize) -> usize {
-    nominal_remaining_controlled(positions, line, i, None, None)
+    let mut unlimited = None;
+    nominal_remaining_controlled(positions, line, i, &mut unlimited, None, None)
+        .0
+        .unwrap_or_else(|_| {
+            if i.is_multiple_of(2) {
+                line[i..].len().saturating_sub(1)
+            } else if i + 1 < line.len() {
+                line[i + 1..].len()
+            } else {
+                0
+            }
+        })
 }
 
 fn nominal_remaining_controlled(
     positions: &[Board],
     line: &[Move],
     i: usize,
+    remaining_total: &mut Option<u64>,
     stop: Option<&AtomicBool>,
     deadline: Option<Instant>,
-) -> usize {
-    let mut ctl = Control::new(stop, deadline, None);
-    if i.is_multiple_of(2) {
-        let (filtered, _) =
-            crate::mudaai::filter_pv_controlled(&positions[i], &line[i..], &mut ctl)
-                .unwrap_or_else(|_| (line[i..].to_vec(), 0));
-        filtered.len().saturating_sub(1)
+) -> (Result<usize, crate::control::StopReason>, u64) {
+    let mut ctl = Control::new(stop, deadline, *remaining_total);
+    let res = if i.is_multiple_of(2) {
+        crate::mudaai::filter_pv_controlled(&positions[i], &line[i..], &mut ctl)
+            .map(|(filtered, _)| filtered.len().saturating_sub(1))
     } else if i + 1 < line.len() {
-        let (filtered, _) =
-            crate::mudaai::filter_pv_controlled(&positions[i + 1], &line[i + 1..], &mut ctl)
-                .unwrap_or_else(|_| (line[i + 1..].to_vec(), 0));
-        filtered.len()
+        crate::mudaai::filter_pv_controlled(&positions[i + 1], &line[i + 1..], &mut ctl)
+            .map(|(filtered, _)| filtered.len())
     } else {
-        0
+        ctl.check_now().map(|()| 0)
+    };
+    let used = ctl.nodes_used();
+    if let Some(rem) = remaining_total.as_mut() {
+        *rem = rem.saturating_sub(used);
     }
+    (res, used)
 }
 
 /// Budget for the alternative checks at one ply of a composed line
@@ -1313,6 +1326,26 @@ pub fn verify_sakui_budgeted(
     verify_sakui_budgeted_controlled(board, line, plan, None, None)
 }
 
+/// Per-substage node consumption observed during a Stage 5 (`verify_sakui`)
+/// verification pass, including initial line verification and per-ply
+/// nominal-remaining filtering in addition to fast-prover and decider calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VerifySakuiUsage {
+    pub line_verify_nodes: u64,
+    pub nominal_remaining_nodes: u64,
+    pub fast_nodes: u64,
+    pub decider_nodes: u64,
+}
+
+impl VerifySakuiUsage {
+    pub fn total(&self) -> u64 {
+        self.line_verify_nodes
+            .saturating_add(self.nominal_remaining_nodes)
+            .saturating_add(self.fast_nodes)
+            .saturating_add(self.decider_nodes)
+    }
+}
+
 /// Controlled form of [`verify_sakui_budgeted`] honouring `stop` and `deadline`.
 pub fn verify_sakui_budgeted_controlled(
     board: &Board,
@@ -1321,21 +1354,36 @@ pub fn verify_sakui_budgeted_controlled(
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
 ) -> BudgetedSakuiReport {
-    let (report, plies) = verify_sakui_impl(board, line, plan, stop, deadline);
+    verify_sakui_budgeted_controlled_with_usage(board, line, plan, stop, deadline).0
+}
+
+/// Controlled form of [`verify_sakui_budgeted`] that also returns the exact
+/// per-substage node consumption accounted against `plan.total_node_budget`.
+pub fn verify_sakui_budgeted_controlled_with_usage(
+    board: &Board,
+    line: &[Move],
+    plan: &AltBudgetPlan,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> (BudgetedSakuiReport, VerifySakuiUsage) {
+    let (report, plies, usage) = verify_sakui_impl(board, line, plan, stop, deadline);
     let undecided_plies = plies
         .iter()
         .filter(|r| !r.decided())
         .map(|r| r.ply)
         .collect();
-    BudgetedSakuiReport {
-        line_valid: report.line_valid,
-        outcome: report.outcome,
-        counterexample: report.counterexample,
-        plies,
-        undecided_plies,
-        cache_stats: report.cache_stats,
-        cascade_stats: report.cascade_stats,
-    }
+    (
+        BudgetedSakuiReport {
+            line_valid: report.line_valid,
+            outcome: report.outcome,
+            counterexample: report.counterexample,
+            plies,
+            undecided_plies,
+            cache_stats: report.cache_stats,
+            cascade_stats: report.cascade_stats,
+        },
+        usage,
+    )
 }
 
 fn verify_sakui_impl(
@@ -1344,18 +1392,20 @@ fn verify_sakui_impl(
     plan: &AltBudgetPlan,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
-) -> (SakuiReport, Vec<PlyAltRecord>) {
+) -> (SakuiReport, Vec<PlyAltRecord>, VerifySakuiUsage) {
     // The summary must distinguish a refuted line from a line whose
     // verification merely ran out of budget, so use the controlled
     // form of the line check: `Ok(false)` is a refutation, `Err` is
     // exhaustion. (The bool form flattens both to `false`, and
     // `Incomplete` may only be claimed for a refutation.)
-    let line_node_limit = plan
-        .total_node_budget
-        .filter(|&b| b > 0)
-        .map(|b| b.max(crate::mudaai::MATE_MODULO_NODE_BUDGET));
-    let mut ctl = Control::new(stop.as_deref(), deadline, line_node_limit);
-    match verify_line_modulo_controlled(board, line, board.turn, &mut ctl) {
+    // Honour `plan.total_node_budget` strictly (including `Some(0)`) without
+    // inflating small budgets above the caller's cap, and charge the
+    // verification cost against the shared remaining budget.
+    let mut usage = VerifySakuiUsage::default();
+    let mut ctl = Control::new(stop.as_deref(), deadline, plan.total_node_budget);
+    let line_check = verify_line_modulo_controlled(board, line, board.turn, &mut ctl);
+    usage.line_verify_nodes = ctl.nodes_used();
+    match line_check {
         Ok(true) => {}
         Ok(false) => {
             // The line itself is refuted (an illegal move, the wrong
@@ -1376,6 +1426,7 @@ fn verify_sakui_impl(
                     cascade_stats: CascadeStats::default(),
                 },
                 Vec::new(),
+                usage,
             );
         }
         Err(_) => {
@@ -1391,11 +1442,14 @@ fn verify_sakui_impl(
                     cascade_stats: CascadeStats::default(),
                 },
                 Vec::new(),
+                usage,
             );
         }
     }
     let line_valid = true;
-    let mut remaining_total = plan.total_node_budget;
+    let mut remaining_total = plan
+        .total_node_budget
+        .map(|b| b.saturating_sub(usage.line_verify_nodes));
     let mut cascade = DeciderCascade::new(plan.cascade, stop.clone(), deadline);
     let mut positions: Vec<Board> = vec![board.clone()];
     for mv in line {
@@ -1406,10 +1460,18 @@ fn verify_sakui_impl(
     let mut attackers = Vec::new();
     let mut records: Vec<PlyAltRecord> = Vec::new();
     let mut counterexample: Option<SakuiCounterexample> = None;
+    let mut nominal_exhausted = false;
     for i in 0..line.len() {
         let pos = &positions[i];
-        let remaining_after =
-            nominal_remaining_controlled(&positions, line, i, stop.as_deref(), deadline);
+        let (remaining_res, nom_used) = nominal_remaining_controlled(
+            &positions,
+            line,
+            i,
+            &mut remaining_total,
+            stop.as_deref(),
+            deadline,
+        );
+        usage.nominal_remaining_nodes = usage.nominal_remaining_nodes.saturating_add(nom_used);
         let ply_budget = plan.budget_for(i + 1);
         let budget = ply_budget.fast_nodes;
         if i % 2 == 1 {
@@ -1423,6 +1485,32 @@ fn verify_sakui_impl(
             let mut fast_used = 0u64;
             let mut decider_used = 0u64;
             let mut discrepancies: Vec<AltDiscrepancy> = Vec::new();
+            let Ok(remaining_after) = remaining_res else {
+                nominal_exhausted = true;
+                unknown = total;
+                let ok = false;
+                defences.push(AltCheck {
+                    ply: i + 1,
+                    alternatives: total,
+                    mating_alternatives: mating,
+                    unknown_alternatives: unknown,
+                    ok,
+                });
+                records.push(PlyAltRecord {
+                    ply: i + 1,
+                    defender: true,
+                    alternatives: total,
+                    mating_alternatives: mating,
+                    unknown_alternatives: unknown,
+                    ok,
+                    fast_budget: budget,
+                    decider_pool: ply_budget.decider_pool(),
+                    fast_nodes_used: fast_used,
+                    decider_nodes_used: decider_used,
+                    discrepancies,
+                });
+                continue;
+            };
             for alt in &alts {
                 let child = pos.apply(*alt);
                 let eff_fast = remaining_total.map_or(budget, |rem| budget.min(rem));
@@ -1505,6 +1593,8 @@ fn verify_sakui_impl(
                     Verdict::Unknown => unknown += 1,
                 }
             }
+            usage.fast_nodes = usage.fast_nodes.saturating_add(fast_used);
+            usage.decider_nodes = usage.decider_nodes.saturating_add(decider_used);
             let ok = unknown == 0 && mating == total;
             defences.push(AltCheck {
                 ply: i + 1,
@@ -1539,6 +1629,32 @@ fn verify_sakui_impl(
             let mut fast_used = 0u64;
             let mut decider_used = 0u64;
             let mut discrepancies: Vec<AltDiscrepancy> = Vec::new();
+            let Ok(remaining_after) = remaining_res else {
+                nominal_exhausted = true;
+                unknown = total;
+                let ok = false;
+                attackers.push(AltCheck {
+                    ply: i + 1,
+                    alternatives: total,
+                    mating_alternatives: mating,
+                    unknown_alternatives: unknown,
+                    ok,
+                });
+                records.push(PlyAltRecord {
+                    ply: i + 1,
+                    defender: false,
+                    alternatives: total,
+                    mating_alternatives: mating,
+                    unknown_alternatives: unknown,
+                    ok,
+                    fast_budget: budget,
+                    decider_pool: ply_budget.decider_pool(),
+                    fast_nodes_used: fast_used,
+                    decider_nodes_used: decider_used,
+                    discrepancies,
+                });
+                continue;
+            };
             for alt in &alts {
                 let child = pos.apply(*alt);
                 let eff_fast = remaining_total.map_or(budget, |rem| budget.min(rem));
@@ -1613,6 +1729,8 @@ fn verify_sakui_impl(
                     Verdict::Unknown => unknown += 1,
                 }
             }
+            usage.fast_nodes = usage.fast_nodes.saturating_add(fast_used);
+            usage.decider_nodes = usage.decider_nodes.saturating_add(decider_used);
             let ok = unknown == 0 && mating == 0;
             attackers.push(AltCheck {
                 ply: i + 1,
@@ -1643,7 +1761,7 @@ fn verify_sakui_impl(
     let outcome = if counterexample.is_some() {
         // A verified counterexample outranks undecided alternatives.
         SakuiOutcome::Incomplete
-    } else if any_unknown {
+    } else if any_unknown || nominal_exhausted {
         SakuiOutcome::Unknown
     } else if defences.iter().all(|d| d.ok) && attackers.iter().all(|a| a.ok) {
         SakuiOutcome::Complete
@@ -1668,6 +1786,7 @@ fn verify_sakui_impl(
             cascade_stats: cascade.stats,
         },
         records,
+        usage,
     )
 }
 
@@ -1800,11 +1919,30 @@ fn is_cancelled_raw(stop: Option<&AtomicBool>, deadline: Option<Instant>) -> boo
     false
 }
 
+/// Per-substage node consumption observed during a Stage 6 (`analyze_line`)
+/// pass, including initial line verification, per-ply nominal-remaining
+/// filtering, and all shortest-mate / alternative queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LineAnalysisUsage {
+    pub line_verify_nodes: u64,
+    pub nominal_remaining_nodes: u64,
+    pub query_nodes: u64,
+}
+
+impl LineAnalysisUsage {
+    pub fn total(&self) -> u64 {
+        self.line_verify_nodes
+            .saturating_add(self.nominal_remaining_nodes)
+            .saturating_add(self.query_nodes)
+    }
+}
+
 fn min_mate_after_attacker_controlled(
     board: &Board,
     max_plies: usize,
     per_query_budget: u64,
     remaining_total: &mut Option<u64>,
+    query_nodes: &mut u64,
     stop: Option<&AtomicBool>,
     deadline: Option<Instant>,
 ) -> Option<usize> {
@@ -1818,11 +1956,16 @@ fn min_mate_after_attacker_controlled(
         }
         let mut ctx = Ctx::new_controlled(eff, stop, deadline);
         let verdict = defender_fails(board, k, &mut ctx);
+        *query_nodes = query_nodes.saturating_add(ctx.nodes);
         if let Some(rem) = remaining_total.as_mut() {
             *rem = rem.saturating_sub(ctx.nodes);
         }
-        if verdict == Verdict::Yes {
-            return Some(k);
+        match verdict {
+            Verdict::Yes => return Some(k),
+            Verdict::No => {}
+            // If a smaller depth `k` is undecided (`Unknown`), a mate found at
+            // a larger depth cannot be certified as the minimum mate length.
+            Verdict::Unknown => return None,
         }
         if ctx.aborted || remaining_total.is_some_and(|r| r == 0) {
             return None;
@@ -1836,6 +1979,7 @@ fn min_mate_after_defender_controlled(
     max_plies: usize,
     per_query_budget: u64,
     remaining_total: &mut Option<u64>,
+    query_nodes: &mut u64,
     stop: Option<&AtomicBool>,
     deadline: Option<Instant>,
 ) -> Option<usize> {
@@ -1849,11 +1993,16 @@ fn min_mate_after_defender_controlled(
         }
         let mut ctx = Ctx::new_controlled(eff, stop, deadline);
         let verdict = attacker_mates(board, k, &mut ctx);
+        *query_nodes = query_nodes.saturating_add(ctx.nodes);
         if let Some(rem) = remaining_total.as_mut() {
             *rem = rem.saturating_sub(ctx.nodes);
         }
-        if verdict == Verdict::Yes {
-            return Some(k);
+        match verdict {
+            Verdict::Yes => return Some(k),
+            Verdict::No => {}
+            // If a smaller depth `k` is undecided (`Unknown`), a mate found at
+            // a larger depth cannot be certified as the minimum mate length.
+            Verdict::Unknown => return None,
         }
         if ctx.aborted || remaining_total.is_some_and(|r| r == 0) {
             return None;
@@ -1868,9 +2017,10 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
 
 /// Controlled form of [`analyze_line`] that shares an optional total node
 /// budget (`total_budget`), stop flag, and deadline across the initial line
-/// check, all chosen-continuation length probes, and every alternative query.
-/// Budget or deadline exhaustion leaves remaining queries as `Verdict::Unknown`
-/// / `chosen_mate_in: None`, never fabricating a verdict.
+/// check, all nominal-remaining computations, all chosen-continuation length
+/// probes, and every alternative query. Budget or deadline exhaustion leaves
+/// remaining queries as `Verdict::Unknown` / `chosen_mate_in: None`, never
+/// fabricating a verdict.
 pub fn analyze_line_controlled(
     board: &Board,
     line: &[Move],
@@ -1879,26 +2029,49 @@ pub fn analyze_line_controlled(
     stop: Option<&AtomicBool>,
     deadline: Option<Instant>,
 ) -> LineAnalysis {
+    analyze_line_controlled_with_usage(board, line, per_query_budget, total_budget, stop, deadline)
+        .0
+}
+
+/// Controlled form of [`analyze_line`] that also returns the exact
+/// per-substage node consumption accounted against `total_budget`.
+pub fn analyze_line_controlled_with_usage(
+    board: &Board,
+    line: &[Move],
+    per_query_budget: u64,
+    total_budget: Option<u64>,
+    stop: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> (LineAnalysis, LineAnalysisUsage) {
+    let mut usage = LineAnalysisUsage::default();
     if line.is_empty() {
-        return LineAnalysis {
-            line_valid: false,
-            plies: Vec::new(),
-        };
+        return (
+            LineAnalysis {
+                line_valid: false,
+                plies: Vec::new(),
+            },
+            usage,
+        );
     }
-    let line_node_limit = total_budget
-        .filter(|&b| b > 0)
-        .map(|b| b.max(crate::mudaai::MATE_MODULO_NODE_BUDGET));
-    let mut line_ctl = Control::new(stop, deadline, line_node_limit);
-    if !matches!(
+    // Honour `total_budget` strictly (including `Some(0)`) without inflating
+    // small budgets above the caller's cap, and charge line verification
+    // against the shared remaining budget.
+    let mut line_ctl = Control::new(stop, deadline, total_budget);
+    let line_ok = matches!(
         verify_line_modulo_controlled(board, line, board.turn, &mut line_ctl),
         Ok(true)
-    ) {
-        return LineAnalysis {
-            line_valid: false,
-            plies: Vec::new(),
-        };
+    );
+    usage.line_verify_nodes = line_ctl.nodes_used();
+    if !line_ok {
+        return (
+            LineAnalysis {
+                line_valid: false,
+                plies: Vec::new(),
+            },
+            usage,
+        );
     }
-    let mut remaining_total = total_budget;
+    let mut remaining_total = total_budget.map(|b| b.saturating_sub(usage.line_verify_nodes));
     let mut positions = vec![board.clone()];
     for mv in line {
         let next = positions.last().expect("root board").apply(*mv);
@@ -1908,7 +2081,42 @@ pub fn analyze_line_controlled(
     for i in 0..line.len() {
         let pos = &positions[i];
         let attacker = i.is_multiple_of(2);
-        let remaining = nominal_remaining_controlled(&positions, line, i, stop, deadline);
+        let (remaining_res, nom_used) =
+            nominal_remaining_controlled(&positions, line, i, &mut remaining_total, stop, deadline);
+        usage.nominal_remaining_nodes = usage.nominal_remaining_nodes.saturating_add(nom_used);
+        let Ok(remaining) = remaining_res else {
+            let alternatives = if attacker {
+                let checks = checking_moves(pos);
+                checks
+                    .iter()
+                    .copied()
+                    .filter(|&mv| !same_solution_r0_among_checks(pos, &checks, line[i], mv))
+                    .map(|mv| AlternativeVerdict {
+                        mv,
+                        verdict: Verdict::Unknown,
+                        mate_in: None,
+                    })
+                    .collect()
+            } else {
+                all_evasions(pos)
+                    .into_iter()
+                    .filter(|&mv| mv != line[i])
+                    .map(|mv| AlternativeVerdict {
+                        mv,
+                        verdict: Verdict::Unknown,
+                        mate_in: None,
+                    })
+                    .collect()
+            };
+            plies.push(PlyAnalysis {
+                ply: i + 1,
+                attacker,
+                chosen: line[i],
+                chosen_mate_in: None,
+                alternatives,
+            });
+            continue;
+        };
         let chosen_child = pos.apply(line[i]);
         let chosen_mate_in = if attacker {
             min_mate_after_attacker_controlled(
@@ -1916,6 +2124,7 @@ pub fn analyze_line_controlled(
                 remaining,
                 per_query_budget,
                 &mut remaining_total,
+                &mut usage.query_nodes,
                 stop,
                 deadline,
             )
@@ -1925,6 +2134,7 @@ pub fn analyze_line_controlled(
                 remaining,
                 per_query_budget,
                 &mut remaining_total,
+                &mut usage.query_nodes,
                 stop,
                 deadline,
             )
@@ -1943,6 +2153,7 @@ pub fn analyze_line_controlled(
                 } else {
                     let mut ctx = Ctx::new_controlled(eff, stop, deadline);
                     let v = defender_fails(&child, remaining, &mut ctx);
+                    usage.query_nodes = usage.query_nodes.saturating_add(ctx.nodes);
                     if let Some(rem) = remaining_total.as_mut() {
                         *rem = rem.saturating_sub(ctx.nodes);
                     }
@@ -1954,6 +2165,7 @@ pub fn analyze_line_controlled(
                         remaining,
                         per_query_budget,
                         &mut remaining_total,
+                        &mut usage.query_nodes,
                         stop,
                         deadline,
                     )
@@ -1978,6 +2190,7 @@ pub fn analyze_line_controlled(
                 } else {
                     let mut ctx = Ctx::new_controlled(eff, stop, deadline);
                     let v = attacker_mates(&child, remaining, &mut ctx);
+                    usage.query_nodes = usage.query_nodes.saturating_add(ctx.nodes);
                     if let Some(rem) = remaining_total.as_mut() {
                         *rem = rem.saturating_sub(ctx.nodes);
                     }
@@ -1989,6 +2202,7 @@ pub fn analyze_line_controlled(
                         remaining,
                         per_query_budget,
                         &mut remaining_total,
+                        &mut usage.query_nodes,
                         stop,
                         deadline,
                     )
@@ -2010,10 +2224,13 @@ pub fn analyze_line_controlled(
             alternatives,
         });
     }
-    LineAnalysis {
-        line_valid: true,
-        plies,
-    }
+    (
+        LineAnalysis {
+            line_valid: true,
+            plies,
+        },
+        usage,
+    )
 }
 
 /// Equal-length defender variations: alternative defences whose continuation
@@ -2171,4 +2388,90 @@ pub fn render_analysis(analysis: &LineAnalysis) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod min_mate_unknown_depth_tests {
+    use super::*;
+
+    #[test]
+    fn min_mate_after_defender_never_skips_unknown_smaller_depth() {
+        // 3-ply mate (`1. 4c5b 2. 5a5b 3. G*5c`) with no 1-ply mate and many
+        // non-mating checking drops (`G*4b`, `S*4b`, `B*4b`, `R*4b`, ...).
+        // Find a `per_query_budget` where:
+        // - `attacker_mates(board, 1)` returns `Verdict::Unknown` (budget hit),
+        // - `attacker_mates(board, 3)` returns `Verdict::Yes` within the SAME
+        //   `per_query_budget` (because `4c5b` is explored early),
+        // - `remaining_total` still has abundant budget left (`Some(10_000)`).
+        // Before the fix, `min_mate_after_defender_controlled` skipped `k = 1`'s
+        // `Verdict::Unknown` and returned `Some(3)` as a fabricated minimum.
+        // After the fix, it must return `None`.
+        let board = Board::from_sfen("3pk4/3Lsp3/2RG2N2/3PPP3/9/9/9/9/4K4 b RBSNLs 1").unwrap();
+
+        let mut witness_budget = None;
+        for b in 1u64..=60 {
+            let mut c1 = Ctx::new(b);
+            let v1 = attacker_mates(&board, 1, &mut c1);
+            let mut c3 = Ctx::new(b);
+            let v3 = attacker_mates(&board, 3, &mut c3);
+            if v1 == Verdict::Unknown && v3 == Verdict::Yes {
+                witness_budget = Some(b);
+                break;
+            }
+        }
+        let b = witness_budget.unwrap_or_else(|| {
+            let mut c1 = Ctx::new(1000);
+            let v1 = attacker_mates(&board, 1, &mut c1);
+            let mut c3 = Ctx::new(1000);
+            let v3 = attacker_mates(&board, 3, &mut c3);
+            let checks: Vec<String> = checking_moves(&board)
+                .into_iter()
+                .map(|m| m.to_usi())
+                .collect();
+            panic!(
+                "no witness budget: full k=1 -> {v1:?} ({} nodes), k=3 -> {v3:?} ({} nodes), checks={checks:?}",
+                c1.nodes, c3.nodes
+            );
+        });
+
+        let mut rem = Some(10_000u64);
+        let mut qnodes = 0u64;
+        let res =
+            min_mate_after_defender_controlled(&board, 3, b, &mut rem, &mut qnodes, None, None);
+        assert_eq!(
+            res, None,
+            "min_mate_after_defender_controlled must not skip k=1 Unknown to return Some(3) at budget={b}"
+        );
+        assert!(
+            rem.unwrap() > 0,
+            "total budget must still remain non-zero so the test isolates per-query Unknown"
+        );
+    }
+
+    #[test]
+    fn min_mate_after_attacker_never_skips_unknown_smaller_depth() {
+        // Same invariant for `min_mate_after_attacker_controlled`: if `k = 0`
+        // (modulo check) returns `Verdict::Unknown` under `per_query_budget`
+        // while `remaining_total > 0`, it must return `None` immediately instead
+        // of advancing to larger `k`.
+        let board = Board::from_sfen("3R5/9/9/9/3p1p3/3pkp3/3NpN3/4G4/4K4 b s 1").unwrap();
+        let child = board.apply(Move::from_usi("6a5a").unwrap());
+
+        let mut c0 = Ctx::new(1);
+        assert_eq!(
+            defender_fails(&child, 0, &mut c0),
+            Verdict::Unknown,
+            "k=0 modulo check must be Unknown at per_query_budget=1"
+        );
+
+        let mut rem = Some(10_000u64);
+        let mut qnodes = 0u64;
+        let res =
+            min_mate_after_attacker_controlled(&child, 4, 1, &mut rem, &mut qnodes, None, None);
+        assert_eq!(
+            res, None,
+            "min_mate_after_attacker_controlled must return None immediately on k=0 Unknown"
+        );
+        assert!(rem.unwrap() > 0);
+    }
 }
