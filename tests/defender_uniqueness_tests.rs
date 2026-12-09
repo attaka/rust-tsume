@@ -22,6 +22,7 @@ fn alt(usi: &str, verdict: Verdict, mate_in: Option<usize>) -> AlternativeVerdic
         mv: Move::from_usi(usi).unwrap(),
         verdict,
         mate_in,
+        futile_interposition: false,
     }
 }
 
@@ -119,6 +120,27 @@ fn attacker_plies_do_not_gate_defender_uniqueness() {
         attacker_ply,
         defender_ply(Some(0), vec![alt("P*2e", Verdict::No, None)]),
     ]);
+    assert_eq!(defender_uniqueness(&a), DefenderUniqueness::Unique);
+}
+
+#[test]
+fn futile_interposition_is_never_classified_as_not_unique() {
+    let futile_same_len = AlternativeVerdict {
+        mv: Move::from_usi("P*2e").unwrap(),
+        verdict: Verdict::Yes,
+        mate_in: Some(1),
+        futile_interposition: true,
+    };
+    let futile_no_len = AlternativeVerdict {
+        mv: Move::from_usi("P*3e").unwrap(),
+        verdict: Verdict::Yes,
+        mate_in: None,
+        futile_interposition: true,
+    };
+    let a = analysis(vec![defender_ply(
+        Some(1),
+        vec![futile_same_len, futile_no_len],
+    )]);
     assert_eq!(defender_uniqueness(&a), DefenderUniqueness::Unique);
 }
 

@@ -92,7 +92,7 @@ fn same_solution_r0_among_checks(board: &Board, checks: &[Move], m1: Move, m2: M
     let b2 = board.apply(m2);
     is_mated(&b1) && is_mated(&b2) && b1.hand(attacker) == b2.hand(attacker)
 }
-use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo, verify_line_modulo_controlled};
+use crate::mudaai::{is_mate_modulo_checked, verify_line_modulo_controlled};
 use crate::solver::{SolveResult, Solver};
 use std::collections::HashMap;
 
@@ -206,13 +206,37 @@ pub struct SakuiReport {
     pub cascade_stats: CascadeStats,
 }
 
+/// Four-valued outcome of the fast strict prover.
+///
+/// Distinguishes `NominalNo` (a refutation that never relied on an
+/// interposition evasion escaping, so it is also a sound proof of nominal
+/// `No`) from `StrictOnlyNo` (a strict refutation that depended on an
+/// interposition evasion, which may collapse under nominal counting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastVerdict {
+    Yes,
+    NominalNo,
+    StrictOnlyNo,
+    Unknown,
+}
+
+impl FastVerdict {
+    fn into_verdict(self) -> Verdict {
+        match self {
+            FastVerdict::Yes => Verdict::Yes,
+            FastVerdict::NominalNo | FastVerdict::StrictOnlyNo => Verdict::No,
+            FastVerdict::Unknown => Verdict::Unknown,
+        }
+    }
+}
+
 struct Ctx {
     nodes: u64,
     budget: u64,
-    /// Only proven verdicts (`Yes` / `No`) are memoised; an `Unknown`
-    /// is never stored, so a budget-starved subtree cannot poison a
-    /// later query that has budget left.
-    memo: HashMap<(u64, usize), Verdict>,
+    /// Only proven verdicts (`Yes` / `NominalNo` / `StrictOnlyNo`) are
+    /// memoised; an `Unknown` is never stored, so a budget-starved subtree
+    /// cannot poison a later query that has budget left.
+    memo: HashMap<(u64, usize), FastVerdict>,
 }
 
 impl Ctx {
@@ -226,75 +250,110 @@ impl Ctx {
 }
 
 /// Attacker to move: is there a forced mate within `plies` plies,
-/// counting the end modulo mudaai? `Yes` = proven mate, `No` =
-/// proven no mate within `plies`, `Unknown` = budget exhausted.
-fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
+/// counting the end modulo mudaai?
+fn attacker_mates_fast(board: &Board, plies: usize, ctx: &mut Ctx) -> FastVerdict {
     if plies == 0 {
-        return Verdict::No;
+        return FastVerdict::NominalNo;
     }
     ctx.nodes += 1;
     if ctx.nodes > ctx.budget {
-        return Verdict::Unknown;
+        return FastVerdict::Unknown;
     }
     let key = (board.key(), plies);
     if let Some(&v) = ctx.memo.get(&key) {
         return v;
     }
     let mut saw_unknown = false;
+    let mut saw_strict_only_no = false;
     for mv in checking_moves(board) {
         let child = board.apply(mv);
-        match defender_fails(&child, plies - 1, ctx) {
-            Verdict::Yes => {
-                ctx.memo.insert(key, Verdict::Yes);
-                return Verdict::Yes;
+        match defender_fails_fast(&child, plies - 1, ctx) {
+            FastVerdict::Yes => {
+                ctx.memo.insert(key, FastVerdict::Yes);
+                return FastVerdict::Yes;
             }
-            Verdict::No => {}
-            Verdict::Unknown => saw_unknown = true,
+            FastVerdict::NominalNo => {}
+            FastVerdict::StrictOnlyNo => saw_strict_only_no = true,
+            FastVerdict::Unknown => saw_unknown = true,
         }
     }
     if saw_unknown {
-        return Verdict::Unknown;
+        return FastVerdict::Unknown;
     }
-    ctx.memo.insert(key, Verdict::No);
-    Verdict::No
+    let out = if saw_strict_only_no {
+        FastVerdict::StrictOnlyNo
+    } else {
+        FastVerdict::NominalNo
+    };
+    ctx.memo.insert(key, out);
+    out
+}
+
+/// Attacker to move: three-valued view of [`attacker_mates_fast`].
+fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
+    attacker_mates_fast(board, plies, ctx).into_verdict()
 }
 
 /// Defender to move (in check): does every defence end in mate within
-/// `plies` further plies (modulo mudaai at the end)? Same three-valued
-/// contract as [`attacker_mates`].
-fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
+/// `plies` further plies (modulo mudaai at the end)?
+fn defender_fails_fast(board: &Board, plies: usize, ctx: &mut Ctx) -> FastVerdict {
     if is_mated(board) {
-        return Verdict::Yes;
+        return FastVerdict::Yes;
     }
     match is_mate_modulo_checked(board) {
-        Some(true) => return Verdict::Yes,
+        Some(true) => return FastVerdict::Yes,
         Some(false) => {}
         // The modulo check itself ran out of budget: the position
         // may still be mate modulo mudaai (which the ply-counting
         // search below cannot be trusted to refute), so stay honest.
-        None => return Verdict::Unknown,
+        None => return FastVerdict::Unknown,
     }
     if plies == 0 {
-        return Verdict::No;
+        return FastVerdict::NominalNo;
     }
     ctx.nodes += 1;
     if ctx.nodes > ctx.budget {
-        return Verdict::Unknown;
+        return FastVerdict::Unknown;
     }
+    let (real, inters) = evasion_moves(board);
     let mut saw_unknown = false;
-    for d in all_evasions(board) {
+    let mut saw_strict_only_no = false;
+    for d in real {
         let child = board.apply(d);
-        match attacker_mates(&child, plies - 1, ctx) {
-            Verdict::Yes => {}
-            Verdict::No => return Verdict::No,
-            Verdict::Unknown => saw_unknown = true,
+        match attacker_mates_fast(&child, plies - 1, ctx) {
+            FastVerdict::Yes => {}
+            // A real defence escaping without relying on any interposition is
+            // a sound nominal escape regardless of any interpositions here.
+            FastVerdict::NominalNo => return FastVerdict::NominalNo,
+            FastVerdict::StrictOnlyNo => saw_strict_only_no = true,
+            FastVerdict::Unknown => saw_unknown = true,
+        }
+    }
+    if saw_strict_only_no {
+        return FastVerdict::StrictOnlyNo;
+    }
+    for d in inters {
+        let child = board.apply(d);
+        match attacker_mates_fast(&child, plies - 1, ctx) {
+            FastVerdict::Yes => {}
+            // An interposition escaping strictly may still collapse under
+            // nominal counting, so never upgrade it to `NominalNo`.
+            FastVerdict::NominalNo | FastVerdict::StrictOnlyNo => {
+                return FastVerdict::StrictOnlyNo;
+            }
+            FastVerdict::Unknown => saw_unknown = true,
         }
     }
     if saw_unknown {
-        Verdict::Unknown
+        FastVerdict::Unknown
     } else {
-        Verdict::Yes
+        FastVerdict::Yes
     }
+}
+
+/// Defender to move (in check): three-valued view of [`defender_fails_fast`].
+fn defender_fails(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
+    defender_fails_fast(board, plies, ctx).into_verdict()
 }
 
 /// The decider's dedicated node budget: per alternative, the
@@ -602,41 +661,93 @@ impl DeciderCascade {
     }
 }
 
+/// Three-valued status of whether a defender-ply geometric interposition
+/// collapses to 0 plies via checking capture under REQ-002.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FutileStatus {
+    /// Proven to collapse via a checking capture that mates within
+    /// `nominal_at_parent` nominal plies.
+    Futile,
+    /// Proven not to collapse (either not a geometric interposition, or every
+    /// checking capture was proven not to mate within `nominal_at_parent`).
+    NotFutile,
+    /// At least one checking capture stayed undecided within budget, so
+    /// collapse could neither be proven nor refuted.
+    Undetermined,
+}
+
+/// Decide whether a geometric interposition (already applied to produce
+/// `after_inter`, landing on `inter_to`) collapses to 0 plies under REQ-002.
+fn check_interposition_collapse(
+    cascade: &mut DeciderCascade,
+    after_inter: &Board,
+    inter_to: crate::board::Square,
+    nominal_at_parent: usize,
+    fast_budget: u64,
+    pool: &mut u64,
+) -> FutileStatus {
+    let mut saw_unknown = false;
+    for cap in checking_moves(after_inter) {
+        if cap.from.is_none() || cap.to != inter_to {
+            continue;
+        }
+        let cap_child = after_inter.apply(cap);
+        let mut ctx = Ctx::new(fast_budget);
+        match defender_fails_fast(&cap_child, nominal_at_parent, &mut ctx) {
+            FastVerdict::Yes => return FutileStatus::Futile,
+            FastVerdict::NominalNo => continue,
+            FastVerdict::StrictOnlyNo | FastVerdict::Unknown => {}
+        }
+        match cascade.decide_mate_within_nominal(&cap_child, nominal_at_parent, false, pool) {
+            Verdict::Yes => return FutileStatus::Futile,
+            Verdict::No => {}
+            Verdict::Unknown => saw_unknown = true,
+        }
+    }
+    if saw_unknown {
+        FutileStatus::Undetermined
+    } else {
+        FutileStatus::NotFutile
+    }
+}
+
 /// Decide one alternative defence `alt` at the defender node
 /// `parent`, where `nominal_at_parent` is the nominal plies
 /// remaining counted *from that node* (the chosen defence's
 /// remaining plus the one ply the defence itself occupies).
 ///
-/// Returns `(verdict, collapsed_as_futile)`: `collapsed_as_futile` is `true`
-/// iff `alt` is a geometric interposition whose capture collapsed to 0 plies
-/// under REQ-002 (leaving a defender node proven to mate within
-/// `nominal_at_parent`).
+/// Returns `(verdict, futile_status)`: `FutileStatus::Futile` iff `alt` is a
+/// geometric interposition whose capture collapsed to 0 plies under REQ-002
+/// (leaving a defender node proven to mate within `nominal_at_parent`),
+/// `FutileStatus::Undetermined` if a capture check stayed undecided, and
+/// `FutileStatus::NotFutile` otherwise.
 fn decide_defence_alternative(
     cascade: &mut DeciderCascade,
     parent: &Board,
     alt: Move,
     nominal_at_parent: usize,
     pool: &mut u64,
-) -> (Verdict, bool) {
+) -> (Verdict, FutileStatus) {
     let child = parent.apply(alt);
     if !crate::mudaai::is_interposition(parent, alt) {
         return (
             cascade.decide_mate_within_nominal(&child, nominal_at_parent - 1, true, pool),
-            false,
+            FutileStatus::NotFutile,
         );
     }
-    let mut saw_unknown = false;
+    let mut collapse_unknown = false;
     for cap in checking_moves(&child) {
         if cap.from.is_none() || cap.to != alt.to {
             continue;
         }
         match cascade.decide_mate_within_nominal(&child.apply(cap), nominal_at_parent, false, pool)
         {
-            Verdict::Yes => return (Verdict::Yes, true),
+            Verdict::Yes => return (Verdict::Yes, FutileStatus::Futile),
             Verdict::No => {}
-            Verdict::Unknown => saw_unknown = true,
+            Verdict::Unknown => collapse_unknown = true,
         }
     }
+    let mut non_collapse_unknown = false;
     if nominal_at_parent >= 2 {
         for mv in checking_moves(&child) {
             match cascade.decide_mate_within_nominal(
@@ -645,16 +756,23 @@ fn decide_defence_alternative(
                 false,
                 pool,
             ) {
-                Verdict::Yes => return (Verdict::Yes, false),
+                Verdict::Yes => {
+                    let status = if collapse_unknown {
+                        FutileStatus::Undetermined
+                    } else {
+                        FutileStatus::NotFutile
+                    };
+                    return (Verdict::Yes, status);
+                }
                 Verdict::No => {}
-                Verdict::Unknown => saw_unknown = true,
+                Verdict::Unknown => non_collapse_unknown = true,
             }
         }
     }
-    if saw_unknown {
-        (Verdict::Unknown, false)
+    if collapse_unknown || non_collapse_unknown {
+        (Verdict::Unknown, FutileStatus::Undetermined)
     } else {
-        (Verdict::No, false)
+        (Verdict::No, FutileStatus::NotFutile)
     }
 }
 
@@ -940,28 +1058,41 @@ pub fn verify_sakui_budgeted(
     line: &[Move],
     plan: &AltBudgetPlan,
 ) -> BudgetedSakuiReport {
-    let (report, plies) = verify_sakui_impl(board, line, plan);
+    verify_sakui_budgeted_with_candidates(board, line, plan).0
+}
+
+/// [`verify_sakui_budgeted`] plus the authoritative per-candidate
+/// `(ply, move, verdict)` list produced by the two-stage decider contract.
+pub fn verify_sakui_budgeted_with_candidates(
+    board: &Board,
+    line: &[Move],
+    plan: &AltBudgetPlan,
+) -> (BudgetedSakuiReport, Vec<(usize, Move, Verdict)>) {
+    let (report, plies, candidates) = verify_sakui_impl(board, line, plan);
     let undecided_plies = plies
         .iter()
         .filter(|r| !r.decided())
         .map(|r| r.ply)
         .collect();
-    BudgetedSakuiReport {
-        line_valid: report.line_valid,
-        outcome: report.outcome,
-        counterexample: report.counterexample,
-        plies,
-        undecided_plies,
-        cache_stats: report.cache_stats,
-        cascade_stats: report.cascade_stats,
-    }
+    (
+        BudgetedSakuiReport {
+            line_valid: report.line_valid,
+            outcome: report.outcome,
+            counterexample: report.counterexample,
+            plies,
+            undecided_plies,
+            cache_stats: report.cache_stats,
+            cascade_stats: report.cascade_stats,
+        },
+        candidates,
+    )
 }
 
 fn verify_sakui_impl(
     board: &Board,
     line: &[Move],
     plan: &AltBudgetPlan,
-) -> (SakuiReport, Vec<PlyAltRecord>) {
+) -> (SakuiReport, Vec<PlyAltRecord>, Vec<(usize, Move, Verdict)>) {
     // The summary must distinguish a refuted line from a line whose
     // verification merely ran out of budget, so use the controlled
     // form of the line check: `Ok(false)` is a refutation, `Err` is
@@ -989,6 +1120,7 @@ fn verify_sakui_impl(
                     cascade_stats: CascadeStats::default(),
                 },
                 Vec::new(),
+                Vec::new(),
             );
         }
         Err(_) => {
@@ -1004,6 +1136,7 @@ fn verify_sakui_impl(
                     cascade_stats: CascadeStats::default(),
                 },
                 Vec::new(),
+                Vec::new(),
             );
         }
     }
@@ -1017,6 +1150,7 @@ fn verify_sakui_impl(
     let mut defences = Vec::new();
     let mut attackers = Vec::new();
     let mut records: Vec<PlyAltRecord> = Vec::new();
+    let mut candidates: Vec<(usize, Move, Verdict)> = Vec::new();
     let mut counterexample: Option<SakuiCounterexample> = None;
     for i in 0..line.len() {
         let pos = &positions[i];
@@ -1051,7 +1185,7 @@ fn verify_sakui_impl(
                     Verdict::Yes => Verdict::Yes,
                     _ => {
                         let mut pool = ply_budget.decider_pool();
-                        let (v, collapsed_as_futile) = decide_defence_alternative(
+                        let (v, futile_status) = decide_defence_alternative(
                             &mut cascade,
                             pos,
                             *alt,
@@ -1065,7 +1199,7 @@ fn verify_sakui_impl(
                         // decider's verdict is adopted; the
                         // disagreement is recorded (stage 2-1).
                         if fast_verdict == Verdict::No && v == Verdict::Yes {
-                            let kind = if collapsed_as_futile {
+                            let kind = if futile_status == FutileStatus::Futile {
                                 DiscrepancyKind::FutileInterpositionFold
                             } else {
                                 DiscrepancyKind::NominalOverturn
@@ -1080,6 +1214,7 @@ fn verify_sakui_impl(
                         v
                     }
                 };
+                candidates.push((i + 1, *alt, decided));
                 match decided {
                     Verdict::Yes => mating += 1,
                     Verdict::No => {
@@ -1164,6 +1299,7 @@ fn verify_sakui_impl(
                         v
                     }
                 };
+                candidates.push((i + 1, *alt, decided));
                 match decided {
                     Verdict::Yes => {
                         mating += 1;
@@ -1237,6 +1373,7 @@ fn verify_sakui_impl(
             cascade_stats: cascade.stats,
         },
         records,
+        candidates,
     )
 }
 
@@ -1313,8 +1450,15 @@ pub struct AlternativeVerdict {
     pub mv: Move,
     pub verdict: Verdict,
     /// Further plies until mate when `verdict == Yes` (the alternative move
-    /// itself is not counted). `None` for No/Unknown and for an unbounded Yes.
+    /// itself is not counted; for `futile_interposition == true`, this is the
+    /// nominal continuation length after the collapsing capture). `None` for
+    /// `No`/`Unknown` or when continuation-length measurement ran out of budget.
     pub mate_in: Option<usize>,
+    /// True when this is a defender-ply geometric interposition whose
+    /// `(interposition + capture)` pair collapsed to 0 plies under REQ-002.
+    /// Futile interpositions are excluded from equal-length variation
+    /// classification ([`equal_length_variations`] / [`defender_uniqueness`]).
+    pub futile_interposition: bool,
 }
 
 /// Per-ply explanation of a composed line: the chosen move and the bounded
@@ -1337,51 +1481,261 @@ pub struct LineAnalysis {
     pub plies: Vec<PlyAnalysis>,
 }
 
-/// Analyze every ply of `line` with the nominal (mudaai-filtered) remaining
-/// length. `Yes` alternatives are mate/escape alternatives, so a `Yes` at an
-/// attacker ply is evidence of non-uniqueness (余詰); `No` is the reason the
-/// alternative is rejected. Unknown stays unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NominalLength {
+    Mate(usize),
+    NoMateWithinBound,
+    Undecided,
+}
+
+impl NominalLength {
+    fn into_mate(self) -> Option<usize> {
+        match self {
+            NominalLength::Mate(n) => Some(n),
+            NominalLength::NoMateWithinBound | NominalLength::Undecided => None,
+        }
+    }
+}
+
+/// Measure the shortest nominal continuation length from a defender-to-move
+/// position `board` within `max_plies`.
 ///
-/// **Fast prover only (REQ-008 stage 2-1 rule).** This analysis
-/// runs the fast prover (`attacker_mates` / `defender_fails`)
-/// without the decider stage, so its `No` is *not* an authoritative
-/// judgement about the nominal predicate: at a defender ply whose
-/// alternative is an interposition, the strict search cannot see
-/// the pair collapse and reports `No` for defences the decider
-/// proves still mate (the REQ-008 pilot found five such cases on
-/// one work). Treat this function's verdicts as candidate
-/// suggestions; the authoritative alternative judgement is the
-/// decider's, in [`verify_sakui`] / [`verify_sakui_budgeted`],
-/// whose per-ply records also keep the disagreements
-/// ([`AltDiscrepancy`]). Structured analysis records (REQ-008)
-/// must never rest a claim on this function's `No`.
-fn min_mate_after_attacker(board: &Board, max_plies: usize, budget: u64) -> Option<usize> {
-    for k in 0..=max_plies {
-        let mut ctx = Ctx::new(budget);
-        if defender_fails(board, k, &mut ctx) == Verdict::Yes {
-            return Some(k);
+/// First probes the sound strict prover (`defender_fails`) to establish an
+/// upper bound `strict_k <= max_plies` (returning `Mate(0)` immediately if
+/// `strict_k == 0`, the global lower bound). Then proves nominal minimality
+/// via the nominal decider (`stage3`) over `k = 0, 2, ...` strictly below
+/// `strict_k` (or up to `max_plies` if no strict mate was found). If the
+/// decider returns `Unknown` at any shorter nominal depth, returns
+/// `Undecided` rather than adopting an unproved strict length.
+fn nominal_min_mate_after_attacker(
+    cascade: &mut DeciderCascade,
+    board: &Board,
+    max_plies: usize,
+    fast_budget: u64,
+    pool: &mut u64,
+) -> NominalLength {
+    let mut strict_upper: Option<usize> = None;
+    let mut proven_nominal_no_below: Option<usize> = None;
+    let mut sk = 0;
+    while sk <= max_plies {
+        let mut ctx = Ctx::new(fast_budget);
+        match defender_fails_fast(board, sk, &mut ctx) {
+            FastVerdict::Yes => {
+                strict_upper = Some(sk);
+                break;
+            }
+            FastVerdict::NominalNo => {
+                // Every escaping branch was a real defence with no
+                // interposition dependency, so nominal `No` is proved.
+                proven_nominal_no_below = Some(sk);
+            }
+            FastVerdict::StrictOnlyNo | FastVerdict::Unknown => {}
         }
+        sk += 2;
     }
-    None
+    if let Some(u) = strict_upper {
+        if u == 0 || proven_nominal_no_below.is_some_and(|no_d| no_d + 2 >= u) {
+            return NominalLength::Mate(u);
+        }
+    } else if proven_nominal_no_below.is_some_and(|no_d| no_d + 2 > max_plies) {
+        return NominalLength::NoMateWithinBound;
+    }
+    let search_limit = match strict_upper {
+        Some(u) => u.saturating_sub(2),
+        None => max_plies,
+    };
+    let mut k = match proven_nominal_no_below {
+        Some(no_d) => no_d + 2,
+        None => 0,
+    };
+    while k <= search_limit {
+        if *pool == 0 {
+            return NominalLength::Undecided;
+        }
+        match cascade.stage3.solve_defender_persistent(board, k, *pool) {
+            SolveResult::Mate { plies, nodes, .. } => {
+                *pool = pool.saturating_sub(nodes);
+                return NominalLength::Mate(plies);
+            }
+            SolveResult::NoMateWithinDepth { nodes } => {
+                *pool = pool.saturating_sub(nodes);
+            }
+            SolveResult::Unknown { nodes } => {
+                *pool = pool.saturating_sub(nodes);
+                return NominalLength::Undecided;
+            }
+        }
+        k += 2;
+    }
+    match strict_upper {
+        Some(u) => NominalLength::Mate(u),
+        None => NominalLength::NoMateWithinBound,
+    }
 }
 
-fn min_mate_after_defender(board: &Board, max_plies: usize, budget: u64) -> Option<usize> {
-    for k in 1..=max_plies {
-        let mut ctx = Ctx::new(budget);
-        if attacker_mates(board, k, &mut ctx) == Verdict::Yes {
-            return Some(k);
-        }
+/// Measure the shortest nominal continuation length from an attacker-to-move
+/// position `board` within `max_plies`.
+///
+/// First probes the sound strict prover (`attacker_mates_fast`) to establish
+/// an upper bound `strict_k <= max_plies` (returning `Mate(1)` immediately if
+/// `strict_k == 1`, or `Mate(strict_k)` if `strict_k - 2` was already refuted
+/// via `FastVerdict::NominalNo`). Otherwise proves nominal minimality via
+/// `stage3`'s iterative-deepening nominal search strictly below `strict_k` (or
+/// up to `max_plies` if no strict mate was found). If `stage3` returns
+/// `Unknown`, returns `Undecided` rather than adopting an unproved strict
+/// length.
+fn nominal_min_mate_after_defender(
+    cascade: &mut DeciderCascade,
+    board: &Board,
+    max_plies: usize,
+    fast_budget: u64,
+    pool: &mut u64,
+) -> NominalLength {
+    if max_plies == 0 {
+        return NominalLength::NoMateWithinBound;
     }
-    None
-}
-
-pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
-    if !verify_line_modulo(board, line) {
-        return LineAnalysis {
-            line_valid: false,
-            plies: Vec::new(),
+    let mut strict_upper: Option<usize> = None;
+    let mut proven_nominal_no_below: Option<usize> = None;
+    let mut sk = 1;
+    while sk <= max_plies {
+        let mut ctx = Ctx::new(fast_budget);
+        match attacker_mates_fast(board, sk, &mut ctx) {
+            FastVerdict::Yes => {
+                strict_upper = Some(sk);
+                break;
+            }
+            FastVerdict::NominalNo => {
+                // Every checking move failed via real defences with no
+                // interposition dependency, so nominal `No` is proved.
+                proven_nominal_no_below = Some(sk);
+            }
+            FastVerdict::StrictOnlyNo | FastVerdict::Unknown => {}
+        }
+        sk += 2;
+    }
+    if let Some(u) = strict_upper {
+        if u == 1 || proven_nominal_no_below.is_some_and(|no_d| no_d + 2 >= u) {
+            return NominalLength::Mate(u);
+        }
+    } else if proven_nominal_no_below.is_some_and(|no_d| no_d + 2 > max_plies) {
+        return NominalLength::NoMateWithinBound;
+    }
+    let search_limit = match strict_upper {
+        Some(u) => u.saturating_sub(2),
+        None => max_plies,
+    };
+    if search_limit == 0 {
+        return match strict_upper {
+            Some(u) => NominalLength::Mate(u),
+            None => NominalLength::NoMateWithinBound,
         };
     }
+    if *pool == 0 {
+        return NominalLength::Undecided;
+    }
+    match cascade.stage3.solve_persistent(board, search_limit, *pool) {
+        SolveResult::Mate { plies, nodes, .. } => {
+            *pool = pool.saturating_sub(nodes);
+            NominalLength::Mate(plies)
+        }
+        SolveResult::NoMateWithinDepth { nodes } => {
+            *pool = pool.saturating_sub(nodes);
+            match strict_upper {
+                Some(u) => NominalLength::Mate(u),
+                None => NominalLength::NoMateWithinBound,
+            }
+        }
+        SolveResult::Unknown { nodes } => {
+            *pool = pool.saturating_sub(nodes);
+            NominalLength::Undecided
+        }
+    }
+}
+
+fn nominal_min_mate_after_futile_interposition(
+    cascade: &mut DeciderCascade,
+    after_inter: &Board,
+    inter_to: crate::board::Square,
+    nominal_at_parent: usize,
+    fast_budget: u64,
+    pool: &mut u64,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut saw_undecided = false;
+    for cap in checking_moves(after_inter) {
+        if cap.from.is_none() || cap.to != inter_to {
+            continue;
+        }
+        // Once a 0-ply mate after capture is proven, no other capture can be
+        // shorter, even if an earlier capture was undecided.
+        if best == Some(0) {
+            break;
+        }
+        // When `best = Some(b)` with `b >= 2`, we only need to check whether
+        // this capture mates strictly faster (`<= b - 2`).
+        let limit = match best {
+            Some(b) => b.saturating_sub(2),
+            None => nominal_at_parent,
+        };
+        match nominal_min_mate_after_attacker(
+            cascade,
+            &after_inter.apply(cap),
+            limit,
+            fast_budget,
+            pool,
+        ) {
+            NominalLength::Mate(len) => {
+                best = Some(best.map_or(len, |cur| cur.min(len)));
+                if best == Some(0) {
+                    return Some(0);
+                }
+            }
+            NominalLength::NoMateWithinBound => {}
+            NominalLength::Undecided => {
+                saw_undecided = true;
+            }
+        }
+    }
+    if saw_undecided {
+        None
+    } else {
+        best
+    }
+}
+
+/// Analyze every ply of `line` with the nominal (mudaai-filtered) remaining
+/// length using the same two-stage decider contract as [`verify_sakui`]
+/// (`AltBudgetPlan::uniform(budget)`, including `DECIDER_BUDGET_MULTIPLIER`).
+///
+/// The fast strict prover runs first; its `Yes` is adopted immediately, while
+/// `No` and `Unknown` are delegated to the nominal decider cascade so that
+/// `analyze_line` and `verify_sakui` produce identical authoritative verdicts.
+/// Callers requiring per-ply budget control can use [`analyze_line_budgeted`].
+pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
+    analyze_line_budgeted(board, line, &AltBudgetPlan::uniform(budget))
+}
+
+/// [`analyze_line`] with an explicit per-ply [`AltBudgetPlan`].
+///
+/// Every alternative is decided under the same two-stage contract as
+/// [`verify_sakui_budgeted`]: fast strict prover first, then the nominal
+/// decider cascade on `No`/`Unknown`. Continuation lengths (`chosen_mate_in`
+/// and `mate_in` for `Verdict::Yes` alternatives) are always proved on the
+/// same nominal scale via iterative deepening (`No` proved at every shorter
+/// nominal depth before adopting `Yes`); budget exhaustion leaves `mate_in`
+/// as `None` (so downstream [`defender_uniqueness`] stays `Undetermined`).
+pub fn analyze_line_budgeted(board: &Board, line: &[Move], plan: &AltBudgetPlan) -> LineAnalysis {
+    let mut ctl = Control::unlimited();
+    match verify_line_modulo_controlled(board, line, board.turn, &mut ctl) {
+        Ok(true) => {}
+        Ok(false) | Err(_) => {
+            return LineAnalysis {
+                line_valid: false,
+                plies: Vec::new(),
+            };
+        }
+    }
+    let mut cascade = DeciderCascade::new(plan.cascade);
     let mut positions = vec![board.clone()];
     for mv in line {
         let next = positions.last().expect("root board").apply(*mv);
@@ -1392,11 +1746,30 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
         let pos = &positions[i];
         let attacker = i.is_multiple_of(2);
         let remaining = nominal_remaining(&positions, line, i);
+        let ply_budget = plan.budget_for(i + 1);
+        let budget = ply_budget.fast_nodes;
         let chosen_child = pos.apply(line[i]);
-        let chosen_mate_in = if attacker {
-            min_mate_after_attacker(&chosen_child, remaining, budget)
-        } else {
-            min_mate_after_defender(&chosen_child, remaining, budget)
+        let chosen_mate_in = {
+            let mut pool = ply_budget.decider_pool();
+            if attacker {
+                nominal_min_mate_after_attacker(
+                    &mut cascade,
+                    &chosen_child,
+                    remaining,
+                    budget,
+                    &mut pool,
+                )
+                .into_mate()
+            } else {
+                nominal_min_mate_after_defender(
+                    &mut cascade,
+                    &chosen_child,
+                    remaining,
+                    budget,
+                    &mut pool,
+                )
+                .into_mate()
+            }
         };
         let mut alternatives = Vec::new();
         if attacker {
@@ -1407,9 +1780,29 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                 }
                 let child = pos.apply(mv);
                 let mut ctx = Ctx::new(budget);
-                let verdict = defender_fails(&child, remaining, &mut ctx);
+                let fast_verdict = defender_fails(&child, remaining, &mut ctx);
+                let mut fast_used = ctx.nodes;
+                let mut pool = ply_budget.decider_pool();
+                let verdict = match fast_verdict {
+                    Verdict::Yes => Verdict::Yes,
+                    _ => decide_defender_node(
+                        &mut cascade,
+                        &child,
+                        remaining,
+                        budget,
+                        &mut pool,
+                        &mut fast_used,
+                    ),
+                };
                 let mate_in = if verdict == Verdict::Yes {
-                    min_mate_after_attacker(&child, remaining, budget)
+                    nominal_min_mate_after_attacker(
+                        &mut cascade,
+                        &child,
+                        remaining,
+                        budget,
+                        &mut pool,
+                    )
+                    .into_mate()
                 } else {
                     None
                 };
@@ -1417,6 +1810,7 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                     mv,
                     verdict,
                     mate_in,
+                    futile_interposition: false,
                 });
             }
         } else {
@@ -1426,9 +1820,49 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                 }
                 let child = pos.apply(mv);
                 let mut ctx = Ctx::new(budget);
-                let verdict = attacker_mates(&child, remaining, &mut ctx);
+                let fast_verdict = attacker_mates(&child, remaining, &mut ctx);
+                let mut pool = ply_budget.decider_pool();
+                let (verdict, futile_status) = match fast_verdict {
+                    Verdict::Yes => {
+                        let status = if crate::mudaai::is_interposition(pos, mv) {
+                            check_interposition_collapse(
+                                &mut cascade,
+                                &child,
+                                mv.to,
+                                remaining + 1,
+                                budget,
+                                &mut pool,
+                            )
+                        } else {
+                            FutileStatus::NotFutile
+                        };
+                        (Verdict::Yes, status)
+                    }
+                    _ => {
+                        decide_defence_alternative(&mut cascade, pos, mv, remaining + 1, &mut pool)
+                    }
+                };
+                let futile_interposition = futile_status == FutileStatus::Futile;
                 let mate_in = if verdict == Verdict::Yes {
-                    min_mate_after_defender(&child, remaining, budget)
+                    match futile_status {
+                        FutileStatus::Futile => nominal_min_mate_after_futile_interposition(
+                            &mut cascade,
+                            &child,
+                            mv.to,
+                            remaining + 1,
+                            budget,
+                            &mut pool,
+                        ),
+                        FutileStatus::NotFutile => nominal_min_mate_after_defender(
+                            &mut cascade,
+                            &child,
+                            remaining,
+                            budget,
+                            &mut pool,
+                        )
+                        .into_mate(),
+                        FutileStatus::Undetermined => None,
+                    }
                 } else {
                     None
                 };
@@ -1436,6 +1870,7 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
                     mv,
                     verdict,
                     mate_in,
+                    futile_interposition,
                 });
             }
         }
@@ -1456,6 +1891,7 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
 /// Equal-length defender variations: alternative defences whose continuation
 /// mate length equals the chosen defence's continuation. `(ply, move)`.
 ///
+/// Futile interpositions (`futile_interposition == true`) are excluded.
 /// This lists only *proven* equal-length variations. An empty list does
 /// **not** by itself prove defender uniqueness: a defender ply whose
 /// chosen continuation length is `None` was never measured, so no
@@ -1471,6 +1907,9 @@ pub fn equal_length_variations(analysis: &LineAnalysis) -> Vec<(usize, Move)> {
             continue;
         };
         for a in &p.alternatives {
+            if a.futile_interposition {
+                continue;
+            }
             if a.verdict == Verdict::Yes && a.mate_in == Some(chosen_len) {
                 out.push((p.ply, a.mv));
             }
@@ -1510,6 +1949,71 @@ mod evasion_equivalence_tests {
             assert_eq!(evs.len(), ev_set.len(), "duplicate evasions on {sfen}");
             assert_eq!(ev_set, leg_set, "mismatch vs legal_moves on {sfen}");
         }
+    }
+
+    #[test]
+    fn futile_interposition_length_returns_none_when_another_capture_is_undecided() {
+        // Defender interposed P*1e against a 9e rook check; attacker has two
+        // checking captures of 1e (9e1e rook and 1f1e pawn), each forcing a
+        // 4-ply continuation (1d2d, 2e/1d check, 2d3c, S*3d) with no 2-ply mate.
+        let after_inter = Board::from_sfen("9/5pppp/5p1pp/5p2k/R7p/5N2P/6N2/9/4K4 b PS 1").unwrap();
+        let inter_to = Move::from_usi("P*1e").unwrap().to;
+        let caps: Vec<Move> = checking_moves(&after_inter)
+            .into_iter()
+            .filter(|m| m.from.is_some() && m.to == inter_to)
+            .collect();
+        assert!(
+            caps.len() >= 2,
+            "precondition: need >= 2 checking captures of 1e, got {:?}",
+            caps
+        );
+
+        // With plenty of budget, all captures are decided and the minimum is Some(4).
+        let mut cascade = DeciderCascade::new(DeciderCascadeConfig::default());
+        let mut full_pool = 100_000u64;
+        assert_eq!(
+            nominal_min_mate_after_futile_interposition(
+                &mut cascade,
+                &after_inter,
+                inter_to,
+                4,
+                100_000,
+                &mut full_pool,
+            ),
+            Some(4)
+        );
+
+        // Measure exact pool spent by the first capture alone (with fast_budget=0),
+        // then run with exactly that pool so the first capture proves Mate(4)
+        // while the next capture runs out of pool at limit=2 (Undecided). The
+        // function must return None rather than an unproved Some(4).
+        let mut probe_cascade = DeciderCascade::new(DeciderCascadeConfig::default());
+        let mut probe_pool = 100_000u64;
+        let first_res = nominal_min_mate_after_attacker(
+            &mut probe_cascade,
+            &after_inter.apply(caps[0]),
+            4,
+            0,
+            &mut probe_pool,
+        );
+        assert_eq!(first_res, NominalLength::Mate(4));
+        let first_spent = 100_000 - probe_pool;
+        assert!(first_spent > 0);
+
+        let mut starved_cascade = DeciderCascade::new(DeciderCascadeConfig::default());
+        let mut starved_pool = first_spent;
+        assert_eq!(
+            nominal_min_mate_after_futile_interposition(
+                &mut starved_cascade,
+                &after_inter,
+                inter_to,
+                4,
+                0,
+                &mut starved_pool,
+            ),
+            None,
+            "undecided sibling capture must prevent returning unproved Some(4)"
+        );
     }
 }
 
@@ -1562,11 +2066,16 @@ pub fn defender_uniqueness(analysis: &LineAnalysis) -> DefenderUniqueness {
         };
         for a in &p.alternatives {
             match a.verdict {
-                Verdict::Yes => match a.mate_in {
-                    Some(n) if n == chosen_len => return DefenderUniqueness::NotUnique,
-                    Some(_) => {}
-                    None => saw_undetermined = true,
-                },
+                Verdict::Yes => {
+                    if a.futile_interposition {
+                        continue;
+                    }
+                    match a.mate_in {
+                        Some(n) if n == chosen_len => return DefenderUniqueness::NotUnique,
+                        Some(_) => {}
+                        None => saw_undetermined = true,
+                    }
+                }
                 Verdict::No => {}
                 Verdict::Unknown => saw_undetermined = true,
             }
@@ -1598,6 +2107,12 @@ pub fn render_analysis(analysis: &LineAnalysis) -> String {
             let desc = match (a.verdict, a.mate_in) {
                 (Verdict::Yes, Some(n)) if p.attacker => {
                     format!("also mates in {n} plies -- non-unique (余詰)")
+                }
+                (Verdict::Yes, Some(n)) if a.futile_interposition => {
+                    format!("futile interposition (mates in {n} plies after capture)")
+                }
+                (Verdict::Yes, None) if a.futile_interposition => {
+                    "futile interposition (collapsed to 0 plies)".to_string()
                 }
                 (Verdict::Yes, Some(n)) => format!("also mates in {n} plies -- variation (変化)"),
                 (Verdict::Yes, None) => "also mates -- non-unique/variation".to_string(),
