@@ -442,6 +442,18 @@ impl BudgetReservationGuard {
         })
     }
 
+    pub(super) fn try_reserve_additional(&mut self, add_bytes: usize) -> Result<(), StopReason> {
+        if add_bytes > 0 {
+            if let Some(ref mb) = self.mem_budget {
+                if !mb.try_reserve(add_bytes) {
+                    return Err(StopReason::MemoryBudget);
+                }
+            }
+            self.reserved_bytes = self.reserved_bytes.saturating_add(add_bytes);
+        }
+        Ok(())
+    }
+
     pub(super) fn release(&mut self, bytes: usize) {
         let sub = bytes.min(self.reserved_bytes);
         if sub > 0 {
@@ -508,10 +520,6 @@ impl BoundedTt {
         guard: BudgetReservationGuard,
     ) -> Self {
         let tt = Self::with_clusters_op_and_budget(num_clusters, s2a_config(), mem_budget);
-        #[cfg(test)]
-        if INJECT_TT_CTOR_PANIC.with(|f| f.replace(false)) {
-            panic!("injected BoundedTt constructor panic");
-        }
         guard.disarm();
         tt
     }
@@ -532,8 +540,13 @@ impl BoundedTt {
             "max_clusters must be a power of two"
         );
         let init_n = max_n.min(INITIAL_TT_CLUSTERS);
+        let clusters = vec![BCluster::default(); init_n];
+        #[cfg(test)]
+        if INJECT_TT_CTOR_PANIC.with(|f| f.replace(false)) {
+            panic!("injected BoundedTt constructor panic before Self ownership");
+        }
         Self {
-            clusters: vec![BCluster::default(); init_n],
+            clusters,
             mask: init_n - 1,
             max_clusters: max_n,
             generation: 0,
@@ -595,6 +608,11 @@ impl BoundedTt {
             self.gc_next_trigger = (old_n * B_CLUSTER_WAYS * 3) / 4;
             return;
         };
+        #[cfg(test)]
+        if INJECT_TT_GROW_PANIC.with(|f| f.get() == 1) {
+            INJECT_TT_GROW_PANIC.with(|f| f.set(0));
+            panic!("injected BoundedTt grow_in_place panic while peak_guard is live");
+        }
         if self.clusters.try_reserve_exact(old_n).is_err() {
             self.max_clusters = old_n;
             self.gc_next_trigger = (old_n * B_CLUSTER_WAYS * 3) / 4;
@@ -607,8 +625,9 @@ impl BoundedTt {
         peak_guard.disarm();
         self.clusters.resize(new_n, BCluster::default());
         #[cfg(test)]
-        if INJECT_TT_GROW_PANIC.with(|f| f.replace(false)) {
-            panic!("injected BoundedTt grow_in_place panic");
+        if INJECT_TT_GROW_PANIC.with(|f| f.get() == 2) {
+            INJECT_TT_GROW_PANIC.with(|f| f.set(0));
+            panic!("injected BoundedTt grow_in_place panic after ownership transfer");
         }
         self.mask = new_n - 1;
         for i in 0..old_n {
@@ -4007,7 +4026,7 @@ impl Drop for ExtractMemGuard {
 #[cfg(test)]
 thread_local! {
     static INJECT_TT_CTOR_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static INJECT_TT_GROW_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INJECT_TT_GROW_PANIC: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -5089,9 +5108,11 @@ mod s2a_tests {
     fn bounded_tt_ctor_and_grow_panics_release_mem_budget() {
         let max_clusters = INITIAL_TT_CLUSTERS * 2;
         let init_bytes = INITIAL_TT_CLUSTERS * CLUSTER_BYTES;
+        // Non-zero baseline catches BOTH leaks (> baseline) AND double-releases (< baseline).
+        let baseline = init_bytes;
 
-        // 1. Panic inside `with_clusters_and_guard` before `guard.disarm()`.
-        let mb_ctor = Arc::new(SharedMemBudget::new(0, init_bytes * 4));
+        // 1. Panic inside `with_clusters_op_and_budget` before `BoundedTt` takes ownership.
+        let mb_ctor = Arc::new(SharedMemBudget::new(baseline, baseline + init_bytes * 4));
         let guard = BudgetReservationGuard::try_reserve(Some(Arc::clone(&mb_ctor)), init_bytes)
             .expect("initial reservation must succeed");
         INJECT_TT_CTOR_PANIC.with(|f| f.set(true));
@@ -5103,24 +5124,60 @@ mod s2a_tests {
             mb_ctor
                 .used_bytes
                 .load(std::sync::atomic::Ordering::Acquire),
-            0,
-            "BudgetReservationGuard must release initial TT reservation on ctor panic"
+            baseline,
+            "BudgetReservationGuard must release initial TT reservation exactly once on ctor panic"
         );
 
-        // 2. Panic inside `grow_in_place` after `peak_guard.disarm()` and `resize(new_n)`.
-        let mb_grow = Arc::new(SharedMemBudget::new(0, init_bytes * 4));
-        let mut tt = BoundedTt::with_clusters_and_budget(max_clusters, Some(Arc::clone(&mb_grow)));
-        INJECT_TT_GROW_PANIC.with(|f| f.set(true));
-        let res_grow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            tt.grow_in_place();
+        // 2a. Panic inside `grow_in_place` while `peak_guard` is live (before `try_reserve_exact`).
+        let mb_grow_pre = Arc::new(SharedMemBudget::new(baseline, baseline + init_bytes * 4));
+        let guard_pre =
+            BudgetReservationGuard::try_reserve(Some(Arc::clone(&mb_grow_pre)), init_bytes)
+                .expect("initial reservation must succeed");
+        let mut tt_pre = BoundedTt::with_clusters_and_guard(
+            max_clusters,
+            Some(Arc::clone(&mb_grow_pre)),
+            guard_pre,
+        );
+        INJECT_TT_GROW_PANIC.with(|f| f.set(1));
+        let res_grow_pre = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            tt_pre.grow_in_place();
         }));
-        assert!(res_grow.is_err(), "injected grow panic should unwind");
+        assert!(
+            res_grow_pre.is_err(),
+            "injected pre-transfer grow panic should unwind"
+        );
         assert_eq!(
-            mb_grow
+            mb_grow_pre
                 .used_bytes
                 .load(std::sync::atomic::Ordering::Acquire),
-            0,
-            "BoundedTt::drop must release new_n * CLUSTER_BYTES on grow panic"
+            baseline,
+            "peak_guard + BoundedTt::drop must restore exact baseline on pre-transfer grow panic"
+        );
+
+        // 2b. Panic inside `grow_in_place` after `peak_guard.disarm()` and `resize(new_n)`.
+        let mb_grow_post = Arc::new(SharedMemBudget::new(baseline, baseline + init_bytes * 4));
+        let guard_post =
+            BudgetReservationGuard::try_reserve(Some(Arc::clone(&mb_grow_post)), init_bytes)
+                .expect("initial reservation must succeed");
+        let mut tt_post = BoundedTt::with_clusters_and_guard(
+            max_clusters,
+            Some(Arc::clone(&mb_grow_post)),
+            guard_post,
+        );
+        INJECT_TT_GROW_PANIC.with(|f| f.set(2));
+        let res_grow_post = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            tt_post.grow_in_place();
+        }));
+        assert!(
+            res_grow_post.is_err(),
+            "injected post-transfer grow panic should unwind"
+        );
+        assert_eq!(
+            mb_grow_post
+                .used_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+            baseline,
+            "BoundedTt::drop must release new_n * CLUSTER_BYTES exactly once on post-transfer grow panic"
         );
     }
 }
