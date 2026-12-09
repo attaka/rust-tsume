@@ -5,9 +5,11 @@
 //! classification, and full record generation on the pilot works.
 
 use rust_tsume::analysis::BackingKind;
+#[allow(deprecated)]
+use rust_tsume::analysis_gen::generate_record;
 use rust_tsume::analysis_gen::{
-    classify_interposition_in_line, generate_record, measure_defence_branches, scan_line,
-    GenConfig, InterpositionClass, PlyScan,
+    classify_interposition_in_line, measure_defence_branches, scan_line, GenConfig,
+    InterpositionClass, PlyScan,
 };
 use rust_tsume::board::{sq_to_usi, Board, Move};
 use rust_tsume::piece::PieceKind;
@@ -328,6 +330,7 @@ fn interposition_classification_line_relative() {
     );
 }
 
+#[allow(deprecated)]
 #[test]
 fn generation_z123_matches_pilot() {
     let (b, line) = z123();
@@ -384,6 +387,7 @@ fn generation_z123_matches_pilot() {
         .all(|c| c.backing == BackingKind::DeciderComplete));
 }
 
+#[allow(deprecated)]
 #[test]
 fn generation_z010_names_and_claims() {
     // Zero alternative budget: the scan, the classification and
@@ -488,6 +492,7 @@ fn z010_ply14_branch_totals_are_exact_composed_values() {
     assert_eq!(detail.equal_length, Some(0));
 }
 
+#[allow(deprecated)]
 #[test]
 fn generation_z123_records_pilot_discrepancies() {
     // Stage 2-1 regression: the pilot's five fast-prover

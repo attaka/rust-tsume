@@ -266,7 +266,7 @@ fn alt_budget_ply_rejects_bad_format() {
 }
 
 #[test]
-fn analysis_json_and_cf_emit_valid_schema_v1_record() {
+fn analysis_json_and_cf_emit_valid_schema_v2_record() {
     let out = run(&[
         SFEN,
         "--sakui",
@@ -284,7 +284,16 @@ fn analysis_json_and_cf_emit_valid_schema_v1_record() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("\"schema_version\": 1"), "stdout: {stdout}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("\"schema_version\": 2"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("\"analysis_mode\": \"rigorous\""),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stderr.contains("analysis_mode=rigorous (default)"),
+        "stderr: {stderr}"
+    );
     assert!(
         stdout.contains("\"work_id\": \"cli-smoke\""),
         "stdout: {stdout}"
@@ -292,6 +301,50 @@ fn analysis_json_and_cf_emit_valid_schema_v1_record() {
     assert!(stdout.contains("\"structure\":"), "stdout: {stdout}");
     assert!(stdout.contains("\"counterfactuals\":"), "stdout: {stdout}");
     assert!(stdout.contains("\"remove_piece:5c\""), "stdout: {stdout}");
+}
+
+#[test]
+fn analysis_mode_flags_reject_fast_options_with_rigorous_or_default() {
+    assert_exit_2(
+        &run(&[
+            SFEN,
+            "--sakui",
+            "G*5b",
+            "--analysis-json",
+            "--analysis-mode",
+            "rigorous",
+            "--fast-exact-policy",
+            "skip",
+        ]),
+        "--fast-exact-policy with rigorous",
+    );
+    assert_exit_2(
+        &run(&[
+            SFEN,
+            "--sakui",
+            "G*5b",
+            "--analysis-json",
+            "--stop-on-first-defect",
+        ]),
+        "--stop-on-first-defect without --analysis-mode fast",
+    );
+    let fast_out = run(&[
+        SFEN,
+        "--sakui",
+        "G*5b",
+        "--analysis-json",
+        "--analysis-mode",
+        "fast",
+        "--fast-exact-policy",
+        "skip",
+    ]);
+    assert_eq!(fast_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&fast_out.stdout);
+    assert!(stdout.contains("\"analysis_mode\": \"fast\""), "{stdout}");
+    assert!(
+        stdout.contains("\"completeness_claimable\": false"),
+        "{stdout}"
+    );
 }
 
 #[test]

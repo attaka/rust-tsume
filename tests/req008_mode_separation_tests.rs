@@ -1,0 +1,1065 @@
+//! Verification suite T1..T8 for REQ-008 Fast vs Rigorous analysis mode
+//! separation, 3-valued state model, completeness aggregation, cache
+//! isolation, and conservative v1 record migration.
+
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rust_tsume::analysis_gen::{
+    analyze_composed_line, analyze_composed_line_fast, analyze_composed_line_rigorous,
+};
+use rust_tsume::analysis_mode::{
+    aggregate_work_completeness, evidence_satisfies_completeness_gate,
+    import_legacy_branch_cache_tsv, is_l6_complete_record, verify_sound_pruning_proof,
+    AnalysisRecordV2, CacheAssumptions, CacheBoardKey, CheckItemJudgment, CheckItemKind,
+    CheckScope, CompletenessVerdict, EvidenceArtifact, EvidenceKind, EvidenceRef,
+    FastAnalysisConfig, FastExactBranchPolicy, FastSessionCache, ModeConfig, OmissionKind,
+    ProofCache, ProofCacheKey, ProofCacheProposition, PropositionVerdict, ProvenanceStamp,
+    RecordedAnalysisMode, RigorousAnalysisConfig, SoundPruningProof, UndeterminedReason,
+};
+use rust_tsume::board::{Board, Move};
+use rust_tsume::control::Control;
+use rust_tsume::convention::{
+    AuthorIntentPolicy, ConventionRuleset, SameLengthSurplusPolicy, VariableLengthPolicy,
+};
+use rust_tsume::proof::{build_proof_dag_for_with_control, verify_proof_dag_covering};
+use rust_tsume::sakui::AltBudgetPlan;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn usi_line(s: &str) -> Vec<Move> {
+    s.split_whitespace()
+        .map(|t| Move::from_usi(t).unwrap())
+        .collect()
+}
+
+fn z076() -> (Board, Vec<Move>) {
+    let b = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    (b, usi_line("7e7b+ 9d9g 7f7c"))
+}
+
+fn z147() -> (Board, Vec<Move>) {
+    let b = Board::from_sfen("9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b 15p3l2n4s4gb 1").unwrap();
+    (b, usi_line("3d6g 8d8e 7f1f 5e6g+ 2d2e 8e8d 1f1d"))
+}
+
+fn ruleset_resolved() -> ConventionRuleset {
+    ConventionRuleset {
+        id: "tsume-convention-test-resolved",
+        version: "0.1.0",
+        same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
+        variable_length_defence: VariableLengthPolicy::AllowedNote,
+        author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+    }
+}
+
+fn validate_with_python(json: &str) -> Result<(), String> {
+    let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "rt_req008_v2_test_{}_{}.json",
+        std::process::id(),
+        id
+    ));
+    std::fs::write(&path, json).map_err(|e| format!("write temp json: {e}"))?;
+    let validator = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tools")
+        .join("validate_req008_analysis.py");
+    let out = Command::new("python3")
+        .arg(&validator)
+        .arg(&path)
+        .output()
+        .map_err(|e| format!("spawn python3: {e}"))?;
+    let _ = std::fs::remove_file(&path);
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "python validator failed ({:?}):\nstdout: {}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+#[test]
+fn t1_omitted_enumeration_never_becomes_confirmed_absent() {
+    let (board, line) = z076();
+
+    // 1) Fast mode with Skip policy: no exact branch leaves consumed, and omitted
+    //    items are never converted into ConfirmedAbsent.
+    let mut cfg_skip = FastAnalysisConfig::recommended();
+    cfg_skip.exact_branch_policy = FastExactBranchPolicy::Skip;
+    let res_skip = analyze_composed_line_fast(
+        &board,
+        &line,
+        "z076-t1-skip",
+        &ConventionRuleset::DEFAULT,
+        &cfg_skip,
+        None,
+        None,
+    );
+    res_skip.record.validate().expect("v2 record valid");
+    validate_with_python(&res_skip.record.to_json()).expect("python validator accepts");
+    assert_eq!(res_skip.record.budget_usage.exact_leaves_used, 0);
+    assert!(res_skip.record.omitted_enumerations.any_omitted);
+    for item in &res_skip.record.check_items {
+        if item.kind == CheckItemKind::BranchComposedLengthMeasurement {
+            for bj in &item.branch_judgments {
+                assert!(
+                    !matches!(bj.verdict, PropositionVerdict::ConfirmedAbsent { .. }),
+                    "omitted exact branch {} must not be ConfirmedAbsent",
+                    bj.alternative_usi
+                );
+                assert!(matches!(
+                    bj.verdict,
+                    PropositionVerdict::Undetermined(ref info)
+                        if matches!(
+                            info.reason,
+                            UndeterminedReason::EnumerationOmitted {
+                                omission_kind: OmissionKind::FastExactBranchSkipped
+                            }
+                        )
+                ));
+            }
+        }
+    }
+
+    // 2) Fast mode with tiny Cap + zero alt budget: all unverified alternatives
+    //    remain Undetermined, zero ConfirmedAbsent on omitted/starved items.
+    let mut cfg_cap = FastAnalysisConfig::recommended();
+    cfg_cap.alt_plan = AltBudgetPlan::uniform(0);
+    cfg_cap.exact_branch_policy = FastExactBranchPolicy::Cap {
+        max_leaves: 1,
+        max_nodes: 5,
+    };
+    let res_cap = analyze_composed_line(
+        &board,
+        &line,
+        "z076-t1-cap",
+        &ConventionRuleset::DEFAULT,
+        &ModeConfig::Fast(cfg_cap),
+        None,
+    );
+    res_cap.record.validate().expect("v2 cap record valid");
+    validate_with_python(&res_cap.record.to_json()).expect("python validator accepts");
+    assert_eq!(
+        res_cap.record.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!res_cap.record.completeness_claimable);
+
+    // 3) Validator must reject a tampered confirmed_absent with missing evidence
+    //    or bogus evidence kind.
+    let valid_json = res_skip.record.to_json();
+    let needle = "\"state\": \"confirmed_absent\", \"evidence\":";
+    let pos = valid_json
+        .find(needle)
+        .expect("record contains a confirmed_absent state");
+    let tampered_null = format!(
+        "{}\"state\": \"confirmed_absent\", \"evidence\": null, \"_pad\": {}",
+        &valid_json[..pos],
+        &valid_json[pos + needle.len()..]
+    );
+    assert!(
+        validate_with_python(&tampered_null).is_err(),
+        "python validator must reject confirmed_absent with null evidence"
+    );
+}
+
+#[test]
+fn t2_undetermined_work_never_claims_completeness_and_d4_gate() {
+    let (board, line) = z076();
+
+    // (a) Rigorous mode with budget 0 -> Indeterminate, no completeness claim,
+    //     no R-A1 at undecided attacker ply, no V1.
+    let mut cfg_zero = RigorousAnalysisConfig::recommended();
+    cfg_zero.alt_plan = AltBudgetPlan::uniform(0);
+    let res_a = analyze_composed_line_rigorous(
+        &board,
+        &line,
+        "z076-t2a",
+        &ruleset_resolved(),
+        &cfg_zero,
+        None,
+    );
+    res_a.record.validate().expect("v2 record valid");
+    validate_with_python(&res_a.record.to_json()).expect("python validator accepts");
+    assert_eq!(
+        res_a.record.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!res_a.record.completeness_claimable);
+    assert!(!is_l6_complete_record(&res_a.record));
+    assert!(!res_a
+        .record
+        .causal_claims
+        .iter()
+        .any(|c| c.claim.contains("全ての手は")));
+
+    // (b) Rigorous mode with DEFAULT ruleset (VariableLengthPolicy::Undetermined)
+    //     must not claim completeness even when alternatives finish.
+    let res_b = analyze_composed_line_rigorous(
+        &board,
+        &line,
+        "z076-t2b",
+        &ConventionRuleset::DEFAULT,
+        &RigorousAnalysisConfig::recommended(),
+        None,
+    );
+    res_b.record.validate().expect("v2 record valid");
+    assert_eq!(
+        res_b.record.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!res_b.record.completeness_claimable);
+    assert!(res_b.record.undetermined.iter().any(|u| matches!(
+        u.reason,
+        UndeterminedReason::ConventionPolicyUndetermined { .. }
+    )));
+
+    // (c) Fast mode on a 1-ply mate with resolved ruleset (0 undetermined items):
+    //     completeness_claimable MUST STILL be false.
+    let mate1_board = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/9 b G 1").unwrap();
+    let mate1_line = usi_line("G*5b");
+    let res_c = analyze_composed_line_fast(
+        &mate1_board,
+        &mate1_line,
+        "mate1-t2c",
+        &ruleset_resolved(),
+        &FastAnalysisConfig::recommended(),
+        None,
+        None,
+    );
+    res_c.record.validate().expect("v2 fast 1-ply valid");
+    validate_with_python(&res_c.record.to_json()).expect("python validator accepts");
+    assert_eq!(
+        res_c.record.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!res_c.record.completeness_claimable);
+    assert!(res_c.record.display_label.contains("完全性未保証"));
+
+    // (d) Direct D4 gate check: OperationalDeciderComplete (independently_verified=false)
+    //     must be rejected by `evidence_satisfies_completeness_gate`.
+    let op_ev = EvidenceRef {
+        kind: EvidenceKind::OperationalDeciderComplete,
+        independently_verified: false,
+        artifact: EvidenceArtifact::DeciderSummary {
+            ply: Some(1),
+            checked_count: 2,
+            decider_mode: "cascade".to_string(),
+        },
+        provenance: ProvenanceStamp::current(&ruleset_resolved()),
+    };
+    assert!(!evidence_satisfies_completeness_gate(&op_ev));
+    let item = CheckItemJudgment {
+        kind: CheckItemKind::AttackerUniqueness,
+        scope: CheckScope::Ply(1),
+        required_for_completeness: true,
+        detection: PropositionVerdict::ConfirmedAbsent {
+            evidence: op_ev.clone(),
+        },
+        defect_verdict: Some(PropositionVerdict::ConfirmedAbsent { evidence: op_ev }),
+        branch_judgments: Vec::new(),
+    };
+    let agg = aggregate_work_completeness(RecordedAnalysisMode::Rigorous, &[item], &[]);
+    assert_eq!(agg.completeness, CompletenessVerdict::Indeterminate);
+    assert!(!agg.completeness_claimable);
+    assert!(agg.undetermined.iter().any(|u| matches!(
+        u.reason,
+        UndeterminedReason::IndependentVerificationPending { .. }
+    )));
+}
+
+#[test]
+fn t3_defect_confirmed_plus_undetermined_keeps_proven_incomplete() {
+    // Issue #221 dual-mate position: 9a8b+ is a 11-ply mate while 9b8a+ is an
+    // alternative checking mate (余詰). Use a short composed line where ply 1
+    // has a proven side-solution defect, and ply 3 has 0 budget (Rigorous)
+    // OR Fast mode stops on first defect -> both defect and undetermined kept!
+    let b = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
+    let line = usi_line("9a8b+ 7a8b 7b8a+");
+    // Note: even if line itself is refuted or ply 1 has side-solution on a
+    // valid 3-ply line, test a valid 3-ply line with dual mate at ply 1:
+    // Board with black Rook at 1b, Gold at 5c, White King at 5a, White Pawns at 4b/6b?
+    // Even simpler: 5a King, 5c Pawn, hand 2G? No, check `verify_line_modulo` first.
+    let _ = (b, line);
+
+    // Construct a verified 3-ply line with a proven 余詰 at ply 1:
+    // White King 1a, White Gold 2b? Let's test `1c2b` / `G*2a`:
+    // White King at 1a, White Pawns at 1b? No: White King at 5a, Black Bishop at 3c,
+    // Black Gold in hand, Black Silver in hand? Let's use an unmistakable position:
+    // White King at 5a, Black Rook at 5e, Black Pawn at 4b/6b, White Pawns at 4a/6a? No,
+    // White King 1a, White Lance 1b? Wait: 5a King, 4c Pawn, 6c Pawn, Black has 2 Golds!
+    // Line: `G*5b 5a4a G*4b`? Wait: if 5a4a is legal, `G*5b` wouldn't check 4a, so 5a moves to 4a,
+    // and then `G*4b` mates! Wait: what about ply 1 `G*4b`? `G*4b` checks 5a? No, Gold on 4b attacks 5a!
+    // Wait: if Black has 2 Golds (`8/9/...`), `G*4b` (5a moves 6a? If 6a has White Pawn, 5a can only go 4a?
+    // No, 4a is attacked by Gold at 4b! So `G*4b` is 1-ply mate if 6a, 4a, 6b are blocked!).
+    // Better: White King at 5a, White Pawns at 4a, 6a, 6b, 4b? Then 5a has NO escape!
+    // What if 4b is empty, 5b is empty, Black has R at 9b (pinned/blocked? no),
+    // Wait: White King 1a, White Pawn 2a, White Pawn 2b. Empty 1b, 1c.
+    // Black has Rook at 1e, Gold in hand, Silver in hand?
+    // 1. G*1b? No, Rook at 1e pins/checks along file 1:
+    // Suppose White King 1a, White Pawn 2a, Black Pawn 2c, Black has Gold + Silver in hand,
+    // Black Rook at 9b? Let's just verify with `verify_line_modulo` right in the test!
+    let dual_board = Board::from_sfen("7pk/9/7P1/9/9/9/9/9/9 b GR 1").unwrap();
+    // Line: `R*1b 1a2b G*2a`? Wait: 1a2b is blocked by Pawn at 2c? No, 2b is empty, 2a is White Pawn.
+    // 1. R*1b: 1a King can go to 2b! Wait: from 2b, 2a is White Pawn, 1b is Black Rook (attacks 2b!),
+    // 1a is attacked, 3a/3b/3c empty -> 2b is attacked by Rook at 1b? Rook on 1b attacks 2b!
+    // So R*1b is ALREADY 1-ply mate! And G*1b is ALSO 1-ply mate (Gold on 1b attacks 1a and 2b)!
+    let dual_line = usi_line("R*1b");
+    // Here ply 1 `R*1b` is a valid 1-ply mate, and `G*1b` is a side-solution (余詰)!
+    let mut fast_cfg = FastAnalysisConfig::recommended();
+    fast_cfg.stop_on_first_defect = true;
+    let res_fast = analyze_composed_line_fast(
+        &dual_board,
+        &dual_line,
+        "dual-t3-fast",
+        &ConventionRuleset::DEFAULT,
+        &fast_cfg,
+        None,
+        None,
+    );
+    res_fast.record.validate().expect("v2 dual record valid");
+    validate_with_python(&res_fast.record.to_json()).expect("python validator accepts");
+    assert_eq!(
+        res_fast.record.completeness,
+        CompletenessVerdict::ProvenIncomplete
+    );
+    assert!(!res_fast.record.completeness_claimable);
+    assert!(!res_fast.record.defects.is_empty());
+    // ConventionRuleset::DEFAULT has VariableLengthPolicy::Undetermined, so
+    // undetermined items remain preserved alongside ProvenIncomplete!
+    assert!(!res_fast.record.undetermined.is_empty());
+    assert!(res_fast.record.undetermined.iter().any(|u| matches!(
+        u.reason,
+        UndeterminedReason::ConventionPolicyUndetermined { .. }
+    )));
+
+    // Also test Rigorous mode on a 3-ply line where ply 1 has a confirmed defect
+    // (using `S*2b 1a1b G*1c`? Let's build a 3-ply board with 3c Gold + 2c Pawn):
+    let b3 = Board::from_sfen("7pk/9/6G2/9/9/9/9/9/9 b SR 1").unwrap();
+    // 1. S*2b (attacks 1a, 3a, 1c, 3c). 1a must go 1a1b (2b is defended by 3c Gold!).
+    // 2. R*1c -> 1b can't go 2b (defended by 3c Gold? Wait: 3c Gold attacks 3b,2b,4b,3d,2c,4c. YES, 2b is defended by 3c Gold!),
+    //    can't go 1a (attacked by 2b Silver), can't go 2a (White Pawn), can't go 2c (attacked by 3c Gold!).
+    //    Wait: can 1a take 2b on move 1? No, 3c Gold defends 2b! So 1. S*2b 1a1b R*1c is legal 3-ply mate,
+    //    AND 1. R*1b is a 1-ply side-solution (余詰) at ply 1!
+    let line3 = usi_line("S*2b 1a1b R*1c");
+    let mut rig_cfg = RigorousAnalysisConfig::recommended();
+    rig_cfg.alt_plan = AltBudgetPlan::uniform(100_000);
+    rig_cfg.alt_plan.per_ply.push((
+        1,
+        rust_tsume::sakui::PlyBudget {
+            fast_nodes: 0,
+            decider_multiplier: 0,
+        },
+    ));
+    let res_rig = analyze_composed_line_rigorous(
+        &b3,
+        &line3,
+        "dual-t3-rig",
+        &ruleset_resolved(),
+        &rig_cfg,
+        None,
+    );
+    res_rig.record.validate().expect("v2 3-ply dual valid");
+    validate_with_python(&res_rig.record.to_json()).expect("python validator accepts");
+    assert_eq!(
+        res_rig.record.completeness,
+        CompletenessVerdict::ProvenIncomplete
+    );
+    assert!(!res_rig.record.completeness_claimable);
+    assert!(
+        res_rig
+            .record
+            .defects
+            .iter()
+            .any(|d| d.ply == Some(1)
+                && d.kind == rust_tsume::analysis_mode::DefectKind::SideSolution)
+    );
+    assert!(
+        res_rig
+            .record
+            .undetermined
+            .iter()
+            .any(|u| u.ply == Some(1)
+                && matches!(u.reason, UndeterminedReason::BudgetExhausted { .. })),
+        "ply 1 undetermined budget exhaustion must be preserved: {:?}",
+        res_rig.record.undetermined
+    );
+}
+
+#[test]
+fn t4_fast_cache_never_contaminates_rigorous_and_legacy_tsv_import() {
+    let (board, line) = z076();
+    let mut proof_cache = ProofCache::new();
+    let mut fast_cache = FastSessionCache::new();
+
+    // 1) Run Fast mode first (populates ProofCache with verified bools & UpperBoundOnly,
+    //    and populates FastSessionCache with undetermined entries).
+    let mut fast_cfg = FastAnalysisConfig::recommended();
+    fast_cfg.exact_branch_policy = FastExactBranchPolicy::Skip;
+    let _res_fast = analyze_composed_line_fast(
+        &board,
+        &line,
+        "z076-t4-fast",
+        &ConventionRuleset::DEFAULT,
+        &fast_cfg,
+        Some(&mut proof_cache),
+        Some(&mut fast_cache),
+    );
+
+    // Explicitly insert an UpperBoundOnly entry at ply 2's branch and verify
+    // `get_exact_length` rejects promoting it to an exact value.
+    let atk_pos = board.apply(line[0]); // Note: ply 2's attacker_pos is root `board`
+    let _ = atk_pos;
+    let ub_key = ProofCacheKey {
+        board_key: CacheBoardKey::from_board(&board),
+        proposition: ProofCacheProposition::DefenceBranchUpperBound {
+            atk_mv_usi: line[0].to_usi(),
+            alt_mv_usi: "9d8d".to_string(),
+        },
+        assumptions: CacheAssumptions::from_ruleset(&ConventionRuleset::DEFAULT),
+    };
+    let exact_key = ProofCacheKey {
+        board_key: CacheBoardKey::from_board(&board),
+        proposition: ProofCacheProposition::DefenceBranchExactComposedLength {
+            atk_mv_usi: line[0].to_usi(),
+            alt_mv_usi: "9d8d".to_string(),
+        },
+        assumptions: CacheAssumptions::from_ruleset(&ConventionRuleset::DEFAULT),
+    };
+    let dummy_ev = EvidenceRef {
+        kind: EvidenceKind::VerifiedWitnessLine,
+        independently_verified: false,
+        artifact: EvidenceArtifact::WitnessLine {
+            ply: 2,
+            alternative: Some("9d8d".to_string()),
+            line_usi: vec!["9d8d".to_string(), "7f7c".to_string()],
+            composed_plies: 2,
+        },
+        provenance: ProvenanceStamp::current(&ConventionRuleset::DEFAULT),
+    };
+    proof_cache.insert_upper_bound(ub_key.clone(), 2, vec!["9d8d".to_string()], dummy_ev);
+    assert!(
+        proof_cache
+            .get_exact_length(
+                &exact_key,
+                Some(&ub_key),
+                rust_tsume::analysis::tool_commit(),
+            )
+            .is_none(),
+        "UpperBoundOnly must never be returned as ExactComposedLength"
+    );
+    assert!(proof_cache.stats.upper_bound_rejected_for_exact >= 1);
+
+    // 2) Run Rigorous with the SAME ProofCache (note: FastSessionCache cannot even
+    //    be passed to analyze_composed_line_rigorous).
+    proof_cache.reset_stats();
+    let res_rig = analyze_composed_line_rigorous(
+        &board,
+        &line,
+        "z076-t4-rig",
+        &ConventionRuleset::DEFAULT,
+        &RigorousAnalysisConfig::recommended(),
+        Some(&mut proof_cache),
+    );
+    res_rig.record.validate().expect("v2 rigorous valid");
+    assert!(res_rig.record.cache_telemetry.hits > 0);
+    assert_eq!(res_rig.record.cache_telemetry.fast_session_skips, 0);
+
+    // 3) Ruleset / proposition mismatch must miss.
+    let diff_ruleset_key = ProofCacheKey {
+        board_key: CacheBoardKey::from_board(&board),
+        proposition: ProofCacheProposition::DefenceBranchUpperBound {
+            atk_mv_usi: line[0].to_usi(),
+            alt_mv_usi: "9d8d".to_string(),
+        },
+        assumptions: CacheAssumptions::from_ruleset(&ConventionRuleset::SURPLUS_ALLOWED_NOTE),
+    };
+    let diff_prop_key = ProofCacheKey {
+        board_key: CacheBoardKey::from_board(&board),
+        proposition: ProofCacheProposition::StrictMateWithin { plies: 2 },
+        assumptions: CacheAssumptions::from_ruleset(&ConventionRuleset::DEFAULT),
+    };
+    assert!(proof_cache
+        .get_upper_bound(
+            &diff_ruleset_key,
+            &exact_key,
+            rust_tsume::analysis::tool_commit(),
+        )
+        .is_none());
+    assert!(proof_cache
+        .get_bool(&diff_prop_key, rust_tsume::analysis::tool_commit())
+        .is_none());
+
+    // 4) Legacy TSV branch cache import: valid line imports ONLY as UpperBoundOnly,
+    //    tampered line is rejected.
+    let mut import_cache = ProofCache::new();
+    let assumptions = CacheAssumptions::from_ruleset(&ConventionRuleset::DEFAULT);
+    let tsv = "\
+9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b 15p3l2n4s4gb 1|3d6g|G*3d|100000000|6\tmate\t4\tsolver\t2d3d 8d9e G*8f\n\
+9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b 15p3l2n4s4gb 1|3d6g|G*3d|100000000|6\tmate\t99\tsolver\t2d3d 8d9e G*8f\n";
+    let import_res = import_legacy_branch_cache_tsv(tsv, &assumptions, &mut import_cache);
+    assert_eq!(import_res.imported_upper_bounds, 1);
+    assert_eq!(import_res.rejected, 1);
+    let z147_board =
+        Board::from_sfen("9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b 15p3l2n4s4gb 1").unwrap();
+    let z147_exact_key = ProofCacheKey {
+        board_key: CacheBoardKey::from_board(&z147_board),
+        proposition: ProofCacheProposition::DefenceBranchExactComposedLength {
+            atk_mv_usi: "3d6g".to_string(),
+            alt_mv_usi: "G*3d".to_string(),
+        },
+        assumptions: assumptions.clone(),
+    };
+    let z147_ub_key = ProofCacheKey {
+        board_key: CacheBoardKey::from_board(&z147_board),
+        proposition: ProofCacheProposition::DefenceBranchUpperBound {
+            atk_mv_usi: "3d6g".to_string(),
+            alt_mv_usi: "G*3d".to_string(),
+        },
+        assumptions,
+    };
+    assert!(import_cache
+        .get_exact_length(
+            &z147_exact_key,
+            Some(&z147_ub_key),
+            rust_tsume::analysis::tool_commit(),
+        )
+        .is_none());
+    assert!(import_cache
+        .get_upper_bound(
+            &z147_ub_key,
+            &z147_exact_key,
+            rust_tsume::analysis::tool_commit(),
+        )
+        .is_some());
+}
+
+#[test]
+fn t5_z147_fast_skip_skips_fruitless_exact_enum_and_protects_bounds() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(run_t5_z147_fast_skip)
+        .expect("spawn t5 thread")
+        .join()
+        .expect("t5 thread panicked");
+}
+
+fn run_t5_z147_fast_skip() {
+    let (board, line) = z147();
+    let mut cfg = FastAnalysisConfig::recommended();
+    cfg.exact_branch_policy = FastExactBranchPolicy::Skip;
+    // Stage 1 tries exact_bound = chosen_total - 1 (5) first, escalating to
+    // 5 + slack (7) only when needed (which covers B*5d / N*6d returning 8).
+    cfg.branch_slack = 2;
+    cfg.branch_node_limit = 4_000_000;
+
+    let res = analyze_composed_line_fast(
+        &board,
+        &line,
+        "z147-fast",
+        &ConventionRuleset::DEFAULT,
+        &cfg,
+        None,
+        None,
+    );
+    let rec = &res.record;
+    rec.validate().expect("z147 fast v2 record valid");
+    validate_with_python(&rec.to_json()).expect("python validator accepts z147 fast");
+
+    assert_eq!(rec.analysis_mode, RecordedAnalysisMode::Fast);
+    assert_eq!(rec.completeness, CompletenessVerdict::Indeterminate);
+    assert!(!rec.completeness_claimable);
+    assert_eq!(rec.budget_usage.exact_leaves_used, 0);
+    assert!(rec.omitted_enumerations.any_omitted);
+    assert!(
+        rec.omitted_enumerations.count >= 31,
+        "expected >= 31 omitted entries at ply 2, got {}",
+        rec.omitted_enumerations.count
+    );
+
+    // Ply 2 DefenderCompleteness: all 31 branches confirmed absent (including B*5d and N*6d).
+    let ply2_comp = rec
+        .check_items
+        .iter()
+        .find(|it| it.kind == CheckItemKind::DefenderCompleteness && it.scope == CheckScope::Ply(2))
+        .expect("ply 2 DefenderCompleteness present");
+    assert_eq!(ply2_comp.branch_judgments.len(), 31);
+    for bj in &ply2_comp.branch_judgments {
+        assert!(
+            matches!(bj.verdict, PropositionVerdict::ConfirmedAbsent { .. }),
+            "z147 ply 2 {} must be ConfirmedAbsent for P_longer, got {:?}",
+            bj.alternative_usi,
+            bj.verdict
+        );
+    }
+
+    // Ply 2 DefenderEqualLengthVariation:
+    // - G*3d..G*7d (total=4 < 6) => ConfirmedAbsent
+    // - 8d9e, P*3d, B*5d, N*6d => Undetermined(BoundaryOpen), NEVER ConfirmedPresent
+    let ply2_eq = rec
+        .check_items
+        .iter()
+        .find(|it| {
+            it.kind == CheckItemKind::DefenderEqualLengthVariation && it.scope == CheckScope::Ply(2)
+        })
+        .expect("ply 2 DefenderEqualLengthVariation present");
+    for gold in ["G*3d", "G*4d", "G*5d", "G*6d", "G*7d"] {
+        let bj = ply2_eq
+            .branch_judgments
+            .iter()
+            .find(|b| b.alternative_usi == gold)
+            .unwrap_or_else(|| panic!("missing {gold}"));
+        assert!(
+            matches!(bj.verdict, PropositionVerdict::ConfirmedAbsent { .. }),
+            "{gold} has total=4 < 6 so P_equal must be ConfirmedAbsent, got {:?}",
+            bj.verdict
+        );
+    }
+    for open_alt in ["8d9e", "P*3d", "B*5d", "N*6d"] {
+        let bj = ply2_eq
+            .branch_judgments
+            .iter()
+            .find(|b| b.alternative_usi == open_alt)
+            .unwrap_or_else(|| panic!("missing {open_alt}"));
+        assert!(
+            matches!(
+                bj.verdict,
+                PropositionVerdict::Undetermined(ref info)
+                    if matches!(info.reason, UndeterminedReason::BoundaryOpen { .. })
+            ),
+            "{open_alt} has open lower bound so P_equal must be BoundaryOpen, got {:?}",
+            bj.verdict
+        );
+    }
+
+    // Ply 2 BranchComposedLengthMeasurement: all 31 exact-length entries omitted.
+    let ply2_meas = rec
+        .check_items
+        .iter()
+        .find(|it| {
+            it.kind == CheckItemKind::BranchComposedLengthMeasurement
+                && it.scope == CheckScope::Ply(2)
+        })
+        .expect("ply 2 BranchComposedLengthMeasurement present");
+    assert_eq!(ply2_meas.branch_judgments.len(), 31);
+    for bj in &ply2_meas.branch_judgments {
+        assert!(matches!(
+            bj.verdict,
+            PropositionVerdict::Undetermined(ref info)
+                if matches!(
+                    info.reason,
+                    UndeterminedReason::EnumerationOmitted {
+                        omission_kind: OmissionKind::FastExactBranchSkipped
+                    }
+                )
+        ));
+    }
+}
+
+#[test]
+fn t6_rigorous_sound_pruning_proof_reaches_proven_complete() {
+    // (a) Real 3-ply tsumeshogi (z076) completes cleanly under Rigorous mode.
+    let (z076_b, z076_l) = z076();
+    let res_z076 = analyze_composed_line_rigorous(
+        &z076_b,
+        &z076_l,
+        "z076-t6-check",
+        &ruleset_resolved(),
+        &RigorousAnalysisConfig::recommended(),
+        None,
+    );
+    res_z076.record.validate().expect("z076 rig valid");
+    validate_with_python(&res_z076.record.to_json()).expect("python validator accepts z076");
+
+    // (b) 3-ply symmetric position constructed so:
+    // - Ply 1 (`5e4d` discovered check by `5f` Lance) is the unique checking move.
+    // - Ply 2 chosen (`5a6b`) mates in 2 remaining plies (`2. 8c7b`, chosen_total = 2).
+    // - Ply 2 alternative (`5a4b`) mates in 1 move (`2. 2c3b`, floor = 2 == chosen_total),
+    //   triggering `SoundPruningProof::FloorAttained` in `Rigorous` mode with 0 exact leaves.
+    // - All checks are independently verified, reaching `ProvenComplete`.
+    let rig_b = Board::from_sfen("2npkpn2/9/1Gpl1lpG1/B2P4B/3SGP3/4L4/9/9/9 b - 1").unwrap();
+    let rig_l = usi_line("5e4d 5a6b 8c7b");
+    let mut rig_cfg = RigorousAnalysisConfig::recommended();
+    rig_cfg.enable_sound_pruning = true;
+    rig_cfg.verify_pruning_independently = true;
+    let res_rig = analyze_composed_line_rigorous(
+        &rig_b,
+        &rig_l,
+        "sound-prune-t6",
+        &ruleset_resolved(),
+        &rig_cfg,
+        None,
+    );
+    res_rig.record.validate().expect("t6 rig record valid");
+    validate_with_python(&res_rig.record.to_json()).expect("python validator accepts t6");
+    assert_eq!(res_rig.record.analysis_mode, RecordedAnalysisMode::Rigorous);
+    let ply2_eq = res_rig
+        .record
+        .check_items
+        .iter()
+        .find(|it| {
+            it.kind == CheckItemKind::DefenderEqualLengthVariation && it.scope == CheckScope::Ply(2)
+        })
+        .expect("ply 2 DefenderEqualLengthVariation");
+    let bj_5a4b = ply2_eq
+        .branch_judgments
+        .iter()
+        .find(|b| b.alternative_usi == "5a4b")
+        .expect("5a4b branch judgment");
+    assert_eq!(bj_5a4b.usage.exact_leaves_used, 0);
+    assert!(
+        matches!(
+            bj_5a4b.verdict,
+            PropositionVerdict::ConfirmedPresent { ref evidence }
+                if evidence.kind == EvidenceKind::SoundPruning && evidence.independently_verified
+        ),
+        "expected ConfirmedPresent via SoundPruning for 5a4b, got {:?}",
+        bj_5a4b.verdict
+    );
+    assert_eq!(
+        res_rig.record.completeness,
+        CompletenessVerdict::ProvenComplete,
+        "expected ProvenComplete, got {:?}; undetermined={:?}; defects={:?}",
+        res_rig.record.completeness,
+        res_rig.record.undetermined,
+        res_rig.record.defects
+    );
+    assert!(res_rig.record.completeness_claimable);
+    assert!(is_l6_complete_record(&res_rig.record));
+
+    // (c) Explicitly verify `verify_sound_pruning_proof` against a real `ProofDag`
+    // for `UpperBoundStrictlyBelowTarget`, plus invalid-proof rejection.
+    let atk_pos = rig_b.clone();
+    let atk_mv = rig_l[0];
+    let alt_5a4b = Move::from_usi("5a4b").unwrap();
+    let child_5a4b = atk_pos.apply(atk_mv).apply(alt_5a4b);
+    let mut ctl = Control::new(None, None, Some(10_000));
+    let built = build_proof_dag_for_with_control(&child_5a4b, atk_pos.turn, 2, &mut ctl);
+    let dag = built.dag.expect("ProofDag built for 5a4b");
+    let mut vctl = Control::unlimited();
+    let vp = verify_proof_dag_covering(&child_5a4b, &dag, atk_pos.turn, &mut vctl)
+        .unwrap()
+        .unwrap();
+    let ub_proof = SoundPruningProof::UpperBoundStrictlyBelowTarget {
+        target_total: 4,
+        proven_bound_strict: vp.upper_bound,
+        proof_dag_nodes: dag.len(),
+        proof_dag_cert_id: "test-dag".to_string(),
+    };
+    verify_sound_pruning_proof(&atk_pos, atk_mv, alt_5a4b, &ub_proof, Some(&dag))
+        .expect("UpperBoundStrictlyBelowTarget verifies against real ProofDag");
+    let bad_ub = SoundPruningProof::UpperBoundStrictlyBelowTarget {
+        target_total: 2, // 1 + 1 == 2, NOT < 2
+        proven_bound_strict: vp.upper_bound,
+        proof_dag_nodes: dag.len(),
+        proof_dag_cert_id: "test-dag".to_string(),
+    };
+    assert!(verify_sound_pruning_proof(&atk_pos, atk_mv, alt_5a4b, &bad_ub, Some(&dag)).is_err());
+}
+
+#[test]
+fn t7_rigorous_never_auto_falls_back_to_fast() {
+    let (board, line) = z076();
+
+    // (a) Time limit = 0ms -> Rigorous stays Rigorous, reports TimeLimitReached.
+    let mut cfg_timeout = RigorousAnalysisConfig::recommended();
+    cfg_timeout.time_limit_ms = Some(0);
+    let res_to = analyze_composed_line_rigorous(
+        &board,
+        &line,
+        "z076-t7-timeout",
+        &ConventionRuleset::DEFAULT,
+        &cfg_timeout,
+        None,
+    );
+    res_to.record.validate().expect("v2 timeout record valid");
+    validate_with_python(&res_to.record.to_json()).expect("python validator accepts");
+    assert_eq!(res_to.record.analysis_mode, RecordedAnalysisMode::Rigorous);
+    assert_eq!(
+        res_to.record.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!res_to.record.completeness_claimable);
+    assert!(!res_to
+        .record
+        .omitted_enumerations
+        .entries
+        .iter()
+        .any(|e| e.omission_kind.is_fast_omission()));
+    assert!(res_to
+        .record
+        .undetermined
+        .iter()
+        .any(|u| matches!(u.reason, UndeterminedReason::TimeLimitReached { .. })));
+
+    // (b) Exact branch leaf budget = 0 -> BudgetExhausted (never Fast omission).
+    let mut cfg_leaf = RigorousAnalysisConfig::recommended();
+    cfg_leaf.enable_sound_pruning = false;
+    cfg_leaf.exact_branch_leaf_budget = 0;
+    let res_leaf = analyze_composed_line_rigorous(
+        &board,
+        &line,
+        "z076-t7-leaf",
+        &ConventionRuleset::DEFAULT,
+        &cfg_leaf,
+        None,
+    );
+    res_leaf
+        .record
+        .validate()
+        .expect("v2 leaf-limit record valid");
+    assert_eq!(
+        res_leaf.record.analysis_mode,
+        RecordedAnalysisMode::Rigorous
+    );
+    assert!(!res_leaf.record.completeness_claimable);
+    assert!(!res_leaf
+        .record
+        .omitted_enumerations
+        .entries
+        .iter()
+        .any(|e| e.omission_kind.is_fast_omission()));
+    assert!(res_leaf.record.undetermined.iter().any(|u| matches!(
+        u.reason,
+        UndeterminedReason::BudgetExhausted {
+            resource: rust_tsume::analysis_mode::BudgetResource::ExactBranchLeaves,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn t8_legacy_v1_real_records_z147_z034_conservative_migration() {
+    for (name, raw_v1, expected_legacy_outcome) in [
+        ("z147", Z147_STAGE3_V1_RECORD, "complete"),
+        ("z034", Z034_STAGE3_V1_RECORD, "incomplete"),
+    ] {
+        let v2 = AnalysisRecordV2::from_legacy_v1_json(raw_v1)
+            .unwrap_or_else(|e| panic!("{name} v1 parse failed: {e}"));
+        v2.validate()
+            .unwrap_or_else(|e| panic!("{name} v2 validate failed: {e}"));
+        validate_with_python(&v2.to_json())
+            .unwrap_or_else(|e| panic!("{name} python validator failed: {e}"));
+
+        assert_eq!(v2.schema_version, 2);
+        assert_eq!(v2.analysis_mode, RecordedAnalysisMode::LegacyUnknown);
+        assert_eq!(v2.completeness, CompletenessVerdict::Indeterminate);
+        assert!(!v2.completeness_claimable);
+        assert!(!is_l6_complete_record(&v2));
+        assert_eq!(v2.legacy_outcome.as_deref(), Some(expected_legacy_outcome));
+        assert!(v2
+            .undetermined
+            .iter()
+            .any(|u| matches!(u.reason, UndeterminedReason::LegacyMetadataMissing { .. })));
+    }
+}
+
+const Z147_STAGE3_V1_RECORD: &str = r#"{
+  "schema_version": 1,
+  "work_id": "z147",
+  "tool_commit": "a77ca8559c69a7f7833655a58b1d5c53dcf7738e+stage3b-toolfix2-z147cache",
+  "line": ["3d6g", "8d8e", "7f1f", "5e6g+", "2d2e", "8e8d", "1f1d"],
+  "outcome": "complete",
+  "plies": [
+    {
+      "ply": 1,
+      "move": "3d6g",
+      "defender": false,
+      "codes": ["R-A1"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 16, "mating_alternatives": 0, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 1386, "decider_nodes_used": 4801},
+      "interpretation": [{"name": "開き王手", "observation": "王手。動かした駒自身は利いておらず、背後の2d飛が王手駒になった"}]
+    },
+    {
+      "ply": 2,
+      "move": "8d8e",
+      "defender": true,
+      "codes": ["R-D2"],
+      "equal_length_variations": 24,
+      "alt": {"alternatives": 31, "mating_alternatives": 31, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 1300, "decider_nodes_used": 31200, "discrepancies": [{"alternative": "B*5d", "fast": "no", "decider": "yes"}, {"alternative": "N*6d", "fast": "no", "decider": "yes"}]},
+      "interpretation": []
+    },
+    {
+      "ply": 3,
+      "move": "7f1f",
+      "defender": false,
+      "codes": ["R-A1"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 16, "mating_alternatives": 0, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 488, "decider_nodes_used": 2148},
+      "interpretation": [{"name": "開き王手", "observation": "王手。動かした駒自身は利いておらず、背後の6g龍馬が王手駒になった"}]
+    },
+    {
+      "ply": 4,
+      "move": "5e6g+",
+      "defender": true,
+      "codes": ["R-D2", "R-D1"],
+      "equal_length_variations": 1,
+      "alt": {"alternatives": 8, "mating_alternatives": 8, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 47, "decider_nodes_used": 312882, "discrepancies": [{"alternative": "5e6g", "fast": "no", "decider": "yes"}]},
+      "variations": [{"alternative": "5e6g", "line": ["5e6g", "2d2e", "8e8d", "1f1d"], "nominal_plies": 4}],
+      "interpretation": [{"name": "捕獲と成り", "observation": "攻め駒（龍馬）を取り、成った"}]
+    },
+    {
+      "ply": 5,
+      "move": "2d2e",
+      "defender": false,
+      "codes": ["R-A1"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 3, "mating_alternatives": 0, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 9, "decider_nodes_used": 13},
+      "interpretation": [{"name": "遠隔王手", "observation": "王手。王手駒（2e）と玉の間には5マスの間隔がある"}]
+    },
+    {
+      "ply": 6,
+      "move": "8e8d",
+      "defender": true,
+      "codes": ["R-D2", "R-D1"],
+      "equal_length_variations": 30,
+      "alt": {"alternatives": 30, "mating_alternatives": 30, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 30, "decider_nodes_used": 333389, "discrepancies": [{"alternative": "P*3e", "fast": "no", "decider": "yes"}]},
+      "variations": [{"alternative": "P*3e", "line": ["P*3e", "2e3e", "8e8d", "1f1d"], "nominal_plies": 2}],
+      "interpretation": []
+    },
+    {
+      "ply": 7,
+      "move": "1f1d",
+      "defender": false,
+      "codes": ["R-A1"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 3, "mating_alternatives": 0, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 0, "decider_nodes_used": 0},
+      "interpretation": [{"name": "遠隔王手", "observation": "王手。王手駒（1d）と玉の間には6マスの間隔がある"}]
+    }
+  ],
+  "causal_claims": [{"claim": "攻め方の全ての手は、その手番で詰む唯一の王手である（代替手判定が全手番で決定済み）", "plies": [1, 3, 5, 7], "backing": "decider_complete"}],
+  "undecided": []
+}"#;
+
+const Z034_STAGE3_V1_RECORD: &str = r#"{
+  "schema_version": 1,
+  "work_id": "z034",
+  "tool_commit": "a77ca8559c69a7f7833655a58b1d5c53dcf7738e+stage3b-toolfix1",
+  "line": ["G*3c", "2b1c", "2e1d", "1c1d", "B*3f", "1d1c", "N*2e", "2d2e", "R*1b", "1c1b", "3f4e", "1b1c", "4e2c+"],
+  "outcome": "incomplete",
+  "plies": [
+    {
+      "ply": 1,
+      "move": "G*3c",
+      "defender": false,
+      "codes": ["R-A1"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 18, "mating_alternatives": 0, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 4443001, "decider_nodes_used": 8353659},
+      "interpretation": []
+    },
+    {
+      "ply": 2,
+      "move": "2b1c",
+      "defender": true,
+      "codes": ["R-D2", "R-D1"],
+      "equal_length_variations": 0,
+      "alt": {"alternatives": 3, "mating_alternatives": 3, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 524462, "decider_nodes_used": 0},
+      "interpretation": []
+    },
+    {
+      "ply": 3,
+      "move": "2e1d",
+      "defender": false,
+      "codes": ["R-A1"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 7, "mating_alternatives": 0, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 555256, "decider_nodes_used": 3876330},
+      "interpretation": []
+    },
+    {
+      "ply": 4,
+      "move": "1c1d",
+      "defender": true,
+      "codes": ["R-D2", "R-D1"],
+      "equal_length_variations": 0,
+      "alt": {"alternatives": 2, "mating_alternatives": 2, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 17367, "decider_nodes_used": 0},
+      "interpretation": []
+    },
+    {
+      "ply": 5,
+      "move": "B*3f",
+      "defender": false,
+      "codes": ["R-A4"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 10, "mating_alternatives": 3, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 34407, "decider_nodes_used": 45251017},
+      "interpretation": []
+    },
+    {
+      "ply": 6,
+      "move": "1d1c",
+      "defender": true,
+      "codes": ["R-D2", "R-D1"],
+      "equal_length_variations": 0,
+      "alt": {"alternatives": 6, "mating_alternatives": 6, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 1892, "decider_nodes_used": 0},
+      "interpretation": []
+    },
+    {
+      "ply": 7,
+      "move": "N*2e",
+      "defender": false,
+      "codes": ["R-A1"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 4, "mating_alternatives": 0, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 362, "decider_nodes_used": 672},
+      "interpretation": []
+    },
+    {
+      "ply": 8,
+      "move": "2d2e",
+      "defender": true,
+      "codes": ["R-D2", "R-D1"],
+      "equal_length_variations": 0,
+      "alt": {"alternatives": 2, "mating_alternatives": 2, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 191, "decider_nodes_used": 0},
+      "interpretation": []
+    },
+    {
+      "ply": 9,
+      "move": "R*1b",
+      "defender": false,
+      "codes": ["R-A1"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 3, "mating_alternatives": 0, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 61, "decider_nodes_used": 92},
+      "interpretation": []
+    },
+    {
+      "ply": 10,
+      "move": "1c1b",
+      "defender": true,
+      "codes": ["R-D2", "R-D1"],
+      "equal_length_variations": 0,
+      "alt": {"alternatives": 1, "mating_alternatives": 1, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 16, "decider_nodes_used": 0},
+      "interpretation": []
+    },
+    {
+      "ply": 11,
+      "move": "3f4e",
+      "defender": false,
+      "codes": ["R-A1"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 2, "mating_alternatives": 0, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 6, "decider_nodes_used": 3},
+      "interpretation": []
+    },
+    {
+      "ply": 12,
+      "move": "1b1c",
+      "defender": true,
+      "codes": ["R-D2"],
+      "equal_length_variations": 5,
+      "alt": {"alternatives": 11, "mating_alternatives": 11, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 11, "decider_nodes_used": 54},
+      "interpretation": []
+    },
+    {
+      "ply": 13,
+      "move": "4e2c+",
+      "defender": false,
+      "codes": ["R-A1"],
+      "equal_length_variations": null,
+      "alt": {"alternatives": 2, "mating_alternatives": 0, "unknown_alternatives": 0, "decided": true, "fast_budget": 2000000, "decider_pool": 128000000, "fast_nodes_used": 0, "decider_nodes_used": 0},
+      "interpretation": []
+    }
+  ],
+  "causal_claims": [],
+  "undecided": []
+}"#;

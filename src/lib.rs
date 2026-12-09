@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod analysis_gen;
+pub mod analysis_mode;
 pub mod board;
 pub mod causal;
 pub mod check;

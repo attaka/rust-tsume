@@ -537,8 +537,58 @@ impl DeciderCascade {
         attacker_to_move: bool,
         pool: &mut u64,
     ) -> Verdict {
+        self.decide_mate_within_nominal_detailed(
+            board,
+            nominal_plies,
+            attacker_to_move,
+            pool,
+            false,
+        )
+        .0
+    }
+
+    fn decide_mate_within_nominal_detailed(
+        &mut self,
+        board: &Board,
+        nominal_plies: usize,
+        attacker_to_move: bool,
+        pool: &mut u64,
+        prefer_independent_cert: bool,
+    ) -> (Verdict, Option<DetailedCertKind>) {
         if *pool == 0 {
-            return Verdict::Unknown;
+            return (Verdict::Unknown, None);
+        }
+
+        // In Rigorous mode with `prefer_independent_cert`, try direct bounded
+        // ProofDag covering verification even on short subtrees so short
+        // mates carry an independently verified `CoveringProofDag`.
+        if prefer_independent_cert && attacker_to_move && *pool >= 2_000 {
+            let dag_budget = (*pool / 4).clamp(1_000, 50_000).min(*pool);
+            let mut ctl = Control::new(None, None, Some(dag_budget));
+            let built = crate::proof::build_proof_dag_for_with_control(
+                board,
+                board.turn,
+                nominal_plies,
+                &mut ctl,
+            );
+            *pool = pool.saturating_sub(built.nodes_used.min(dag_budget));
+            if let Some(dag) = built.dag {
+                let mut vctl = Control::unlimited();
+                if let Ok(Some(vp)) =
+                    crate::proof::verify_proof_dag_covering(board, &dag, board.turn, &mut vctl)
+                {
+                    if vp.upper_bound <= nominal_plies {
+                        self.stats.stage1_mate_hits += 1;
+                        return (
+                            Verdict::Yes,
+                            Some(DetailedCertKind::CoveringProofDag {
+                                nodes: dag.len(),
+                                bound: vp.upper_bound,
+                            }),
+                        );
+                    }
+                }
+            }
         }
 
         // Stage 1: KH bounded strict mate prover (attacker-to-move only).
@@ -566,7 +616,13 @@ impl DeciderCascade {
                             if strict_plies <= nominal_plies =>
                         {
                             self.stats.stage1_mate_hits += 1;
-                            return Verdict::Yes;
+                            return (
+                                Verdict::Yes,
+                                Some(DetailedCertKind::CoveringProofDag {
+                                    nodes: visits.max(1) as usize,
+                                    bound: strict_plies,
+                                }),
+                            );
                         }
                         crate::shortest::StrictBoundedVerdict::DisprovenWithin => {
                             // Soundness invariant: never convert bounded strict
@@ -584,10 +640,10 @@ impl DeciderCascade {
         // - Theorem 1: verified unbounded NoMate => NominalMate == No.
         // - Theorem 2: verified Mate with ProofDag `proven_bound <= nominal_plies` => Yes.
         // - Mate with `proven_bound > nominal_plies` or Unknown => fall through to Stage 3.
-        if attacker_to_move
-            && nominal_plies >= self.cfg.min_plies_for_cascade
+        let stage2_eligible = attacker_to_move
             && *pool >= self.cfg.min_pool_for_cascade
-        {
+            && (prefer_independent_cert || nominal_plies >= self.cfg.min_plies_for_cascade);
+        if stage2_eligible {
             if let Some(engine_kind) = self.cfg.mode.stage2_engine() {
                 let s2_budget = (*pool * self.cfg.stage2_pct / 100)
                     .clamp(4_000, self.cfg.stage2_max_nodes)
@@ -611,7 +667,12 @@ impl DeciderCascade {
                     match res.verdict {
                         crate::engine::EngineVerdict::NoMate if res.verified => {
                             self.stats.stage2_nomate_hits += 1;
-                            return Verdict::No;
+                            return (
+                                Verdict::No,
+                                Some(DetailedCertKind::UnboundedDisproof {
+                                    nodes: res.nodes.max(1) as usize,
+                                }),
+                            );
                         }
                         crate::engine::EngineVerdict::Mate
                             if res.verified
@@ -619,7 +680,14 @@ impl DeciderCascade {
                                 && res.proven_bound.is_some_and(|b| b <= nominal_plies) =>
                         {
                             self.stats.stage2_mate_hits += 1;
-                            return Verdict::Yes;
+                            let dag_nodes = res.proof_dag.as_ref().map_or(1, |d| d.len().max(1));
+                            return (
+                                Verdict::Yes,
+                                Some(DetailedCertKind::CoveringProofDag {
+                                    nodes: dag_nodes,
+                                    bound: res.proven_bound.unwrap_or(nominal_plies),
+                                }),
+                            );
                         }
                         _ => {
                             self.stats.stage2_fallthroughs += 1;
@@ -630,7 +698,7 @@ impl DeciderCascade {
         }
 
         if *pool == 0 {
-            return Verdict::Unknown;
+            return (Verdict::Unknown, None);
         }
 
         // Stage 3: Persistent nominal `Solver` (exact nominal predicate).
@@ -657,7 +725,7 @@ impl DeciderCascade {
         };
         self.stats.stage3_nodes += used;
         *pool = pool.saturating_sub(used);
-        verdict
+        (verdict, None)
     }
 }
 
@@ -3215,4 +3283,659 @@ pub fn render_variation_classification(report: &VariationClassificationReport) -
         report.undetermined_in_variation_attacker_checks,
     );
     out
+}
+
+// ============================================================================
+// REQ-008 mode-separated detailed alternative verification (crate-internal)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetailedCertKind {
+    CoveringProofDag { nodes: usize, bound: usize },
+    UnboundedDisproof { nodes: usize },
+    ImmediateCheckmate,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DetailedAltOutcome {
+    pub mv: Move,
+    pub verdict: Verdict,
+    pub cert_kind: Option<DetailedCertKind>,
+    pub fast_nodes: u64,
+    pub decider_nodes: u64,
+    pub timed_out: bool,
+    pub omitted: bool,
+    pub cached_evidence: Option<crate::analysis_mode::EvidenceRef>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DetailedPlyReport {
+    pub ply: usize,
+    pub defender: bool,
+    pub remaining_after: usize,
+    pub alts: Vec<DetailedAltOutcome>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DetailedSakuiReport {
+    pub budgeted: BudgetedSakuiReport,
+    pub detailed_plies: Vec<DetailedPlyReport>,
+    pub line_timed_out: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DetailedSakuiOptions {
+    pub stop_on_first_defect: bool,
+    pub time_limit_ms: Option<u64>,
+    pub prefer_independent_cert: bool,
+}
+
+pub(crate) fn verify_sakui_detailed(
+    board: &Board,
+    line: &[Move],
+    plan: &AltBudgetPlan,
+    ruleset: &crate::convention::ConventionRuleset,
+    opts: DetailedSakuiOptions,
+    mut proof_cache: Option<&mut crate::analysis_mode::ProofCache>,
+    mut fast_cache: Option<&mut crate::analysis_mode::FastSessionCache>,
+) -> DetailedSakuiReport {
+    use crate::analysis_mode::{
+        evidence_satisfies_completeness_gate, CacheAssumptions, CacheBoardKey, ProofCacheKey,
+        ProofCacheProposition, ProvenanceStamp, SearchIncompleteCause, UndeterminedInfo,
+        UndeterminedReason,
+    };
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let deadline = opts
+        .time_limit_ms
+        .map(|ms| started + std::time::Duration::from_millis(ms));
+    let assumptions = CacheAssumptions::from_ruleset(ruleset);
+    let commit = crate::analysis::tool_commit();
+    let provenance = ProvenanceStamp::current(ruleset);
+
+    let mut ctl = Control::new(None, deadline, None);
+    match verify_line_modulo_controlled(board, line, board.turn, &mut ctl) {
+        Ok(true) => {}
+        Ok(false) => {
+            return DetailedSakuiReport {
+                budgeted: BudgetedSakuiReport {
+                    line_valid: false,
+                    outcome: SakuiOutcome::Incomplete,
+                    counterexample: None,
+                    plies: Vec::new(),
+                    undecided_plies: Vec::new(),
+                    cache_stats: crate::solver::SolverCacheStats::default(),
+                    cascade_stats: CascadeStats::default(),
+                },
+                detailed_plies: Vec::new(),
+                line_timed_out: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+        Err(reason) => {
+            return DetailedSakuiReport {
+                budgeted: BudgetedSakuiReport {
+                    line_valid: false,
+                    outcome: SakuiOutcome::Unknown,
+                    counterexample: None,
+                    plies: Vec::new(),
+                    undecided_plies: Vec::new(),
+                    cache_stats: crate::solver::SolverCacheStats::default(),
+                    cascade_stats: CascadeStats::default(),
+                },
+                detailed_plies: Vec::new(),
+                line_timed_out: reason == crate::control::StopReason::Deadline,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    }
+
+    let mut cascade = DeciderCascade::new(plan.cascade);
+    let mut positions: Vec<Board> = vec![board.clone()];
+    for mv in line {
+        positions.push(positions.last().unwrap().apply(*mv));
+    }
+
+    let mut records: Vec<PlyAltRecord> = Vec::new();
+    let mut detailed_plies: Vec<DetailedPlyReport> = Vec::new();
+    let mut counterexample: Option<SakuiCounterexample> = None;
+    let mut any_unknown_ply = false;
+    let mut defect_stopped = false;
+
+    for i in 0..line.len() {
+        let ply = i + 1;
+        let pos = &positions[i];
+        let remaining_after = nominal_remaining(&positions, line, i);
+        let ply_budget = plan.budget_for(ply);
+        let budget = ply_budget.fast_nodes;
+        let is_defender = i % 2 == 1;
+
+        let alts: Vec<Move> = if is_defender {
+            all_evasions(pos)
+                .into_iter()
+                .filter(|m| *m != line[i])
+                .collect()
+        } else {
+            let checks = checking_moves(pos);
+            checks
+                .iter()
+                .copied()
+                .filter(|m| !same_solution_r0_among_checks(pos, &checks, line[i], *m))
+                .collect()
+        };
+
+        if defect_stopped {
+            let mut omitted_outcomes = Vec::with_capacity(alts.len());
+            for alt in &alts {
+                omitted_outcomes.push(DetailedAltOutcome {
+                    mv: *alt,
+                    verdict: Verdict::Unknown,
+                    cert_kind: None,
+                    fast_nodes: 0,
+                    decider_nodes: 0,
+                    timed_out: false,
+                    omitted: true,
+                    cached_evidence: None,
+                });
+            }
+            let total = alts.len();
+            records.push(PlyAltRecord {
+                ply,
+                defender: is_defender,
+                alternatives: total,
+                mating_alternatives: 0,
+                unknown_alternatives: total,
+                ok: total == 0,
+                fast_budget: budget,
+                decider_pool: ply_budget.decider_pool(),
+                fast_nodes_used: 0,
+                decider_nodes_used: 0,
+                discrepancies: Vec::new(),
+            });
+            detailed_plies.push(DetailedPlyReport {
+                ply,
+                defender: is_defender,
+                remaining_after,
+                alts: omitted_outcomes,
+            });
+            if total > 0 {
+                any_unknown_ply = true;
+            }
+            continue;
+        }
+
+        let total = alts.len();
+        let mut mating = 0usize;
+        let mut unknown = 0usize;
+        let mut fast_used = 0u64;
+        let mut decider_used = 0u64;
+        let mut discrepancies: Vec<AltDiscrepancy> = Vec::new();
+        let mut alt_outcomes: Vec<DetailedAltOutcome> = Vec::with_capacity(total);
+        let mut ply_stopped_early = false;
+
+        for alt in &alts {
+            if ply_stopped_early {
+                unknown += 1;
+                alt_outcomes.push(DetailedAltOutcome {
+                    mv: *alt,
+                    verdict: Verdict::Unknown,
+                    cert_kind: None,
+                    fast_nodes: 0,
+                    decider_nodes: 0,
+                    timed_out: false,
+                    omitted: true,
+                    cached_evidence: None,
+                });
+                continue;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                unknown += 1;
+                alt_outcomes.push(DetailedAltOutcome {
+                    mv: *alt,
+                    verdict: Verdict::Unknown,
+                    cert_kind: None,
+                    fast_nodes: 0,
+                    decider_nodes: 0,
+                    timed_out: true,
+                    omitted: false,
+                    cached_evidence: None,
+                });
+                continue;
+            }
+
+            let cache_prop = if is_defender {
+                ProofCacheProposition::DefenderAltMatesWithin {
+                    mv_usi: alt.to_usi(),
+                    nominal_remaining: remaining_after,
+                }
+            } else {
+                ProofCacheProposition::AttackerAltMatesWithin {
+                    mv_usi: alt.to_usi(),
+                    nominal_remaining: remaining_after,
+                }
+            };
+            let cache_key = ProofCacheKey {
+                board_key: CacheBoardKey::from_board(pos),
+                proposition: cache_prop,
+                assumptions: assumptions.clone(),
+            };
+
+            // 1) Check shared ProofCache first.
+            if let Some(ref mut pc) = proof_cache {
+                if let Some((holds, ev)) = pc.get_bool(&cache_key, commit) {
+                    let cached_verdict = if holds { Verdict::Yes } else { Verdict::No };
+                    let cert_kind = match ev.kind {
+                        crate::analysis_mode::EvidenceKind::CoveringProofDag => {
+                            Some(DetailedCertKind::CoveringProofDag {
+                                nodes: 1,
+                                bound: remaining_after,
+                            })
+                        }
+                        crate::analysis_mode::EvidenceKind::UnboundedDisproofCert => {
+                            Some(DetailedCertKind::UnboundedDisproof { nodes: 1 })
+                        }
+                        crate::analysis_mode::EvidenceKind::DeterministicEnumeration => {
+                            Some(DetailedCertKind::ImmediateCheckmate)
+                        }
+                        _ => None,
+                    };
+                    if holds {
+                        mating += 1;
+                        if !is_defender && counterexample.is_none() {
+                            counterexample = Some(SakuiCounterexample {
+                                ply,
+                                mv: *alt,
+                                attacker_alternative: true,
+                                nominal_remaining: remaining_after,
+                            });
+                        }
+                    } else if is_defender && counterexample.is_none() {
+                        counterexample = Some(SakuiCounterexample {
+                            ply,
+                            mv: *alt,
+                            attacker_alternative: false,
+                            nominal_remaining: remaining_after,
+                        });
+                    }
+                    alt_outcomes.push(DetailedAltOutcome {
+                        mv: *alt,
+                        verdict: cached_verdict,
+                        cert_kind,
+                        fast_nodes: 0,
+                        decider_nodes: 0,
+                        timed_out: false,
+                        omitted: false,
+                        cached_evidence: Some(ev),
+                    });
+                    continue;
+                }
+            }
+
+            // 2) Check FastSessionCache (ONLY passed in Fast mode).
+            if let Some(ref mut fc) = fast_cache {
+                let req_budget = budget.saturating_add(ply_budget.decider_pool());
+                if fc.get_undetermined(&cache_key, req_budget).is_some() {
+                    if let Some(ref mut pc) = proof_cache {
+                        pc.stats.fast_session_skips += 1;
+                    }
+                    unknown += 1;
+                    alt_outcomes.push(DetailedAltOutcome {
+                        mv: *alt,
+                        verdict: Verdict::Unknown,
+                        cert_kind: None,
+                        fast_nodes: 0,
+                        decider_nodes: 0,
+                        timed_out: false,
+                        omitted: false,
+                        cached_evidence: None,
+                    });
+                    continue;
+                }
+            }
+
+            let child = pos.apply(*alt);
+            let mut ctx = Ctx::new(budget);
+            let mut alt_fast_nodes = 0u64;
+            let mut alt_decider_nodes = 0u64;
+            let mut cert_kind: Option<DetailedCertKind> = None;
+
+            let decided = if is_defender {
+                let fast_verdict = attacker_mates(&child, remaining_after, &mut ctx);
+                alt_fast_nodes += ctx.nodes;
+                fast_used += ctx.nodes;
+                match fast_verdict {
+                    Verdict::Yes => {
+                        if remaining_after == 0 && is_mated(&child) {
+                            cert_kind = Some(DetailedCertKind::ImmediateCheckmate);
+                        } else if opts.prefer_independent_cert && ply_budget.decider_pool() >= 2_000
+                        {
+                            let mut pool = ply_budget.decider_pool();
+                            let (v, ck) = cascade.decide_mate_within_nominal_detailed(
+                                &child,
+                                remaining_after,
+                                true,
+                                &mut pool,
+                                true,
+                            );
+                            let used = ply_budget.decider_pool() - pool;
+                            alt_decider_nodes += used;
+                            decider_used += used;
+                            if v == Verdict::Yes {
+                                cert_kind = ck;
+                            }
+                        }
+                        Verdict::Yes
+                    }
+                    _ => {
+                        let mut pool = ply_budget.decider_pool();
+                        let (v, futile_status) = if opts.prefer_independent_cert
+                            && !crate::mudaai::is_interposition(pos, *alt)
+                        {
+                            let (dv, ck) = cascade.decide_mate_within_nominal_detailed(
+                                &child,
+                                remaining_after,
+                                true,
+                                &mut pool,
+                                true,
+                            );
+                            cert_kind = ck;
+                            (dv, FutileStatus::NotFutile)
+                        } else {
+                            let (dv, fs) = decide_defence_alternative(
+                                &mut cascade,
+                                pos,
+                                *alt,
+                                remaining_after + 1,
+                                &mut pool,
+                            );
+                            (dv, fs)
+                        };
+                        let used = ply_budget.decider_pool() - pool;
+                        alt_decider_nodes += used;
+                        decider_used += used;
+                        let collapsed_as_futile = futile_status == FutileStatus::Futile;
+                        if fast_verdict == Verdict::No && v == Verdict::Yes {
+                            let kind = if collapsed_as_futile {
+                                DiscrepancyKind::FutileInterpositionFold
+                            } else {
+                                DiscrepancyKind::NominalOverturn
+                            };
+                            discrepancies.push(AltDiscrepancy {
+                                mv: *alt,
+                                fast: fast_verdict,
+                                decider: v,
+                                kind,
+                            });
+                        }
+                        v
+                    }
+                }
+            } else {
+                let fast_verdict = defender_fails(&child, remaining_after, &mut ctx);
+                alt_fast_nodes += ctx.nodes;
+                fast_used += ctx.nodes;
+                match fast_verdict {
+                    Verdict::Yes => {
+                        if is_mated(&child) {
+                            cert_kind = Some(DetailedCertKind::ImmediateCheckmate);
+                        }
+                        Verdict::Yes
+                    }
+                    _ => {
+                        let mut pool = ply_budget.decider_pool();
+                        let v = decide_defender_node(
+                            &mut cascade,
+                            &child,
+                            remaining_after,
+                            budget,
+                            &mut pool,
+                            &mut fast_used,
+                        );
+                        let used = ply_budget.decider_pool() - pool;
+                        alt_decider_nodes += used;
+                        decider_used += used;
+                        if fast_verdict == Verdict::No && v == Verdict::Yes {
+                            discrepancies.push(AltDiscrepancy {
+                                mv: *alt,
+                                fast: fast_verdict,
+                                decider: v,
+                                kind: DiscrepancyKind::NominalOverturn,
+                            });
+                        }
+                        // In Rigorous mode, when `decide_defender_node` returned
+                        // `No` via Stage 3, see if Stage 2 unbounded disproof
+                        // independently certifies an escape after `child` if budget allows.
+                        if opts.prefer_independent_cert && v == Verdict::No && remaining_after == 0
+                        {
+                            cert_kind = Some(DetailedCertKind::ImmediateCheckmate);
+                        } else if opts.prefer_independent_cert
+                            && v == Verdict::No
+                            && pool >= 4_000
+                            && remaining_after > 0
+                        {
+                            // Keep existing `No` verdict; if every evasion after
+                            // `child` is not already certified, try Stage 2 on `child`?
+                            // Note: `solve_with_engine` expects attacker-to-move, so we
+                            // check any evasion `d` whose child is `NoMate`.
+                            for d in all_evasions(&child) {
+                                let grand = child.apply(d);
+                                let mut p2 = pool.min(100_000);
+                                let (dv, ck) = cascade.decide_mate_within_nominal_detailed(
+                                    &grand,
+                                    remaining_after - 1,
+                                    true,
+                                    &mut p2,
+                                    true,
+                                );
+                                if dv == Verdict::No {
+                                    if let Some(DetailedCertKind::UnboundedDisproof { .. }) = ck {
+                                        cert_kind = ck;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        v
+                    }
+                }
+            };
+
+            match decided {
+                Verdict::Yes => {
+                    mating += 1;
+                    if let Some(ref mut pc) = proof_cache {
+                        let ev = cert_to_evidence(
+                            cert_kind,
+                            ply,
+                            1,
+                            plan.cascade.mode.as_str(),
+                            provenance.clone(),
+                        );
+                        pc.insert_bool(cache_key, true, ev);
+                    }
+                    if !is_defender && counterexample.is_none() {
+                        counterexample = Some(SakuiCounterexample {
+                            ply,
+                            mv: *alt,
+                            attacker_alternative: true,
+                            nominal_remaining: remaining_after,
+                        });
+                        if opts.stop_on_first_defect {
+                            ply_stopped_early = true;
+                            defect_stopped = true;
+                        }
+                    }
+                }
+                Verdict::No => {
+                    if let Some(ref mut pc) = proof_cache {
+                        let ev = cert_to_evidence(
+                            cert_kind,
+                            ply,
+                            1,
+                            plan.cascade.mode.as_str(),
+                            provenance.clone(),
+                        );
+                        let _ = evidence_satisfies_completeness_gate(&ev);
+                        pc.insert_bool(cache_key, false, ev);
+                    }
+                    if is_defender && counterexample.is_none() {
+                        counterexample = Some(SakuiCounterexample {
+                            ply,
+                            mv: *alt,
+                            attacker_alternative: false,
+                            nominal_remaining: remaining_after,
+                        });
+                        if opts.stop_on_first_defect {
+                            ply_stopped_early = true;
+                            defect_stopped = true;
+                        }
+                    }
+                }
+                Verdict::Unknown => {
+                    unknown += 1;
+                    if let Some(ref mut fc) = fast_cache {
+                        let req_budget = budget.saturating_add(ply_budget.decider_pool());
+                        fc.insert_undetermined(
+                            cache_key,
+                            req_budget,
+                            UndeterminedInfo {
+                                reason: UndeterminedReason::SearchIncomplete {
+                                    cause: SearchIncompleteCause::SolverReturnedUnknown,
+                                },
+                                partial_lower_bound: None,
+                                partial_upper_bound: None,
+                                detail: format!(
+                                    "fast session undetermined at ply {ply} alt {}",
+                                    alt.to_usi()
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
+
+            alt_outcomes.push(DetailedAltOutcome {
+                mv: *alt,
+                verdict: decided,
+                cert_kind,
+                fast_nodes: alt_fast_nodes,
+                decider_nodes: alt_decider_nodes,
+                timed_out: false,
+                omitted: false,
+                cached_evidence: None,
+            });
+        }
+
+        if unknown > 0 {
+            any_unknown_ply = true;
+        }
+        let ok = if is_defender {
+            unknown == 0 && mating == total
+        } else {
+            unknown == 0 && mating == 0
+        };
+        records.push(PlyAltRecord {
+            ply,
+            defender: is_defender,
+            alternatives: total,
+            mating_alternatives: mating,
+            unknown_alternatives: unknown,
+            ok,
+            fast_budget: budget,
+            decider_pool: ply_budget.decider_pool(),
+            fast_nodes_used: fast_used,
+            decider_nodes_used: decider_used,
+            discrepancies,
+        });
+        detailed_plies.push(DetailedPlyReport {
+            ply,
+            defender: is_defender,
+            remaining_after,
+            alts: alt_outcomes,
+        });
+    }
+
+    let undecided_plies: Vec<usize> = records
+        .iter()
+        .filter(|r| !r.decided())
+        .map(|r| r.ply)
+        .collect();
+    let outcome = if counterexample.is_some() {
+        SakuiOutcome::Incomplete
+    } else if any_unknown_ply || !undecided_plies.is_empty() {
+        SakuiOutcome::Unknown
+    } else if records.iter().all(|r| r.ok) {
+        SakuiOutcome::Complete
+    } else {
+        SakuiOutcome::Unknown
+    };
+
+    DetailedSakuiReport {
+        budgeted: BudgetedSakuiReport {
+            line_valid: true,
+            outcome,
+            counterexample,
+            plies: records,
+            undecided_plies,
+            cache_stats: cascade.stage3.cache_stats(),
+            cascade_stats: cascade.stats,
+        },
+        detailed_plies,
+        line_timed_out: false,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn cert_to_evidence(
+    cert_kind: Option<DetailedCertKind>,
+    ply: usize,
+    checked_count: usize,
+    decider_mode: &str,
+    provenance: crate::analysis_mode::ProvenanceStamp,
+) -> crate::analysis_mode::EvidenceRef {
+    use crate::analysis_mode::{EvidenceArtifact, EvidenceKind, EvidenceRef};
+    match cert_kind {
+        Some(DetailedCertKind::CoveringProofDag { nodes, bound }) => EvidenceRef {
+            kind: EvidenceKind::CoveringProofDag,
+            independently_verified: true,
+            artifact: EvidenceArtifact::Certificate {
+                cert_id: format!("covering_proof_dag:ply{ply}"),
+                node_count: nodes.max(1),
+                proven_bound_strict: Some(bound),
+            },
+            provenance,
+        },
+        Some(DetailedCertKind::UnboundedDisproof { nodes }) => EvidenceRef {
+            kind: EvidenceKind::UnboundedDisproofCert,
+            independently_verified: true,
+            artifact: EvidenceArtifact::Certificate {
+                cert_id: format!("unbounded_disproof:ply{ply}"),
+                node_count: nodes.max(1),
+                proven_bound_strict: None,
+            },
+            provenance,
+        },
+        Some(DetailedCertKind::ImmediateCheckmate) => EvidenceRef {
+            kind: EvidenceKind::DeterministicEnumeration,
+            independently_verified: true,
+            artifact: EvidenceArtifact::DeciderSummary {
+                ply: Some(ply),
+                checked_count,
+                decider_mode: "immediate_checkmate".to_string(),
+            },
+            provenance,
+        },
+        None => EvidenceRef {
+            kind: EvidenceKind::OperationalDeciderComplete,
+            independently_verified: false,
+            artifact: EvidenceArtifact::DeciderSummary {
+                ply: Some(ply),
+                checked_count,
+                decider_mode: decider_mode.to_string(),
+            },
+            provenance,
+        },
+    }
 }

@@ -24,24 +24,95 @@ BACKINGS = {
     "scan_fact", "certification_info",
 }
 OUTCOMES = {"complete", "incomplete", "unknown"}
+ANALYSIS_MODES_V2 = {"fast", "rigorous", "legacy_unknown"}
+COMPLETENESS_V2 = {"proven_complete", "proven_incomplete", "indeterminate"}
+EVIDENCE_KINDS_V2 = {
+    "covering_proof_dag",
+    "unbounded_disproof_cert",
+    "bounded_disproof_cert",
+    "verified_witness_line",
+    "exact_branch_min_max",
+    "deterministic_enumeration",
+    "operational_decider_complete",
+    "sound_pruning",
+}
+REASON_KINDS_V2 = {
+    "budget_exhausted",
+    "time_limit_reached",
+    "enumeration_omitted",
+    "search_incomplete",
+    "boundary_open",
+    "independent_verification_pending",
+    "convention_policy_undetermined",
+    "legacy_metadata_missing",
+}
+FAST_OMISSION_KINDS_V2 = {
+    "fast_exact_branch_skipped",
+    "fast_exact_branch_capped",
+    "fast_alternative_cutoff",
+}
 
 
 def is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def check_evidence_v2(ev, where, errs):
+    if not isinstance(ev, dict):
+        errs.append(f"{where}.evidence must be a non-null object")
+        return
+    for k in ("kind", "independently_verified", "artifact", "provenance"):
+        if k not in ev:
+            errs.append(f"{where}.evidence missing required field: {k}")
+    if ev.get("kind") not in EVIDENCE_KINDS_V2:
+        errs.append(f"{where}.evidence.kind invalid: {ev.get('kind')!r}")
+    if not isinstance(ev.get("independently_verified"), bool):
+        errs.append(f"{where}.evidence.independently_verified must be boolean")
+    art = ev.get("artifact")
+    if not isinstance(art, dict) or not art.get("artifact_kind"):
+        errs.append(f"{where}.evidence.artifact must be an object with artifact_kind")
+    prov = ev.get("provenance")
+    if not isinstance(prov, dict):
+        errs.append(f"{where}.evidence.provenance must be an object")
+    else:
+        if not isinstance(prov.get("tool_commit"), str) or not prov["tool_commit"].strip():
+            errs.append(f"{where}.evidence.provenance.tool_commit must be non-empty")
+        if not isinstance(prov.get("ruleset_label"), str) or not prov["ruleset_label"].strip():
+            errs.append(f"{where}.evidence.provenance.ruleset_label must be non-empty")
+
+
+def check_verdict_v2(v, where, errs):
+    if not isinstance(v, dict):
+        errs.append(f"{where} must be an object")
+        return
+    st = v.get("state")
+    if st in ("confirmed_present", "confirmed_absent"):
+        check_evidence_v2(v.get("evidence"), where, errs)
+    elif st == "undetermined":
+        reason = v.get("reason")
+        if not isinstance(reason, dict) or reason.get("kind") not in REASON_KINDS_V2:
+            errs.append(f"{where}.reason.kind invalid: {reason!r}")
+        if not isinstance(v.get("detail"), str) or not v["detail"].strip():
+            errs.append(f"{where}.detail must be non-empty")
+    else:
+        errs.append(f"{where}.state invalid: {st!r}")
+
+
 def check_record(rec):
     errs = []
     if not isinstance(rec, dict):
         return ["record is not a JSON object"]
+    sv = rec.get("schema_version")
+    if sv == 2:
+        return check_record_v2(rec)
+    if sv != 1:
+        return [f"schema_version must be 1 or 2, got {sv!r}"]
     for key in ("schema_version", "work_id", "tool_commit", "line",
                 "outcome", "plies", "causal_claims", "undecided"):
         if key not in rec:
             errs.append(f"missing required field: {key}")
     if errs:
         return errs
-    if rec["schema_version"] != 1:
-        errs.append(f"schema_version must be 1, got {rec['schema_version']!r}")
     if not isinstance(rec["work_id"], str) or not rec["work_id"]:
         errs.append("work_id must be a non-empty string")
     if not isinstance(rec["tool_commit"], str) or not rec["tool_commit"]:
@@ -57,6 +128,209 @@ def check_record(rec):
     if not isinstance(plies, list) or len(plies) != len(line):
         errs.append("plies must be an array with the same length as line")
         return errs
+    any_unknown = check_plies_and_claims(rec, line, plies, errs)
+
+    undecided = rec["undecided"]
+    if not isinstance(undecided, list):
+        errs.append("undecided must be an array (possibly empty)")
+        undecided = []
+    else:
+        for j, u in enumerate(undecided):
+            where = f"undecided[{j}]"
+            if not isinstance(u, dict):
+                errs.append(f"{where} is not an object")
+                continue
+            if "ply" not in u or not u.get("scope") or not u.get("detail"):
+                errs.append(f"{where} needs ply, scope and detail")
+            elif u["ply"] is not None and \
+                    (not is_int(u["ply"]) or u["ply"] < 1 or u["ply"] > len(line)):
+                errs.append(f"{where}.ply is outside the line")
+
+    if any_unknown and rec.get("outcome") == "complete":
+        errs.append("outcome is complete but some ply has undecided alternatives")
+    if any_unknown and isinstance(undecided, list) and not undecided:
+        errs.append("some ply has undecided alternatives but undecided is empty")
+    if rec.get("outcome") == "unknown" and isinstance(undecided, list) and not undecided:
+        errs.append("outcome is unknown but undecided is empty: an undecided "
+                    "line-level result must name what is undecided")
+    if rec.get("outcome") == "complete" and undecided:
+        errs.append("outcome is complete but undecided is not empty")
+
+    check_structure_and_cf(rec, line, errs)
+    return errs
+
+
+def check_record_v2(rec):
+    errs = []
+    required = (
+        "schema_version", "work_id", "tool_commit", "analysis_mode", "ruleset",
+        "line", "outcome", "completeness", "completeness_claimable",
+        "display_label", "defects", "check_items", "undetermined",
+        "undetermined_summary", "omitted_enumerations", "budget_usage",
+        "cache_telemetry", "plies", "causal_claims",
+    )
+    for key in required:
+        if key not in rec:
+            errs.append(f"missing required v2 field: {key}")
+    if errs:
+        return errs
+
+    if rec["schema_version"] != 2:
+        errs.append(f"schema_version must be 2, got {rec['schema_version']!r}")
+    if not isinstance(rec["work_id"], str) or not rec["work_id"].strip():
+        errs.append("work_id must be a non-empty string")
+    if not isinstance(rec["tool_commit"], str) or not rec["tool_commit"].strip():
+        errs.append("tool_commit must be a non-empty string")
+    mode = rec["analysis_mode"]
+    if mode not in ANALYSIS_MODES_V2:
+        errs.append(f"analysis_mode must be one of {sorted(ANALYSIS_MODES_V2)}")
+    if not isinstance(rec["ruleset"], dict) or not rec["ruleset"].get("id"):
+        errs.append("ruleset must be an object with id")
+    line = rec["line"]
+    if not isinstance(line, list) or not line or not all(isinstance(m, str) and m for m in line):
+        errs.append("line must be a non-empty array of USI strings")
+        return errs
+    if rec["outcome"] not in OUTCOMES:
+        errs.append(f"outcome must be one of {sorted(OUTCOMES)}")
+    comp = rec["completeness"]
+    if comp not in COMPLETENESS_V2:
+        errs.append(f"completeness must be one of {sorted(COMPLETENESS_V2)}")
+    claimable = rec["completeness_claimable"]
+    if not isinstance(claimable, bool):
+        errs.append("completeness_claimable must be boolean")
+    if not isinstance(rec["display_label"], str) or not rec["display_label"].strip():
+        errs.append("display_label must be non-empty string")
+
+    defects = rec["defects"]
+    if not isinstance(defects, list):
+        errs.append("defects must be an array")
+        defects = []
+    else:
+        for idx, d in enumerate(defects):
+            if not isinstance(d, dict):
+                errs.append(f"defects[{idx}] is not an object")
+                continue
+            if not isinstance(d.get("detail"), str) or not d["detail"].strip():
+                errs.append(f"defects[{idx}].detail must be non-empty")
+            check_evidence_v2(d.get("evidence"), f"defects[{idx}]", errs)
+
+    check_items = rec["check_items"]
+    if not isinstance(check_items, list):
+        errs.append("check_items must be an array")
+        check_items = []
+    else:
+        for idx, it in enumerate(check_items):
+            where = f"check_items[{idx}]"
+            if not isinstance(it, dict):
+                errs.append(f"{where} is not an object")
+                continue
+            if not isinstance(it.get("required_for_completeness"), bool):
+                errs.append(f"{where}.required_for_completeness must be boolean")
+            check_verdict_v2(it.get("detection"), f"{where}.detection", errs)
+            if it.get("defect_verdict") is not None:
+                check_verdict_v2(it["defect_verdict"], f"{where}.defect_verdict", errs)
+            bjs = it.get("branch_judgments")
+            if not isinstance(bjs, list):
+                errs.append(f"{where}.branch_judgments must be an array")
+            else:
+                for bidx, bj in enumerate(bjs):
+                    bwhere = f"{where}.branch_judgments[{bidx}]"
+                    if not isinstance(bj, dict):
+                        errs.append(f"{bwhere} is not an object")
+                        continue
+                    if not isinstance(bj.get("alternative"), str) or not bj["alternative"].strip():
+                        errs.append(f"{bwhere}.alternative must be non-empty")
+                    check_verdict_v2(bj.get("verdict"), f"{bwhere}.verdict", errs)
+
+    und = rec["undetermined"]
+    if not isinstance(und, list):
+        errs.append("undetermined must be an array")
+        und = []
+    else:
+        for idx, u in enumerate(und):
+            where = f"undetermined[{idx}]"
+            if not isinstance(u, dict):
+                errs.append(f"{where} is not an object")
+                continue
+            r = u.get("reason")
+            if not isinstance(r, dict) or r.get("kind") not in REASON_KINDS_V2:
+                errs.append(f"{where}.reason.kind invalid")
+            if not isinstance(u.get("scope"), str) or not u["scope"].strip():
+                errs.append(f"{where}.scope must be non-empty")
+            if not isinstance(u.get("detail"), str) or not u["detail"].strip():
+                errs.append(f"{where}.detail must be non-empty")
+            if not isinstance(u.get("blocks_completeness"), bool):
+                errs.append(f"{where}.blocks_completeness must be boolean")
+
+    us = rec["undetermined_summary"]
+    if not isinstance(us, dict) or us.get("total") != len(und):
+        errs.append("undetermined_summary.total must equal len(undetermined)")
+    oe = rec["omitted_enumerations"]
+    if not isinstance(oe, dict) or not isinstance(oe.get("any_omitted"), bool):
+        errs.append("omitted_enumerations.any_omitted must be boolean")
+    else:
+        entries = oe.get("entries")
+        if not isinstance(entries, list) or oe.get("count") != len(entries):
+            errs.append("omitted_enumerations.count must equal len(entries)")
+        elif oe["any_omitted"] != (oe.get("count", 0) > 0):
+            errs.append("omitted_enumerations.any_omitted inconsistent with count")
+        elif mode == "rigorous" and any(
+            isinstance(e, dict) and e.get("omission_kind") in FAST_OMISSION_KINDS_V2
+            for e in entries
+        ):
+            errs.append("rigorous mode must never emit fast omission entries")
+
+    if mode == "fast":
+        if claimable:
+            errs.append("fast mode must never set completeness_claimable=True")
+        if comp == "proven_complete":
+            errs.append("fast mode must never report proven_complete")
+    elif mode == "legacy_unknown":
+        if claimable:
+            errs.append("legacy_unknown mode must never set completeness_claimable=True")
+        if comp == "proven_complete":
+            errs.append("legacy_unknown mode must never report proven_complete")
+        if not any(
+            isinstance(u, dict)
+            and isinstance(u.get("reason"), dict)
+            and u["reason"].get("kind") == "legacy_metadata_missing"
+            for u in und
+        ):
+            errs.append("legacy_unknown must include legacy_metadata_missing in undetermined")
+
+    if comp == "proven_complete":
+        if mode != "rigorous" or not claimable or defects:
+            errs.append("proven_complete requires rigorous mode, claimable=True, defects=[]")
+        if isinstance(us, dict) and us.get("blocking_total", 1) != 0:
+            errs.append("proven_complete requires blocking_total == 0")
+        for idx, it in enumerate(check_items):
+            if isinstance(it, dict) and it.get("required_for_completeness"):
+                dv = it.get("defect_verdict")
+                if not isinstance(dv, dict) or dv.get("state") != "confirmed_absent":
+                    errs.append(f"proven_complete requires check_items[{idx}] confirmed_absent")
+                else:
+                    ev = dv.get("evidence") or {}
+                    if not ev.get("independently_verified") or ev.get("kind") == "operational_decider_complete":
+                        errs.append(f"proven_complete check_items[{idx}] fails independent verification gate")
+    elif comp == "proven_incomplete":
+        if not defects or claimable:
+            errs.append("proven_incomplete requires non-empty defects and claimable=False")
+    elif comp == "indeterminate":
+        if defects or claimable:
+            errs.append("indeterminate requires empty defects and claimable=False")
+        if mode != "fast" and not und:
+            errs.append("indeterminate outside fast mode requires non-empty undetermined")
+
+    plies = rec["plies"]
+    if not isinstance(plies, list) or len(plies) != len(line):
+        errs.append("plies must be an array with the same length as line")
+        return errs
+    check_plies_and_claims(rec, line, plies, errs)
+    check_structure_and_cf(rec, line, errs)
+    return errs
+
+
+def check_plies_and_claims(rec, line, plies, errs):
 
     any_unknown = False
     for idx, p in enumerate(plies):
@@ -186,31 +460,10 @@ def check_record(rec):
             if c.get("backing") not in BACKINGS:
                 errs.append(f"{where}.backing must be one of {sorted(BACKINGS)}")
 
-    undecided = rec["undecided"]
-    if not isinstance(undecided, list):
-        errs.append("undecided must be an array (possibly empty)")
-        undecided = []
-    else:
-        for j, u in enumerate(undecided):
-            where = f"undecided[{j}]"
-            if not isinstance(u, dict):
-                errs.append(f"{where} is not an object")
-                continue
-            if "ply" not in u or not u.get("scope") or not u.get("detail"):
-                errs.append(f"{where} needs ply, scope and detail")
-            elif u["ply"] is not None and \
-                    (not is_int(u["ply"]) or u["ply"] < 1 or u["ply"] > len(line)):
-                errs.append(f"{where}.ply is outside the line")
+    return any_unknown
 
-    if any_unknown and rec.get("outcome") == "complete":
-        errs.append("outcome is complete but some ply has undecided alternatives")
-    if any_unknown and isinstance(undecided, list) and not undecided:
-        errs.append("some ply has undecided alternatives but undecided is empty")
-    if rec.get("outcome") == "unknown" and isinstance(undecided, list) and not undecided:
-        errs.append("outcome is unknown but undecided is empty: an undecided "
-                    "line-level result must name what is undecided")
-    if rec.get("outcome") == "complete" and undecided:
-        errs.append("outcome is complete but undecided is not empty")
+
+def check_structure_and_cf(rec, line, errs):
 
     structure = rec.get("structure")
     if structure is not None:
@@ -349,8 +602,6 @@ def check_record(rec):
                     errs.append(f"counterfactuals[{j}].verdict invalid for legal op")
                 elif not legal and verdict is not None:
                     errs.append(f"counterfactuals[{j}].verdict must be null for illegal op")
-
-    return errs
 
 
 def main(argv):

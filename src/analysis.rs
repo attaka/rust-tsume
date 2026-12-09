@@ -801,13 +801,13 @@ impl AnalysisRecord {
 
 /// The verdict vocabulary of the discrepancy entries
 /// ([`AltDiscrepancySummary`]).
-fn is_verdict_str(s: &str) -> bool {
+pub(crate) fn is_verdict_str(s: &str) -> bool {
     matches!(s, "yes" | "no" | "unknown")
 }
 
 /// The classification codes of the fact layer (EXPLANATION_SPEC
 /// sec. 5 vocabulary, as used by the REQ-008 method spec).
-fn is_known_code(code: &str) -> bool {
+pub(crate) fn is_known_code(code: &str) -> bool {
     matches!(
         code,
         "R-A1"
@@ -826,7 +826,7 @@ fn is_known_code(code: &str) -> bool {
 }
 
 /// JSON string literal with the escapes JSON requires.
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {

@@ -47,17 +47,34 @@
 //!   Scan-fact claims are recorded as candidates.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crate::analysis::{
     AnalysisRecord, BackingKind, CausalClaim, Interpretation, UndecidedItem, VariationLine,
 };
+use crate::analysis_mode::{
+    aggregate_work_completeness, verify_sound_pruning_proof, AnalysisMode, AnalysisRecordV2,
+    BranchJudgment, BranchProposition, BudgetResource, BudgetUsage, CacheAssumptions,
+    CacheBoardKey, CheckItemJudgment, CheckItemKind, CheckScope, ComposedLengthBounds, DefectKind,
+    EvidenceArtifact, EvidenceKind, EvidenceRef, FastAnalysisConfig, FastExactBranchPolicy,
+    FastSessionCache, ModeConfig, OmissionKind, ProofCache, ProofCacheKey, ProofCacheProposition,
+    PropositionVerdict, ProvenanceStamp, RecordedAnalysisMode, RigorousAnalysisConfig,
+    SearchIncompleteCause, SoundPruningProof, StructuredUndecidedItem, UndeterminedInfo,
+    UndeterminedReason, ANALYSIS_SCHEMA_VERSION_V2,
+};
 use crate::board::{file_of, rank_of, sq_to_usi, Board, Move, Square};
+use crate::control::Control;
+use crate::convention::{ConventionRuleset, SameLengthSurplusPolicy, VariableLengthPolicy};
 use crate::movegen::{
     attackers_of, checking_moves, evasion_moves, in_check, is_mated, legal_moves,
 };
 use crate::mudaai::{filter_pv, is_interposition, is_mate_modulo, verify_line_modulo};
 use crate::piece::{Color, PieceKind};
-use crate::sakui::{verify_sakui_budgeted, AltBudgetPlan, AltDiscrepancy, SakuiOutcome};
+use crate::proof::{build_proof_dag_for_with_control, verify_proof_dag_covering};
+use crate::sakui::{
+    verify_sakui_budgeted, verify_sakui_detailed, AltBudgetPlan, AltDiscrepancy, DetailedCertKind,
+    DetailedSakuiOptions, SakuiOutcome, Verdict,
+};
 use crate::solver::{SolveResult, Solver};
 
 /// Budgets and slack for the generation-side measurements. Node
@@ -401,30 +418,39 @@ const EXACT_BRANCH_MAX_CHOSEN_TOTAL: usize = 6;
 /// measurement. On success it also returns a witness
 /// continuation (the moves after the alternative) attaining
 /// the value.
-fn measure_branch_exact(
+struct ExactBranchOutcome {
+    value: Option<(usize, Vec<Move>)>,
+    leaves_used: u64,
+    nodes_used: u64,
+    aborted_by: Option<BudgetResource>,
+}
+
+fn measure_branch_exact_budgeted(
     attacker_pos: &Board,
     atk_mv: Move,
     alt: Move,
     raw_cap: usize,
-) -> Option<(usize, Vec<Move>)> {
+    leaf_budget: u64,
+    node_budget: u64,
+) -> ExactBranchOutcome {
     struct Search<'a> {
         attacker_pos: &'a Board,
         atk_mv: Move,
         raw_cap: usize,
         leaves: u64,
         nodes: u64,
-        aborted: bool,
+        aborted_by: Option<BudgetResource>,
         /// Set when an attacker move stayed unresolved inside the
         /// cap while its node still produced a value.
         subset_min: bool,
     }
     impl Search<'_> {
-        /// Value of a completed path (`[alt, ...]`) as the nominal
-        /// total from the attacker node, if the composed line
+        /// Value of a completed path (`[alt, ...]`) as the composed
+        /// length from the attacker node, if the composed line
         /// verifies as a modulo mate line.
         fn leaf(&mut self, path: &[Move]) -> Option<(usize, Vec<Move>)> {
             if self.leaves == 0 {
-                self.aborted = true;
+                self.aborted_by = Some(BudgetResource::ExactBranchLeaves);
                 return None;
             }
             self.leaves -= 1;
@@ -441,11 +467,11 @@ fn measure_branch_exact(
         /// Min-max at an attacker node; `path` holds `[alt, ...]`
         /// and ends at an attacker-to-move position.
         fn attacker(&mut self, pos: &Board, path: &mut Vec<Move>) -> Option<(usize, Vec<Move>)> {
-            if self.aborted || path.len() >= self.raw_cap {
+            if self.aborted_by.is_some() || path.len() >= self.raw_cap {
                 return None;
             }
             if self.nodes == 0 {
-                self.aborted = true;
+                self.aborted_by = Some(BudgetResource::ExactBranchNodes);
                 return None;
             }
             self.nodes -= 1;
@@ -480,11 +506,11 @@ fn measure_branch_exact(
                                     break;
                                 }
                             }
-                            if self.aborted {
+                            if self.aborted_by.is_some() {
                                 break;
                             }
                         }
-                        if all && !self.aborted {
+                        if all && self.aborted_by.is_none() {
                             worst
                         } else {
                             None
@@ -494,7 +520,7 @@ fn measure_branch_exact(
                     None
                 };
                 path.pop();
-                if self.aborted {
+                if self.aborted_by.is_some() {
                     return None;
                 }
                 match cand {
@@ -521,14 +547,14 @@ fn measure_branch_exact(
         attacker_pos,
         atk_mv,
         raw_cap: 0,
-        leaves: EXACT_BRANCH_LEAF_BUDGET,
-        nodes: EXACT_BRANCH_NODE_BUDGET,
-        aborted: false,
+        leaves: leaf_budget,
+        nodes: node_budget,
+        aborted_by: None,
         subset_min: false,
     };
     // The branch floor: 1 only when some checking move from the
     // child makes the composed three-move line filter to a
-    // single nominal ply (the interposition pair collapsing
+    // single composed ply (the interposition pair collapsing
     // onto the mating capture); otherwise 2.
     let mut floor = 2;
     for c in checking_moves(&child) {
@@ -540,28 +566,59 @@ fn measure_branch_exact(
             break;
         }
     }
-    // Iterative deepening on the raw-ply cap (path length from
-    // the defence ply, alternative included; mate paths have
-    // even length). Acceptance rules: see the doc comment.
     let mut cap = 2;
     loop {
         search.raw_cap = cap;
         search.subset_min = false;
         let mut path = vec![alt];
         let result = search.attacker(&child, &mut path);
-        if search.aborted {
-            return None;
+        let leaves_used = leaf_budget.saturating_sub(search.leaves);
+        let nodes_used = node_budget.saturating_sub(search.nodes);
+        if let Some(aborted_by) = search.aborted_by {
+            return ExactBranchOutcome {
+                value: None,
+                leaves_used,
+                nodes_used,
+                aborted_by: Some(aborted_by),
+            };
         }
         if let Some((v, _)) = &result {
             if !search.subset_min || *v == floor {
-                return result;
+                return ExactBranchOutcome {
+                    value: result,
+                    leaves_used,
+                    nodes_used,
+                    aborted_by: None,
+                };
             }
         }
         if cap >= raw_cap {
-            return None;
+            return ExactBranchOutcome {
+                value: None,
+                leaves_used,
+                nodes_used,
+                aborted_by: None,
+            };
         }
         cap = (cap + 2).min(raw_cap);
     }
+}
+
+fn measure_branch_exact(
+    attacker_pos: &Board,
+    atk_mv: Move,
+    alt: Move,
+    raw_cap: usize,
+) -> Option<(usize, Vec<Move>)> {
+    measure_branch_exact_budgeted(
+        attacker_pos,
+        atk_mv,
+        alt,
+        raw_cap,
+        EXACT_BRANCH_LEAF_BUDGET,
+        EXACT_BRANCH_NODE_BUDGET,
+    )
+    .value
 }
 
 /// Measure every alternative defence at a defender ply.
@@ -873,13 +930,15 @@ pub fn scan_json(scan: &PlyScan, mover: Color) -> String {
     )
 }
 
-/// Generate a full analysis record for `line` from `board`: the
-/// budgeted alternative verification (fact-layer skeleton), the
-/// scan, the fact-layer codes, the interpretation layer and the
-/// causal claims. The returned record satisfies
-/// [`AnalysisRecord::validate`] whenever the underlying
-/// verification produced a record at all; callers must still
-/// check `validate()` and must not present an invalid record.
+/// Generate a full v1 analysis record for `line` from `board`.
+///
+/// Deprecated in favour of [`analyze_composed_line_rigorous`] and
+/// [`analyze_composed_line_fast`] (which require an explicit [`AnalysisMode`]
+/// and emit schema v2). Internally keeps the rigorous contract (never
+/// silently downgrades to `Fast`).
+#[deprecated(
+    note = "use analyze_composed_line_rigorous or analyze_composed_line_fast with explicit AnalysisMode"
+)]
 pub fn generate_record(
     board: &Board,
     line: &[Move],
@@ -898,25 +957,10 @@ pub fn generate_record(
     let positions = line_positions(board, line);
     let scans = scan_line(board, line);
     let attacker = board.turn;
-    let defender = attacker.opp();
     let n = line.len();
 
-    // --- Interposition classification (defender plies) ---
-    let mut inter_class: HashMap<usize, InterpositionClass> = HashMap::new();
-    let mut interpositions: Vec<(usize, InterpositionClass)> = Vec::new();
-    for (idx, &mv) in line.iter().enumerate() {
-        let ply = idx + 1;
-        if ply % 2 == 0 && is_interposition(&positions[idx], mv) {
-            let class = classify_interposition_in_line(board, line, &scans, ply);
-            inter_class.insert(ply, class);
-            interpositions.push((ply, class));
-        }
-    }
-    // Identities of the interposed pieces (for capture tracking).
-    let inter_ids: Vec<u32> = interpositions
-        .iter()
-        .map(|(ply, _)| scans[ply - 1].piece_id_after)
-        .collect();
+    let (inter_class, interpositions) =
+        classify_all_interpositions(board, line, &positions, &scans);
 
     // --- Defence-branch measurements at decided defender plies ---
     let mut defences: Vec<DefenceDetail> = Vec::new();
@@ -947,16 +991,104 @@ pub fn generate_record(
         defence_by_ply.insert(ply, (detail, pvs));
     }
 
+    let (verified_claims, candidate_claims) = populate_ply_analysis_and_claims(
+        board,
+        line,
+        &positions,
+        &scans,
+        attacker,
+        n,
+        &inter_class,
+        &interpositions,
+        &defence_by_ply,
+        report.outcome == SakuiOutcome::Complete,
+        &mut record.plies,
+        &mut record.causal_claims,
+    );
+
+    // Line-level undecided item: attacker-move necessity as a
+    // whole is unverified while any attacker ply is undecided.
+    if report.outcome == SakuiOutcome::Unknown {
+        let any_attacker_undecided = (1..=n).filter(|p| p % 2 == 1).any(|p| {
+            record.plies[p - 1]
+                .facts
+                .alt
+                .as_ref()
+                .is_some_and(|a| !a.decided)
+        });
+        if any_attacker_undecided {
+            record.undecided.push(UndecidedItem {
+                ply: None,
+                scope: "move_necessity".to_string(),
+                detail: "attacker-move necessity for the line as a whole (absence of \
+                         equal-length alternative lines) is unverified: some attacker \
+                         plies have undecided alternative checks"
+                    .to_string(),
+            });
+        }
+    }
+
+    record.structure = crate::structure::try_analyze_structure(board, line);
+
+    let details = GenDetails {
+        scans,
+        interpositions,
+        defences,
+        discrepancies,
+        verified_claims,
+        candidate_claims,
+    };
+    (record, details)
+}
+
+fn classify_all_interpositions(
+    board: &Board,
+    line: &[Move],
+    positions: &[Board],
+    scans: &[PlyScan],
+) -> (
+    HashMap<usize, InterpositionClass>,
+    Vec<(usize, InterpositionClass)>,
+) {
+    let mut inter_class: HashMap<usize, InterpositionClass> = HashMap::new();
+    let mut interpositions: Vec<(usize, InterpositionClass)> = Vec::new();
+    for (idx, &mv) in line.iter().enumerate() {
+        let ply = idx + 1;
+        if ply % 2 == 0 && is_interposition(&positions[idx], mv) {
+            let class = classify_interposition_in_line(board, line, scans, ply);
+            inter_class.insert(ply, class);
+            interpositions.push((ply, class));
+        }
+    }
+    (inter_class, interpositions)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_ply_analysis_and_claims(
+    board: &Board,
+    line: &[Move],
+    positions: &[Board],
+    scans: &[PlyScan],
+    attacker: Color,
+    n: usize,
+    inter_class: &HashMap<usize, InterpositionClass>,
+    interpositions: &[(usize, InterpositionClass)],
+    defence_by_ply: &HashMap<usize, DefenceMeasurement>,
+    complete: bool,
+    plies_out: &mut [crate::analysis::PlyAnalysis],
+    claims_out: &mut Vec<CausalClaim>,
+) -> (usize, usize) {
+    let defender = attacker.opp();
+    let inter_ids: Vec<u32> = interpositions
+        .iter()
+        .map(|(ply, _)| scans[ply - 1].piece_id_after)
+        .collect();
+
     // --- Attacker hand ledger: capture -> re-drop chains ---
-    // A drop counts as a re-drop only when the kind cannot come
-    // from the attacker's initial hand (initial pieces are spent
-    // first, conservatively) and a captured unit of the kind is
-    // still waiting. This keeps the claim factual: with an empty
-    // initial hand, as in the pilot works, it is exact.
     let mut initial_hand = *board.hand(attacker);
-    let mut captured_queue: Vec<(PieceKind, usize)> = Vec::new(); // (hand kind, capture ply), FIFO
-    let mut redrop_at: HashMap<usize, (usize, PieceKind)> = HashMap::new(); // drop ply -> (capture ply, kind)
-    for scan in &scans {
+    let mut captured_queue: Vec<(PieceKind, usize)> = Vec::new();
+    let mut redrop_at: HashMap<usize, (usize, PieceKind)> = HashMap::new();
+    for scan in scans {
         if scan.defender {
             continue;
         }
@@ -979,19 +1111,15 @@ pub fn generate_record(
         }
     }
 
-    // The piece that plays the final move (for pre-placement).
     let final_piece_id = scans.last().map(|s| s.piece_id_after);
 
-    // --- Fact-layer codes + interpretation, ply by ply ---
     for (idx, scan) in scans.iter().enumerate() {
         let ply = idx + 1;
         let pos_after = &positions[idx + 1];
         let mut codes: Vec<String> = Vec::new();
         let mut interp: Vec<Interpretation> = Vec::new();
         if !scan.defender {
-            // Attacker ply: uniqueness codes only when the
-            // alternative checks at this ply were decided.
-            if let Some(alt) = &record.plies[idx].facts.alt {
+            if let Some(alt) = &plies_out[idx].facts.alt {
                 if alt.decided {
                     codes.push(
                         if alt.mating_alternatives == 0 {
@@ -1003,7 +1131,6 @@ pub fn generate_record(
                     );
                 }
             }
-            // Interpretation (observation table, attacker rules).
             let king_after = pos_after.king_sq(defender);
             let name_obs: Option<(&str, String)> = if let Some((cap_ply, kind)) =
                 redrop_at.get(&ply)
@@ -1110,7 +1237,6 @@ pub fn generate_record(
                 });
             }
         } else {
-            // Defender ply.
             let defences_available = scans[idx - 1].legal_replies;
             if let Some(class) = inter_class.get(&ply) {
                 match class {
@@ -1121,17 +1247,15 @@ pub fn generate_record(
             } else {
                 codes.push("R-D2".to_string());
             }
-            // R-D1: only with a decided, all-mating alternative
-            // record and a complete branch measurement.
             if let Some((detail, pvs)) = defence_by_ply.get(&ply) {
                 if let Some(elv) = detail.equal_length {
                     let any_longer = detail
                         .branches
                         .iter()
                         .any(|b| b.total.is_some_and(|t| t > detail.chosen_total));
-                    record.plies[idx].facts.equal_length_variations = Some(elv);
+                    plies_out[idx].facts.equal_length_variations = Some(elv);
                     if detail.futile_interpositions > 0 {
-                        record.plies[idx].facts.futile_interpositions =
+                        plies_out[idx].facts.futile_interpositions =
                             Some(detail.futile_interpositions);
                     }
                     if !any_longer {
@@ -1139,7 +1263,7 @@ pub fn generate_record(
                         for (alt_mv, pv) in pvs {
                             let mut vline = vec![alt_mv.to_usi()];
                             vline.extend(pv.iter().map(|m| m.to_usi()));
-                            record.plies[idx].facts.variations.push(VariationLine {
+                            plies_out[idx].facts.variations.push(VariationLine {
                                 alternative: alt_mv.to_usi(),
                                 nominal_plies: detail.chosen_total,
                                 line: vline,
@@ -1148,17 +1272,16 @@ pub fn generate_record(
                     }
                 }
             }
-            // Interpretation (observation table, defender rules).
             let name_obs: Option<(&str, String)> = if let Some(class) = inter_class.get(&ply) {
                 match class {
                     InterpositionClass::Meaningful => Some((
                         "中合",
-                        "合駒。対（合駒とその捕獲）を取り除くと手順が成立しないため、公称手数に数える有効な合駒"
+                        "合駒。対（合駒とその捕獲）を取り除くと手順が成立しないため、作意手数に数える有効な合駒"
                             .to_string(),
                     )),
                     InterpositionClass::Futile => Some((
                         "無駄合",
-                        "合駒。対（合駒とその捕獲）を取り除いても手順が成立するため、公称手数に数えない"
+                        "合駒。対（合駒とその捕獲）を取り除いても手順が成立するため、作意手数に数えない"
                             .to_string(),
                     )),
                     _ => None,
@@ -1192,19 +1315,16 @@ pub fn generate_record(
                 });
             }
         }
-        record.plies[idx].facts.codes = codes;
-        record.plies[idx].interpretation = interp;
+        plies_out[idx].facts.codes = codes;
+        plies_out[idx].interpretation = interp;
     }
 
-    // --- Causal claims (verified first, then candidates) ---
     let mut verified: Vec<CausalClaim> = Vec::new();
     let mut candidates: Vec<CausalClaim> = Vec::new();
-    let complete = report.outcome == SakuiOutcome::Complete;
-    // V1: every attacker move is the unique mating move.
     let attacker_plies: Vec<usize> = (1..=n).filter(|p| p % 2 == 1).collect();
     let all_unique = attacker_plies
         .iter()
-        .all(|&p| record.plies[p - 1].facts.codes.iter().any(|c| c == "R-A1"));
+        .all(|&p| plies_out[p - 1].facts.codes.iter().any(|c| c == "R-A1"));
     if complete && all_unique {
         verified.push(CausalClaim {
             claim:
@@ -1214,9 +1334,6 @@ pub fn generate_record(
             backing: BackingKind::DeciderComplete,
         });
     }
-    // V2: order condition for drops. A drop played at attacker
-    // ply i that was already available (and decided non-mating)
-    // at an earlier attacker ply j could not be played earlier.
     for &i in &attacker_plies {
         if i < 3 || line[i - 1].drop_kind.is_none() {
             continue;
@@ -1226,7 +1343,7 @@ pub fn generate_record(
             if j >= i {
                 break;
             }
-            let decided_non_mating = record.plies[j - 1]
+            let decided_non_mating = plies_out[j - 1]
                 .facts
                 .alt
                 .as_ref()
@@ -1234,7 +1351,7 @@ pub fn generate_record(
             if decided_non_mating && checking_moves(&positions[j - 1]).contains(&mv) {
                 verified.push(CausalClaim {
                     claim: format!(
-                        "{} は{}手目に打っても公称手数内では詰まないことが決定器で確認済みであり、{}手目まで打てない（順序条件）",
+                        "{} は{}手目に打っても無駄合除外基準の残り手数内では詰まないことが決定器で確認済みであり、{}手目まで打てない（順序条件）",
                         mv.to_usi(),
                         j,
                         i
@@ -1246,9 +1363,7 @@ pub fn generate_record(
             }
         }
     }
-    // V3: a meaningful interposition whose piece goes on to
-    // capture attacker pieces is the core of the resistance.
-    for (ply, class) in &interpositions {
+    for (ply, class) in interpositions {
         if *class != InterpositionClass::Meaningful {
             continue;
         }
@@ -1287,11 +1402,9 @@ pub fn generate_record(
             }
         }
     }
-    // V4: the nominal length rests on a meaningful interposition
-    // (no futile pair in the composed line collapses).
     let (filtered_line, removed_pairs) = filter_pv(board, line);
     let _ = filtered_line;
-    for (ply, class) in &interpositions {
+    for (ply, class) in interpositions {
         if *class != InterpositionClass::Meaningful {
             continue;
         }
@@ -1317,7 +1430,6 @@ pub fn generate_record(
             }
         }
     }
-    // V5: the skeleton of unique defences (full enumeration).
     let unique_defences: Vec<usize> = (1..=n)
         .filter(|p| p % 2 == 0 && scans[p - 2].legal_replies == 1)
         .collect();
@@ -1331,11 +1443,10 @@ pub fn generate_record(
                     .collect::<Vec<_>>()
                     .join("・")
             ),
-            plies: unique_defences.clone(),
+            plies: unique_defences,
             backing: BackingKind::FullEnumeration,
         });
     }
-    // C1: capture -> re-drop chains (candidates).
     let mut chain_claims: Vec<(usize, usize, PieceKind)> = redrop_at
         .iter()
         .map(|(drop_ply, (cap_ply, kind))| (*cap_ply, *drop_ply, *kind))
@@ -1353,9 +1464,7 @@ pub fn generate_record(
             backing: BackingKind::ScanFact,
         });
     }
-    // C2: the core move (a major-piece capture with check, a
-    // unique reply, and a later re-drop of the captured kind).
-    for scan in &scans {
+    for scan in scans {
         if scan.defender {
             continue;
         }
@@ -1384,10 +1493,7 @@ pub fn generate_record(
             });
         }
     }
-    // C3: a purely positional attacker piece (never captures)
-    // that the defender's king eventually takes, not on the
-    // immediately following ply.
-    for scan in &scans {
+    for scan in scans {
         if scan.defender || scan.mv.from.is_none() {
             continue;
         }
@@ -1399,7 +1505,7 @@ pub fn generate_record(
         if !piece_never_captures {
             continue;
         }
-        for later in &scans {
+        for later in scans {
             if later.defender
                 && later.ply > scan.ply + 1
                 && later.captured_piece_id == Some(piece)
@@ -1421,31 +1527,2003 @@ pub fn generate_record(
     let verified_claims = verified.len();
     let candidate_claims = candidates.len();
     verified.extend(candidates);
-    record.causal_claims = verified;
+    *claims_out = verified;
+    (verified_claims, candidate_claims)
+}
 
-    // Line-level undecided item: attacker-move necessity as a
-    // whole is unverified while any attacker ply is undecided.
-    if report.outcome == SakuiOutcome::Unknown {
-        let any_attacker_undecided = attacker_plies.iter().any(|&p| {
-            record.plies[p - 1]
-                .facts
-                .alt
-                .as_ref()
-                .is_some_and(|a| !a.decided)
-        });
-        if any_attacker_undecided {
-            record.undecided.push(UndecidedItem {
+/// Output of the mode-separated analysis pipeline (schema v2).
+#[derive(Debug, Clone)]
+pub struct AnalysisRunResult {
+    pub record: AnalysisRecordV2,
+    pub details: GenDetails,
+}
+
+/// Unified mode-separated entrypoint: callers must explicitly provide
+/// [`ModeConfig::Fast`] or [`ModeConfig::Rigorous`] (never silently falls back).
+pub fn analyze_composed_line(
+    board: &Board,
+    line: &[Move],
+    work_id: &str,
+    ruleset: &ConventionRuleset,
+    config: &ModeConfig,
+    proof_cache: Option<&mut ProofCache>,
+) -> AnalysisRunResult {
+    match config {
+        ModeConfig::Fast(cfg) => {
+            analyze_composed_line_fast(board, line, work_id, ruleset, cfg, proof_cache, None)
+        }
+        ModeConfig::Rigorous(cfg) => {
+            analyze_composed_line_rigorous(board, line, work_id, ruleset, cfg, proof_cache)
+        }
+    }
+}
+
+/// Rigorous analysis entrypoint: prohibits early termination without a
+/// mathematical necessity proof (`SoundPruningProof`), never degrades to `Fast`,
+/// and claims completeness only when every required check is confirmed.
+pub fn analyze_composed_line_rigorous(
+    board: &Board,
+    line: &[Move],
+    work_id: &str,
+    ruleset: &ConventionRuleset,
+    config: &RigorousAnalysisConfig,
+    proof_cache: Option<&mut ProofCache>,
+) -> AnalysisRunResult {
+    analyze_composed_line_impl(
+        board,
+        line,
+        work_id,
+        ruleset,
+        AnalysisMode::Rigorous,
+        &config.alt_plan,
+        config.branch_node_limit,
+        config.branch_slack,
+        None,
+        config.exact_branch_leaf_budget,
+        config.exact_branch_node_budget,
+        config.enable_sound_pruning,
+        config.verify_pruning_independently,
+        false,
+        config.time_limit_ms,
+        proof_cache,
+        None,
+    )
+}
+
+/// Fast analysis entrypoint: permits early termination of fruitless exact
+/// enumerations, records omitted checks explicitly, and never claims
+/// completeness (`completeness_claimable == false`).
+pub fn analyze_composed_line_fast(
+    board: &Board,
+    line: &[Move],
+    work_id: &str,
+    ruleset: &ConventionRuleset,
+    config: &FastAnalysisConfig,
+    proof_cache: Option<&mut ProofCache>,
+    fast_cache: Option<&mut FastSessionCache>,
+) -> AnalysisRunResult {
+    analyze_composed_line_impl(
+        board,
+        line,
+        work_id,
+        ruleset,
+        AnalysisMode::Fast,
+        &config.alt_plan,
+        config.branch_node_limit,
+        config.branch_slack,
+        Some(config.exact_branch_policy),
+        0,
+        0,
+        false,
+        false,
+        config.stop_on_first_defect,
+        config.time_limit_ms,
+        proof_cache,
+        fast_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_composed_line_impl(
+    board: &Board,
+    line: &[Move],
+    work_id: &str,
+    ruleset: &ConventionRuleset,
+    mode: AnalysisMode,
+    alt_plan: &AltBudgetPlan,
+    branch_node_limit: u64,
+    branch_slack: usize,
+    fast_exact_policy: Option<FastExactBranchPolicy>,
+    exact_leaf_budget: u64,
+    exact_node_budget: u64,
+    enable_sound_pruning: bool,
+    verify_pruning_independently: bool,
+    stop_on_first_defect: bool,
+    time_limit_ms: Option<u64>,
+    mut proof_cache: Option<&mut ProofCache>,
+    fast_cache: Option<&mut FastSessionCache>,
+) -> AnalysisRunResult {
+    let started = Instant::now();
+    let deadline = time_limit_ms.map(|ms| started + std::time::Duration::from_millis(ms));
+    let provenance = ProvenanceStamp::current(ruleset);
+    let assumptions = CacheAssumptions::from_ruleset(ruleset);
+    let mut total_usage = BudgetUsage::default();
+    let mut check_items: Vec<CheckItemJudgment> = Vec::new();
+    let mut extra_undetermined: Vec<StructuredUndecidedItem> = Vec::new();
+
+    // --- Step 1a: ValidInit ---
+    let valid_init_item = match board.validate_init(board.turn) {
+        Ok(()) => {
+            let ev = EvidenceRef {
+                kind: EvidenceKind::DeterministicEnumeration,
+                independently_verified: true,
+                artifact: EvidenceArtifact::DeciderSummary {
+                    ply: None,
+                    checked_count: 1,
+                    decider_mode: "valid_init".to_string(),
+                },
+                provenance: provenance.clone(),
+            };
+            CheckItemJudgment {
+                kind: CheckItemKind::ValidInit,
+                scope: CheckScope::Work,
+                required_for_completeness: true,
+                detection: PropositionVerdict::ConfirmedAbsent {
+                    evidence: ev.clone(),
+                },
+                defect_verdict: Some(PropositionVerdict::ConfirmedAbsent { evidence: ev }),
+                branch_judgments: Vec::new(),
+            }
+        }
+        Err(err) => {
+            let ev = EvidenceRef {
+                kind: EvidenceKind::DeterministicEnumeration,
+                independently_verified: true,
+                artifact: EvidenceArtifact::Counterexample {
+                    defect: DefectKind::InvalidInit,
+                    ply: None,
+                    mv_usi: None,
+                    witness_line_usi: None,
+                    composed_bound: None,
+                },
+                provenance: provenance.clone(),
+            };
+            let _ = err;
+            CheckItemJudgment {
+                kind: CheckItemKind::ValidInit,
+                scope: CheckScope::Work,
+                required_for_completeness: true,
+                detection: PropositionVerdict::ConfirmedPresent {
+                    evidence: ev.clone(),
+                },
+                defect_verdict: Some(PropositionVerdict::ConfirmedPresent { evidence: ev }),
+                branch_judgments: Vec::new(),
+            }
+        }
+    };
+    check_items.push(valid_init_item);
+
+    // --- Step 2: Detailed alternative verification ---
+    let remaining_ms =
+        deadline.map(|d| d.saturating_duration_since(Instant::now()).as_millis() as u64);
+    let detailed = verify_sakui_detailed(
+        board,
+        line,
+        alt_plan,
+        ruleset,
+        DetailedSakuiOptions {
+            stop_on_first_defect: mode == AnalysisMode::Fast && stop_on_first_defect,
+            time_limit_ms: remaining_ms,
+            prefer_independent_cert: mode == AnalysisMode::Rigorous,
+        },
+        proof_cache.as_deref_mut(),
+        fast_cache,
+    );
+    let report = &detailed.budgeted;
+    let mut v1_record = AnalysisRecord::from_budgeted(work_id, line, report);
+
+    // Record ComposedLineValidity item.
+    let line_usi: Vec<String> = line.iter().map(|m| m.to_usi()).collect();
+    let line_validity_item = if report.line_valid {
+        let ev = EvidenceRef {
+            kind: EvidenceKind::VerifiedWitnessLine,
+            independently_verified: true,
+            artifact: EvidenceArtifact::WitnessLine {
+                ply: 1,
+                alternative: None,
+                line_usi: line_usi.clone(),
+                composed_plies: filter_pv(board, line).0.len(),
+            },
+            provenance: provenance.clone(),
+        };
+        CheckItemJudgment {
+            kind: CheckItemKind::ComposedLineValidity,
+            scope: CheckScope::Work,
+            required_for_completeness: true,
+            detection: PropositionVerdict::ConfirmedAbsent {
+                evidence: ev.clone(),
+            },
+            defect_verdict: Some(PropositionVerdict::ConfirmedAbsent { evidence: ev }),
+            branch_judgments: Vec::new(),
+        }
+    } else if detailed.line_timed_out {
+        let info = UndeterminedInfo {
+            reason: UndeterminedReason::TimeLimitReached {
+                limit_ms: time_limit_ms.unwrap_or(0),
+                elapsed_ms: detailed.elapsed_ms,
+            },
+            partial_lower_bound: None,
+            partial_upper_bound: None,
+            detail: "composed line verification reached time limit".to_string(),
+        };
+        CheckItemJudgment {
+            kind: CheckItemKind::ComposedLineValidity,
+            scope: CheckScope::Work,
+            required_for_completeness: true,
+            detection: PropositionVerdict::Undetermined(info.clone()),
+            defect_verdict: Some(PropositionVerdict::Undetermined(info)),
+            branch_judgments: Vec::new(),
+        }
+    } else if report.outcome == SakuiOutcome::Incomplete {
+        let ev = EvidenceRef {
+            kind: EvidenceKind::VerifiedWitnessLine,
+            independently_verified: true,
+            artifact: EvidenceArtifact::Counterexample {
+                defect: DefectKind::InvalidComposedLine,
                 ply: None,
-                scope: "move_necessity".to_string(),
-                detail: "attacker-move necessity for the line as a whole (absence of \
-                         equal-length alternative lines) is unverified: some attacker \
-                         plies have undecided alternative checks"
-                    .to_string(),
+                mv_usi: None,
+                witness_line_usi: Some(line_usi.clone()),
+                composed_bound: None,
+            },
+            provenance: provenance.clone(),
+        };
+        CheckItemJudgment {
+            kind: CheckItemKind::ComposedLineValidity,
+            scope: CheckScope::Work,
+            required_for_completeness: true,
+            detection: PropositionVerdict::ConfirmedPresent {
+                evidence: ev.clone(),
+            },
+            defect_verdict: Some(PropositionVerdict::ConfirmedPresent { evidence: ev }),
+            branch_judgments: Vec::new(),
+        }
+    } else {
+        let info = UndeterminedInfo {
+            reason: UndeterminedReason::SearchIncomplete {
+                cause: SearchIncompleteCause::ModuloCheckExhausted,
+            },
+            partial_lower_bound: None,
+            partial_upper_bound: None,
+            detail: "composed line verification did not complete".to_string(),
+        };
+        CheckItemJudgment {
+            kind: CheckItemKind::ComposedLineValidity,
+            scope: CheckScope::Work,
+            required_for_completeness: true,
+            detection: PropositionVerdict::Undetermined(info.clone()),
+            defect_verdict: Some(PropositionVerdict::Undetermined(info)),
+            branch_judgments: Vec::new(),
+        }
+    };
+    check_items.push(line_validity_item);
+
+    // Map per-ply alternative results to CheckItemJudgments + BranchJudgments.
+    let mut defender_alt_decided: HashMap<(usize, Move), (Verdict, Option<DetailedCertKind>)> =
+        HashMap::new();
+    let mut attacker_all_unique_and_verified = report.line_valid;
+
+    if !report.line_valid {
+        attacker_all_unique_and_verified = false;
+        extra_undetermined.push(StructuredUndecidedItem {
+            ply: None,
+            alternative_usi: None,
+            scope: "line_verification".to_string(),
+            reason: UndeterminedReason::EnumerationOmitted {
+                omission_kind: OmissionKind::SkippedDueToLineStatus,
+            },
+            partial_lower_bound: None,
+            partial_upper_bound: None,
+            detail: "per-ply alternative checks skipped because composed line did not verify"
+                .to_string(),
+            blocks_completeness: true,
+        });
+    } else {
+        for dply in &detailed.detailed_plies {
+            let ply = dply.ply;
+            let ply_rec = report.plies.iter().find(|r| r.ply == ply);
+            let fast_budget = ply_rec.map_or(0, |r| r.fast_budget);
+            let decider_pool = ply_rec.map_or(0, |r| r.decider_pool);
+
+            let mut branch_judgments = Vec::with_capacity(dply.alts.len());
+            let mut all_cert_verified = true;
+            let mut defect_alt: Option<(Move, EvidenceRef)> = None;
+            let mut first_unknown_info: Option<UndeterminedInfo> = None;
+
+            for alt in &dply.alts {
+                total_usage.fast_nodes_used =
+                    total_usage.fast_nodes_used.saturating_add(alt.fast_nodes);
+                total_usage.decider_nodes_used = total_usage
+                    .decider_nodes_used
+                    .saturating_add(alt.decider_nodes);
+                if dply.defender {
+                    defender_alt_decided.insert((ply, alt.mv), (alt.verdict, alt.cert_kind));
+                }
+
+                let prop = if dply.defender {
+                    BranchProposition::DefenderAltExceedsOrEscapes {
+                        chosen_total: dply.remaining_after + 1,
+                    }
+                } else {
+                    BranchProposition::AttackerAltMatesWithin {
+                        nominal_remaining: dply.remaining_after,
+                    }
+                };
+
+                let alt_usage = BudgetUsage {
+                    fast_nodes_used: alt.fast_nodes,
+                    decider_nodes_used: alt.decider_nodes,
+                    ..BudgetUsage::default()
+                };
+
+                let make_ev = |is_defect: bool| -> EvidenceRef {
+                    if let Some(ref cached) = alt.cached_evidence {
+                        if !is_defect {
+                            return cached.clone();
+                        }
+                    }
+                    if is_defect {
+                        let dk = if dply.defender {
+                            DefectKind::DefenderEscapeOrLonger
+                        } else {
+                            DefectKind::SideSolution
+                        };
+                        EvidenceRef {
+                            kind: match alt.cert_kind {
+                                Some(DetailedCertKind::CoveringProofDag { .. }) => {
+                                    EvidenceKind::CoveringProofDag
+                                }
+                                Some(DetailedCertKind::UnboundedDisproof { .. }) => {
+                                    EvidenceKind::UnboundedDisproofCert
+                                }
+                                Some(DetailedCertKind::ImmediateCheckmate) => {
+                                    EvidenceKind::DeterministicEnumeration
+                                }
+                                None => EvidenceKind::OperationalDeciderComplete,
+                            },
+                            independently_verified: alt.cert_kind.is_some(),
+                            artifact: EvidenceArtifact::Counterexample {
+                                defect: dk,
+                                ply: Some(ply),
+                                mv_usi: Some(alt.mv.to_usi()),
+                                witness_line_usi: None,
+                                composed_bound: Some(dply.remaining_after),
+                            },
+                            provenance: provenance.clone(),
+                        }
+                    } else {
+                        match alt.cert_kind {
+                            Some(DetailedCertKind::CoveringProofDag { nodes, bound }) => {
+                                EvidenceRef {
+                                    kind: EvidenceKind::CoveringProofDag,
+                                    independently_verified: true,
+                                    artifact: EvidenceArtifact::Certificate {
+                                        cert_id: format!(
+                                            "covering_proof_dag:p{}:{}",
+                                            ply,
+                                            alt.mv.to_usi()
+                                        ),
+                                        node_count: nodes.max(1),
+                                        proven_bound_strict: Some(bound),
+                                    },
+                                    provenance: provenance.clone(),
+                                }
+                            }
+                            Some(DetailedCertKind::UnboundedDisproof { nodes }) => EvidenceRef {
+                                kind: EvidenceKind::UnboundedDisproofCert,
+                                independently_verified: true,
+                                artifact: EvidenceArtifact::Certificate {
+                                    cert_id: format!(
+                                        "unbounded_disproof:p{}:{}",
+                                        ply,
+                                        alt.mv.to_usi()
+                                    ),
+                                    node_count: nodes.max(1),
+                                    proven_bound_strict: None,
+                                },
+                                provenance: provenance.clone(),
+                            },
+                            Some(DetailedCertKind::ImmediateCheckmate) => EvidenceRef {
+                                kind: EvidenceKind::DeterministicEnumeration,
+                                independently_verified: true,
+                                artifact: EvidenceArtifact::DeciderSummary {
+                                    ply: Some(ply),
+                                    checked_count: 1,
+                                    decider_mode: "immediate_checkmate".to_string(),
+                                },
+                                provenance: provenance.clone(),
+                            },
+                            None => EvidenceRef {
+                                kind: EvidenceKind::OperationalDeciderComplete,
+                                independently_verified: false,
+                                artifact: EvidenceArtifact::DeciderSummary {
+                                    ply: Some(ply),
+                                    checked_count: 1,
+                                    decider_mode: alt_plan.cascade.mode.as_str().to_string(),
+                                },
+                                provenance: provenance.clone(),
+                            },
+                        }
+                    }
+                };
+
+                let verdict = match alt.verdict {
+                    Verdict::Yes => {
+                        if dply.defender {
+                            let ev = make_ev(false);
+                            if !ev.independently_verified {
+                                all_cert_verified = false;
+                            }
+                            PropositionVerdict::ConfirmedAbsent { evidence: ev }
+                        } else {
+                            let ev = make_ev(true);
+                            if defect_alt.is_none() {
+                                defect_alt = Some((alt.mv, ev.clone()));
+                            }
+                            PropositionVerdict::ConfirmedPresent { evidence: ev }
+                        }
+                    }
+                    Verdict::No => {
+                        if dply.defender {
+                            let ev = make_ev(true);
+                            if defect_alt.is_none() {
+                                defect_alt = Some((alt.mv, ev.clone()));
+                            }
+                            PropositionVerdict::ConfirmedPresent { evidence: ev }
+                        } else {
+                            let ev = make_ev(false);
+                            if !ev.independently_verified {
+                                all_cert_verified = false;
+                            }
+                            PropositionVerdict::ConfirmedAbsent { evidence: ev }
+                        }
+                    }
+                    Verdict::Unknown => {
+                        all_cert_verified = false;
+                        let reason = if alt.omitted {
+                            UndeterminedReason::EnumerationOmitted {
+                                omission_kind: OmissionKind::StoppedAfterProvenDefect,
+                            }
+                        } else if alt.timed_out {
+                            UndeterminedReason::TimeLimitReached {
+                                limit_ms: time_limit_ms.unwrap_or(0),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            }
+                        } else {
+                            UndeterminedReason::BudgetExhausted {
+                                resource: if decider_pool == 0 && fast_budget == 0 {
+                                    BudgetResource::FastNodes
+                                } else {
+                                    BudgetResource::DeciderPoolNodes
+                                },
+                                limit: fast_budget.saturating_add(decider_pool),
+                                used: alt.fast_nodes.saturating_add(alt.decider_nodes),
+                            }
+                        };
+                        let info = UndeterminedInfo {
+                            reason,
+                            partial_lower_bound: None,
+                            partial_upper_bound: None,
+                            detail: format!(
+                                "alternative {} at ply {} remained undecided",
+                                alt.mv.to_usi(),
+                                ply
+                            ),
+                        };
+                        if first_unknown_info.is_none() {
+                            first_unknown_info = Some(info.clone());
+                        }
+                        PropositionVerdict::Undetermined(info)
+                    }
+                };
+
+                branch_judgments.push(BranchJudgment {
+                    ply,
+                    defender: dply.defender,
+                    alternative_usi: alt.mv.to_usi(),
+                    proposition: prop,
+                    verdict,
+                    composed_length_bounds: ComposedLengthBounds::default(),
+                    usage: alt_usage,
+                });
+            }
+
+            let kind = if dply.defender {
+                CheckItemKind::DefenderCompleteness
+            } else {
+                CheckItemKind::AttackerUniqueness
+            };
+
+            let item_verdict = if let Some((_, ev)) = defect_alt {
+                if !dply.defender {
+                    attacker_all_unique_and_verified = false;
+                }
+                PropositionVerdict::ConfirmedPresent { evidence: ev }
+            } else if let Some(info) = first_unknown_info {
+                if !dply.defender {
+                    attacker_all_unique_and_verified = false;
+                }
+                PropositionVerdict::Undetermined(info)
+            } else if dply.alts.is_empty() {
+                let ev = EvidenceRef {
+                    kind: EvidenceKind::DeterministicEnumeration,
+                    independently_verified: true,
+                    artifact: EvidenceArtifact::DeciderSummary {
+                        ply: Some(ply),
+                        checked_count: 0,
+                        decider_mode: "zero_alternatives".to_string(),
+                    },
+                    provenance: provenance.clone(),
+                };
+                PropositionVerdict::ConfirmedAbsent { evidence: ev }
+            } else {
+                let ev = EvidenceRef {
+                    kind: if all_cert_verified {
+                        if dply.defender {
+                            EvidenceKind::CoveringProofDag
+                        } else {
+                            EvidenceKind::UnboundedDisproofCert
+                        }
+                    } else {
+                        EvidenceKind::OperationalDeciderComplete
+                    },
+                    independently_verified: all_cert_verified,
+                    artifact: EvidenceArtifact::DeciderSummary {
+                        ply: Some(ply),
+                        checked_count: dply.alts.len(),
+                        decider_mode: alt_plan.cascade.mode.as_str().to_string(),
+                    },
+                    provenance: provenance.clone(),
+                };
+                PropositionVerdict::ConfirmedAbsent { evidence: ev }
+            };
+
+            check_items.push(CheckItemJudgment {
+                kind,
+                scope: CheckScope::Ply(ply),
+                required_for_completeness: true,
+                detection: item_verdict.clone(),
+                defect_verdict: Some(item_verdict),
+                branch_judgments,
             });
         }
     }
 
-    record.structure = crate::structure::try_analyze_structure(board, line);
+    // --- Scan + Interpositions ---
+    let mut discrepancies: Vec<(usize, AltDiscrepancy)> = Vec::new();
+    for r in &report.plies {
+        for d in &r.discrepancies {
+            discrepancies.push((r.ply, *d));
+        }
+    }
+    let positions = if report.line_valid {
+        line_positions(board, line)
+    } else {
+        Vec::new()
+    };
+    let scans = if report.line_valid {
+        scan_line(board, line)
+    } else {
+        Vec::new()
+    };
+    let (inter_class, interpositions) = if report.line_valid {
+        classify_all_interpositions(board, line, &positions, &scans)
+    } else {
+        (HashMap::new(), Vec::new())
+    };
+
+    // --- Step 3: Defence-branch measurements with mode separation ---
+    let mut defences: Vec<DefenceDetail> = Vec::new();
+    let mut defence_by_ply: HashMap<usize, DefenceMeasurement> = HashMap::new();
+    let mut all_defender_equal_length_absent = report.line_valid;
+
+    if report.line_valid {
+        for (idx, _) in line.iter().enumerate() {
+            let ply = idx + 1;
+            if ply % 2 != 0 {
+                continue;
+            }
+            let alt_summary = v1_record.plies[idx].facts.alt.clone();
+            let Some(alt_summary) = alt_summary else {
+                all_defender_equal_length_absent = false;
+                continue;
+            };
+            if !alt_summary.decided
+                || alt_summary.alternatives == 0
+                || alt_summary.mating_alternatives != alt_summary.alternatives
+            {
+                if alt_summary.alternatives > 0 {
+                    all_defender_equal_length_absent = false;
+                }
+                continue;
+            }
+
+            let suffix = &line[idx - 1..];
+            let attacker_pos = &positions[idx - 1];
+            let atk_mv = suffix[0];
+            let chosen = suffix[1];
+            let def_pos = attacker_pos.apply(atk_mv);
+            let (filtered, _) = filter_pv(attacker_pos, suffix);
+            let chosen_total = filtered.len() - 1;
+            let (real, inters) = evasion_moves(&def_pos);
+
+            let mut detail_branches = Vec::new();
+            let mut equal_pvs: Vec<(Move, Vec<Move>)> = Vec::new();
+            let mut all_mate = true;
+            let mut elv = 0usize;
+            let mut futile_count = 0usize;
+            let mut equal_branch_judgments: Vec<BranchJudgment> = Vec::new();
+            let mut measurement_branch_judgments: Vec<BranchJudgment> = Vec::new();
+            let mut saw_any_equal_present = false;
+            let mut saw_any_equal_undetermined = false;
+            let mut ply_equal_all_indep = true;
+
+            for a in real.iter().chain(inters.iter()) {
+                if *a == chosen {
+                    continue;
+                }
+                let child = def_pos.apply(*a);
+                let decider_verdict = defender_alt_decided.get(&(ply, *a)).map(|(v, _)| *v);
+                let mut branch_usage = BudgetUsage::default();
+                let attacker_board_key = CacheBoardKey::from_board(attacker_pos);
+                let exact_cache_key = ProofCacheKey {
+                    board_key: attacker_board_key,
+                    proposition: ProofCacheProposition::DefenceBranchExactComposedLength {
+                        atk_mv_usi: atk_mv.to_usi(),
+                        alt_mv_usi: a.to_usi(),
+                    },
+                    assumptions: assumptions.clone(),
+                };
+                let ub_cache_key = ProofCacheKey {
+                    board_key: attacker_board_key,
+                    proposition: ProofCacheProposition::DefenceBranchUpperBound {
+                        atk_mv_usi: atk_mv.to_usi(),
+                        alt_mv_usi: a.to_usi(),
+                    },
+                    assumptions: assumptions.clone(),
+                };
+
+                // Check ProofCache for an existing exact length.
+                let cached_exact = proof_cache.as_deref_mut().and_then(|pc| {
+                    pc.get_exact_length(
+                        &exact_cache_key,
+                        Some(&ub_cache_key),
+                        provenance.tool_commit.as_str(),
+                    )
+                });
+
+                if let Some((total, witness_usi, ev)) = cached_exact {
+                    let pv: Vec<Move> = witness_usi
+                        .iter()
+                        .skip(1)
+                        .filter_map(|s| Move::from_usi(s))
+                        .collect();
+                    let is_futile = is_req002_futile_defence_branch(
+                        attacker_pos,
+                        &def_pos,
+                        atk_mv,
+                        *a,
+                        &pv,
+                        total,
+                    );
+                    if is_futile {
+                        futile_count += 1;
+                    } else if total == chosen_total {
+                        elv += 1;
+                        equal_pvs.push((*a, pv));
+                    }
+                    detail_branches.push(BranchDetail {
+                        alternative: a.to_usi(),
+                        outcome: "mate".to_string(),
+                        total: Some(total),
+                        method: "exact".to_string(),
+                        is_futile_interposition: is_futile,
+                    });
+                    let eq_verdict = if !is_futile && total == chosen_total {
+                        saw_any_equal_present = true;
+                        PropositionVerdict::ConfirmedPresent {
+                            evidence: ev.clone(),
+                        }
+                    } else {
+                        if !ev.independently_verified {
+                            ply_equal_all_indep = false;
+                        }
+                        PropositionVerdict::ConfirmedAbsent {
+                            evidence: ev.clone(),
+                        }
+                    };
+                    equal_branch_judgments.push(BranchJudgment {
+                        ply,
+                        defender: true,
+                        alternative_usi: a.to_usi(),
+                        proposition: BranchProposition::DefenderAltEqualLength { chosen_total },
+                        verdict: eq_verdict,
+                        composed_length_bounds: ComposedLengthBounds {
+                            lower: Some(total),
+                            upper: Some(total),
+                        },
+                        usage: branch_usage,
+                    });
+                    measurement_branch_judgments.push(BranchJudgment {
+                        ply,
+                        defender: true,
+                        alternative_usi: a.to_usi(),
+                        proposition: BranchProposition::DefenderAltExactComposedLength,
+                        verdict: PropositionVerdict::ConfirmedPresent { evidence: ev },
+                        composed_length_bounds: ComposedLengthBounds {
+                            lower: Some(total),
+                            upper: Some(total),
+                        },
+                        usage: branch_usage,
+                    });
+                    continue;
+                }
+
+                // --- Mode-specific exact / sound-pruning step ---
+                let mut exact_omission: Option<OmissionKind> = None;
+                let mut exact_budget_abort: Option<BudgetResource> = None;
+                let mut exact_timed_out = false;
+
+                if mode == AnalysisMode::Rigorous {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        exact_timed_out = true;
+                    } else if enable_sound_pruning {
+                        if let Some((pruning_proof, pruning_dag)) =
+                            try_sound_pruning_for_defence_branch(
+                                attacker_pos,
+                                &def_pos,
+                                atk_mv,
+                                *a,
+                                chosen_total,
+                                branch_node_limit,
+                            )
+                        {
+                            let verified_ok = if verify_pruning_independently {
+                                verify_sound_pruning_proof(
+                                    attacker_pos,
+                                    atk_mv,
+                                    *a,
+                                    &pruning_proof,
+                                    pruning_dag.as_ref(),
+                                )
+                                .is_ok()
+                            } else {
+                                true
+                            };
+                            if verified_ok {
+                                let ev = EvidenceRef {
+                                    kind: EvidenceKind::SoundPruning,
+                                    independently_verified: true,
+                                    artifact: EvidenceArtifact::SoundPruningProof(
+                                        pruning_proof.clone(),
+                                    ),
+                                    provenance: provenance.clone(),
+                                };
+                                match pruning_proof {
+                                    SoundPruningProof::UpperBoundStrictlyBelowTarget {
+                                        proven_bound_strict,
+                                        ..
+                                    } => {
+                                        let ub = 1 + proven_bound_strict;
+                                        detail_branches.push(BranchDetail {
+                                            alternative: a.to_usi(),
+                                            outcome: "mate".to_string(),
+                                            total: Some(ub),
+                                            method: "sound_pruning".to_string(),
+                                            is_futile_interposition: false,
+                                        });
+                                        equal_branch_judgments.push(BranchJudgment {
+                                            ply,
+                                            defender: true,
+                                            alternative_usi: a.to_usi(),
+                                            proposition:
+                                                BranchProposition::DefenderAltEqualLength {
+                                                    chosen_total,
+                                                },
+                                            verdict: PropositionVerdict::ConfirmedAbsent {
+                                                evidence: ev.clone(),
+                                            },
+                                            composed_length_bounds: ComposedLengthBounds {
+                                                lower: None,
+                                                upper: Some(ub),
+                                            },
+                                            usage: branch_usage,
+                                        });
+                                        measurement_branch_judgments.push(BranchJudgment {
+                                            ply,
+                                            defender: true,
+                                            alternative_usi: a.to_usi(),
+                                            proposition:
+                                                BranchProposition::DefenderAltExactComposedLength,
+                                            verdict: PropositionVerdict::ConfirmedAbsent {
+                                                evidence: ev,
+                                            },
+                                            composed_length_bounds: ComposedLengthBounds {
+                                                lower: None,
+                                                upper: Some(ub),
+                                            },
+                                            usage: branch_usage,
+                                        });
+                                        continue;
+                                    }
+                                    SoundPruningProof::FloorAttained {
+                                        floor,
+                                        ref witness_line_usi,
+                                    } => {
+                                        let pv: Vec<Move> = witness_line_usi
+                                            .iter()
+                                            .skip(1)
+                                            .filter_map(|s| Move::from_usi(s))
+                                            .collect();
+                                        let is_futile = floor == 1
+                                            || is_req002_futile_defence_branch(
+                                                attacker_pos,
+                                                &def_pos,
+                                                atk_mv,
+                                                *a,
+                                                &pv,
+                                                floor,
+                                            );
+                                        if is_futile {
+                                            futile_count += 1;
+                                        } else if floor == chosen_total {
+                                            elv += 1;
+                                            equal_pvs.push((*a, pv));
+                                        }
+                                        if let Some(ref mut pc) = proof_cache {
+                                            pc.insert_exact_length(
+                                                exact_cache_key.clone(),
+                                                floor,
+                                                witness_line_usi.clone(),
+                                                ev.clone(),
+                                            );
+                                        }
+                                        detail_branches.push(BranchDetail {
+                                            alternative: a.to_usi(),
+                                            outcome: "mate".to_string(),
+                                            total: Some(floor),
+                                            method: "sound_pruning".to_string(),
+                                            is_futile_interposition: is_futile,
+                                        });
+                                        let eq_verdict = if !is_futile && floor == chosen_total {
+                                            saw_any_equal_present = true;
+                                            PropositionVerdict::ConfirmedPresent {
+                                                evidence: ev.clone(),
+                                            }
+                                        } else {
+                                            PropositionVerdict::ConfirmedAbsent {
+                                                evidence: ev.clone(),
+                                            }
+                                        };
+                                        equal_branch_judgments.push(BranchJudgment {
+                                            ply,
+                                            defender: true,
+                                            alternative_usi: a.to_usi(),
+                                            proposition:
+                                                BranchProposition::DefenderAltEqualLength {
+                                                    chosen_total,
+                                                },
+                                            verdict: eq_verdict,
+                                            composed_length_bounds: ComposedLengthBounds {
+                                                lower: Some(floor),
+                                                upper: Some(floor),
+                                            },
+                                            usage: branch_usage,
+                                        });
+                                        measurement_branch_judgments.push(BranchJudgment {
+                                            ply,
+                                            defender: true,
+                                            alternative_usi: a.to_usi(),
+                                            proposition:
+                                                BranchProposition::DefenderAltExactComposedLength,
+                                            verdict: PropositionVerdict::ConfirmedPresent {
+                                                evidence: ev,
+                                            },
+                                            composed_length_bounds: ComposedLengthBounds {
+                                                lower: Some(floor),
+                                                upper: Some(floor),
+                                            },
+                                            usage: branch_usage,
+                                        });
+                                        continue;
+                                    }
+                                    SoundPruningProof::FutileInterpositionDominated {
+                                        shortened_composed_plies,
+                                        ..
+                                    } => {
+                                        futile_count += 1;
+                                        detail_branches.push(BranchDetail {
+                                            alternative: a.to_usi(),
+                                            outcome: "mate".to_string(),
+                                            total: Some(shortened_composed_plies),
+                                            method: "sound_pruning".to_string(),
+                                            is_futile_interposition: true,
+                                        });
+                                        equal_branch_judgments.push(BranchJudgment {
+                                            ply,
+                                            defender: true,
+                                            alternative_usi: a.to_usi(),
+                                            proposition:
+                                                BranchProposition::DefenderAltEqualLength {
+                                                    chosen_total,
+                                                },
+                                            verdict: PropositionVerdict::ConfirmedAbsent {
+                                                evidence: ev.clone(),
+                                            },
+                                            composed_length_bounds: ComposedLengthBounds {
+                                                lower: None,
+                                                upper: Some(shortened_composed_plies),
+                                            },
+                                            usage: branch_usage,
+                                        });
+                                        measurement_branch_judgments.push(BranchJudgment {
+                                            ply,
+                                            defender: true,
+                                            alternative_usi: a.to_usi(),
+                                            proposition:
+                                                BranchProposition::DefenderAltExactComposedLength,
+                                            verdict: PropositionVerdict::ConfirmedAbsent {
+                                                evidence: ev,
+                                            },
+                                            composed_length_bounds: ComposedLengthBounds {
+                                                lower: None,
+                                                upper: Some(shortened_composed_plies),
+                                            },
+                                            usage: branch_usage,
+                                        });
+                                        continue;
+                                    }
+                                    SoundPruningProof::TwoSidedBoundClosed { .. }
+                                    | SoundPruningProof::UnboundedDisproofCertified { .. } => {}
+                                }
+                            }
+                        }
+                    }
+
+                    if !exact_timed_out && chosen_total <= EXACT_BRANCH_MAX_CHOSEN_TOTAL {
+                        let exact_out = measure_branch_exact_budgeted(
+                            attacker_pos,
+                            atk_mv,
+                            *a,
+                            chosen_total + branch_slack,
+                            exact_leaf_budget,
+                            exact_node_budget,
+                        );
+                        branch_usage.exact_leaves_used = exact_out.leaves_used;
+                        branch_usage.exact_nodes_used = exact_out.nodes_used;
+                        total_usage.add_assign(&BudgetUsage {
+                            exact_leaves_used: exact_out.leaves_used,
+                            exact_nodes_used: exact_out.nodes_used,
+                            ..BudgetUsage::default()
+                        });
+                        if let Some((total, pv)) = exact_out.value {
+                            let is_futile = is_req002_futile_defence_branch(
+                                attacker_pos,
+                                &def_pos,
+                                atk_mv,
+                                *a,
+                                &pv,
+                                total,
+                            );
+                            if is_futile {
+                                futile_count += 1;
+                            } else if total == chosen_total {
+                                elv += 1;
+                                equal_pvs.push((*a, pv.clone()));
+                            }
+                            let mut witness_usi = vec![a.to_usi()];
+                            witness_usi.extend(pv.iter().map(|m| m.to_usi()));
+                            let ev = EvidenceRef {
+                                kind: EvidenceKind::ExactBranchMinMax,
+                                independently_verified: true,
+                                artifact: EvidenceArtifact::WitnessLine {
+                                    ply,
+                                    alternative: Some(a.to_usi()),
+                                    line_usi: witness_usi.clone(),
+                                    composed_plies: total,
+                                },
+                                provenance: provenance.clone(),
+                            };
+                            if let Some(ref mut pc) = proof_cache {
+                                pc.insert_exact_length(
+                                    exact_cache_key.clone(),
+                                    total,
+                                    witness_usi,
+                                    ev.clone(),
+                                );
+                            }
+                            detail_branches.push(BranchDetail {
+                                alternative: a.to_usi(),
+                                outcome: "mate".to_string(),
+                                total: Some(total),
+                                method: "exact".to_string(),
+                                is_futile_interposition: is_futile,
+                            });
+                            let eq_verdict = if !is_futile && total == chosen_total {
+                                saw_any_equal_present = true;
+                                PropositionVerdict::ConfirmedPresent {
+                                    evidence: ev.clone(),
+                                }
+                            } else {
+                                PropositionVerdict::ConfirmedAbsent {
+                                    evidence: ev.clone(),
+                                }
+                            };
+                            equal_branch_judgments.push(BranchJudgment {
+                                ply,
+                                defender: true,
+                                alternative_usi: a.to_usi(),
+                                proposition: BranchProposition::DefenderAltEqualLength {
+                                    chosen_total,
+                                },
+                                verdict: eq_verdict,
+                                composed_length_bounds: ComposedLengthBounds {
+                                    lower: Some(total),
+                                    upper: Some(total),
+                                },
+                                usage: branch_usage,
+                            });
+                            measurement_branch_judgments.push(BranchJudgment {
+                                ply,
+                                defender: true,
+                                alternative_usi: a.to_usi(),
+                                proposition: BranchProposition::DefenderAltExactComposedLength,
+                                verdict: PropositionVerdict::ConfirmedPresent { evidence: ev },
+                                composed_length_bounds: ComposedLengthBounds {
+                                    lower: Some(total),
+                                    upper: Some(total),
+                                },
+                                usage: branch_usage,
+                            });
+                            continue;
+                        }
+                        exact_budget_abort = exact_out.aborted_by;
+                    }
+                } else {
+                    // Fast mode: obey FastExactBranchPolicy.
+                    match fast_exact_policy.unwrap_or(FastExactBranchPolicy::Skip) {
+                        FastExactBranchPolicy::Skip => {
+                            if chosen_total <= EXACT_BRANCH_MAX_CHOSEN_TOTAL {
+                                exact_omission = Some(OmissionKind::FastExactBranchSkipped);
+                            }
+                        }
+                        FastExactBranchPolicy::Cap {
+                            max_leaves,
+                            max_nodes,
+                        } => {
+                            if deadline.is_some_and(|d| Instant::now() >= d) {
+                                exact_timed_out = true;
+                            } else if chosen_total <= EXACT_BRANCH_MAX_CHOSEN_TOTAL {
+                                let exact_out = measure_branch_exact_budgeted(
+                                    attacker_pos,
+                                    atk_mv,
+                                    *a,
+                                    chosen_total + branch_slack,
+                                    max_leaves,
+                                    max_nodes,
+                                );
+                                branch_usage.exact_leaves_used = exact_out.leaves_used;
+                                branch_usage.exact_nodes_used = exact_out.nodes_used;
+                                total_usage.add_assign(&BudgetUsage {
+                                    exact_leaves_used: exact_out.leaves_used,
+                                    exact_nodes_used: exact_out.nodes_used,
+                                    ..BudgetUsage::default()
+                                });
+                                if let Some((total, pv)) = exact_out.value {
+                                    let is_futile = is_req002_futile_defence_branch(
+                                        attacker_pos,
+                                        &def_pos,
+                                        atk_mv,
+                                        *a,
+                                        &pv,
+                                        total,
+                                    );
+                                    if is_futile {
+                                        futile_count += 1;
+                                    } else if total == chosen_total {
+                                        elv += 1;
+                                        equal_pvs.push((*a, pv.clone()));
+                                    }
+                                    let mut witness_usi = vec![a.to_usi()];
+                                    witness_usi.extend(pv.iter().map(|m| m.to_usi()));
+                                    let ev = EvidenceRef {
+                                        kind: EvidenceKind::ExactBranchMinMax,
+                                        independently_verified: true,
+                                        artifact: EvidenceArtifact::WitnessLine {
+                                            ply,
+                                            alternative: Some(a.to_usi()),
+                                            line_usi: witness_usi.clone(),
+                                            composed_plies: total,
+                                        },
+                                        provenance: provenance.clone(),
+                                    };
+                                    if let Some(ref mut pc) = proof_cache {
+                                        pc.insert_exact_length(
+                                            exact_cache_key.clone(),
+                                            total,
+                                            witness_usi,
+                                            ev.clone(),
+                                        );
+                                    }
+                                    detail_branches.push(BranchDetail {
+                                        alternative: a.to_usi(),
+                                        outcome: "mate".to_string(),
+                                        total: Some(total),
+                                        method: "exact".to_string(),
+                                        is_futile_interposition: is_futile,
+                                    });
+                                    let eq_verdict = if !is_futile && total == chosen_total {
+                                        saw_any_equal_present = true;
+                                        PropositionVerdict::ConfirmedPresent {
+                                            evidence: ev.clone(),
+                                        }
+                                    } else {
+                                        PropositionVerdict::ConfirmedAbsent {
+                                            evidence: ev.clone(),
+                                        }
+                                    };
+                                    equal_branch_judgments.push(BranchJudgment {
+                                        ply,
+                                        defender: true,
+                                        alternative_usi: a.to_usi(),
+                                        proposition: BranchProposition::DefenderAltEqualLength {
+                                            chosen_total,
+                                        },
+                                        verdict: eq_verdict,
+                                        composed_length_bounds: ComposedLengthBounds {
+                                            lower: Some(total),
+                                            upper: Some(total),
+                                        },
+                                        usage: branch_usage,
+                                    });
+                                    measurement_branch_judgments.push(BranchJudgment {
+                                        ply,
+                                        defender: true,
+                                        alternative_usi: a.to_usi(),
+                                        proposition:
+                                            BranchProposition::DefenderAltExactComposedLength,
+                                        verdict: PropositionVerdict::ConfirmedPresent {
+                                            evidence: ev,
+                                        },
+                                        composed_length_bounds: ComposedLengthBounds {
+                                            lower: Some(total),
+                                            upper: Some(total),
+                                        },
+                                        usage: branch_usage,
+                                    });
+                                    continue;
+                                }
+                                exact_omission = Some(OmissionKind::FastExactBranchCapped);
+                            }
+                        }
+                    }
+                }
+
+                // --- Solver path (witness upper bound only) ---
+                let mut solver_upper: Option<(usize, usize, Vec<Move>, bool)> = None; // (raw_total, composed_total, pv, is_futile)
+                let mut solver_timed_out = exact_timed_out;
+
+                if !solver_timed_out {
+                    let cached_ub = proof_cache.as_deref_mut().and_then(|pc| {
+                        pc.get_upper_bound(
+                            &ub_cache_key,
+                            &exact_cache_key,
+                            provenance.tool_commit.as_str(),
+                        )
+                    });
+                    if let Some((ub, witness_usi, _ev, _is_exact)) = cached_ub {
+                        let pv: Vec<Move> = witness_usi
+                            .iter()
+                            .skip(1)
+                            .filter_map(|s| Move::from_usi(s))
+                            .collect();
+                        let is_futile = is_req002_futile_defence_branch(
+                            attacker_pos,
+                            &def_pos,
+                            atk_mv,
+                            *a,
+                            &pv,
+                            ub,
+                        );
+                        solver_upper = Some((ub, ub, pv, is_futile));
+                    } else {
+                        let exact_bound = chosen_total.saturating_sub(1);
+                        let full_bound = exact_bound + branch_slack;
+                        let mut bounds = vec![exact_bound];
+                        if full_bound > exact_bound {
+                            bounds.push(full_bound);
+                        }
+                        for (stage, &bound) in bounds.iter().enumerate() {
+                            if deadline.is_some_and(|d| Instant::now() >= d) {
+                                solver_timed_out = true;
+                                break;
+                            }
+                            let last = stage + 1 == bounds.len();
+                            match exclusion_solver(branch_node_limit).solve(&child, bound) {
+                                SolveResult::Mate { plies, pv, nodes } => {
+                                    branch_usage.solver_nodes_used =
+                                        branch_usage.solver_nodes_used.saturating_add(nodes);
+                                    total_usage.solver_nodes_used =
+                                        total_usage.solver_nodes_used.saturating_add(nodes);
+                                    let raw_total = 1 + plies;
+                                    let mut full = vec![atk_mv, *a];
+                                    full.extend(pv.iter().copied());
+                                    let composed_total =
+                                        filter_pv(attacker_pos, &full).0.len().saturating_sub(1);
+                                    let verified = verify_line_modulo(attacker_pos, &full)
+                                        && composed_total <= raw_total;
+                                    if verified {
+                                        let is_futile = is_req002_futile_defence_branch(
+                                            attacker_pos,
+                                            &def_pos,
+                                            atk_mv,
+                                            *a,
+                                            &pv,
+                                            composed_total,
+                                        );
+                                        let mut witness_usi = vec![a.to_usi()];
+                                        witness_usi.extend(pv.iter().map(|m| m.to_usi()));
+                                        let ev = EvidenceRef {
+                                            kind: EvidenceKind::VerifiedWitnessLine,
+                                            independently_verified: false,
+                                            artifact: EvidenceArtifact::WitnessLine {
+                                                ply,
+                                                alternative: Some(a.to_usi()),
+                                                line_usi: witness_usi.clone(),
+                                                composed_plies: composed_total,
+                                            },
+                                            provenance: provenance.clone(),
+                                        };
+                                        let ub_for_cache =
+                                            if is_futile { composed_total } else { raw_total };
+                                        if let Some(ref mut pc) = proof_cache {
+                                            pc.insert_upper_bound(
+                                                ub_cache_key.clone(),
+                                                ub_for_cache,
+                                                witness_usi,
+                                                ev,
+                                            );
+                                        }
+                                        solver_upper =
+                                            Some((raw_total, composed_total, pv, is_futile));
+                                        break;
+                                    } else if last {
+                                        break;
+                                    }
+                                }
+                                SolveResult::NoMateWithinDepth { nodes } => {
+                                    branch_usage.solver_nodes_used =
+                                        branch_usage.solver_nodes_used.saturating_add(nodes);
+                                    total_usage.solver_nodes_used =
+                                        total_usage.solver_nodes_used.saturating_add(nodes);
+                                    if last {
+                                        break;
+                                    }
+                                }
+                                SolveResult::Unknown { nodes } => {
+                                    branch_usage.solver_nodes_used =
+                                        branch_usage.solver_nodes_used.saturating_add(nodes);
+                                    total_usage.solver_nodes_used =
+                                        total_usage.solver_nodes_used.saturating_add(nodes);
+                                    if last {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // --- Proposition split per §4.1 ---
+                // Remember: Step 2 decider proved `Yes` within `chosen_total` when
+                // `decider_verdict == Some(Verdict::Yes)`. A solver witness with
+                // `total > chosen_total` (like z147 B*5d / N*6d returning total=8)
+                // is only a loose upper bound and NEVER refutes `chosen_total`.
+                let (eq_verdict, eq_bounds, exact_verdict) =
+                    if let Some((raw_total, composed_total, pv, is_futile)) = solver_upper {
+                        let covering_ub = if is_futile { composed_total } else { raw_total };
+                        let effective_ub = match decider_verdict {
+                            Some(Verdict::Yes) => covering_ub.min(chosen_total),
+                            _ => covering_ub,
+                        };
+
+                        if is_futile {
+                            futile_count += 1;
+                        } else if composed_total == chosen_total {
+                            elv += 1;
+                            equal_pvs.push((*a, pv));
+                        }
+                        detail_branches.push(BranchDetail {
+                            alternative: a.to_usi(),
+                            outcome: "mate".to_string(),
+                            total: Some(composed_total),
+                            method: "solver".to_string(),
+                            is_futile_interposition: is_futile,
+                        });
+
+                        let eq_v = if is_futile || effective_ub < chosen_total {
+                            ply_equal_all_indep = false;
+                            PropositionVerdict::ConfirmedAbsent {
+                                evidence: EvidenceRef {
+                                    kind: EvidenceKind::OperationalDeciderComplete,
+                                    independently_verified: false,
+                                    artifact: EvidenceArtifact::DeciderSummary {
+                                        ply: Some(ply),
+                                        checked_count: 1,
+                                        decider_mode: "solver_upper_bound_below_chosen".to_string(),
+                                    },
+                                    provenance: provenance.clone(),
+                                },
+                            }
+                        } else {
+                            saw_any_equal_undetermined = true;
+                            ply_equal_all_indep = false;
+                            PropositionVerdict::Undetermined(UndeterminedInfo {
+                                reason: UndeterminedReason::BoundaryOpen {
+                                    lower_bound: None,
+                                    upper_bound: Some(effective_ub),
+                                    gap_detail: format!(
+                                        "solver witness gives upper bound <= {effective_ub}, \
+                                         lower bound vs {chosen_total} is not closed"
+                                    ),
+                                },
+                                partial_lower_bound: None,
+                                partial_upper_bound: Some(effective_ub),
+                                detail: format!(
+                                    "branch {} at ply {} has upper bound <= {effective_ub} \
+                                     without closed lower bound for equal-length judgment",
+                                    a.to_usi(),
+                                    ply
+                                ),
+                            })
+                        };
+
+                        let exact_reason = if solver_timed_out {
+                            UndeterminedReason::TimeLimitReached {
+                                limit_ms: time_limit_ms.unwrap_or(0),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            }
+                        } else if let Some(okind) = exact_omission {
+                            UndeterminedReason::EnumerationOmitted {
+                                omission_kind: okind,
+                            }
+                        } else if let Some(res) = exact_budget_abort {
+                            UndeterminedReason::BudgetExhausted {
+                                resource: res,
+                                limit: match res {
+                                    BudgetResource::ExactBranchLeaves => exact_leaf_budget,
+                                    BudgetResource::ExactBranchNodes => exact_node_budget,
+                                    _ => branch_node_limit,
+                                },
+                                used: match res {
+                                    BudgetResource::ExactBranchLeaves => {
+                                        branch_usage.exact_leaves_used
+                                    }
+                                    BudgetResource::ExactBranchNodes => {
+                                        branch_usage.exact_nodes_used
+                                    }
+                                    _ => branch_usage.solver_nodes_used,
+                                },
+                            }
+                        } else {
+                            UndeterminedReason::BoundaryOpen {
+                                lower_bound: None,
+                                upper_bound: Some(effective_ub),
+                                gap_detail: "exact branch min-max value not established"
+                                    .to_string(),
+                            }
+                        };
+                        let exact_v = PropositionVerdict::Undetermined(UndeterminedInfo {
+                            reason: exact_reason,
+                            partial_lower_bound: None,
+                            partial_upper_bound: Some(effective_ub),
+                            detail: format!(
+                                "exact composed length of {} at ply {} is undetermined \
+                                 (witness upper bound <= {effective_ub})",
+                                a.to_usi(),
+                                ply
+                            ),
+                        });
+                        (
+                            eq_v,
+                            ComposedLengthBounds {
+                                lower: None,
+                                upper: Some(effective_ub),
+                            },
+                            exact_v,
+                        )
+                    } else {
+                        all_mate = false;
+                        detail_branches.push(BranchDetail {
+                            alternative: a.to_usi(),
+                            outcome: "unknown".to_string(),
+                            total: None,
+                            method: "solver".to_string(),
+                            is_futile_interposition: false,
+                        });
+                        saw_any_equal_undetermined = true;
+                        ply_equal_all_indep = false;
+                        let ub_hint = match decider_verdict {
+                            Some(Verdict::Yes) => Some(chosen_total),
+                            _ => None,
+                        };
+                        let reason_eq = if solver_timed_out {
+                            UndeterminedReason::TimeLimitReached {
+                                limit_ms: time_limit_ms.unwrap_or(0),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            }
+                        } else {
+                            UndeterminedReason::SearchIncomplete {
+                                cause: SearchIncompleteCause::SolverReturnedUnknown,
+                            }
+                        };
+                        let reason_exact = if let Some(okind) = exact_omission {
+                            UndeterminedReason::EnumerationOmitted {
+                                omission_kind: okind,
+                            }
+                        } else if let Some(res) = exact_budget_abort {
+                            UndeterminedReason::BudgetExhausted {
+                                resource: res,
+                                limit: exact_leaf_budget,
+                                used: branch_usage.exact_leaves_used,
+                            }
+                        } else {
+                            reason_eq.clone()
+                        };
+                        (
+                            PropositionVerdict::Undetermined(UndeterminedInfo {
+                                reason: reason_eq,
+                                partial_lower_bound: None,
+                                partial_upper_bound: ub_hint,
+                                detail: format!(
+                                    "equal-length status of {} at ply {} could not be settled",
+                                    a.to_usi(),
+                                    ply
+                                ),
+                            }),
+                            ComposedLengthBounds {
+                                lower: None,
+                                upper: ub_hint,
+                            },
+                            PropositionVerdict::Undetermined(UndeterminedInfo {
+                                reason: reason_exact,
+                                partial_lower_bound: None,
+                                partial_upper_bound: ub_hint,
+                                detail: format!(
+                                    "exact composed length of {} at ply {} is undetermined",
+                                    a.to_usi(),
+                                    ply
+                                ),
+                            }),
+                        )
+                    };
+
+                equal_branch_judgments.push(BranchJudgment {
+                    ply,
+                    defender: true,
+                    alternative_usi: a.to_usi(),
+                    proposition: BranchProposition::DefenderAltEqualLength { chosen_total },
+                    verdict: eq_verdict,
+                    composed_length_bounds: eq_bounds,
+                    usage: branch_usage,
+                });
+                measurement_branch_judgments.push(BranchJudgment {
+                    ply,
+                    defender: true,
+                    alternative_usi: a.to_usi(),
+                    proposition: BranchProposition::DefenderAltExactComposedLength,
+                    verdict: exact_verdict,
+                    composed_length_bounds: eq_bounds,
+                    usage: branch_usage,
+                });
+            }
+
+            if saw_any_equal_present || saw_any_equal_undetermined || !all_mate {
+                all_defender_equal_length_absent = false;
+            }
+
+            // Record CheckItemJudgment for DefenderEqualLengthVariation (detection fact under R0).
+            let eq_item_verdict = if saw_any_equal_present {
+                PropositionVerdict::ConfirmedPresent {
+                    evidence: EvidenceRef {
+                        kind: EvidenceKind::ExactBranchMinMax,
+                        independently_verified: ply_equal_all_indep,
+                        artifact: EvidenceArtifact::DeciderSummary {
+                            ply: Some(ply),
+                            checked_count: equal_branch_judgments.len(),
+                            decider_mode: "equal_length_present".to_string(),
+                        },
+                        provenance: provenance.clone(),
+                    },
+                }
+            } else if saw_any_equal_undetermined {
+                PropositionVerdict::Undetermined(UndeterminedInfo {
+                    reason: UndeterminedReason::BoundaryOpen {
+                        lower_bound: None,
+                        upper_bound: Some(chosen_total),
+                        gap_detail: format!(
+                            "one or more defence branches at ply {ply} have open lower bounds"
+                        ),
+                    },
+                    partial_lower_bound: None,
+                    partial_upper_bound: Some(chosen_total),
+                    detail: format!("equal-length variation absence at ply {ply} is not closed"),
+                })
+            } else {
+                PropositionVerdict::ConfirmedAbsent {
+                    evidence: EvidenceRef {
+                        kind: if ply_equal_all_indep {
+                            EvidenceKind::SoundPruning
+                        } else {
+                            EvidenceKind::OperationalDeciderComplete
+                        },
+                        independently_verified: ply_equal_all_indep,
+                        artifact: EvidenceArtifact::DeciderSummary {
+                            ply: Some(ply),
+                            checked_count: equal_branch_judgments.len(),
+                            decider_mode: "equal_length_absent".to_string(),
+                        },
+                        provenance: provenance.clone(),
+                    },
+                }
+            };
+
+            check_items.push(CheckItemJudgment {
+                kind: CheckItemKind::DefenderEqualLengthVariation,
+                scope: CheckScope::Ply(ply),
+                // Under Issue #222 §5 R0, equal-length defender variations are a
+                // detection fact (not a completeness defect).
+                required_for_completeness: false,
+                detection: eq_item_verdict,
+                defect_verdict: None,
+                branch_judgments: equal_branch_judgments,
+            });
+
+            // Record CheckItemJudgment for BranchComposedLengthMeasurement (exact values for R-D1).
+            let all_meas_closed = measurement_branch_judgments
+                .iter()
+                .all(|b| !matches!(b.verdict, PropositionVerdict::Undetermined(_)));
+            let meas_verdict = if all_meas_closed {
+                PropositionVerdict::ConfirmedPresent {
+                    evidence: EvidenceRef {
+                        kind: EvidenceKind::ExactBranchMinMax,
+                        independently_verified: true,
+                        artifact: EvidenceArtifact::DeciderSummary {
+                            ply: Some(ply),
+                            checked_count: measurement_branch_judgments.len(),
+                            decider_mode: "exact_branch_measurement".to_string(),
+                        },
+                        provenance: provenance.clone(),
+                    },
+                }
+            } else {
+                PropositionVerdict::Undetermined(UndeterminedInfo {
+                    reason: if mode == AnalysisMode::Fast
+                        && fast_exact_policy == Some(FastExactBranchPolicy::Skip)
+                    {
+                        UndeterminedReason::EnumerationOmitted {
+                            omission_kind: OmissionKind::FastExactBranchSkipped,
+                        }
+                    } else {
+                        UndeterminedReason::BoundaryOpen {
+                            lower_bound: None,
+                            upper_bound: Some(chosen_total),
+                            gap_detail: format!(
+                                "not all branches at ply {ply} have closed exact composed length"
+                            ),
+                        }
+                    },
+                    partial_lower_bound: None,
+                    partial_upper_bound: Some(chosen_total),
+                    detail: format!("exact branch length measurement incomplete at ply {ply}"),
+                })
+            };
+            check_items.push(CheckItemJudgment {
+                kind: CheckItemKind::BranchComposedLengthMeasurement,
+                scope: CheckScope::Ply(ply),
+                required_for_completeness: false,
+                detection: meas_verdict,
+                defect_verdict: None,
+                branch_judgments: measurement_branch_judgments,
+            });
+
+            let mut detail = DefenceDetail {
+                ply,
+                chosen_total,
+                branches: detail_branches,
+                equal_length: if all_mate && !saw_any_equal_undetermined {
+                    Some(elv)
+                } else {
+                    None
+                },
+                futile_interpositions: futile_count,
+            };
+            if detail.branches.len() != alt_summary.alternatives {
+                detail.equal_length = None;
+            }
+            defences.push(detail.clone());
+            defence_by_ply.insert(ply, (detail, equal_pvs));
+        }
+    }
+
+    // --- Step 4a: MainlineSurplusHand ---
+    if report.line_valid {
+        let final_board = positions.last().expect("positions non-empty");
+        let has_surplus = final_board.hand(board.turn).iter().any(|&c| c > 0);
+        let surplus_item = if !has_surplus {
+            let ev = EvidenceRef {
+                kind: EvidenceKind::DeterministicEnumeration,
+                independently_verified: true,
+                artifact: EvidenceArtifact::DeciderSummary {
+                    ply: Some(line.len()),
+                    checked_count: 1,
+                    decider_mode: "empty_attacker_hand_at_mate".to_string(),
+                },
+                provenance: provenance.clone(),
+            };
+            CheckItemJudgment {
+                kind: CheckItemKind::MainlineSurplusHand,
+                scope: CheckScope::Work,
+                required_for_completeness: true,
+                detection: PropositionVerdict::ConfirmedAbsent {
+                    evidence: ev.clone(),
+                },
+                defect_verdict: Some(PropositionVerdict::ConfirmedAbsent { evidence: ev }),
+                branch_judgments: Vec::new(),
+            }
+        } else if attacker_all_unique_and_verified {
+            let ev = EvidenceRef {
+                kind: EvidenceKind::DeterministicEnumeration,
+                independently_verified: true,
+                artifact: EvidenceArtifact::Counterexample {
+                    defect: DefectKind::MainlineSurplusHand,
+                    ply: Some(line.len()),
+                    mv_usi: line.last().map(|m| m.to_usi()),
+                    witness_line_usi: Some(line_usi.clone()),
+                    composed_bound: Some(line.len()),
+                },
+                provenance: provenance.clone(),
+            };
+            CheckItemJudgment {
+                kind: CheckItemKind::MainlineSurplusHand,
+                scope: CheckScope::Work,
+                required_for_completeness: true,
+                detection: PropositionVerdict::ConfirmedPresent {
+                    evidence: ev.clone(),
+                },
+                defect_verdict: Some(PropositionVerdict::ConfirmedPresent { evidence: ev }),
+                branch_judgments: Vec::new(),
+            }
+        } else {
+            let info = UndeterminedInfo {
+                reason: UndeterminedReason::BoundaryOpen {
+                    lower_bound: None,
+                    upper_bound: Some(line.len()),
+                    gap_detail:
+                        "attacker hand non-empty at leaf but alternative lines not fully ruled out"
+                            .to_string(),
+                },
+                partial_lower_bound: None,
+                partial_upper_bound: Some(line.len()),
+                detail: "mainline surplus hand requires attacker uniqueness to confirm".to_string(),
+            };
+            CheckItemJudgment {
+                kind: CheckItemKind::MainlineSurplusHand,
+                scope: CheckScope::Work,
+                required_for_completeness: true,
+                detection: PropositionVerdict::Undetermined(info.clone()),
+                defect_verdict: Some(PropositionVerdict::Undetermined(info)),
+                branch_judgments: Vec::new(),
+            }
+        };
+        check_items.push(surplus_item);
+    }
+
+    // --- Step 4b: ConventionExtra policies ---
+    let var_len_item = match ruleset.variable_length_defence {
+        VariableLengthPolicy::Undetermined => {
+            let info = UndeterminedInfo {
+                reason: UndeterminedReason::ConventionPolicyUndetermined {
+                    policy_name: "variable_length_defence".to_string(),
+                },
+                partial_lower_bound: None,
+                partial_upper_bound: None,
+                detail: "ConventionRuleset::variable_length_defence is Undetermined".to_string(),
+            };
+            CheckItemJudgment {
+                kind: CheckItemKind::ConventionExtraVariableLength,
+                scope: CheckScope::Work,
+                required_for_completeness: true,
+                detection: PropositionVerdict::Undetermined(info.clone()),
+                defect_verdict: Some(PropositionVerdict::Undetermined(info)),
+                branch_judgments: Vec::new(),
+            }
+        }
+        VariableLengthPolicy::AllowedNote => {
+            let ev = EvidenceRef {
+                kind: EvidenceKind::DeterministicEnumeration,
+                independently_verified: true,
+                artifact: EvidenceArtifact::DeciderSummary {
+                    ply: None,
+                    checked_count: 0,
+                    decider_mode: "convention_allowed_note".to_string(),
+                },
+                provenance: provenance.clone(),
+            };
+            CheckItemJudgment {
+                kind: CheckItemKind::ConventionExtraVariableLength,
+                scope: CheckScope::Work,
+                required_for_completeness: false,
+                detection: PropositionVerdict::ConfirmedAbsent {
+                    evidence: ev.clone(),
+                },
+                defect_verdict: Some(PropositionVerdict::ConfirmedAbsent { evidence: ev }),
+                branch_judgments: Vec::new(),
+            }
+        }
+        VariableLengthPolicy::Defect => {
+            let any_def_defect = check_items.iter().any(|it| {
+                it.kind == CheckItemKind::DefenderCompleteness
+                    && matches!(
+                        it.defect_verdict,
+                        Some(PropositionVerdict::ConfirmedPresent { .. })
+                    )
+            });
+            let any_def_unk = check_items.iter().any(|it| {
+                it.kind == CheckItemKind::DefenderCompleteness
+                    && matches!(it.defect_verdict, Some(PropositionVerdict::Undetermined(_)))
+            });
+            if !report.line_valid || any_def_unk {
+                let info = UndeterminedInfo {
+                    reason: UndeterminedReason::BoundaryOpen {
+                        lower_bound: None,
+                        upper_bound: None,
+                        gap_detail: "variable-length defence depends on defender completeness"
+                            .to_string(),
+                    },
+                    partial_lower_bound: None,
+                    partial_upper_bound: None,
+                    detail: "variable-length defence status undetermined".to_string(),
+                };
+                CheckItemJudgment {
+                    kind: CheckItemKind::ConventionExtraVariableLength,
+                    scope: CheckScope::Work,
+                    required_for_completeness: true,
+                    detection: PropositionVerdict::Undetermined(info.clone()),
+                    defect_verdict: Some(PropositionVerdict::Undetermined(info)),
+                    branch_judgments: Vec::new(),
+                }
+            } else if any_def_defect {
+                let ev = EvidenceRef {
+                    kind: EvidenceKind::OperationalDeciderComplete,
+                    independently_verified: false,
+                    artifact: EvidenceArtifact::Counterexample {
+                        defect: DefectKind::ConventionViolation,
+                        ply: None,
+                        mv_usi: None,
+                        witness_line_usi: None,
+                        composed_bound: None,
+                    },
+                    provenance: provenance.clone(),
+                };
+                CheckItemJudgment {
+                    kind: CheckItemKind::ConventionExtraVariableLength,
+                    scope: CheckScope::Work,
+                    required_for_completeness: true,
+                    detection: PropositionVerdict::ConfirmedPresent {
+                        evidence: ev.clone(),
+                    },
+                    defect_verdict: Some(PropositionVerdict::ConfirmedPresent { evidence: ev }),
+                    branch_judgments: Vec::new(),
+                }
+            } else {
+                let all_def_indep = check_items
+                    .iter()
+                    .filter(|it| it.kind == CheckItemKind::DefenderCompleteness)
+                    .all(|it| {
+                        matches!(
+                            it.defect_verdict,
+                            Some(PropositionVerdict::ConfirmedAbsent { ref evidence })
+                                if evidence.independently_verified
+                        )
+                    });
+                let ev = EvidenceRef {
+                    kind: if all_def_indep {
+                        EvidenceKind::CoveringProofDag
+                    } else {
+                        EvidenceKind::OperationalDeciderComplete
+                    },
+                    independently_verified: all_def_indep,
+                    artifact: EvidenceArtifact::DeciderSummary {
+                        ply: None,
+                        checked_count: check_items.len(),
+                        decider_mode: "defender_completeness_covered".to_string(),
+                    },
+                    provenance: provenance.clone(),
+                };
+                CheckItemJudgment {
+                    kind: CheckItemKind::ConventionExtraVariableLength,
+                    scope: CheckScope::Work,
+                    required_for_completeness: true,
+                    detection: PropositionVerdict::ConfirmedAbsent {
+                        evidence: ev.clone(),
+                    },
+                    defect_verdict: Some(PropositionVerdict::ConfirmedAbsent { evidence: ev }),
+                    branch_judgments: Vec::new(),
+                }
+            }
+        }
+    };
+    check_items.push(var_len_item);
+
+    let surplus_extra_item = match ruleset.same_length_surplus_hand {
+        SameLengthSurplusPolicy::Undetermined => {
+            let info = UndeterminedInfo {
+                reason: UndeterminedReason::ConventionPolicyUndetermined {
+                    policy_name: "same_length_surplus_hand".to_string(),
+                },
+                partial_lower_bound: None,
+                partial_upper_bound: None,
+                detail: "ConventionRuleset::same_length_surplus_hand is Undetermined".to_string(),
+            };
+            CheckItemJudgment {
+                kind: CheckItemKind::ConventionExtraSameLengthSurplus,
+                scope: CheckScope::Work,
+                required_for_completeness: true,
+                detection: PropositionVerdict::Undetermined(info.clone()),
+                defect_verdict: Some(PropositionVerdict::Undetermined(info)),
+                branch_judgments: Vec::new(),
+            }
+        }
+        SameLengthSurplusPolicy::AllowedNote => {
+            let ev = EvidenceRef {
+                kind: EvidenceKind::DeterministicEnumeration,
+                independently_verified: true,
+                artifact: EvidenceArtifact::DeciderSummary {
+                    ply: None,
+                    checked_count: 0,
+                    decider_mode: "convention_allowed_note".to_string(),
+                },
+                provenance: provenance.clone(),
+            };
+            CheckItemJudgment {
+                kind: CheckItemKind::ConventionExtraSameLengthSurplus,
+                scope: CheckScope::Work,
+                required_for_completeness: false,
+                detection: PropositionVerdict::ConfirmedAbsent {
+                    evidence: ev.clone(),
+                },
+                defect_verdict: Some(PropositionVerdict::ConfirmedAbsent { evidence: ev }),
+                branch_judgments: Vec::new(),
+            }
+        }
+        SameLengthSurplusPolicy::Defect => {
+            if all_defender_equal_length_absent {
+                let all_eq_indep = check_items
+                    .iter()
+                    .filter(|it| it.kind == CheckItemKind::DefenderEqualLengthVariation)
+                    .all(|it| {
+                        matches!(
+                            it.detection,
+                            PropositionVerdict::ConfirmedAbsent { ref evidence }
+                                if evidence.independently_verified
+                        )
+                    });
+                let ev = EvidenceRef {
+                    kind: if all_eq_indep {
+                        EvidenceKind::SoundPruning
+                    } else {
+                        EvidenceKind::OperationalDeciderComplete
+                    },
+                    independently_verified: all_eq_indep,
+                    artifact: EvidenceArtifact::DeciderSummary {
+                        ply: None,
+                        checked_count: 1,
+                        decider_mode: "no_equal_length_variations".to_string(),
+                    },
+                    provenance: provenance.clone(),
+                };
+                CheckItemJudgment {
+                    kind: CheckItemKind::ConventionExtraSameLengthSurplus,
+                    scope: CheckScope::Work,
+                    required_for_completeness: true,
+                    detection: PropositionVerdict::ConfirmedAbsent {
+                        evidence: ev.clone(),
+                    },
+                    defect_verdict: Some(PropositionVerdict::ConfirmedAbsent { evidence: ev }),
+                    branch_judgments: Vec::new(),
+                }
+            } else {
+                let info = UndeterminedInfo {
+                    reason: UndeterminedReason::BoundaryOpen {
+                        lower_bound: None,
+                        upper_bound: None,
+                        gap_detail:
+                            "same-length surplus hand requires dedicated variation-hand checker"
+                                .to_string(),
+                    },
+                    partial_lower_bound: None,
+                    partial_upper_bound: None,
+                    detail: "same-length alternative surplus hand is unchecked".to_string(),
+                };
+                CheckItemJudgment {
+                    kind: CheckItemKind::ConventionExtraSameLengthSurplus,
+                    scope: CheckScope::Work,
+                    required_for_completeness: true,
+                    detection: PropositionVerdict::Undetermined(info.clone()),
+                    defect_verdict: Some(PropositionVerdict::Undetermined(info)),
+                    branch_judgments: Vec::new(),
+                }
+            }
+        }
+    };
+    check_items.push(surplus_extra_item);
+
+    // --- Populate fact/interpretation/causal claims on plies ---
+    let (verified_claims, candidate_claims) = if report.line_valid {
+        populate_ply_analysis_and_claims(
+            board,
+            line,
+            &positions,
+            &scans,
+            board.turn,
+            line.len(),
+            &inter_class,
+            &interpositions,
+            &defence_by_ply,
+            report.outcome == SakuiOutcome::Complete,
+            &mut v1_record.plies,
+            &mut v1_record.causal_claims,
+        )
+    } else {
+        (0, 0)
+    };
+    if report.line_valid {
+        v1_record.structure = crate::structure::try_analyze_structure(board, line);
+    }
+
+    // --- Step 5: Centralized completeness aggregation ---
+    total_usage.elapsed_ms = started.elapsed().as_millis() as u64;
+    let agg = aggregate_work_completeness(
+        RecordedAnalysisMode::from(mode),
+        &check_items,
+        &extra_undetermined,
+    );
+    let cache_telemetry = proof_cache.as_ref().map(|pc| pc.stats).unwrap_or_default();
+
+    let record = AnalysisRecordV2 {
+        schema_version: ANALYSIS_SCHEMA_VERSION_V2,
+        work_id: work_id.to_string(),
+        tool_commit: v1_record.tool_commit,
+        analysis_mode: RecordedAnalysisMode::from(mode),
+        ruleset: *ruleset,
+        line: v1_record.line,
+        outcome: report.outcome,
+        completeness: agg.completeness,
+        completeness_claimable: agg.completeness_claimable,
+        display_label: agg.display_label,
+        defects: agg.defects,
+        check_items,
+        undetermined: agg.undetermined,
+        undetermined_summary: agg.undetermined_summary,
+        omitted_enumerations: agg.omitted_enumerations,
+        budget_usage: total_usage,
+        cache_telemetry,
+        plies: v1_record.plies,
+        causal_claims: v1_record.causal_claims,
+        structure: v1_record.structure,
+        counterfactuals: Vec::new(),
+        legacy_outcome: None,
+    };
 
     let details = GenDetails {
         scans,
@@ -1455,5 +3533,111 @@ pub fn generate_record(
         verified_claims,
         candidate_claims,
     };
-    (record, details)
+    AnalysisRunResult { record, details }
+}
+
+/// Attempt to build an independently verifiable [`SoundPruningProof`] for a
+/// defence alternative `alt` in `Rigorous` mode.
+fn try_sound_pruning_for_defence_branch(
+    attacker_pos: &Board,
+    def_pos: &Board,
+    atk_mv: Move,
+    alt: Move,
+    chosen_total: usize,
+    node_limit: u64,
+) -> Option<(SoundPruningProof, Option<crate::proof::ProofDag>)> {
+    let child = def_pos.apply(alt);
+    let attacker = attacker_pos.turn;
+
+    // 1) Floor = 1 (futile interposition whose immediate capture mates in 1)
+    //    or Floor = 2 (immediate 1-move checkmate from child).
+    for c in checking_moves(&child) {
+        let full = [atk_mv, alt, c];
+        if verify_line_modulo(attacker_pos, &full) {
+            let composed = filter_pv(attacker_pos, &full).0.len().saturating_sub(1);
+            if composed == 1 || (composed == 2 && chosen_total >= 2) {
+                return Some((
+                    SoundPruningProof::FloorAttained {
+                        floor: composed,
+                        witness_line_usi: vec![alt.to_usi(), c.to_usi()],
+                    },
+                    None,
+                ));
+            }
+        }
+    }
+
+    // 2) Verified covering ProofDag with `1 + proven_bound_strict < chosen_total`.
+    if chosen_total > 2 {
+        let max_child_plies = chosen_total - 2;
+        let dag_budget = node_limit.clamp(1_000, 50_000);
+        let mut ctl = Control::new(None, None, Some(dag_budget));
+        let built = build_proof_dag_for_with_control(&child, attacker, max_child_plies, &mut ctl);
+        if let Some(dag) = built.dag {
+            let mut vctl = Control::unlimited();
+            if let Ok(Some(vp)) = verify_proof_dag_covering(&child, &dag, attacker, &mut vctl) {
+                if 1 + vp.upper_bound < chosen_total {
+                    let dag_nodes = dag.len();
+                    let proof = SoundPruningProof::UpperBoundStrictlyBelowTarget {
+                        target_total: chosen_total,
+                        proven_bound_strict: vp.upper_bound,
+                        proof_dag_nodes: dag_nodes,
+                        proof_dag_cert_id: format!(
+                            "proof_dag:{}:{}",
+                            atk_mv.to_usi(),
+                            alt.to_usi()
+                        ),
+                    };
+                    return Some((proof, Some(dag)));
+                }
+            }
+        }
+    }
+
+    // 3) Futile interposition whose immediate capture has a verified modulo
+    //    continuation strictly shorter or collapsing to <= chosen_total.
+    if is_interposition(def_pos, alt) {
+        for cap in checking_moves(&child) {
+            if cap.from.is_none() || cap.to != alt.to {
+                continue;
+            }
+            let after_cap = child.apply(cap);
+            let mut ctl = Control::new(None, None, Some(node_limit.min(100_000)));
+            let built = build_proof_dag_for_with_control(
+                &after_cap,
+                attacker,
+                chosen_total.saturating_sub(2),
+                &mut ctl,
+            );
+            if let Some(dag) = built.dag {
+                let mut vctl = Control::unlimited();
+                if let Ok(Some(vp)) =
+                    verify_proof_dag_covering(&after_cap, &dag, attacker, &mut vctl)
+                {
+                    let mut cont = vec![cap];
+                    cont.extend_from_slice(&vp.pv);
+                    let mut shortened = vec![atk_mv];
+                    shortened.extend_from_slice(&cont);
+                    if verify_line_modulo(attacker_pos, &shortened) {
+                        let composed = filter_pv(attacker_pos, &shortened)
+                            .0
+                            .len()
+                            .saturating_sub(1);
+                        if composed < chosen_total {
+                            return Some((
+                                SoundPruningProof::FutileInterpositionDominated {
+                                    capture_move_usi: cap.to_usi(),
+                                    witness_line_usi: cont.iter().map(|m| m.to_usi()).collect(),
+                                    shortened_composed_plies: composed,
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
