@@ -18,7 +18,7 @@ use crate::analysis::{
 };
 use crate::board::{Board, Move};
 use crate::control::Control;
-use crate::convention::ConventionRuleset;
+use crate::convention::{ConventionRuleset, SameLengthSurplusPolicy, VariableLengthPolicy};
 use crate::movegen::checking_moves;
 use crate::mudaai::{filter_pv, is_interposition, verify_line_modulo_controlled};
 use crate::proof::{verify_proof_dag_covering, ExactBoardKey, ProofDag};
@@ -937,6 +937,99 @@ pub fn evidence_satisfies_completeness_gate(evidence: &EvidenceRef) -> bool {
     evidence.independently_verified && evidence.kind != EvidenceKind::OperationalDeciderComplete
 }
 
+/// Aggregate child branch/item evidences into a parent [`EvidenceRef`] strictly
+/// through [`evidence_satisfies_completeness_gate`].
+///
+/// If every child evidence satisfies the D4 gate, returns an independently
+/// verified parent `EvidenceRef` with `verified_kind`; otherwise downgrades to
+/// `EvidenceKind::OperationalDeciderComplete` with `independently_verified: false`
+/// so operational-only child evidence can never be promoted to a gate-passing
+/// parent evidence.
+pub fn aggregate_child_evidences_for_parent<'a, I>(
+    child_evidences: I,
+    verified_kind: EvidenceKind,
+    artifact: EvidenceArtifact,
+    provenance: ProvenanceStamp,
+) -> EvidenceRef
+where
+    I: IntoIterator<Item = &'a EvidenceRef>,
+{
+    let all_pass_gate = child_evidences
+        .into_iter()
+        .all(evidence_satisfies_completeness_gate);
+    EvidenceRef {
+        kind: if all_pass_gate {
+            verified_kind
+        } else {
+            EvidenceKind::OperationalDeciderComplete
+        },
+        independently_verified: all_pass_gate,
+        artifact,
+        provenance,
+    }
+}
+
+/// Enumerate the mandatory `(CheckItemKind, CheckScope)` slots required to
+/// claim `ProvenComplete` for a composed line of length `line_len` under
+/// `ruleset`.
+pub fn required_completeness_checks(
+    line_len: usize,
+    ruleset: &ConventionRuleset,
+) -> Vec<(CheckItemKind, CheckScope)> {
+    let mut req = Vec::with_capacity(line_len + 5);
+    req.push((CheckItemKind::ValidInit, CheckScope::Work));
+    req.push((CheckItemKind::ComposedLineValidity, CheckScope::Work));
+    req.push((CheckItemKind::MainlineSurplusHand, CheckScope::Work));
+    for ply in 1..=line_len {
+        let kind = if ply % 2 == 1 {
+            CheckItemKind::AttackerUniqueness
+        } else {
+            CheckItemKind::DefenderCompleteness
+        };
+        req.push((kind, CheckScope::Ply(ply)));
+    }
+    if ruleset.variable_length_defence != VariableLengthPolicy::AllowedNote {
+        req.push((
+            CheckItemKind::ConventionExtraVariableLength,
+            CheckScope::Work,
+        ));
+    }
+    if ruleset.same_length_surplus_hand != SameLengthSurplusPolicy::AllowedNote {
+        req.push((
+            CheckItemKind::ConventionExtraSameLengthSurplus,
+            CheckScope::Work,
+        ));
+    }
+    req
+}
+
+fn baseline_required_completeness_checks(
+    check_items: &[CheckItemJudgment],
+) -> Vec<(CheckItemKind, CheckScope)> {
+    let max_ply = check_items
+        .iter()
+        .filter_map(|it| match it.scope {
+            CheckScope::Ply(p) => Some(p),
+            CheckScope::Work => None,
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut req = Vec::with_capacity(max_ply + 3);
+    req.push((CheckItemKind::ValidInit, CheckScope::Work));
+    req.push((CheckItemKind::ComposedLineValidity, CheckScope::Work));
+    req.push((CheckItemKind::MainlineSurplusHand, CheckScope::Work));
+    for ply in 1..=max_ply {
+        let kind = if ply % 2 == 1 {
+            CheckItemKind::AttackerUniqueness
+        } else {
+            CheckItemKind::DefenderCompleteness
+        };
+        req.push((kind, CheckScope::Ply(ply)));
+    }
+    req
+}
+
 fn defect_kind_for_check_item(kind: CheckItemKind, evidence: &EvidenceRef) -> DefectKind {
     if let EvidenceArtifact::Counterexample { defect, .. } = &evidence.artifact {
         return *defect;
@@ -968,10 +1061,34 @@ fn scope_ply(scope: CheckScope) -> Option<usize> {
 /// 2. `Fast` mode => NEVER `ProvenComplete` and NEVER `completeness_claimable`.
 /// 3. `LegacyUnknown` => NEVER `ProvenComplete` and NEVER `completeness_claimable`.
 /// 4. `Rigorous` => `ProvenComplete` (`completeness_claimable = true`) ONLY when
-///    zero required defects and zero blocking undetermined items (including D4
+///    all mandatory check items are present with `required_for_completeness = true`,
+///    zero required defects, and zero blocking undetermined items (including D4
 ///    gate checks via [`evidence_satisfies_completeness_gate`]).
 pub fn aggregate_work_completeness(
     mode: RecordedAnalysisMode,
+    check_items: &[CheckItemJudgment],
+    extra_undetermined: &[StructuredUndecidedItem],
+) -> CompletenessAggregation {
+    let required = baseline_required_completeness_checks(check_items);
+    aggregate_work_completeness_with_required(mode, &required, check_items, extra_undetermined)
+}
+
+/// Work-aware completeness aggregation that verifies the exact mandatory check
+/// set for `line_len` and `ruleset` (see [`required_completeness_checks`]).
+pub fn aggregate_work_completeness_for_work(
+    mode: RecordedAnalysisMode,
+    line_len: usize,
+    ruleset: &ConventionRuleset,
+    check_items: &[CheckItemJudgment],
+    extra_undetermined: &[StructuredUndecidedItem],
+) -> CompletenessAggregation {
+    let required = required_completeness_checks(line_len, ruleset);
+    aggregate_work_completeness_with_required(mode, &required, check_items, extra_undetermined)
+}
+
+fn aggregate_work_completeness_with_required(
+    mode: RecordedAnalysisMode,
+    required_slots: &[(CheckItemKind, CheckScope)],
     check_items: &[CheckItemJudgment],
     extra_undetermined: &[StructuredUndecidedItem],
 ) -> CompletenessAggregation {
@@ -1136,6 +1253,47 @@ pub fn aggregate_work_completeness(
         }
     }
 
+    if mode == RecordedAnalysisMode::Rigorous {
+        if required_slots.is_empty() {
+            undetermined.push(StructuredUndecidedItem {
+                ply: None,
+                alternative_usi: None,
+                scope: "missing_required_check:empty_required_set".to_string(),
+                reason: UndeterminedReason::SearchIncomplete {
+                    cause: SearchIncompleteCause::SolverReturnedUnknown,
+                },
+                partial_lower_bound: None,
+                partial_upper_bound: None,
+                detail: "no required completeness checks were defined".to_string(),
+                blocks_completeness: true,
+            });
+        } else {
+            for &(req_kind, req_scope) in required_slots {
+                let present = check_items.iter().any(|it| {
+                    it.kind == req_kind && it.scope == req_scope && it.required_for_completeness
+                });
+                if !present {
+                    undetermined.push(StructuredUndecidedItem {
+                        ply: scope_ply(req_scope),
+                        alternative_usi: None,
+                        scope: format!("missing_required_check:{}", req_kind.as_str()),
+                        reason: UndeterminedReason::SearchIncomplete {
+                            cause: SearchIncompleteCause::SolverReturnedUnknown,
+                        },
+                        partial_lower_bound: None,
+                        partial_upper_bound: None,
+                        detail: format!(
+                            "required completeness check {} ({:?}) is missing",
+                            req_kind.as_str(),
+                            req_scope
+                        ),
+                        blocks_completeness: true,
+                    });
+                }
+            }
+        }
+    }
+
     let undetermined_summary = UndeterminedSummary::from_items(&undetermined);
     let omitted_enumerations = OmissionSummary::from_entries(omitted_entries);
 
@@ -1204,12 +1362,13 @@ pub fn aggregate_work_completeness(
     }
 }
 
-/// D3 gate: only `Rigorous` records whose completeness is `ProvenComplete` and
-/// claimable count toward L6 complete metrics.
+/// D3 gate: only validated `Rigorous` records whose completeness is
+/// `ProvenComplete` and claimable count toward L6 complete metrics.
 pub fn is_l6_complete_record(record: &AnalysisRecordV2) -> bool {
     record.analysis_mode == RecordedAnalysisMode::Rigorous
         && record.completeness == CompletenessVerdict::ProvenComplete
         && record.completeness_claimable
+        && record.validate().is_ok()
 }
 
 // ============================================================================
@@ -1347,7 +1506,7 @@ impl ProofCache {
     }
 
     fn evidence_usable(&mut self, ev: &EvidenceRef, current_commit: &str) -> bool {
-        if ev.independently_verified {
+        if evidence_satisfies_completeness_gate(ev) {
             return true;
         }
         if ev.provenance.tool_commit == current_commit {
@@ -1906,8 +2065,12 @@ impl AnalysisRecordV2 {
                 ));
             }
         }
-        if self.undetermined_summary.total != self.undetermined.len() {
-            return Err("undetermined_summary.total != undetermined.len()".to_string());
+        let expected_summary = UndeterminedSummary::from_items(&self.undetermined);
+        if self.undetermined_summary != expected_summary {
+            return Err(format!(
+                "undetermined_summary ({:?}) does not match recomputed summary ({:?})",
+                self.undetermined_summary, expected_summary
+            ));
         }
         if self.omitted_enumerations.any_omitted != (self.omitted_enumerations.count > 0) {
             return Err("omitted_enumerations.any_omitted inconsistent with count".to_string());
@@ -1964,8 +2127,33 @@ impl AnalysisRecordV2 {
                 if !self.defects.is_empty() {
                     return Err("ProvenComplete must have empty defects".to_string());
                 }
-                if self.undetermined_summary.blocking_total > 0 {
-                    return Err("ProvenComplete must have blocking_total == 0".to_string());
+                if expected_summary.blocking_total > 0
+                    || self.undetermined.iter().any(|u| u.blocks_completeness)
+                {
+                    return Err(
+                        "ProvenComplete must have zero blocking undetermined items".to_string()
+                    );
+                }
+                let required_slots = required_completeness_checks(self.line.len(), &self.ruleset);
+                for (req_kind, req_scope) in required_slots {
+                    let mut found_required = false;
+                    for (idx, item) in self.check_items.iter().enumerate() {
+                        if item.kind == req_kind && item.scope == req_scope {
+                            if !item.required_for_completeness {
+                                return Err(format!(
+                                    "ProvenComplete requires check_items[{idx}] ({:?}, {:?}) to have required_for_completeness=true",
+                                    req_kind, req_scope
+                                ));
+                            }
+                            found_required = true;
+                        }
+                    }
+                    if !found_required {
+                        return Err(format!(
+                            "ProvenComplete is missing required check ({:?}, {:?})",
+                            req_kind, req_scope
+                        ));
+                    }
                 }
                 for (idx, item) in self.check_items.iter().enumerate() {
                     if !item.required_for_completeness {
@@ -1982,6 +2170,25 @@ impl AnalysisRecordV2 {
                         return Err(format!(
                             "ProvenComplete check_items[{idx}] fails completeness gate"
                         ));
+                    }
+                    for (bidx, bj) in item.branch_judgments.iter().enumerate() {
+                        if matches!(
+                            bj.proposition,
+                            BranchProposition::AttackerAltMatesWithin { .. }
+                                | BranchProposition::DefenderAltExceedsOrEscapes { .. }
+                        ) {
+                            let PropositionVerdict::ConfirmedAbsent { evidence: bev } = &bj.verdict
+                            else {
+                                return Err(format!(
+                                    "ProvenComplete requires check_items[{idx}].branch_judgments[{bidx}] to be ConfirmedAbsent"
+                                ));
+                            };
+                            if !evidence_satisfies_completeness_gate(bev) {
+                                return Err(format!(
+                                    "ProvenComplete check_items[{idx}].branch_judgments[{bidx}] fails completeness gate"
+                                ));
+                            }
+                        }
                     }
                 }
             }

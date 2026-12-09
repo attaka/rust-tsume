@@ -53,14 +53,14 @@ use crate::analysis::{
     AnalysisRecord, BackingKind, CausalClaim, Interpretation, UndecidedItem, VariationLine,
 };
 use crate::analysis_mode::{
-    aggregate_work_completeness, verify_sound_pruning_proof, AnalysisMode, AnalysisRecordV2,
-    BranchJudgment, BranchProposition, BudgetResource, BudgetUsage, CacheAssumptions,
-    CacheBoardKey, CheckItemJudgment, CheckItemKind, CheckScope, ComposedLengthBounds, DefectKind,
-    EvidenceArtifact, EvidenceKind, EvidenceRef, FastAnalysisConfig, FastExactBranchPolicy,
-    FastSessionCache, ModeConfig, OmissionKind, ProofCache, ProofCacheKey, ProofCacheProposition,
-    PropositionVerdict, ProvenanceStamp, RecordedAnalysisMode, RigorousAnalysisConfig,
-    SearchIncompleteCause, SoundPruningProof, StructuredUndecidedItem, UndeterminedInfo,
-    UndeterminedReason, ANALYSIS_SCHEMA_VERSION_V2,
+    aggregate_child_evidences_for_parent, aggregate_work_completeness_for_work,
+    verify_sound_pruning_proof, AnalysisMode, AnalysisRecordV2, BranchJudgment, BranchProposition,
+    BudgetResource, BudgetUsage, CacheAssumptions, CacheBoardKey, CheckItemJudgment, CheckItemKind,
+    CheckScope, ComposedLengthBounds, DefectKind, EvidenceArtifact, EvidenceKind, EvidenceRef,
+    FastAnalysisConfig, FastExactBranchPolicy, FastSessionCache, ModeConfig, OmissionKind,
+    ProofCache, ProofCacheKey, ProofCacheProposition, PropositionVerdict, ProvenanceStamp,
+    RecordedAnalysisMode, RigorousAnalysisConfig, SearchIncompleteCause, SoundPruningProof,
+    StructuredUndecidedItem, UndeterminedInfo, UndeterminedReason, ANALYSIS_SCHEMA_VERSION_V2,
 };
 use crate::board::{file_of, rank_of, sq_to_usi, Board, Move, Square};
 use crate::control::Control;
@@ -1835,7 +1835,6 @@ fn analyze_composed_line_impl(
             let decider_pool = ply_rec.map_or(0, |r| r.decider_pool);
 
             let mut branch_judgments = Vec::with_capacity(dply.alts.len());
-            let mut all_cert_verified = true;
             let mut defect_alt: Option<(Move, EvidenceRef)> = None;
             let mut first_unknown_info: Option<UndeterminedInfo> = None;
 
@@ -1960,9 +1959,6 @@ fn analyze_composed_line_impl(
                     Verdict::Yes => {
                         if dply.defender {
                             let ev = make_ev(false);
-                            if !ev.independently_verified {
-                                all_cert_verified = false;
-                            }
                             PropositionVerdict::ConfirmedAbsent { evidence: ev }
                         } else {
                             let ev = make_ev(true);
@@ -1981,14 +1977,10 @@ fn analyze_composed_line_impl(
                             PropositionVerdict::ConfirmedPresent { evidence: ev }
                         } else {
                             let ev = make_ev(false);
-                            if !ev.independently_verified {
-                                all_cert_verified = false;
-                            }
                             PropositionVerdict::ConfirmedAbsent { evidence: ev }
                         }
                     }
                     Verdict::Unknown => {
-                        all_cert_verified = false;
                         let reason = if alt.omitted {
                             UndeterminedReason::EnumerationOmitted {
                                 omission_kind: OmissionKind::StoppedAfterProvenDefect,
@@ -2066,24 +2058,22 @@ fn analyze_composed_line_impl(
                 };
                 PropositionVerdict::ConfirmedAbsent { evidence: ev }
             } else {
-                let ev = EvidenceRef {
-                    kind: if all_cert_verified {
-                        if dply.defender {
-                            EvidenceKind::CoveringProofDag
-                        } else {
-                            EvidenceKind::UnboundedDisproofCert
-                        }
+                let ev = aggregate_child_evidences_for_parent(
+                    branch_judgments
+                        .iter()
+                        .filter_map(|bj| bj.verdict.evidence()),
+                    if dply.defender {
+                        EvidenceKind::CoveringProofDag
                     } else {
-                        EvidenceKind::OperationalDeciderComplete
+                        EvidenceKind::UnboundedDisproofCert
                     },
-                    independently_verified: all_cert_verified,
-                    artifact: EvidenceArtifact::DeciderSummary {
+                    EvidenceArtifact::DeciderSummary {
                         ply: Some(ply),
                         checked_count: dply.alts.len(),
                         decider_mode: alt_plan.cascade.mode.as_str().to_string(),
                     },
-                    provenance: provenance.clone(),
-                };
+                    provenance.clone(),
+                );
                 PropositionVerdict::ConfirmedAbsent { evidence: ev }
             };
 
@@ -2165,7 +2155,6 @@ fn analyze_composed_line_impl(
             let mut measurement_branch_judgments: Vec<BranchJudgment> = Vec::new();
             let mut saw_any_equal_present = false;
             let mut saw_any_equal_undetermined = false;
-            let mut ply_equal_all_indep = true;
 
             for a in real.iter().chain(inters.iter()) {
                 if *a == chosen {
@@ -2234,9 +2223,6 @@ fn analyze_composed_line_impl(
                             evidence: ev.clone(),
                         }
                     } else {
-                        if !ev.independently_verified {
-                            ply_equal_all_indep = false;
-                        }
                         PropositionVerdict::ConfirmedAbsent {
                             evidence: ev.clone(),
                         }
@@ -2851,7 +2837,6 @@ fn analyze_composed_line_impl(
                         });
 
                         let eq_v = if is_futile || effective_ub < chosen_total {
-                            ply_equal_all_indep = false;
                             PropositionVerdict::ConfirmedAbsent {
                                 evidence: EvidenceRef {
                                     kind: EvidenceKind::OperationalDeciderComplete,
@@ -2866,7 +2851,6 @@ fn analyze_composed_line_impl(
                             }
                         } else {
                             saw_any_equal_undetermined = true;
-                            ply_equal_all_indep = false;
                             PropositionVerdict::Undetermined(UndeterminedInfo {
                                 reason: UndeterminedReason::BoundaryOpen {
                                     lower_bound: None,
@@ -2951,7 +2935,6 @@ fn analyze_composed_line_impl(
                             is_futile_interposition: false,
                         });
                         saw_any_equal_undetermined = true;
-                        ply_equal_all_indep = false;
                         let ub_hint = match decider_verdict {
                             Some(Verdict::Yes) => Some(chosen_total),
                             _ => None,
@@ -3033,18 +3016,19 @@ fn analyze_composed_line_impl(
 
             // Record CheckItemJudgment for DefenderEqualLengthVariation (detection fact under R0).
             let eq_item_verdict = if saw_any_equal_present {
-                PropositionVerdict::ConfirmedPresent {
-                    evidence: EvidenceRef {
-                        kind: EvidenceKind::ExactBranchMinMax,
-                        independently_verified: ply_equal_all_indep,
-                        artifact: EvidenceArtifact::DeciderSummary {
-                            ply: Some(ply),
-                            checked_count: equal_branch_judgments.len(),
-                            decider_mode: "equal_length_present".to_string(),
-                        },
-                        provenance: provenance.clone(),
+                let ev = aggregate_child_evidences_for_parent(
+                    equal_branch_judgments
+                        .iter()
+                        .filter_map(|bj| bj.verdict.evidence()),
+                    EvidenceKind::ExactBranchMinMax,
+                    EvidenceArtifact::DeciderSummary {
+                        ply: Some(ply),
+                        checked_count: equal_branch_judgments.len(),
+                        decider_mode: "equal_length_present".to_string(),
                     },
-                }
+                    provenance.clone(),
+                );
+                PropositionVerdict::ConfirmedPresent { evidence: ev }
             } else if saw_any_equal_undetermined {
                 PropositionVerdict::Undetermined(UndeterminedInfo {
                     reason: UndeterminedReason::BoundaryOpen {
@@ -3059,22 +3043,19 @@ fn analyze_composed_line_impl(
                     detail: format!("equal-length variation absence at ply {ply} is not closed"),
                 })
             } else {
-                PropositionVerdict::ConfirmedAbsent {
-                    evidence: EvidenceRef {
-                        kind: if ply_equal_all_indep {
-                            EvidenceKind::SoundPruning
-                        } else {
-                            EvidenceKind::OperationalDeciderComplete
-                        },
-                        independently_verified: ply_equal_all_indep,
-                        artifact: EvidenceArtifact::DeciderSummary {
-                            ply: Some(ply),
-                            checked_count: equal_branch_judgments.len(),
-                            decider_mode: "equal_length_absent".to_string(),
-                        },
-                        provenance: provenance.clone(),
+                let ev = aggregate_child_evidences_for_parent(
+                    equal_branch_judgments
+                        .iter()
+                        .filter_map(|bj| bj.verdict.evidence()),
+                    EvidenceKind::SoundPruning,
+                    EvidenceArtifact::DeciderSummary {
+                        ply: Some(ply),
+                        checked_count: equal_branch_judgments.len(),
+                        decider_mode: "equal_length_absent".to_string(),
                     },
-                }
+                    provenance.clone(),
+                );
+                PropositionVerdict::ConfirmedAbsent { evidence: ev }
             };
 
             check_items.push(CheckItemJudgment {
@@ -3326,30 +3307,24 @@ fn analyze_composed_line_impl(
                     branch_judgments: Vec::new(),
                 }
             } else {
-                let all_def_indep = check_items
+                let def_evidences: Vec<&EvidenceRef> = check_items
                     .iter()
                     .filter(|it| it.kind == CheckItemKind::DefenderCompleteness)
-                    .all(|it| {
-                        matches!(
-                            it.defect_verdict,
-                            Some(PropositionVerdict::ConfirmedAbsent { ref evidence })
-                                if evidence.independently_verified
-                        )
-                    });
-                let ev = EvidenceRef {
-                    kind: if all_def_indep {
-                        EvidenceKind::CoveringProofDag
-                    } else {
-                        EvidenceKind::OperationalDeciderComplete
-                    },
-                    independently_verified: all_def_indep,
-                    artifact: EvidenceArtifact::DeciderSummary {
+                    .filter_map(|it| match &it.defect_verdict {
+                        Some(PropositionVerdict::ConfirmedAbsent { evidence }) => Some(evidence),
+                        _ => None,
+                    })
+                    .collect();
+                let ev = aggregate_child_evidences_for_parent(
+                    def_evidences,
+                    EvidenceKind::CoveringProofDag,
+                    EvidenceArtifact::DeciderSummary {
                         ply: None,
                         checked_count: check_items.len(),
                         decider_mode: "defender_completeness_covered".to_string(),
                     },
-                    provenance: provenance.clone(),
-                };
+                    provenance.clone(),
+                );
                 CheckItemJudgment {
                     kind: CheckItemKind::ConventionExtraVariableLength,
                     scope: CheckScope::Work,
@@ -3408,30 +3383,24 @@ fn analyze_composed_line_impl(
         }
         SameLengthSurplusPolicy::Defect => {
             if all_defender_equal_length_absent {
-                let all_eq_indep = check_items
+                let eq_evidences: Vec<&EvidenceRef> = check_items
                     .iter()
                     .filter(|it| it.kind == CheckItemKind::DefenderEqualLengthVariation)
-                    .all(|it| {
-                        matches!(
-                            it.detection,
-                            PropositionVerdict::ConfirmedAbsent { ref evidence }
-                                if evidence.independently_verified
-                        )
-                    });
-                let ev = EvidenceRef {
-                    kind: if all_eq_indep {
-                        EvidenceKind::SoundPruning
-                    } else {
-                        EvidenceKind::OperationalDeciderComplete
-                    },
-                    independently_verified: all_eq_indep,
-                    artifact: EvidenceArtifact::DeciderSummary {
+                    .filter_map(|it| match &it.detection {
+                        PropositionVerdict::ConfirmedAbsent { evidence } => Some(evidence),
+                        _ => None,
+                    })
+                    .collect();
+                let ev = aggregate_child_evidences_for_parent(
+                    eq_evidences,
+                    EvidenceKind::SoundPruning,
+                    EvidenceArtifact::DeciderSummary {
                         ply: None,
                         checked_count: 1,
                         decider_mode: "no_equal_length_variations".to_string(),
                     },
-                    provenance: provenance.clone(),
-                };
+                    provenance.clone(),
+                );
                 CheckItemJudgment {
                     kind: CheckItemKind::ConventionExtraSameLengthSurplus,
                     scope: CheckScope::Work,
@@ -3493,8 +3462,10 @@ fn analyze_composed_line_impl(
 
     // --- Step 5: Centralized completeness aggregation ---
     total_usage.elapsed_ms = started.elapsed().as_millis() as u64;
-    let agg = aggregate_work_completeness(
+    let agg = aggregate_work_completeness_for_work(
         RecordedAnalysisMode::from(mode),
+        line.len(),
+        ruleset,
         &check_items,
         &extra_undetermined,
     );

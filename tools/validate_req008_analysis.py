@@ -262,9 +262,38 @@ def check_record_v2(rec):
             if not isinstance(u.get("blocks_completeness"), bool):
                 errs.append(f"{where}.blocks_completeness must be boolean")
 
+    expected_us = {
+        "total": len(und),
+        "blocking_total": 0,
+        "budget_exhausted": 0,
+        "time_limit_reached": 0,
+        "enumeration_omitted": 0,
+        "search_incomplete": 0,
+        "boundary_open": 0,
+        "independent_verification_pending": 0,
+        "convention_policy_undetermined": 0,
+        "legacy_metadata_missing": 0,
+    }
+    for u in und:
+        if not isinstance(u, dict):
+            continue
+        if u.get("blocks_completeness") is True:
+            expected_us["blocking_total"] += 1
+        r = u.get("reason")
+        if isinstance(r, dict) and r.get("kind") in REASON_KINDS_V2:
+            expected_us[r["kind"]] += 1
+
     us = rec["undetermined_summary"]
-    if not isinstance(us, dict) or us.get("total") != len(und):
-        errs.append("undetermined_summary.total must equal len(undetermined)")
+    if not isinstance(us, dict):
+        errs.append("undetermined_summary must be an object")
+    else:
+        for key, expected_val in expected_us.items():
+            actual_val = us.get(key)
+            if not is_int(actual_val) or actual_val != expected_val:
+                errs.append(
+                    f"undetermined_summary.{key} ({actual_val!r}) does not match "
+                    f"recomputed value ({expected_val})"
+                )
     oe = rec["omitted_enumerations"]
     if not isinstance(oe, dict) or not isinstance(oe.get("any_omitted"), bool):
         errs.append("omitted_enumerations.any_omitted must be boolean")
@@ -301,8 +330,50 @@ def check_record_v2(rec):
     if comp == "proven_complete":
         if mode != "rigorous" or not claimable or defects:
             errs.append("proven_complete requires rigorous mode, claimable=True, defects=[]")
-        if isinstance(us, dict) and us.get("blocking_total", 1) != 0:
-            errs.append("proven_complete requires blocking_total == 0")
+        if expected_us["blocking_total"] != 0 or any(
+            isinstance(u, dict) and u.get("blocks_completeness") is True for u in und
+        ):
+            errs.append("proven_complete requires zero blocking undetermined items")
+        ruleset = rec["ruleset"] if isinstance(rec["ruleset"], dict) else {}
+        required_slots = [
+            ("valid_init", "work", None),
+            ("composed_line_validity", "work", None),
+            ("mainline_surplus_hand", "work", None),
+        ]
+        for ply in range(1, len(line) + 1):
+            required_slots.append((
+                "attacker_uniqueness" if ply % 2 == 1 else "defender_completeness",
+                "ply",
+                ply,
+            ))
+        if ruleset.get("variable_length_defence") != "allowed_note":
+            required_slots.append(("convention_extra_variable_length", "work", None))
+        if ruleset.get("same_length_surplus_hand") != "allowed_note":
+            required_slots.append(("convention_extra_same_length_surplus", "work", None))
+
+        for req_kind, req_scope, req_ply in required_slots:
+            found_required = False
+            for idx, it in enumerate(check_items):
+                if (
+                    isinstance(it, dict)
+                    and it.get("kind") == req_kind
+                    and it.get("scope") == req_scope
+                    and it.get("ply") == req_ply
+                ):
+                    if it.get("required_for_completeness") is not True:
+                        errs.append(
+                            f"proven_complete requires check_items[{idx}] "
+                            f"({req_kind}, {req_scope}, {req_ply}) to have "
+                            f"required_for_completeness=True"
+                        )
+                    else:
+                        found_required = True
+            if not found_required:
+                errs.append(
+                    f"proven_complete is missing required check "
+                    f"({req_kind}, {req_scope}, {req_ply})"
+                )
+
         for idx, it in enumerate(check_items):
             if isinstance(it, dict) and it.get("required_for_completeness"):
                 dv = it.get("defect_verdict")
@@ -310,8 +381,39 @@ def check_record_v2(rec):
                     errs.append(f"proven_complete requires check_items[{idx}] confirmed_absent")
                 else:
                     ev = dv.get("evidence") or {}
-                    if not ev.get("independently_verified") or ev.get("kind") == "operational_decider_complete":
-                        errs.append(f"proven_complete check_items[{idx}] fails independent verification gate")
+                    if (
+                        ev.get("independently_verified") is not True
+                        or ev.get("kind") == "operational_decider_complete"
+                    ):
+                        errs.append(
+                            f"proven_complete check_items[{idx}] fails independent verification gate"
+                        )
+                bjs = it.get("branch_judgments")
+                if isinstance(bjs, list):
+                    for bidx, bj in enumerate(bjs):
+                        if not isinstance(bj, dict):
+                            continue
+                        if bj.get("proposition") in (
+                            "attacker_alt_mates_within",
+                            "defender_alt_exceeds_or_escapes",
+                        ):
+                            bv = bj.get("verdict")
+                            if not isinstance(bv, dict) or bv.get("state") != "confirmed_absent":
+                                errs.append(
+                                    f"proven_complete requires check_items[{idx}]."
+                                    f"branch_judgments[{bidx}] confirmed_absent"
+                                )
+                            else:
+                                bev = bv.get("evidence") or {}
+                                if (
+                                    bev.get("independently_verified") is not True
+                                    or bev.get("kind") == "operational_decider_complete"
+                                ):
+                                    errs.append(
+                                        f"proven_complete check_items[{idx}]."
+                                        f"branch_judgments[{bidx}] fails independent "
+                                        f"verification gate"
+                                    )
     elif comp == "proven_incomplete":
         if not defects or claimable:
             errs.append("proven_incomplete requires non-empty defects and claimable=False")

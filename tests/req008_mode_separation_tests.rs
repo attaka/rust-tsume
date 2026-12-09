@@ -9,13 +9,15 @@ use rust_tsume::analysis_gen::{
     analyze_composed_line, analyze_composed_line_fast, analyze_composed_line_rigorous,
 };
 use rust_tsume::analysis_mode::{
-    aggregate_work_completeness, evidence_satisfies_completeness_gate,
+    aggregate_child_evidences_for_parent, aggregate_work_completeness,
+    aggregate_work_completeness_for_work, evidence_satisfies_completeness_gate,
     import_legacy_branch_cache_tsv, is_l6_complete_record, verify_sound_pruning_proof,
     AnalysisRecordV2, CacheAssumptions, CacheBoardKey, CheckItemJudgment, CheckItemKind,
     CheckScope, CompletenessVerdict, EvidenceArtifact, EvidenceKind, EvidenceRef,
     FastAnalysisConfig, FastExactBranchPolicy, FastSessionCache, ModeConfig, OmissionKind,
     ProofCache, ProofCacheKey, ProofCacheProposition, PropositionVerdict, ProvenanceStamp,
-    RecordedAnalysisMode, RigorousAnalysisConfig, SoundPruningProof, UndeterminedReason,
+    RecordedAnalysisMode, RigorousAnalysisConfig, SearchIncompleteCause, SoundPruningProof,
+    StructuredUndecidedItem, UndeterminedReason, UndeterminedSummary,
 };
 use rust_tsume::board::{Board, Move};
 use rust_tsume::control::Control;
@@ -856,6 +858,305 @@ fn t8_legacy_v1_real_records_z147_z034_conservative_migration() {
             .iter()
             .any(|u| matches!(u.reason, UndeterminedReason::LegacyMetadataMissing { .. })));
     }
+}
+
+fn proven_complete_3ply_fixture() -> (Board, Vec<Move>, AnalysisRecordV2) {
+    let rig_b = Board::from_sfen("2npkpn2/9/1Gpl1lpG1/B2P4B/3SGP3/4L4/9/9/9 b - 1").unwrap();
+    let rig_l = usi_line("5e4d 5a6b 8c7b");
+    let mut rig_cfg = RigorousAnalysisConfig::recommended();
+    rig_cfg.enable_sound_pruning = true;
+    rig_cfg.verify_pruning_independently = true;
+    let res = analyze_composed_line_rigorous(
+        &rig_b,
+        &rig_l,
+        "fixture-complete-3ply",
+        &ruleset_resolved(),
+        &rig_cfg,
+        None,
+    );
+    assert_eq!(res.record.completeness, CompletenessVerdict::ProvenComplete);
+    assert!(res.record.completeness_claimable);
+    assert!(res.record.validate().is_ok());
+    assert!(is_l6_complete_record(&res.record));
+    (rig_b, rig_l, res.record)
+}
+
+#[test]
+fn t9_p0_1_missing_required_checks_rejected_in_aggregation_and_validators() {
+    // (a) Empty check_items in Rigorous aggregation must NEVER yield ProvenComplete.
+    let agg_empty = aggregate_work_completeness(RecordedAnalysisMode::Rigorous, &[], &[]);
+    assert_eq!(agg_empty.completeness, CompletenessVerdict::Indeterminate);
+    assert!(!agg_empty.completeness_claimable);
+    assert!(agg_empty.undetermined_summary.blocking_total >= 4);
+
+    // (b) Partial check_items (only ValidInit) must also degrade to Indeterminate.
+    let verified_ev = EvidenceRef {
+        kind: EvidenceKind::DeterministicEnumeration,
+        independently_verified: true,
+        artifact: EvidenceArtifact::DeciderSummary {
+            ply: None,
+            checked_count: 1,
+            decider_mode: "valid_init".to_string(),
+        },
+        provenance: ProvenanceStamp::current(&ruleset_resolved()),
+    };
+    let only_valid_init = CheckItemJudgment {
+        kind: CheckItemKind::ValidInit,
+        scope: CheckScope::Work,
+        required_for_completeness: true,
+        detection: PropositionVerdict::ConfirmedAbsent {
+            evidence: verified_ev.clone(),
+        },
+        defect_verdict: Some(PropositionVerdict::ConfirmedAbsent {
+            evidence: verified_ev,
+        }),
+        branch_judgments: Vec::new(),
+    };
+    let agg_partial = aggregate_work_completeness(
+        RecordedAnalysisMode::Rigorous,
+        std::slice::from_ref(&only_valid_init),
+        &[],
+    );
+    assert_eq!(agg_partial.completeness, CompletenessVerdict::Indeterminate);
+    assert!(!agg_partial.completeness_claimable);
+    assert!(agg_partial.undetermined_summary.blocking_total >= 3);
+
+    let agg_work_partial = aggregate_work_completeness_for_work(
+        RecordedAnalysisMode::Rigorous,
+        3,
+        &ruleset_resolved(),
+        &[only_valid_init],
+        &[],
+    );
+    assert_eq!(
+        agg_work_partial.completeness,
+        CompletenessVerdict::Indeterminate
+    );
+    assert!(!agg_work_partial.completeness_claimable);
+
+    // (c) Start from a real ProvenComplete v2 record and verify tampering with
+    //     required check_items is rejected by Rust validate(), is_l6_complete_record,
+    //     and Python validate_req008_analysis.py.
+    let (_, _, base) = proven_complete_3ply_fixture();
+    validate_with_python(&base.to_json()).expect("baseline fixture passes python validator");
+
+    // c1: Clear all check_items.
+    let mut empty_items = base.clone();
+    empty_items.check_items.clear();
+    assert!(empty_items.validate().is_err());
+    assert!(!is_l6_complete_record(&empty_items));
+    assert!(validate_with_python(&empty_items.to_json()).is_err());
+
+    // c2: Delete a single required check item (AttackerUniqueness at Ply(1),
+    //     DefenderCompleteness at Ply(2), and MainlineSurplusHand).
+    for (drop_kind, drop_scope) in [
+        (CheckItemKind::AttackerUniqueness, CheckScope::Ply(1)),
+        (CheckItemKind::DefenderCompleteness, CheckScope::Ply(2)),
+        (CheckItemKind::MainlineSurplusHand, CheckScope::Work),
+    ] {
+        let mut dropped = base.clone();
+        dropped
+            .check_items
+            .retain(|it| !(it.kind == drop_kind && it.scope == drop_scope));
+        assert!(
+            dropped.validate().is_err(),
+            "validate() must reject missing ({drop_kind:?}, {drop_scope:?})"
+        );
+        assert!(!is_l6_complete_record(&dropped));
+        assert!(
+            validate_with_python(&dropped.to_json()).is_err(),
+            "python validator must reject missing ({drop_kind:?}, {drop_scope:?})"
+        );
+    }
+
+    // c3: Flip required_for_completeness=false on ValidInit.
+    let mut flipped = base.clone();
+    flipped
+        .check_items
+        .iter_mut()
+        .find(|it| it.kind == CheckItemKind::ValidInit)
+        .unwrap()
+        .required_for_completeness = false;
+    assert!(flipped.validate().is_err());
+    assert!(!is_l6_complete_record(&flipped));
+    assert!(validate_with_python(&flipped.to_json()).is_err());
+
+    // c4: Ruleset with VariableLengthPolicy::Defect missing ConventionExtraVariableLength.
+    let mut strict_ruleset_rec = base;
+    strict_ruleset_rec.ruleset.variable_length_defence = VariableLengthPolicy::Defect;
+    strict_ruleset_rec
+        .check_items
+        .retain(|it| it.kind != CheckItemKind::ConventionExtraVariableLength);
+    assert!(strict_ruleset_rec.validate().is_err());
+    assert!(!is_l6_complete_record(&strict_ruleset_rec));
+    assert!(validate_with_python(&strict_ruleset_rec.to_json()).is_err());
+}
+
+#[test]
+fn t10_p0_2_undetermined_summary_contradiction_rejected_and_l6_gate_validates() {
+    let (_, _, base) = proven_complete_3ply_fixture();
+
+    // (a) Forge a ProvenComplete record with a blocking undetermined item while
+    //     lying in undetermined_summary (total=1, blocking_total=0).
+    let mut forged = base.clone();
+    forged.undetermined.push(StructuredUndecidedItem {
+        ply: Some(1),
+        alternative_usi: Some("G*5b".to_string()),
+        scope: "attacker_uniqueness:attacker_alt_mates_within".to_string(),
+        reason: UndeterminedReason::SearchIncomplete {
+            cause: SearchIncompleteCause::SolverReturnedUnknown,
+        },
+        partial_lower_bound: None,
+        partial_upper_bound: None,
+        detail: "forged blocking undetermined item".to_string(),
+        blocks_completeness: true,
+    });
+    forged.undetermined_summary = UndeterminedSummary {
+        total: 1,
+        blocking_total: 0, // Contradicts blocks_completeness=true above!
+        search_incomplete: 1,
+        ..UndeterminedSummary::default()
+    };
+    assert!(
+        forged.validate().is_err(),
+        "Rust validate() must reject blocking_total=0 contradicting blocks_completeness=true"
+    );
+    assert!(
+        !is_l6_complete_record(&forged),
+        "is_l6_complete_record() must validate and reject forged summary"
+    );
+    assert!(
+        validate_with_python(&forged.to_json()).is_err(),
+        "Python validator must reject blocking_total=0 contradicting blocks_completeness=true"
+    );
+
+    // (b) Forged reason category counter (blocking_total matches, but category count lies).
+    let mut bad_cat = base.clone();
+    bad_cat.undetermined.push(StructuredUndecidedItem {
+        ply: Some(2),
+        alternative_usi: Some("5a4b".to_string()),
+        scope: "branch_composed_length_measurement".to_string(),
+        reason: UndeterminedReason::SearchIncomplete {
+            cause: SearchIncompleteCause::SolverReturnedUnknown,
+        },
+        partial_lower_bound: None,
+        partial_upper_bound: None,
+        detail: "non-blocking note with forged category summary".to_string(),
+        blocks_completeness: false,
+    });
+    bad_cat.undetermined_summary = UndeterminedSummary {
+        total: 1,
+        blocking_total: 0,
+        budget_exhausted: 1, // Wrong category: item is search_incomplete!
+        ..UndeterminedSummary::default()
+    };
+    assert!(bad_cat.validate().is_err());
+    assert!(!is_l6_complete_record(&bad_cat));
+    assert!(validate_with_python(&bad_cat.to_json()).is_err());
+
+    // (c) Consistent non-blocking undetermined item passes both validators.
+    bad_cat.undetermined_summary = UndeterminedSummary::from_items(&bad_cat.undetermined);
+    assert!(bad_cat.validate().is_ok());
+    assert!(is_l6_complete_record(&bad_cat));
+    assert!(validate_with_python(&bad_cat.to_json()).is_ok());
+}
+
+#[test]
+fn t11_p1_1_operational_child_evidence_never_promoted_through_parent_aggregation() {
+    let rs = ruleset_resolved();
+    let prov = ProvenanceStamp::current(&rs);
+
+    // (a) Direct helper test: OperationalDeciderComplete with independently_verified=true
+    //     must NEVER pass the D4 gate or be promoted to a verified parent kind.
+    let bad_op_child = EvidenceRef {
+        kind: EvidenceKind::OperationalDeciderComplete,
+        independently_verified: true,
+        artifact: EvidenceArtifact::DeciderSummary {
+            ply: Some(2),
+            checked_count: 1,
+            decider_mode: "forged_op".to_string(),
+        },
+        provenance: prov.clone(),
+    };
+    let good_child = EvidenceRef {
+        kind: EvidenceKind::CoveringProofDag,
+        independently_verified: true,
+        artifact: EvidenceArtifact::Certificate {
+            cert_id: "cert:1".to_string(),
+            node_count: 3,
+            proven_bound_strict: Some(1),
+        },
+        provenance: prov.clone(),
+    };
+    assert!(!evidence_satisfies_completeness_gate(&bad_op_child));
+    let parent = aggregate_child_evidences_for_parent(
+        [&good_child, &bad_op_child],
+        EvidenceKind::CoveringProofDag,
+        EvidenceArtifact::DeciderSummary {
+            ply: Some(2),
+            checked_count: 2,
+            decider_mode: "cascade".to_string(),
+        },
+        prov.clone(),
+    );
+    assert_eq!(parent.kind, EvidenceKind::OperationalDeciderComplete);
+    assert!(!parent.independently_verified);
+    assert!(!evidence_satisfies_completeness_gate(&parent));
+
+    // (b) End-to-end test via ProofCache: seed ply 2's alternative `5a4b` with
+    //     OperationalDeciderComplete + independently_verified=true, then run
+    //     analyze_composed_line_rigorous on the 3-ply fixture that otherwise
+    //     reaches ProvenComplete.
+    let (rig_b, rig_l, _) = proven_complete_3ply_fixture();
+    let pos_before_ply2 = rig_b.apply(rig_l[0]);
+    let mut proof_cache = ProofCache::new();
+    let cache_key = ProofCacheKey {
+        board_key: CacheBoardKey::from_board(&pos_before_ply2),
+        proposition: ProofCacheProposition::DefenderAltMatesWithin {
+            mv_usi: "5a4b".to_string(),
+            nominal_remaining: 1,
+        },
+        assumptions: CacheAssumptions::from_ruleset(&rs),
+    };
+    proof_cache.insert_bool(cache_key, true, bad_op_child);
+
+    let mut rig_cfg = RigorousAnalysisConfig::recommended();
+    rig_cfg.enable_sound_pruning = true;
+    rig_cfg.verify_pruning_independently = true;
+    let res = analyze_composed_line_rigorous(
+        &rig_b,
+        &rig_l,
+        "p1-1-operational-child-e2e",
+        &rs,
+        &rig_cfg,
+        Some(&mut proof_cache),
+    );
+    let rec = &res.record;
+    rec.validate().expect("e2e operational-child record valid");
+    validate_with_python(&rec.to_json()).expect("python validator accepts e2e record");
+
+    let ply2_def = rec
+        .check_items
+        .iter()
+        .find(|it| it.kind == CheckItemKind::DefenderCompleteness && it.scope == CheckScope::Ply(2))
+        .expect("ply 2 DefenderCompleteness present");
+    let Some(PropositionVerdict::ConfirmedAbsent {
+        evidence: parent_ev,
+    }) = &ply2_def.defect_verdict
+    else {
+        panic!("expected ConfirmedAbsent on ply 2 DefenderCompleteness");
+    };
+    assert_eq!(parent_ev.kind, EvidenceKind::OperationalDeciderComplete);
+    assert!(!parent_ev.independently_verified);
+    assert!(!evidence_satisfies_completeness_gate(parent_ev));
+
+    assert_eq!(rec.completeness, CompletenessVerdict::Indeterminate);
+    assert!(!rec.completeness_claimable);
+    assert!(!is_l6_complete_record(rec));
+    assert!(rec.undetermined.iter().any(|u| matches!(
+        u.reason,
+        UndeterminedReason::IndependentVerificationPending { .. }
+    )));
 }
 
 const Z147_STAGE3_V1_RECORD: &str = r#"{
