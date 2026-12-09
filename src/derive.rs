@@ -44,6 +44,8 @@ pub struct SakuiDerivation {
     pub line: Vec<Move>,
     /// Proven forced-mate upper bound of the covering proof.
     pub bound: usize,
+    /// Number of nodes in the independently verified covering `ProofDag`.
+    pub proof_dag_nodes: usize,
     /// True only when the line holds and no attacker alternative mates within
     /// the nominal remaining length.
     pub unique: bool,
@@ -74,6 +76,7 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
             let Ok(Some(vp)) = verify_proof_dag_covering(board, dag, attacker, &mut ctl) else {
                 return SakuiOutcome::Unknown;
             };
+            let proof_dag_nodes = dag.len();
             let (line, _) = mudaai::filter_pv(board, &vp.pv);
             let report = verify_sakui(board, &line);
             let analysis = analyze_line(board, &line, alt_budget);
@@ -102,6 +105,7 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
             SakuiOutcome::Derived(SakuiDerivation {
                 line,
                 bound: vp.upper_bound,
+                proof_dag_nodes,
                 unique,
                 flags,
                 report,

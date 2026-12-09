@@ -245,3 +245,49 @@ fn verify_pv_for_rejects_attacker_mated_by_reverse_check() {
         "line ending with the attacker mated must not verify"
     );
 }
+
+/// Regression (z053 horizon abort): the defender node below is the
+/// position at which the exclusion search on z053 used to abort.
+/// It is defender to move, in check, with interpositions as the only
+/// defences, and its mate-modulo tree needs 58,777 nodes -- just
+/// over the fixed `MATE_MODULO_NODE_BUDGET` (50,000) -- so the
+/// capped checked verdict stays `None`, while a funded check (the
+/// form the exclusion search now uses) decides it: not mate modulo.
+#[test]
+fn z053_abort_position_modulo_verdict_decided_when_funded() {
+    use rust_tsume::control::Control;
+    use rust_tsume::mudaai::{is_mate_modulo_checked, is_mate_modulo_funded};
+    let board = Board::from_sfen("R7k/2+Rp4p/4Bgs+N1/9/9/9/9/9/9 w P15p4l3n3s3gb 1").unwrap();
+    assert_eq!(is_mate_modulo_checked(&board), None);
+    let mut ctl = Control::new(None, None, Some(1_000_000));
+    assert_eq!(is_mate_modulo_funded(&board, &mut ctl), Ok(false));
+}
+
+/// Regression (z053 horizon abort, search level): before the funded
+/// check, the exclusion search on z053 aborted deterministically at
+/// exactly 2,084,675 nodes for every outer budget (20M / 200M /
+/// 500M alike), because a verdict it depended on was starved by the
+/// fixed internal mate-modulo cap. With funding, the search consumes
+/// its budget normally. At 20M nodes the search still ends Unknown
+/// (measured), and the search is deterministic under a pure node
+/// budget, so at 2.5M nodes the only possible outcome is Unknown
+/// with the full budget consumed -- in particular a tainted fail
+/// must never let it conclude NoMateWithinDepth here.
+#[test]
+fn z053_excl_search_no_longer_aborts_at_the_fixed_point() {
+    let board = Board::from_sfen("9/7kp/5gs2/9/8N/9/9/9/9 b 2R2B3g3s3n4l17p 1").unwrap();
+    let mut solver = Solver::new(2_500_000);
+    match solver.solve(&board, 37) {
+        SolveResult::Unknown { nodes } => {
+            assert!(
+                nodes > 2_084_675,
+                "search stopped at the old deterministic abort point: {nodes}"
+            );
+        }
+        other => panic!(
+            "expected Unknown (budget exhaustion), got {other:?}: \
+             a definite verdict at this budget would mean a tainted \
+             fail was treated as a refutation"
+        ),
+    }
+}

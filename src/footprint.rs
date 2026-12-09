@@ -369,13 +369,15 @@ pub fn record_interposition_constraints(
                     let fbit = 1u16 << (file_of(bsq) as u32);
                     if (def_pfiles & fbit) == 0 {
                         any_legal_drop = true;
-                        break;
+                    } else {
+                        nifu_blocked_files |= fbit;
                     }
-                    nifu_blocked_files |= fbit;
                 }
+                // Record every nifu-blocked file even when another square
+                // allowed a legal drop: removing that pawn in a matched
+                // position would expose an unproven pawn interposition.
+                *req_and_pawn_files |= nifu_blocked_files;
                 if !any_legal_drop {
-                    // Pawn interposition was illegal only because of dead-rank or defender nifu.
-                    *req_and_pawn_files |= nifu_blocked_files;
                     continue;
                 }
             }
@@ -605,29 +607,52 @@ pub fn extract_footprint_from_dag(
     attacker: Color,
     budget: &mut usize,
 ) -> Footprint {
+    let mut visiting = Vec::new();
+    extract_footprint_from_dag_rec(board, dag, id, attacker, budget, &mut visiting)
+}
+
+fn extract_footprint_from_dag_rec(
+    board: &Board,
+    dag: &ProofDag,
+    id: ProofId,
+    attacker: Color,
+    budget: &mut usize,
+    visiting: &mut Vec<ProofId>,
+) -> Footprint {
     if *budget == 0 || board.king_sq(attacker).is_some() {
         return Footprint::invalid();
     }
+    let Some(node) = dag.nodes.get(id.0 as usize) else {
+        return Footprint::invalid();
+    };
+    if visiting.contains(&id) {
+        return Footprint::invalid();
+    }
     *budget -= 1;
+    visiting.push(id);
 
-    match &dag.nodes[id.0 as usize] {
+    let res = match node {
         ProofDagNode::Mated => compute_checkmate_leaf_footprint(board, attacker),
         ProofDagNode::Attack { mv, child } => {
             if board.turn != attacker || mv.drop_kind == Some(PieceKind::Pawn) {
+                visiting.pop();
                 return Footprint::invalid();
             }
             let mut next = board.clone();
             let undo = next.make_move(*mv);
-            let child_fp = extract_footprint_from_dag(&next, dag, *child, attacker, budget);
+            let child_fp =
+                extract_footprint_from_dag_rec(&next, dag, *child, attacker, budget, visiting);
             next.unmake_move(*mv, undo);
             backprop_or_footprint(board, attacker, *mv, child_fp)
         }
         ProofDagNode::Defend { replies } => {
             if board.turn != attacker.opp() {
+                visiting.pop();
                 return Footprint::invalid();
             }
             let legal = legal_moves(board);
             if legal.is_empty() {
+                visiting.pop();
                 return compute_checkmate_leaf_footprint(board, attacker);
             }
 
@@ -641,6 +666,7 @@ pub fn extract_footprint_from_dag(
             let mut work = board.clone();
             for mv in legal {
                 let Some(&(_, child_id)) = replies.iter().find(|&&(rm, _)| rm == mv) else {
+                    visiting.pop();
                     return Footprint::invalid();
                 };
                 if let Some(from) = mv.from {
@@ -649,14 +675,17 @@ pub fn extract_footprint_from_dag(
                     }
                 }
                 let undo = work.make_move(mv);
-                let mut child_fp =
-                    extract_footprint_from_dag(&work, dag, child_id, attacker, budget);
+                let mut child_fp = extract_footprint_from_dag_rec(
+                    &work, dag, child_id, attacker, budget, visiting,
+                );
                 work.unmake_move(mv, undo);
 
                 if !child_fp.valid {
+                    visiting.pop();
                     return Footprint::invalid();
                 }
                 if !adjust_max_and_hand_before_and_move(board, mv, &mut child_fp.max_and_hand) {
+                    visiting.pop();
                     return Footprint::invalid();
                 }
                 if mv.drop_kind == Some(PieceKind::Pawn) {
@@ -674,6 +703,7 @@ pub fn extract_footprint_from_dag(
                     intersect_max_and_hand(merged_max_and_hand, child_fp.max_and_hand);
 
                 if merged_mask.count_ones() > MAX_MASK_POPCOUNT {
+                    visiting.pop();
                     return Footprint::invalid();
                 }
             }
@@ -696,7 +726,9 @@ pub fn extract_footprint_from_dag(
                 valid,
             }
         }
-    }
+    };
+    visiting.pop();
+    res
 }
 
 /// Stored partial-board mate lemma bound to exact pieces on `mask`.
@@ -881,8 +913,12 @@ impl LemmaTable {
         for ex in &bucket.items {
             if ex.occ_masked == lemma.occ_masked
                 && ex.mask == lemma.mask
+                && ex.num_pieces == lemma.num_pieces
+                && (0..lemma.num_pieces as usize)
+                    .all(|i| ex.sqs[i] == lemma.sqs[i] && ex.pcs[i] == lemma.pcs[i])
                 && hand_geq_arr(&lemma.proof_hand, &ex.proof_hand)
                 && hand_geq_arr(&ex.max_and_hand, &lemma.max_and_hand)
+                && ex.no_or_pawn_files == lemma.no_or_pawn_files
                 && ex.req_and_pawn_files == lemma.req_and_pawn_files
             {
                 return false;
@@ -902,5 +938,59 @@ impl LemmaTable {
         }
         self.stores += 1;
         true
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crate::proof::{ProofDag, ProofId};
+
+    #[test]
+    fn extract_footprint_rejects_out_of_bounds_and_cyclic_dag() {
+        let board = Board::from_sfen("8k/9/7G1/9/9/9/9/9/8R b - 1").unwrap();
+        let dag = ProofDag::new();
+        let mut budget = 100;
+        let oob = extract_footprint_from_dag(&board, &dag, ProofId(999), Color::Black, &mut budget);
+        assert!(!oob.valid);
+
+        let mut cyc = ProofDag::new();
+        let mv = Move::from_usi("2c1b").unwrap();
+        let id = cyc.add_attack(mv, ProofId(1));
+        assert_eq!(id, ProofId(1));
+        let mut budget2 = 100;
+        let fp = extract_footprint_from_dag(&board, &cyc, id, Color::Black, &mut budget2);
+        assert!(!fp.valid);
+    }
+
+    #[test]
+    fn record_interposition_constraints_keeps_nifu_file_when_other_square_is_legal() {
+        // White king on 5a, Black bishop checking from 2d along 4b and 3c.
+        // White has a pawn on file 4 (4e), so pawn drop on 4b is nifu while 3c is legal.
+        let board = Board::from_sfen("4k4/9/9/7B1/5p3/9/9/9/9 w p 1").unwrap();
+        let mut req_and_pawn_files = 0u16;
+        let mut max_and_hand = [255u8; 7];
+        record_interposition_constraints(
+            &board,
+            Color::Black,
+            &mut max_and_hand,
+            &mut req_and_pawn_files,
+        );
+        let p_sq = board
+            .squares
+            .iter()
+            .position(|s| {
+                matches!(
+                    s,
+                    Some(p) if p.color == Color::White && p.kind == PieceKind::Pawn
+                )
+            })
+            .unwrap() as u8;
+        let fbit = 1u16 << (file_of(p_sq) as u32);
+        assert_ne!(
+            req_and_pawn_files & fbit,
+            0,
+            "nifu-blocked file must stay recorded even when another interposition square is legal"
+        );
     }
 }

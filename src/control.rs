@@ -173,6 +173,26 @@ impl<'a> Control<'a> {
         self.nodes_used
     }
 
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    pub fn stop_flag(&self) -> Option<&'a AtomicBool> {
+        self.stop
+    }
+
+    /// Charge `n` externally counted nodes/visits against this control's budget.
+    pub fn charge_nodes(&mut self, n: u64) {
+        self.nodes_used = self.nodes_used.saturating_add(n);
+        if self.stopped.is_none() {
+            if let Some(limit) = self.node_budget {
+                if self.nodes_used > limit {
+                    self.stopped = Some(StopReason::NodeBudget);
+                }
+            }
+        }
+    }
+
     pub fn remaining_budget(&self) -> Option<u64> {
         self.node_budget
             .map(|limit| limit.saturating_sub(self.nodes_used))

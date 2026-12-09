@@ -1,0 +1,73 @@
+name               | sh-native (ver/ply/n/srch/tot ms)      | sh-rust (ver/ply/n/srch/tot ms)        | rt-native-PO (ver/ply/v/srch/tot)   
+--------------------------------------------------------------------------------------------------------------------------------------------
+z076               | mate     3p    1307n   18.0/  19.1ms | mate     3p    2892n    5.1/   7.5ms | mate     9p     279v    0.7/   6.5ms
+toybox_01          | mate     3p     553n    3.9/   4.0ms | mate     3p     166n    0.1/   0.3ms | mate     3p      76v    0.2/   1.2ms
+z147               | mate     7p   28352n   23.4/ 174.0ms | mate     7p   61350n   13.5/ 185.7ms | mate    29p   65422v   95.4/2007.2ms
+z027               | mate    11p  683256n  523.1/ 525.4ms | mate    11p  448114n  355.1/ 386.4ms | mate    11p   53911v  182.4/ 187.2ms
+toybox_03          | mate    11p    2451n    4.8/   5.4ms | mate    11p   13824n    0.4/  10.8ms | mate    11p     649v    1.1/   2.9ms
+z010               | mate    19p    7623n    9.2/  10.8ms | mate    19p    9050n    1.9/   9.2ms | mate    21p    1890v    4.3/   8.5ms
+muso_030           | mate     7p    1276n    4.1/   5.3ms | mate    29p   40988n    0.5/  29.3ms | mate    29p     920v    1.5/   9.0ms
+z206               | mate    43p  108048n   82.7/ 123.7ms | mate    43p  124888n   68.6/ 137.2ms | mate    53p  163869v  428.7/ 476.0ms
+okamura-2004       | unknown  0p 5872674n 5007.2/5007.2ms | unknown  0p 5815808n 5000.1/5000.1ms | unknown  0p 1946880v 4993.6/5000.1ms
+edge_bare_pawn     | unknown  0p       1n   23.7/  23.7ms | unknown  0p       4n    0.0/   0.0ms | nomate   0p      19v    0.0/   1.0ms
+edge_bare_gp       | unknown  0p    4052n    5.1/   5.1ms | unknown  0p    4196n    1.4/   1.4ms | nomate   0p    1681v    1.7/   3.6ms
+edge_uchifuzume    | mate     1p       5n    3.7/   3.8ms | mate     1p       2n    0.0/   0.0ms | mate     1p       1v    0.0/   1.1ms
+edge_uchifu_ctrl   | mate     1p      57n    3.8/   3.9ms | mate     1p       7n    0.0/   0.0ms | mate     1p       1v    0.0/   1.2ms
+edge_white_incheck | unknown  0p       1n    2.8/   2.8ms | unknown  0p       1n    0.0/   0.0ms | nomate   0p       1v    0.0/   0.9ms
+edge_double_king   | unknown  0p       0n    2.4/   2.4ms | unknown  0p     102n    0.1/   0.1ms | unknown  0p      77v    0.1/   1.1ms
+edge_hirate        | unknown  0p       1n    2.5/   2.5ms | unknown  0p       1n    0.0/   0.0ms | nomate   0p       1v    0.0/   0.9ms
+edge_bare_center   | unknown  0p       1n    2.6/   2.6ms | unknown  0p     176n    0.1/   0.1ms | nomate   0p      60v    0.1/   1.3ms
+--------------------------------------------------------------------------------------------------------------------------------------------
+SUMMARY (verified mates | search_ms / total_ms): sh-native=10 (5714/5913ms), sh-rust=10 (5443/5764ms), rt-native-PO=10 (5705/7703ms)
+Garbage collection start. 
+size:1048575 del_target:209715 protected:0 gc_num:0 
+gc_level:2
+mate    5613/12138
+nomate  208/984
+unknown 955104/1035436
+delete_num/gc_target 960925/209715
+delete_rate 91%. nodes 1233991. mate 6525. nomate 776. unknown 80332
+Garbage collection end.
+
+Garbage collection start. 
+size:1048575 del_target:209715 protected:0 gc_num:1 
+gc_level:2
+mate    4654/16170
+nomate  67/1027
+unknown 888859/1031369
+delete_num/gc_target 893580/209715
+delete_rate 85%. nodes 2344170. mate 11516. nomate 960. unknown 142510
+Garbage collection end.
+
+Garbage collection start. 
+size:1048575 del_target:209715 protected:0 gc_num:2 
+gc_level:2
+mate    2785/17274
+nomate  108/1230
+unknown 827386/1030056
+delete_num/gc_target 830279/209715
+delete_rate 79%. nodes 3374451. mate 14489. nomate 1122. unknown 202670
+Garbage collection end.
+
+Garbage collection start. 
+size:1048575 del_target:209715 protected:0 gc_num:3 
+gc_level:2
+mate    3296/21231
+nomate  100/1379
+unknown 766946/1025954
+delete_num/gc_target 770342/209715
+delete_rate 73%. nodes 4338331. mate 17935. nomate 1279. unknown 259008
+Garbage collection end.
+
+Garbage collection start. 
+size:1048575 del_target:209715 protected:0 gc_num:4 
+gc_level:2
+mate    2365/22751
+nomate  61/1428
+unknown 716414/1024382
+delete_num/gc_target 718840/209715
+delete_rate 68%. nodes 5223038. mate 20386. nomate 1367. unknown 307968
+Garbage collection end.
+
+Checkmate with hand!(Output is only a sample.)
+

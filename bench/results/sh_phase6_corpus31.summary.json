@@ -1,0 +1,731 @@
+{
+  "git_sha": "8f645ec",
+  "platform": "macOS-27.0.1-arm64-arm-64bit",
+  "machine": "arm64",
+  "ledger": "bench/corpus/corpus.csv",
+  "tt_mb": 64,
+  "timeout_ms": 10000,
+  "total_problems": 31,
+  "summary": {
+    "sh-rust:proof_only": {
+      "total": 31,
+      "solved": 27,
+      "solve_rate_pct": 87.1,
+      "mates": 26,
+      "nomates": 1,
+      "plies_match": 7,
+      "plies_denom": 27,
+      "plies_match_pct": 25.9,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 0,
+      "search_ms_sum": 13678.5,
+      "total_ms_sum": 14251.0,
+      "peak_rss_kb": 68352,
+      "timeouts": [
+        "z087",
+        "z162",
+        "okamura-2004",
+        "met-nomate-2"
+      ]
+    },
+    "sh-rust:proof_dag_only": {
+      "total": 31,
+      "solved": 25,
+      "solve_rate_pct": 80.6,
+      "mates": 25,
+      "nomates": 0,
+      "plies_match": 10,
+      "plies_denom": 27,
+      "plies_match_pct": 37.0,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 0,
+      "search_ms_sum": 13625.4,
+      "total_ms_sum": 17942.2,
+      "peak_rss_kb": 79792,
+      "timeouts": [
+        "z045",
+        "z087",
+        "z162",
+        "okamura-2004",
+        "met-nomate-1",
+        "met-nomate-2"
+      ]
+    },
+    "sh-rust:full": {
+      "total": 31,
+      "solved": 25,
+      "solve_rate_pct": 80.6,
+      "mates": 25,
+      "nomates": 0,
+      "plies_match": 19,
+      "plies_denom": 27,
+      "plies_match_pct": 70.4,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 21,
+      "false_verdicts": 0,
+      "search_ms_sum": 13609.6,
+      "total_ms_sum": 88470.5,
+      "peak_rss_kb": 684624,
+      "timeouts": [
+        "z045",
+        "z087",
+        "z162",
+        "okamura-2004",
+        "met-nomate-1",
+        "met-nomate-2"
+      ]
+    },
+    "sh-native:proof_only": {
+      "total": 31,
+      "solved": 30,
+      "solve_rate_pct": 96.8,
+      "mates": 28,
+      "nomates": 2,
+      "plies_match": 22,
+      "plies_denom": 27,
+      "plies_match_pct": 81.5,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 0,
+      "search_ms_sum": 16788.7,
+      "total_ms_sum": 16789.0,
+      "peak_rss_kb": 77088,
+      "timeouts": [
+        "okamura-2004"
+      ]
+    },
+    "sh-native:proof_dag_only": {
+      "total": 31,
+      "solved": 28,
+      "solve_rate_pct": 90.3,
+      "mates": 28,
+      "nomates": 0,
+      "plies_match": 22,
+      "plies_denom": 27,
+      "plies_match_pct": 81.5,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 0,
+      "search_ms_sum": 17255.5,
+      "total_ms_sum": 18139.3,
+      "peak_rss_kb": 89936,
+      "timeouts": [
+        "okamura-2004",
+        "met-nomate-1",
+        "met-nomate-2"
+      ]
+    },
+    "rt-native:proof_only": {
+      "total": 31,
+      "solved": 29,
+      "solve_rate_pct": 93.5,
+      "mates": 28,
+      "nomates": 1,
+      "plies_match": 3,
+      "plies_denom": 27,
+      "plies_match_pct": 11.1,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 0,
+      "search_ms_sum": 32170.5,
+      "total_ms_sum": 37045.0,
+      "peak_rss_kb": 241584,
+      "timeouts": [
+        "okamura-2004",
+        "met-nomate-2"
+      ]
+    },
+    "rt-native:proof_dag_only": {
+      "total": 31,
+      "solved": 29,
+      "solve_rate_pct": 93.5,
+      "mates": 28,
+      "nomates": 1,
+      "plies_match": 3,
+      "plies_denom": 27,
+      "plies_match_pct": 11.1,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 0,
+      "search_ms_sum": 32035.5,
+      "total_ms_sum": 36983.1,
+      "peak_rss_kb": 241632,
+      "timeouts": [
+        "okamura-2004",
+        "met-nomate-2"
+      ]
+    },
+    "rt-native:full": {
+      "total": 31,
+      "solved": 29,
+      "solve_rate_pct": 93.5,
+      "mates": 28,
+      "nomates": 1,
+      "plies_match": 20,
+      "plies_denom": 27,
+      "plies_match_pct": 74.1,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 25,
+      "false_verdicts": 0,
+      "search_ms_sum": 31838.4,
+      "total_ms_sum": 170072.0,
+      "peak_rss_kb": 535936,
+      "timeouts": [
+        "okamura-2004",
+        "met-nomate-2"
+      ]
+    },
+    "shtsume:proof_only": {
+      "total": 31,
+      "solved": 30,
+      "solve_rate_pct": 96.8,
+      "mates": 28,
+      "nomates": 2,
+      "plies_match": 22,
+      "plies_denom": 27,
+      "plies_match_pct": 81.5,
+      "sakui_match": null,
+      "sakui_denom": 0,
+      "shortest_certified": 0,
+      "false_verdicts": 1,
+      "search_ms_sum": 15755.3,
+      "total_ms_sum": 15755.3,
+      "peak_rss_kb": 76720,
+      "timeouts": []
+    }
+  },
+  "h2h": {
+    "sh-rust:proof_only": {
+      "sh-rust:proof_dag_only": {
+        "win_solve": 2,
+        "loss_solve": 0,
+        "win_speed": 19,
+        "loss_speed": 4,
+        "tie": 2
+      },
+      "sh-rust:full": {
+        "win_solve": 2,
+        "loss_solve": 0,
+        "win_speed": 23,
+        "loss_speed": 1,
+        "tie": 1
+      },
+      "sh-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 3,
+        "win_speed": 17,
+        "loss_speed": 10,
+        "tie": 0
+      },
+      "sh-native:proof_dag_only": {
+        "win_solve": 1,
+        "loss_solve": 2,
+        "win_speed": 20,
+        "loss_speed": 6,
+        "tie": 0
+      },
+      "rt-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 2,
+        "win_speed": 19,
+        "loss_speed": 7,
+        "tie": 1
+      },
+      "rt-native:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 2,
+        "win_speed": 19,
+        "loss_speed": 8,
+        "tie": 0
+      },
+      "rt-native:full": {
+        "win_solve": 0,
+        "loss_solve": 2,
+        "win_speed": 24,
+        "loss_speed": 2,
+        "tie": 1
+      },
+      "shtsume:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 3,
+        "win_speed": 11,
+        "loss_speed": 16,
+        "tie": 0
+      }
+    },
+    "sh-rust:proof_dag_only": {
+      "sh-rust:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 2,
+        "win_speed": 4,
+        "loss_speed": 19,
+        "tie": 2
+      },
+      "sh-rust:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 23,
+        "loss_speed": 0,
+        "tie": 2
+      },
+      "sh-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 5,
+        "win_speed": 11,
+        "loss_speed": 13,
+        "tie": 1
+      },
+      "sh-native:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 3,
+        "win_speed": 15,
+        "loss_speed": 9,
+        "tie": 1
+      },
+      "rt-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 4,
+        "win_speed": 18,
+        "loss_speed": 7,
+        "tie": 0
+      },
+      "rt-native:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 4,
+        "win_speed": 18,
+        "loss_speed": 7,
+        "tie": 0
+      },
+      "rt-native:full": {
+        "win_solve": 0,
+        "loss_solve": 4,
+        "win_speed": 23,
+        "loss_speed": 0,
+        "tie": 2
+      },
+      "shtsume:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 5,
+        "win_speed": 6,
+        "loss_speed": 19,
+        "tie": 0
+      }
+    },
+    "sh-rust:full": {
+      "sh-rust:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 2,
+        "win_speed": 1,
+        "loss_speed": 23,
+        "tie": 1
+      },
+      "sh-rust:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 23,
+        "tie": 2
+      },
+      "sh-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 5,
+        "win_speed": 3,
+        "loss_speed": 22,
+        "tie": 0
+      },
+      "sh-native:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 3,
+        "win_speed": 3,
+        "loss_speed": 22,
+        "tie": 0
+      },
+      "rt-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 4,
+        "win_speed": 1,
+        "loss_speed": 24,
+        "tie": 0
+      },
+      "rt-native:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 4,
+        "win_speed": 1,
+        "loss_speed": 24,
+        "tie": 0
+      },
+      "rt-native:full": {
+        "win_solve": 0,
+        "loss_solve": 4,
+        "win_speed": 19,
+        "loss_speed": 4,
+        "tie": 2
+      },
+      "shtsume:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 5,
+        "win_speed": 0,
+        "loss_speed": 25,
+        "tie": 0
+      }
+    },
+    "sh-native:proof_only": {
+      "sh-rust:proof_only": {
+        "win_solve": 3,
+        "loss_solve": 0,
+        "win_speed": 10,
+        "loss_speed": 17,
+        "tie": 0
+      },
+      "sh-rust:proof_dag_only": {
+        "win_solve": 5,
+        "loss_solve": 0,
+        "win_speed": 13,
+        "loss_speed": 11,
+        "tie": 1
+      },
+      "sh-rust:full": {
+        "win_solve": 5,
+        "loss_solve": 0,
+        "win_speed": 22,
+        "loss_speed": 3,
+        "tie": 0
+      },
+      "sh-native:proof_dag_only": {
+        "win_solve": 2,
+        "loss_solve": 0,
+        "win_speed": 25,
+        "loss_speed": 1,
+        "tie": 2
+      },
+      "rt-native:proof_only": {
+        "win_solve": 1,
+        "loss_solve": 0,
+        "win_speed": 21,
+        "loss_speed": 8,
+        "tie": 0
+      },
+      "rt-native:proof_dag_only": {
+        "win_solve": 1,
+        "loss_solve": 0,
+        "win_speed": 21,
+        "loss_speed": 8,
+        "tie": 0
+      },
+      "rt-native:full": {
+        "win_solve": 1,
+        "loss_solve": 0,
+        "win_speed": 26,
+        "loss_speed": 3,
+        "tie": 0
+      },
+      "shtsume:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 2,
+        "loss_speed": 28,
+        "tie": 0
+      }
+    },
+    "sh-native:proof_dag_only": {
+      "sh-rust:proof_only": {
+        "win_solve": 2,
+        "loss_solve": 1,
+        "win_speed": 6,
+        "loss_speed": 20,
+        "tie": 0
+      },
+      "sh-rust:proof_dag_only": {
+        "win_solve": 3,
+        "loss_solve": 0,
+        "win_speed": 9,
+        "loss_speed": 15,
+        "tie": 1
+      },
+      "sh-rust:full": {
+        "win_solve": 3,
+        "loss_solve": 0,
+        "win_speed": 22,
+        "loss_speed": 3,
+        "tie": 0
+      },
+      "sh-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 2,
+        "win_speed": 1,
+        "loss_speed": 25,
+        "tie": 2
+      },
+      "rt-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 1,
+        "win_speed": 20,
+        "loss_speed": 8,
+        "tie": 0
+      },
+      "rt-native:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 1,
+        "win_speed": 20,
+        "loss_speed": 8,
+        "tie": 0
+      },
+      "rt-native:full": {
+        "win_solve": 0,
+        "loss_solve": 1,
+        "win_speed": 26,
+        "loss_speed": 2,
+        "tie": 0
+      },
+      "shtsume:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 2,
+        "win_speed": 1,
+        "loss_speed": 27,
+        "tie": 0
+      }
+    },
+    "rt-native:proof_only": {
+      "sh-rust:proof_only": {
+        "win_solve": 2,
+        "loss_solve": 0,
+        "win_speed": 7,
+        "loss_speed": 19,
+        "tie": 1
+      },
+      "sh-rust:proof_dag_only": {
+        "win_solve": 4,
+        "loss_solve": 0,
+        "win_speed": 7,
+        "loss_speed": 18,
+        "tie": 0
+      },
+      "sh-rust:full": {
+        "win_solve": 4,
+        "loss_solve": 0,
+        "win_speed": 24,
+        "loss_speed": 1,
+        "tie": 0
+      },
+      "sh-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 1,
+        "win_speed": 8,
+        "loss_speed": 21,
+        "tie": 0
+      },
+      "sh-native:proof_dag_only": {
+        "win_solve": 1,
+        "loss_solve": 0,
+        "win_speed": 8,
+        "loss_speed": 20,
+        "tie": 0
+      },
+      "rt-native:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 11,
+        "loss_speed": 10,
+        "tie": 8
+      },
+      "rt-native:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 28,
+        "loss_speed": 0,
+        "tie": 1
+      },
+      "shtsume:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 1,
+        "win_speed": 1,
+        "loss_speed": 28,
+        "tie": 0
+      }
+    },
+    "rt-native:proof_dag_only": {
+      "sh-rust:proof_only": {
+        "win_solve": 2,
+        "loss_solve": 0,
+        "win_speed": 8,
+        "loss_speed": 19,
+        "tie": 0
+      },
+      "sh-rust:proof_dag_only": {
+        "win_solve": 4,
+        "loss_solve": 0,
+        "win_speed": 7,
+        "loss_speed": 18,
+        "tie": 0
+      },
+      "sh-rust:full": {
+        "win_solve": 4,
+        "loss_solve": 0,
+        "win_speed": 24,
+        "loss_speed": 1,
+        "tie": 0
+      },
+      "sh-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 1,
+        "win_speed": 8,
+        "loss_speed": 21,
+        "tie": 0
+      },
+      "sh-native:proof_dag_only": {
+        "win_solve": 1,
+        "loss_solve": 0,
+        "win_speed": 8,
+        "loss_speed": 20,
+        "tie": 0
+      },
+      "rt-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 10,
+        "loss_speed": 11,
+        "tie": 8
+      },
+      "rt-native:full": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 28,
+        "loss_speed": 0,
+        "tie": 1
+      },
+      "shtsume:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 1,
+        "win_speed": 1,
+        "loss_speed": 28,
+        "tie": 0
+      }
+    },
+    "rt-native:full": {
+      "sh-rust:proof_only": {
+        "win_solve": 2,
+        "loss_solve": 0,
+        "win_speed": 2,
+        "loss_speed": 24,
+        "tie": 1
+      },
+      "sh-rust:proof_dag_only": {
+        "win_solve": 4,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 23,
+        "tie": 2
+      },
+      "sh-rust:full": {
+        "win_solve": 4,
+        "loss_solve": 0,
+        "win_speed": 4,
+        "loss_speed": 19,
+        "tie": 2
+      },
+      "sh-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 1,
+        "win_speed": 3,
+        "loss_speed": 26,
+        "tie": 0
+      },
+      "sh-native:proof_dag_only": {
+        "win_solve": 1,
+        "loss_solve": 0,
+        "win_speed": 2,
+        "loss_speed": 26,
+        "tie": 0
+      },
+      "rt-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 28,
+        "tie": 1
+      },
+      "rt-native:proof_dag_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 0,
+        "loss_speed": 28,
+        "tie": 1
+      },
+      "shtsume:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 1,
+        "win_speed": 0,
+        "loss_speed": 29,
+        "tie": 0
+      }
+    },
+    "shtsume:proof_only": {
+      "sh-rust:proof_only": {
+        "win_solve": 3,
+        "loss_solve": 0,
+        "win_speed": 16,
+        "loss_speed": 11,
+        "tie": 0
+      },
+      "sh-rust:proof_dag_only": {
+        "win_solve": 5,
+        "loss_solve": 0,
+        "win_speed": 19,
+        "loss_speed": 6,
+        "tie": 0
+      },
+      "sh-rust:full": {
+        "win_solve": 5,
+        "loss_solve": 0,
+        "win_speed": 25,
+        "loss_speed": 0,
+        "tie": 0
+      },
+      "sh-native:proof_only": {
+        "win_solve": 0,
+        "loss_solve": 0,
+        "win_speed": 28,
+        "loss_speed": 2,
+        "tie": 0
+      },
+      "sh-native:proof_dag_only": {
+        "win_solve": 2,
+        "loss_solve": 0,
+        "win_speed": 27,
+        "loss_speed": 1,
+        "tie": 0
+      },
+      "rt-native:proof_only": {
+        "win_solve": 1,
+        "loss_solve": 0,
+        "win_speed": 28,
+        "loss_speed": 1,
+        "tie": 0
+      },
+      "rt-native:proof_dag_only": {
+        "win_solve": 1,
+        "loss_solve": 0,
+        "win_speed": 28,
+        "loss_speed": 1,
+        "tie": 0
+      },
+      "rt-native:full": {
+        "win_solve": 1,
+        "loss_solve": 0,
+        "win_speed": 29,
+        "loss_speed": 0,
+        "tie": 0
+      }
+    }
+  }
+}

@@ -187,8 +187,28 @@ pub fn verify_line_modulo_controlled(
 /// stop flag / deadline / node budget while capping internal
 /// `mate_modulo` work at [`MATE_MODULO_NODE_BUDGET`].
 pub fn is_mate_modulo_controlled(board: &Board, ctl: &mut Control) -> Result<bool, StopReason> {
+    is_mate_modulo_capped(board, ctl, MATE_MODULO_NODE_BUDGET)
+}
+
+/// Funded form of [`is_mate_modulo_controlled`]: the internal
+/// `mate_modulo` work is capped only by the caller's own remaining
+/// node budget (shared stop flag and deadline), not by the fixed
+/// [`MATE_MODULO_NODE_BUDGET`]. The exclusion search
+/// (`crate::solver::Solver`) uses this form: its verdicts at
+/// interposition-only defender nodes rest on this check, so a fixed
+/// internal cap made the whole search abort deterministically once
+/// a position's modulo tree exceeded the cap, no matter how much
+/// budget the search itself still had (z053: abort at exactly
+/// 2,084,675 nodes for outer budgets of 20M / 200M / 500M alike).
+/// Budget or deadline exhaustion still returns `Err`, which callers
+/// must treat as "undecided", never as "not mate".
+pub fn is_mate_modulo_funded(board: &Board, ctl: &mut Control) -> Result<bool, StopReason> {
+    is_mate_modulo_capped(board, ctl, u64::MAX)
+}
+
+fn is_mate_modulo_capped(board: &Board, ctl: &mut Control, cap: u64) -> Result<bool, StopReason> {
     ctl.check_now()?;
-    let mut sub_ctl = ctl.sub_budget(MATE_MODULO_NODE_BUDGET);
+    let mut sub_ctl = ctl.sub_budget(cap);
     let mut memo = HashMap::new();
     let res = mate_modulo_ctl(board, 0, &mut memo, &mut sub_ctl);
     ctl.absorb_child(&sub_ctl);
@@ -400,4 +420,140 @@ pub fn filter_and_truncate_pv_controlled(
 pub fn filter_and_truncate_pv(board: &Board, pv: &[Move]) -> (Vec<Move>, usize, usize) {
     let mut ctl = Control::unlimited();
     filter_and_truncate_pv_controlled(board, pv, &mut ctl).unwrap_or_else(|_| (pv.to_vec(), 0, 0))
+}
+
+/// Floor and no-deadline default for the node budget of one
+/// [`select_nominal_pv`] call. The selection is presentation-layer
+/// post-processing bounded by the caller's deadline and stop flag as
+/// well: when either budget runs out, the caller keeps the incumbent
+/// line, so a stop here never degrades a proven result.
+/// `DfpnSolver` passes a dedicated sub-deadline (the time remaining
+/// at the step minus a capped cleaning reserve) rather than its own
+/// deadline, so the post-processing steps that follow selection keep
+/// their share of the budget.
+///
+/// The budget actually used is derived from the time remaining to
+/// the caller's deadline by [`selection_node_limit`]: a fixed cap
+/// turned out to be the binding constraint for the hardest works
+/// (z003's selection needs more than this many nodes; z221 / z045 /
+/// z048 / z041 need more than 150M), so the cap must scale with the
+/// time budget instead of sitting at one absolute value. This
+/// constant remains as the floor (short deadlines still get a
+/// meaningful budget) and as the budget when no deadline is given.
+pub const SELECT_NOMINAL_NODE_LIMIT: u64 = 500_000_000;
+
+/// Assumed selection speed used to translate a time budget into a
+/// node budget, in nodes per millisecond. Deliberately set far above
+/// the observed selection speed (~0.5M nodes/sec on the bench host),
+/// so that whenever a deadline exists the deadline -- not the derived
+/// node budget -- is what stops the search.
+pub const SELECT_NOMINAL_NODES_PER_MS: u64 = 5_000;
+
+/// Absolute runaway cap for [`selection_node_limit`]. High enough
+/// that no realistic deadline / speed combination reaches it before
+/// the deadline does; it exists so the selection stays bounded even
+/// if a caller hands it an effectively unbounded deadline.
+pub const SELECT_NOMINAL_NODE_LIMIT_MAX: u64 = 50_000_000_000;
+
+/// Node budget for one [`select_nominal_pv`] call, derived from the
+/// time remaining to the caller's deadline (`None` = no deadline).
+/// See [`SELECT_NOMINAL_NODE_LIMIT`] for why the budget is derived
+/// rather than fixed.
+pub fn selection_node_limit(remaining_ms: Option<u64>) -> u64 {
+    match remaining_ms {
+        Some(ms) => {
+            let by_time = (ms as u128 * SELECT_NOMINAL_NODES_PER_MS as u128)
+                .min(SELECT_NOMINAL_NODE_LIMIT_MAX as u128) as u64;
+            by_time.clamp(SELECT_NOMINAL_NODE_LIMIT, SELECT_NOMINAL_NODE_LIMIT_MAX)
+        }
+        None => SELECT_NOMINAL_NODE_LIMIT,
+    }
+}
+
+/// How far past the incumbent line's length the nominal (mudaai
+/// exclusion) search may look. An incumbent extracted from the strict
+/// proof can be *shorter* than the nominal value (its defender
+/// under-resisted) or much longer (it carries futile interposition
+/// pairs the nominal accounting discards); the search depth must
+/// cover the nominal value in both directions.
+pub const SELECT_NOMINAL_EXTRA_PLIES: usize = 24;
+
+/// Re-derive the presented line under the nominal (mudaai exclusion)
+/// accounting, so the presented length is the nominal game value
+/// rather than whatever line the strict proof happened to extract.
+///
+/// Rationale (Issue: PV selection soundness). The strict df-pn proof
+/// optimises only for *existence* of mate; the line extracted from it
+/// follows arbitrary defences, so its length routinely disagrees with
+/// the work's nominal (sakui) length in both directions: futile
+/// interposition pairs inflate it, early-collapsing defences deflate
+/// it. Post-processing (pair removal, truncation) cannot repair this
+/// in general, because removing an interposition pair whose capture
+/// displaces the capturing piece breaks the rest of the line.
+///
+/// The exclusion solver ([`crate::solver::Solver`] with
+/// `exclude_mudaai`) implements the nominal counting directly: futile
+/// interpositions are not defences, and its iterative deepening
+/// returns a line at the first depth that solves, i.e. a
+/// defender-maximal line of exactly the nominal value. This function
+/// runs that search from the root with a depth cap of
+/// `incumbent.len() + SELECT_NOMINAL_EXTRA_PLIES` and returns its
+/// line when
+///
+/// * the search reports `Mate`,
+/// * the line differs from the incumbent (an equal line needs no
+///   replacement), and
+/// * the line passes the independent structural gate
+///   [`verify_line_modulo`].
+///
+/// Anything else (no mate within the cap, budget / deadline / stop,
+/// gate failure) returns `None` and the caller keeps the incumbent.
+/// The nominal length itself is never an input: the depth is derived
+/// by the search's own deepening, so this stays a blind solve.
+pub fn select_nominal_pv(
+    board: &Board,
+    incumbent: &[Move],
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    deadline: Option<std::time::Instant>,
+) -> Option<Vec<Move>> {
+    use crate::solver::{SolveResult, Solver};
+    if incumbent.is_empty() {
+        return None;
+    }
+    if let Some(limit) = deadline {
+        if std::time::Instant::now() >= limit {
+            return None;
+        }
+    }
+    if let Some(flag) = &stop {
+        if flag.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+    }
+    let cap = incumbent.len() + SELECT_NOMINAL_EXTRA_PLIES;
+    let remaining_ms = deadline.map(|d| {
+        d.saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u64
+    });
+    let node_limit = selection_node_limit(remaining_ms);
+    let mut solver = Solver::new(node_limit);
+    solver.set_exclude_mudaai(true);
+    solver.set_cancellation(stop, deadline);
+    let result = solver.solve(board, cap);
+    if std::env::var_os("RT_SELECT_NOMINAL").is_some() {
+        let (kind, nodes) = match &result {
+            SolveResult::Mate { nodes, .. } => ("mate", *nodes),
+            SolveResult::NoMateWithinDepth { nodes } => ("nomate_within", *nodes),
+            SolveResult::Unknown { nodes } => ("unknown", *nodes),
+        };
+        eprintln!(
+            "select_nominal_pv: verdict={kind} nodes={nodes} node_limit={node_limit} cap={cap}"
+        );
+    }
+    match result {
+        SolveResult::Mate { pv, .. } if pv != incumbent && verify_line_modulo(board, &pv) => {
+            Some(pv)
+        }
+        _ => None,
+    }
 }

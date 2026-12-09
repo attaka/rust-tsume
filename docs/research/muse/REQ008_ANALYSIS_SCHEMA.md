@@ -94,3 +94,11 @@
 - 記録される食い違いの範囲： 現行の二段契約で観測できるのは「高速段 No → 決定器 Yes」のクラスだけである。高速段の Unknown は予算不足であって判定ではないため記録しない。高速段の Yes は証明として採用され決定器照会を行わないため、その正しさは証明そのもので担保され、食い違いとしては観測できない。
 - 整合規則： `discrepancies` の各項目は、`alternative` が非空でその手番の手順の手自体ではなく、`fast` と `decider` が語彙（`yes`／`no`／`unknown`）の範囲で互いに異なることを要する。Rust 側 `validate()` と `tools/validate_req008_analysis.py` の双方が検査する。
 - 後方互換への影響： `variations` と同様の任意項目であり、欠けているレコードは従来どおり有効である。`schema_version` は 1 のまま据え置く。
+
+## 11. 段階3の拡張（構造抽象化・反実仮想の格納と CLI 配線）
+
+- 変更内容： トップレベルの任意項目として `structure`（`src/structure.rs`）と `counterfactuals`（`src/counterfactual.rs`）を追加し、CLI に `--analysis-json` / `--work-id` / `--cf` を配線した。
+  - `structure`: `total_transform`（手順全体の玉変位・持駒増減・捕獲／打／成回数）、`repetitions`（2/4/6/8 手周期の同位置反復および並進反復モチーフ）、`segments`（`repetition_block` / `capture_reuse_chain` / `forced_skeleton` / `mating_net` の部分構造と各区間変換）、`tesuji`（`捨駒` / `不成` / `限定打` / `邪魔駒消去` / `打歩詰回避` の事実観測ベース検出）を保持する。
+  - `counterfactuals`: 反実仮想操作（`remove` / `move` / `hand` / `swap` / `earlier`）の合法性・三値判定（`holds` / `fails` / `undetermined`）・裏付け・詳細を保持する。
+- 整合規則： `structure` および `counterfactuals` が存在する場合、Rust 側 `validate()` と `tools/validate_req008_analysis.py` の双方が手番範囲・語彙・合法性と判定有無の整合を検査する。
+- 後方互換への影響： ともに任意項目であり、省略された既存レコードは引き続き有効。`schema_version` は 1 のまま据え置く。

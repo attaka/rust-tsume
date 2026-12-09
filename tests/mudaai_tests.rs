@@ -1,5 +1,8 @@
 use rust_tsume::board::{Board, Move};
-use rust_tsume::mudaai::{filter_pv, verify_line_modulo};
+use rust_tsume::mudaai::{
+    filter_pv, select_nominal_pv, selection_node_limit, verify_line_modulo,
+    SELECT_NOMINAL_NODE_LIMIT, SELECT_NOMINAL_NODE_LIMIT_MAX,
+};
 
 fn parse_pv(s: &str) -> Vec<Move> {
     s.split_whitespace()
@@ -151,6 +154,31 @@ fn truncate_controlled_respects_cancellation() {
 }
 
 #[test]
+fn select_nominal_pv_z076_picks_nominal_line_not_strict_line() {
+    // Kanju No.76: the strict 9-ply line follows futile interpositions;
+    // the nominal (mudaai exclusion) value is 3, and selection must
+    // return a 3-ply nominal line instead of the incumbent strict line.
+    let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let incumbent = parse_pv("7e7b+ 6d5d 7f5f P*8g 9h8g P*7f 8g7f L*6e 7f6e");
+    let selected = select_nominal_pv(&board, &incumbent, None, None).expect("nominal resolves");
+    assert_eq!(selected.len(), 3, "selected: {selected:?}");
+    assert!(verify_line_modulo(&board, &selected));
+}
+
+#[test]
+fn select_nominal_pv_z177_corrects_under_resisted_line() {
+    // Kanju No.177: the strict incumbent is 9 plies, but under the
+    // nominal counting the value is 7 (the work's stated length): the
+    // incumbent's tail carries a futile interposition pair that pair
+    // removal cannot splice out. Selection must return a 7-ply line.
+    let board = Board::from_sfen("2l6/3RS4/B1nSp4/3k1+p3/9/1s2P4/9/9/9 b RSb4g3n3l15p 1").unwrap();
+    let incumbent = parse_pv("S*6e 7c6e R*9d B*7d 6c7d 6d5d B*3f 4d4e 7d6c");
+    let selected = select_nominal_pv(&board, &incumbent, None, None).expect("nominal resolves");
+    assert_eq!(selected.len(), 7, "selected: {selected:?}");
+    assert!(verify_line_modulo(&board, &selected));
+}
+
+#[test]
 fn z027_no_interpositions_unchanged() {
     // Kanju No.27: KHO PV already matches the stated 11 moves.
     let sfen = "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1";
@@ -295,4 +323,39 @@ fn mate_modulo_budget_exhaustion_is_err_not_a_verdict() {
         "a 100-node budget must stop before the verdict"
     );
     assert_eq!(is_mate_modulo_checked(&board), Some(true));
+}
+
+/// The selection node budget is derived from the caller's remaining
+/// time, not fixed: the old fixed cap (500M) was itself the binding
+/// constraint for z003's selection (threshold above 500M nodes) and
+/// sat close to the thresholds of z221 / z045 / z048 / z041 (>150M).
+#[test]
+fn selection_node_limit_scales_with_time_budget() {
+    // No deadline: the historical fixed budget.
+    assert_eq!(selection_node_limit(None), SELECT_NOMINAL_NODE_LIMIT);
+    // The floor applies to negligible budgets.
+    assert_eq!(selection_node_limit(Some(0)), SELECT_NOMINAL_NODE_LIMIT);
+    assert_eq!(selection_node_limit(Some(10)), SELECT_NOMINAL_NODE_LIMIT);
+    // A 120-second bench budget derives a limit far above the old
+    // fixed cap, so the deadline -- not the node budget -- binds.
+    assert!(selection_node_limit(Some(120_000)) > SELECT_NOMINAL_NODE_LIMIT);
+    // Exact values across the derived range: the floor crossing
+    // (100,000 ms x 5,000 nodes/ms = the old fixed cap), the linear
+    // region, the cap point, and overflow safety at u64::MAX.
+    assert_eq!(selection_node_limit(Some(100_000)), 500_000_000);
+    assert_eq!(selection_node_limit(Some(100_001)), 500_005_000);
+    assert_eq!(selection_node_limit(Some(120_000)), 600_000_000);
+    assert_eq!(
+        selection_node_limit(Some(10_000_000)),
+        SELECT_NOMINAL_NODE_LIMIT_MAX
+    );
+    assert_eq!(
+        selection_node_limit(Some(u64::MAX)),
+        SELECT_NOMINAL_NODE_LIMIT_MAX
+    );
+    // The absolute runaway cap binds for effectively unbounded budgets.
+    assert_eq!(
+        selection_node_limit(Some(86_400_000)),
+        SELECT_NOMINAL_NODE_LIMIT_MAX
+    );
 }

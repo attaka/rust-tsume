@@ -15,7 +15,10 @@ use crate::movegen::{
     evasion_moves, is_mated, piece_attacks_square,
 };
 use crate::piece::{Color, HandKind, Piece, PieceKind};
-use crate::proof::{BoardCoreKey, ExactBoardKey, ProofDag, ProofId, StrictHandEnvelope};
+use crate::proof::{
+    hands_within_standard_bounds, BoardCoreKey, ExactBoardKey, ProofDag, ProofId,
+    StrictHandEnvelope,
+};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1286,7 +1289,12 @@ impl TtSolver {
         self.deadline = deadline;
     }
 
-    fn cancelled(&self) -> bool {
+    fn cancelled_with(&self, ext_stop: Option<&AtomicBool>) -> bool {
+        if let Some(flag) = ext_stop {
+            if flag.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
         if let Some(flag) = &self.stop {
             if flag.load(Ordering::Relaxed) {
                 return true;
@@ -1328,7 +1336,7 @@ impl TtSolver {
 
         let mut work = board.clone();
         let t0 = Instant::now();
-        let (pn, dn, hd, _, _) = self.search_node(&mut work, true, INF, INF, None);
+        let (pn, dn, hd, _, _) = self.search_node(&mut work, true, INF, INF, None, None);
         let elapsed = t0.elapsed();
 
         let verdict = if self.aborted {
@@ -1504,142 +1512,200 @@ impl TtSolver {
         ctl: &mut Control,
     ) -> Result<Option<DisproofCertificate>, StopReason> {
         self.attacker_color = root.turn;
-        let mut cert = DisproofCertificate {
-            attacker: root.turn,
-            choices: HashMap::new(),
-            or_nodes: HashSet::new(),
-            and_nodes: HashSet::new(),
-        };
-        let mut failed: HashSet<ExactBoardKey> = HashSet::new();
-        let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
-        let mut work = root.clone();
-        let ok = self.extract_disproof_rec(
-            &mut work,
-            true,
-            &mut cert,
-            &mut failed,
-            &mut on_stack,
-            ctl,
-            0,
-        )?;
-        Ok(if ok { Some(cert) } else { None })
+        let attacker = self.attacker_color;
+        let use_dom = self.use_dominance;
+        let tt = &self.tt;
+        extract_disproof_certificate_guided(root, ctl, |board| {
+            match tt.lookup(board, attacker, true, use_dom) {
+                LookupHit::Disproven { .. } => 0,
+                LookupHit::Proven { .. } => u32::MAX,
+                LookupHit::Exact { pn, dn, .. } => 1u32
+                    .saturating_add(dn.min(1_000_000))
+                    .saturating_sub(pn.min(1000) / 1000),
+                LookupHit::Miss => 10_000,
+            }
+        })
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn extract_disproof_rec(
-        &mut self,
-        board: &mut Board,
-        is_or: bool,
-        cert: &mut DisproofCertificate,
-        failed: &mut HashSet<ExactBoardKey>,
-        on_stack: &mut HashSet<ExactBoardKey>,
-        ctl: &mut Control,
-        depth: usize,
-    ) -> Result<bool, StopReason> {
-        if depth > MAX_EXTRACT_DEPTH {
-            // Depth-capped failure (finding F1): soundness is
-            // unaffected (extraction success proves nothing without
-            // verification); only completeness is lost, degrading the
-            // verdict to Unknown.
-            return Ok(false);
-        }
-        ctl.step()?;
-        let cert_bytes = disproof_cert_bytes(cert)
-            .saturating_add(
-                failed
-                    .len()
-                    .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
-            )
-            .saturating_add(
-                on_stack
-                    .len()
-                    .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
+/// Extract a positional defender strategy (`DisproofCertificate`) using a
+/// caller-supplied guidance priority `or_priority` (smaller value = tried first)
+/// to order candidate evasions. Guidance affects ordering only; the resulting
+/// certificate must always be verified independently with
+/// [`verify_disproof_certificate`].
+pub(crate) fn extract_disproof_certificate_guided<F>(
+    root: &Board,
+    ctl: &mut Control,
+    mut or_priority: F,
+) -> Result<Option<DisproofCertificate>, StopReason>
+where
+    F: FnMut(&Board) -> u32,
+{
+    let mut cert = DisproofCertificate {
+        attacker: root.turn,
+        choices: HashMap::new(),
+        or_nodes: HashSet::new(),
+        and_nodes: HashSet::new(),
+    };
+    let mut failed: HashSet<ExactBoardKey> = HashSet::new();
+    let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+    let mut work = root.clone();
+    let ok = extract_disproof_rec_guided(
+        &mut work,
+        true,
+        &mut cert,
+        &mut failed,
+        &mut on_stack,
+        ctl,
+        0,
+        &mut or_priority,
+    )?;
+    Ok(if ok { Some(cert) } else { None })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_disproof_rec_guided<F>(
+    board: &mut Board,
+    is_or: bool,
+    cert: &mut DisproofCertificate,
+    failed: &mut HashSet<ExactBoardKey>,
+    on_stack: &mut HashSet<ExactBoardKey>,
+    ctl: &mut Control,
+    depth: usize,
+    or_priority: &mut F,
+) -> Result<bool, StopReason>
+where
+    F: FnMut(&Board) -> u32,
+{
+    if depth > MAX_EXTRACT_DEPTH {
+        // Depth-capped failure (finding F1): soundness is
+        // unaffected (extraction success proves nothing without
+        // verification); only completeness is lost, degrading the
+        // verdict to Unknown.
+        return Ok(false);
+    }
+    ctl.step()?;
+    let cert_bytes = disproof_cert_bytes(cert)
+        .saturating_add(
+            failed
+                .len()
+                .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
+        )
+        .saturating_add(
+            on_stack
+                .len()
+                .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
+        );
+    ctl.check_memory(cert_bytes)?;
+    let key = ExactBoardKey::from_board(board);
+    if (is_or && cert.or_nodes.contains(&key)) || (!is_or && cert.and_nodes.contains(&key)) {
+        return Ok(true);
+    }
+    if failed.contains(&key) {
+        return Ok(false);
+    }
+    if on_stack.contains(&key) {
+        // Coinductive assumption: a cycle back to an ancestor is a
+        // candidate repetition line. The assumption is only ever
+        // discharged by the independent certificate verification;
+        // extraction success alone proves nothing.
+        return Ok(true);
+    }
+    on_stack.insert(key);
+    let ok = if is_or {
+        let mut all = true;
+        for mv in checking_moves(board) {
+            let undo = board.make_move(mv);
+            let sub = extract_disproof_rec_guided(
+                board,
+                false,
+                cert,
+                failed,
+                on_stack,
+                ctl,
+                depth + 1,
+                or_priority,
             );
-        ctl.check_memory(cert_bytes)?;
-        let key = ExactBoardKey::from_board(board);
-        if (is_or && cert.or_nodes.contains(&key)) || (!is_or && cert.and_nodes.contains(&key)) {
-            return Ok(true);
+            board.unmake_move(mv, undo);
+            if !sub? {
+                all = false;
+                break;
+            }
         }
-        if failed.contains(&key) {
-            return Ok(false);
-        }
-        if on_stack.contains(&key) {
-            // Coinductive assumption: a cycle back to an ancestor is a
-            // candidate repetition line. The assumption is only ever
-            // discharged by the independent certificate verification;
-            // extraction success alone proves nothing.
-            return Ok(true);
-        }
-        on_stack.insert(key);
-        let ok = if is_or {
-            let mut all = true;
-            for mv in checking_moves(board) {
-                let undo = board.make_move(mv);
-                let sub =
-                    self.extract_disproof_rec(board, false, cert, failed, on_stack, ctl, depth + 1);
-                board.unmake_move(mv, undo);
-                if !sub? {
-                    all = false;
-                    break;
-                }
-            }
-            all
-        } else {
-            let (real, inter) = evasion_moves(board);
-            let mut evasions: Vec<Move> = real;
-            evasions.extend(inter);
-            // Guidance: evasions whose child the TT currently reports as
-            // disproven first, then the rest. Ordering only; every
-            // candidate is still fully explored on failure.
-            let mut ordered: Vec<Move> = Vec::with_capacity(evasions.len());
-            let mut rest: Vec<Move> = Vec::new();
-            for mv in evasions {
-                let undo = board.make_move(mv);
-                let guided = matches!(
-                    self.tt
-                        .lookup(board, self.attacker_color, true, self.use_dominance),
-                    LookupHit::Disproven { .. }
-                );
-                board.unmake_move(mv, undo);
-                if guided {
-                    ordered.push(mv);
-                } else {
-                    rest.push(mv);
-                }
-            }
-            ordered.extend(rest);
-            let mut chosen = None;
-            for mv in ordered {
-                let undo = board.make_move(mv);
-                let sub =
-                    self.extract_disproof_rec(board, true, cert, failed, on_stack, ctl, depth + 1);
-                board.unmake_move(mv, undo);
-                if sub? {
-                    chosen = Some(mv);
-                    break;
-                }
-            }
-            match chosen {
-                Some(mv) => {
-                    cert.choices.insert(key, mv);
-                    true
-                }
-                None => false,
-            }
-        };
-        on_stack.remove(&key);
-        if ok {
-            if is_or {
-                cert.or_nodes.insert(key);
+        all
+    } else {
+        let (real, inter) = evasion_moves(board);
+        let mut evasions: Vec<Move> = real;
+        evasions.extend(inter);
+        // Guidance: prefer evasions that immediately close a cycle (`on_stack`)
+        // or merge into an already-certified OR position (`cert.or_nodes`),
+        // then TT-proven disproofs, then non-drop evasions (which avoid handing
+        // new pieces to the attacker), then drop interpositions, ordered by
+        // `or_priority` within each tier. Ordering only; every candidate is
+        // still explored on failure.
+        let mut scored: Vec<(u8, u32, Move)> = Vec::with_capacity(evasions.len());
+        for mv in evasions {
+            let undo = board.make_move(mv);
+            let ck = ExactBoardKey::from_board(board);
+            let (tier, prio) = if cert.or_nodes.contains(&ck) || on_stack.contains(&ck) {
+                (0u8, 0u32)
+            } else if failed.contains(&ck) {
+                (4u8, u32::MAX)
             } else {
-                cert.and_nodes.insert(key);
-            }
-        } else {
-            failed.insert(key);
+                let p = or_priority(board);
+                if p == 0 {
+                    (1u8, 0u32)
+                } else if mv.from.is_some() {
+                    (2u8, p)
+                } else {
+                    (3u8, p)
+                }
+            };
+            board.unmake_move(mv, undo);
+            scored.push((tier, prio, mv));
         }
-        Ok(ok)
+        scored.sort_by_key(|&(tier, prio, _)| (tier, prio));
+        let mut chosen = None;
+        for (_, _, mv) in scored {
+            let undo = board.make_move(mv);
+            let sub = extract_disproof_rec_guided(
+                board,
+                true,
+                cert,
+                failed,
+                on_stack,
+                ctl,
+                depth + 1,
+                or_priority,
+            );
+            board.unmake_move(mv, undo);
+            if sub? {
+                chosen = Some(mv);
+                break;
+            }
+        }
+        match chosen {
+            Some(mv) => {
+                cert.choices.insert(key, mv);
+                true
+            }
+            None => false,
+        }
+    };
+    on_stack.remove(&key);
+    if ok {
+        if is_or {
+            cert.or_nodes.insert(key);
+        } else {
+            cert.and_nodes.insert(key);
+        }
+    } else {
+        failed.insert(key);
     }
+    Ok(ok)
+}
 
+impl TtSolver {
     #[inline(always)]
     fn is_on_path(&self, hash: u64) -> bool {
         self.path_counts[(hash & 255) as usize] != 0 && self.path.contains(&hash)
@@ -1900,10 +1966,12 @@ impl TtSolver {
         thpn: u32,
         thdn: u32,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+        ext_stop: Option<&AtomicBool>,
     ) -> SearchNodeOut {
         self.visits += 1;
         if self.visits > self.visit_budget
-            || ((self.visits == 1 || self.visits.is_multiple_of(64)) && self.cancelled())
+            || ((self.visits == 1 || self.visits.is_multiple_of(64))
+                && self.cancelled_with(ext_stop))
         {
             self.aborted = true;
             return (1, 1, false, None, None);
@@ -1917,7 +1985,7 @@ impl TtSolver {
         if self.path.len() > self.max_depth {
             self.max_depth = self.path.len();
         }
-        let res = self.search_inner(board, is_or, thpn, thdn, reprove_avoid);
+        let res = self.search_inner(board, is_or, thpn, thdn, reprove_avoid, ext_stop);
         self.path.pop();
         self.path_counts[(bh & 255) as usize] -= 1;
         res
@@ -1930,6 +1998,7 @@ impl TtSolver {
         thpn: u32,
         thdn: u32,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+        ext_stop: Option<&AtomicBool>,
     ) -> SearchNodeOut {
         let visits_at_entry = self.visits;
         let cur_atk = *board.hand(self.attacker_color);
@@ -2123,6 +2192,7 @@ impl TtSolver {
             thpn,
             thdn,
             reprove_avoid,
+            ext_stop,
             visits_at_entry,
             cur_atk,
             cur_def,
@@ -2144,6 +2214,7 @@ impl TtSolver {
         mut thpn: u32,
         mut thdn: u32,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+        ext_stop: Option<&AtomicBool>,
         visits_at_entry: u64,
         cur_atk: [u8; 7],
         cur_def: [u8; 7],
@@ -2227,8 +2298,7 @@ impl TtSolver {
                         && cdn != 0
                         && !c.reprove_blocked
                         && cpn < best_key
-                        && !(self.path_counts[(c.hash & 255) as usize] != 0
-                            && self.path.contains(&c.hash))
+                        && !self.is_on_path(c.hash)
                     {
                         best_key = cpn;
                         best_i = Some(i);
@@ -2300,8 +2370,7 @@ impl TtSolver {
                         && cdn != 0
                         && !c.reprove_blocked
                         && cdn < best_key
-                        && !(self.path_counts[(c.hash & 255) as usize] != 0
-                            && self.path.contains(&c.hash))
+                        && !self.is_on_path(c.hash)
                     {
                         best_key = cdn;
                         best_i = Some(i);
@@ -2364,7 +2433,10 @@ impl TtSolver {
                     }
                     (atk_need, def_cap, None)
                 };
-                let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                let amount = self
+                    .visits
+                    .saturating_sub(visits_at_entry)
+                    .clamp(1, u64::from(u32::MAX)) as u32;
                 let (ha, hd) = if self.use_dominance {
                     (pack_hand(&atk_need), pack_hand(&def_cap))
                 } else {
@@ -2422,7 +2494,10 @@ impl TtSolver {
                         } else {
                             atk_cap = cur_atk;
                         }
-                        let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                        let amount =
+                            self.visits
+                                .saturating_sub(visits_at_entry)
+                                .clamp(1, u64::from(u32::MAX)) as u32;
                         if reprove_avoid.is_none() {
                             let (ha, hd) = if self.use_dominance {
                                 (pack_hand(&atk_cap), pack_hand(&def_need))
@@ -2455,7 +2530,11 @@ impl TtSolver {
                     if !c_hd {
                         if let Some((c_cap, c_need)) = c_dh {
                             let def_need = adjust_def_hand_back_and(c_mv, c_cap_piece, c_need);
-                            let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                            let amount = self
+                                .visits
+                                .saturating_sub(visits_at_entry)
+                                .clamp(1, u64::from(u32::MAX))
+                                as u32;
                             if reprove_avoid.is_none() {
                                 let (ha, hd) = if self.use_dominance {
                                     (pack_hand(&c_cap), pack_hand(&def_need))
@@ -2502,7 +2581,10 @@ impl TtSolver {
                     }
                 }
                 if !tca_raised {
-                    let amount = self.visits.saturating_sub(visits_at_entry).max(1) as u32;
+                    let amount = self
+                        .visits
+                        .saturating_sub(visits_at_entry)
+                        .clamp(1, u64::from(u32::MAX)) as u32;
                     self.tt.store_with_dist(
                         board.board_hash,
                         board.board_hash2,
@@ -2605,7 +2687,7 @@ impl TtSolver {
             let prev = (bpn, bdn);
             let undo = board.make_move(mv);
             let (cpn, cdn, chd, cph, cdh) =
-                self.search_node(board, !is_or, thpn_c, thdn_c, reprove_avoid);
+                self.search_node(board, !is_or, thpn_c, thdn_c, reprove_avoid, ext_stop);
             board.unmake_move(mv, undo);
 
             if self.aborted {
@@ -2753,19 +2835,30 @@ impl TtSolver {
     }
 
     /// Re-extract a strictly acyclic `ProofDag` rooted at `root` from the TT,
-    /// sharing isomorphic sub-DAGs via sound `StrictHandEnvelope` dominance and
-    /// re-proving any evicted or cyclic subtrees inside the same TT on demand.
+    /// sharing isomorphic sub-DAGs via sound `StrictHandEnvelope` dominance
+    /// (transferred from `sh-rust`) and re-proving any evicted or cyclic
+    /// subtrees inside the same TT on demand.
     pub fn extract_proof_dag(
         &mut self,
         root: &Board,
         ctl: &mut Control,
     ) -> Result<Option<(ProofDag, ProofId)>, StopReason> {
+        self.attacker_color = root.turn;
         let mut dag = ProofDag::new();
         let mut memo: HashMap<BoardCoreKey, Vec<(ProofId, StrictHandEnvelope)>> = HashMap::new();
+        let mut exact_memo: HashMap<ExactBoardKey, (ProofId, StrictHandEnvelope)> = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
         let mut work = root.clone();
-        let Some((root_id, _)) =
-            self.extract_rec(&mut work, true, &mut dag, &mut memo, &mut on_stack, ctl, 0)?
+        let Some((root_id, _)) = self.extract_rec(
+            &mut work,
+            true,
+            &mut dag,
+            &mut memo,
+            &mut exact_memo,
+            &mut on_stack,
+            ctl,
+            0,
+        )?
         else {
             return Ok(None);
         };
@@ -2780,6 +2873,7 @@ impl TtSolver {
         is_or: bool,
         dag: &mut ProofDag,
         memo: &mut HashMap<BoardCoreKey, Vec<(ProofId, StrictHandEnvelope)>>,
+        exact_memo: &mut HashMap<ExactBoardKey, (ProofId, StrictHandEnvelope)>,
         on_stack: &mut HashSet<ExactBoardKey>,
         ctl: &mut Control,
         depth: usize,
@@ -2799,23 +2893,34 @@ impl TtSolver {
                 std::mem::size_of::<BoardCoreKey>()
                     + std::mem::size_of::<Vec<(ProofId, StrictHandEnvelope)>>(),
             ))
+            .saturating_add(exact_memo.len().saturating_mul(
+                std::mem::size_of::<ExactBoardKey>()
+                    + std::mem::size_of::<(ProofId, StrictHandEnvelope)>(),
+            ))
             .saturating_add(
                 on_stack
                     .len()
                     .saturating_mul(std::mem::size_of::<ExactBoardKey>()),
             );
         ctl.check_memory(dag_bytes)?;
+        let use_env =
+            hands_within_standard_bounds(board) && board.king_sq(self.attacker_color).is_none();
         let core_key = BoardCoreKey::from_board(board);
-        let cur_atk = pack_hand(board.hand(self.attacker_color));
-        let cur_def = pack_hand(board.hand(self.attacker_color.opp()));
-        if let Some(entries) = memo.get(&core_key) {
-            for &(pid, env) in entries {
-                if env.covers(cur_atk, cur_def) {
-                    return Ok(Some((pid, env)));
+        let key = ExactBoardKey::from_board(board);
+        if use_env {
+            let cur_atk = pack_hand(board.hand(self.attacker_color));
+            let cur_def = pack_hand(board.hand(self.attacker_color.opp()));
+            if let Some(entries) = memo.get(&core_key) {
+                for &(pid, env) in entries {
+                    if env.covers(cur_atk, cur_def) {
+                        return Ok(Some((pid, env)));
+                    }
                 }
             }
         }
-        let key = ExactBoardKey::from_board(board);
+        if let Some(&hit) = exact_memo.get(&key) {
+            return Ok(Some(hit));
+        }
         if !on_stack.insert(key) {
             return Ok(None);
         }
@@ -2836,7 +2941,8 @@ impl TtSolver {
                     )))
                 } else {
                     let mut replies = Vec::with_capacity(evs.len());
-                    let mut envs = Vec::with_capacity(evs.len());
+                    let mut envs_buf: Vec<(Move, Option<Piece>, StrictHandEnvelope)> =
+                        Vec::with_capacity(evs.len());
                     let mut all_ok = true;
                     for mv in evs {
                         let captured = if mv.from.is_some() {
@@ -2845,13 +2951,21 @@ impl TtSolver {
                             None
                         };
                         let undo = board.make_move(mv);
-                        let sub =
-                            self.extract_rec(board, true, dag, memo, on_stack, ctl, depth + 1);
+                        let sub = self.extract_rec(
+                            board,
+                            true,
+                            dag,
+                            memo,
+                            exact_memo,
+                            on_stack,
+                            ctl,
+                            depth + 1,
+                        );
                         board.unmake_move(mv, undo);
                         match sub? {
                             Some((cid, cenv)) => {
                                 replies.push((mv, cid));
-                                envs.push((mv, captured, cenv));
+                                envs_buf.push((mv, captured, cenv));
                             }
                             None => {
                                 all_ok = false;
@@ -2860,7 +2974,8 @@ impl TtSolver {
                         }
                     }
                     if all_ok {
-                        let env = StrictHandEnvelope::for_defend(board, self.attacker_color, &envs);
+                        let env =
+                            StrictHandEnvelope::for_defend(board, self.attacker_color, &envs_buf);
                         Ok(Some((dag.add_defend(replies), env)))
                     } else {
                         Ok(None)
@@ -2872,7 +2987,16 @@ impl TtSolver {
             let candidates = self.ordered_or_proof_candidates(board);
             for mv in candidates {
                 let undo = board.make_move(mv);
-                let sub = self.extract_rec(board, false, dag, memo, on_stack, ctl, depth + 1);
+                let sub = self.extract_rec(
+                    board,
+                    false,
+                    dag,
+                    memo,
+                    exact_memo,
+                    on_stack,
+                    ctl,
+                    depth + 1,
+                );
                 board.unmake_move(mv, undo);
                 if let Some((cid, cenv)) = sub? {
                     let env = StrictHandEnvelope::for_attack(board, self.attacker_color, mv, cenv);
@@ -2891,9 +3015,15 @@ impl TtSolver {
 
                 let rem_budget = ctl.remaining_budget().unwrap_or(2_000_000).min(2_000_000);
                 self.visit_budget = rem_budget;
+                self.deadline = match (saved_deadline, ctl.deadline()) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 self.visits = 0;
                 self.aborted = false;
-                let (pn, _, _, _, _) = self.search_node(board, true, INF, INF, Some(on_stack));
+                let (pn, _, _, _, _) =
+                    self.search_node(board, true, INF, INF, Some(on_stack), ctl.stop_flag());
+                let reprove_visits = self.visits;
                 let reprove_aborted = self.aborted;
 
                 self.path = saved_path;
@@ -2903,18 +3033,27 @@ impl TtSolver {
                 self.deadline = saved_deadline;
                 self.aborted = saved_aborted;
                 self.visits = saved_visits;
+                ctl.charge_nodes(reprove_visits);
 
-                if reprove_aborted {
+                if reprove_aborted || ctl.stop_reason().is_some() {
                     if let Err(r) = ctl.check_now() {
                         on_stack.remove(&key);
                         return Err(r);
                     }
                 }
-                if pn == 0 {
+                if !reprove_aborted && pn == 0 {
                     for mv in self.ordered_or_proof_candidates(board) {
                         let undo = board.make_move(mv);
-                        let sub =
-                            self.extract_rec(board, false, dag, memo, on_stack, ctl, depth + 1);
+                        let sub = self.extract_rec(
+                            board,
+                            false,
+                            dag,
+                            memo,
+                            exact_memo,
+                            on_stack,
+                            ctl,
+                            depth + 1,
+                        );
                         board.unmake_move(mv, undo);
                         if let Some((cid, cenv)) = sub? {
                             let env = StrictHandEnvelope::for_attack(
@@ -2933,10 +3072,16 @@ impl TtSolver {
         };
 
         on_stack.remove(&key);
-        if let Ok(Some((pid, env))) = out {
-            let slot = memo.entry(core_key).or_default();
-            if slot.len() < 16 {
-                slot.push((pid, env));
+        if let Ok(Some(entry)) = out {
+            if use_env {
+                let slot = memo.entry(core_key).or_default();
+                if slot.len() < 16 {
+                    slot.push(entry);
+                } else {
+                    exact_memo.insert(key, entry);
+                }
+            } else {
+                exact_memo.insert(key, entry);
             }
         }
         out
@@ -3432,6 +3577,24 @@ mod tests {
         terminal.sort();
         exported.sort();
         assert_eq!(exported, terminal);
+    }
+
+    #[test]
+    fn extract_proof_dag_honors_control_stop_flag_and_budget() {
+        let board = Board::from_sfen("9/9/9/9/4k4/9/9/9/4R4 b - 1").unwrap();
+        let mut solver = TtSolver::with_clusters_for_test(16);
+        let stop = AtomicBool::new(true);
+        let mut ctl = Control::new(Some(&stop), None, None);
+        assert_eq!(
+            solver.extract_proof_dag(&board, &mut ctl).err(),
+            Some(StopReason::Cancelled)
+        );
+        let mut ctl_budget = Control::new(None, None, Some(10));
+        let res = solver.extract_proof_dag(&board, &mut ctl_budget);
+        assert!(
+            matches!(res, Err(StopReason::NodeBudget)) || matches!(res, Ok(None)),
+            "small node budget must bound on-demand reprove"
+        );
     }
 
     #[test]
