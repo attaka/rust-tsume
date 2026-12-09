@@ -770,8 +770,8 @@ struct EstWitness {
     proof: Option<Proof>,
 }
 
-// Stage 1 prototype (design: docs/research/muse/FRONTIER_ARENA_DESIGN.md):
-// not yet wired into `DfpnSolver`; exercised by its identity tests.
+// Compact frontier graph arena wired into `DfpnSolver` (Stage 2;
+// design: docs/research/muse/FRONTIER_ARENA_DESIGN.md).
 #[allow(dead_code)]
 pub(crate) mod frontier_arena;
 pub(crate) mod frontier_witness;
@@ -2423,21 +2423,21 @@ impl DfpnSolver {
         self.finish_with_mudaai(board, fallback_pv, false, visits, nodes, &mut post_ctl)
     }
 
-    /// Least-fixed-point acyclic disproof certifier over `self.nodes` (Item 1).
+    /// Least-fixed-point acyclic disproof certifier over `self.arena` (Item 1).
     /// Base `C_0` consists solely of role-consistent attacker-to-move (`OR`) nodes
-    /// (`node.attacker == (node.board.turn == self.attacker_color)`) with `dn == 0`
+    /// (`node.is_attacker() == (board.turn == self.attacker_color)`) with `dn == 0`
     /// whose state has no moves and zero legal checking moves
-    /// (`checking_moves(&node.board).is_empty()`). Inductive steps verify exact
-    /// legal moves (`evasions` / `checking_moves`) and `parent.board.apply(mv) ==
-    /// child.board` lazily as certified nodes propagate:
+    /// (`checking_moves(&board).is_empty()`). Inductive steps verify exact
+    /// legal moves (`evasions` / `checking_moves`) and `parent_board.apply(mv) ==
+    /// self.arena.board(c)` lazily as certified nodes propagate:
     /// - Defender (`AND`) is certified iff an expanded child `(mv, c)` has a legal
-    ///   evasion `mv` and `parent.board.apply(mv) == nodes[c].board` with `c in C`.
+    ///   evasion `mv` and `parent_board.apply(mv) == self.arena.board(c)` with `c in C`.
     /// - Attacker (`OR`) is certified iff every legal checking move `mv` has an
     ///   expanded child `(mv, c)` with `c in C`, opposite role/turn, and
-    ///   `parent.board.apply(mv) == nodes[c].board`.
+    ///   `parent_board.apply(mv) == self.arena.board(c)`.
     ///
-    /// Zero reliance on `history_dependent`, `self.index`, `self.tt`, `self.dom`,
-    /// or `estimate()`.
+    /// Zero reliance on `history_dependent`, `self.arena`'s exact-key lookup index,
+    /// `self.tt`, `self.dom`, or `estimate()`.
     ///
     /// Note: `ctl.check_memory(aux_bytes)` enforces auxiliary certifier buffer caps
     /// when `Control::with_memory_budget` is configured, whereas production

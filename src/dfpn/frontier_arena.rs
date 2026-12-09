@@ -1158,10 +1158,10 @@ mod tests {
     /// Memory comparison at 500k distinct registered nodes INCLUDING
     /// `index`, `moves`, and `edges` (macOS & Linux compatible).
     /// Run with:
-    /// `cargo test --release --lib -- --ignored --nocapture memory_1m_nodes --test-threads=1`
+    /// `cargo test --release --lib -- --ignored --nocapture memory_500k_nodes --test-threads=1`
     #[test]
     #[ignore]
-    fn memory_1m_nodes() {
+    fn memory_500k_nodes() {
         let template = Board::from_sfen(Z076).unwrap();
         let sample_moves = legal_moves(&template);
         let n = 500_000usize;
@@ -1173,7 +1173,7 @@ mod tests {
         for i in 0..n {
             // Distinct packed board per node so every entry registers in `index`.
             let mut packed = PackedBoard::encode(&template);
-            packed.0[7] ^= (i as u64) << 16; // spare high bits (distinct key)
+            packed.0[7] ^= (i as u64) << 28; // spare high bits [28..64), disjoint from hand_white/turn
             let id = arena.alloc_packed(packed, true, 1, 1, STATE_UNEXPANDED, false, true);
             arena.register_packed(packed, true, id);
             if i % expand_every == 0 {
