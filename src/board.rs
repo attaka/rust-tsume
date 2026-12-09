@@ -190,7 +190,7 @@ pub struct Board {
     occ: [u128; 2],
 }
 
-fn validate_material(board: &Board) -> Result<(), String> {
+pub(crate) fn validate_material(board: &Board) -> Result<(), String> {
     let mut totals = [0u32; 8];
     let mut kings = [0u32; 2];
     for piece in board.squares.iter().flatten() {

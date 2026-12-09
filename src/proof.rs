@@ -1878,9 +1878,20 @@ fn verify_dag_strict_impl(
     hints: Option<&mut DagHintMap>,
     ctl: &mut Control,
 ) -> Result<Option<VerifiedProof>, StopReason> {
+    let mut ok_memo: StrictVerifyOkMap = HashMap::new();
+    verify_dag_strict_with_ok_memo(board, dag, attacker, hints, &mut ok_memo, ctl)
+}
+
+fn verify_dag_strict_with_ok_memo(
+    board: &Board,
+    dag: &ProofDag,
+    attacker: Color,
+    hints: Option<&mut DagHintMap>,
+    ok_memo: &mut StrictVerifyOkMap,
+    ctl: &mut Control,
+) -> Result<Option<VerifiedProof>, StopReason> {
     let start_nodes = ctl.nodes_used();
     let mut visiting = vec![false; dag.nodes.len()];
-    let mut ok_memo: StrictVerifyOkMap = HashMap::new();
     let mut fail_memo: HashSet<(ProofId, ExactBoardKey)> = HashSet::new();
     let mut overflow_steps: HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>> =
         HashMap::new();
@@ -1892,7 +1903,7 @@ fn verify_dag_strict_impl(
         dag,
         attacker,
         &mut visiting,
-        &mut ok_memo,
+        ok_memo,
         &mut fail_memo,
         &mut overflow_steps,
         hints,
@@ -2141,6 +2152,177 @@ pub(crate) fn copy_subdag_into(
     local_visiting: &mut std::collections::HashSet<ProofId>,
     ctl: &mut Control,
 ) -> Result<Option<ProofId>, StopReason> {
+    let mut map_tracker = HashMemTracker::from_cap::<(ProofId, ProofId)>(map.capacity());
+    let mut no_budget =
+        |_out: &ProofDag, _map_bytes: usize, _lv_bytes: usize, _temp: usize, _add: usize| Ok(());
+    copy_subdag_into_budgeted(
+        src,
+        src_id,
+        out,
+        map,
+        &mut map_tracker,
+        local_visiting,
+        ctl,
+        &mut no_budget,
+    )
+}
+
+#[inline]
+pub(crate) fn hash_buckets_for_cap(cap: usize) -> usize {
+    if cap == 0 {
+        0
+    } else if cap <= 3 {
+        4
+    } else {
+        cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4)
+    }
+}
+
+#[inline]
+pub(crate) fn hash_bucket_bytes<T>(buckets: usize) -> usize {
+    if buckets == 0 {
+        return 0;
+    }
+    let elem_bytes = buckets.saturating_mul(std::mem::size_of::<T>());
+    let ctrl_and_pad = buckets
+        .saturating_add(32)
+        .saturating_add(std::mem::align_of::<T>());
+    elem_bytes.saturating_add(ctrl_and_pad)
+}
+
+#[inline]
+pub(crate) fn hash_physical_bytes<T>(cap: usize) -> usize {
+    hash_bucket_bytes::<T>(hash_buckets_for_cap(cap))
+}
+
+#[inline]
+pub(crate) fn hash_growth_peak_bytes_with_hwm<T>(
+    len: usize,
+    cap: usize,
+    hwm_bytes: usize,
+) -> usize {
+    if cap == 0 && hwm_bytes == 0 {
+        hash_bucket_bytes::<T>(4)
+    } else if len >= cap {
+        let cur_from_cap = hash_bucket_bytes::<T>(hash_buckets_for_cap(cap));
+        let cur_bytes = hwm_bytes.max(cur_from_cap);
+        cur_bytes.saturating_mul(2)
+    } else {
+        0
+    }
+}
+
+/// Monotonic high-water mark tracker for `HashMap` / `HashSet` physical
+/// bucket allocations. Never decreases on `remove()` (covering hashbrown
+/// tombstones and retained buckets), and only resets/shrinks when a table is
+/// replaced or explicitly shrunk.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HashMemTracker {
+    hwm_bytes: usize,
+}
+
+impl HashMemTracker {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { hwm_bytes: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn from_cap<T>(cap: usize) -> Self {
+        Self {
+            hwm_bytes: hash_physical_bytes::<T>(cap),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        self.hwm_bytes
+    }
+
+    #[inline]
+    pub(crate) fn observe<T>(&mut self, cap: usize) -> usize {
+        let cur = hash_physical_bytes::<T>(cap);
+        if cur > self.hwm_bytes {
+            self.hwm_bytes = cur;
+        }
+        self.hwm_bytes
+    }
+
+    #[inline]
+    pub(crate) fn growth_peak<T>(&self, len: usize, cap: usize) -> usize {
+        hash_growth_peak_bytes_with_hwm::<T>(len, cap, self.hwm_bytes)
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.hwm_bytes = 0;
+    }
+
+    #[inline]
+    pub(crate) fn set_after_shrink<T>(&mut self, cap: usize) {
+        self.hwm_bytes = hash_physical_bytes::<T>(cap);
+    }
+}
+
+#[inline]
+fn vec_growth_peak_bytes<T>(len: usize, cap: usize) -> usize {
+    if len == cap {
+        cap.max(4)
+            .saturating_mul(2)
+            .saturating_mul(std::mem::size_of::<T>())
+    } else {
+        0
+    }
+}
+
+/// Budget-aware variant of [`copy_subdag_into`] that invokes
+/// `reserve(out, map_hwm_bytes, lv_hwm_bytes, temp_bytes, additional_bytes)`
+/// before every allocation/growth and reconciles with `additional_bytes == 0` afterward.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_subdag_into_budgeted<F>(
+    src: &ProofDag,
+    src_id: ProofId,
+    out: &mut ProofDag,
+    map: &mut HashMap<ProofId, ProofId>,
+    map_tracker: &mut HashMemTracker,
+    local_visiting: &mut std::collections::HashSet<ProofId>,
+    ctl: &mut Control,
+    reserve: &mut F,
+) -> Result<Option<ProofId>, StopReason>
+where
+    F: FnMut(&ProofDag, usize, usize, usize, usize) -> Result<(), StopReason>,
+{
+    let mut lv_tracker = HashMemTracker::from_cap::<ProofId>(local_visiting.capacity());
+    copy_subdag_into_budgeted_rec(
+        src,
+        src_id,
+        out,
+        map,
+        map_tracker,
+        local_visiting,
+        &mut lv_tracker,
+        0,
+        ctl,
+        reserve,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_subdag_into_budgeted_rec<F>(
+    src: &ProofDag,
+    src_id: ProofId,
+    out: &mut ProofDag,
+    map: &mut HashMap<ProofId, ProofId>,
+    map_tracker: &mut HashMemTracker,
+    local_visiting: &mut std::collections::HashSet<ProofId>,
+    lv_tracker: &mut HashMemTracker,
+    temp_bytes: usize,
+    ctl: &mut Control,
+    reserve: &mut F,
+) -> Result<Option<ProofId>, StopReason>
+where
+    F: FnMut(&ProofDag, usize, usize, usize, usize) -> Result<(), StopReason>,
+{
     ctl.step()?;
     if src_id == ProofDag::MATED_ID {
         return Ok(Some(ProofDag::MATED_ID));
@@ -2148,9 +2330,22 @@ pub(crate) fn copy_subdag_into(
     if let Some(&mapped) = map.get(&src_id) {
         return Ok(Some(mapped));
     }
-    if !local_visiting.insert(src_id) {
+    if local_visiting.contains(&src_id) {
         return Ok(None);
     }
+    let lv_growth =
+        lv_tracker.growth_peak::<ProofId>(local_visiting.len(), local_visiting.capacity());
+    reserve(
+        out,
+        map_tracker.bytes(),
+        lv_tracker.bytes(),
+        temp_bytes,
+        lv_growth,
+    )?;
+    local_visiting.insert(src_id);
+    lv_tracker.observe::<ProofId>(local_visiting.capacity());
+    reserve(out, map_tracker.bytes(), lv_tracker.bytes(), temp_bytes, 0)?;
+
     let Some(node) = src.nodes.get(src_id.0 as usize) else {
         local_visiting.remove(&src_id);
         return Ok(None);
@@ -2158,16 +2353,74 @@ pub(crate) fn copy_subdag_into(
     let res = match node {
         ProofDagNode::Mated => Ok(Some(ProofDag::MATED_ID)),
         ProofDagNode::Attack { mv, child } => {
-            match copy_subdag_into(src, *child, out, map, local_visiting, ctl)? {
-                Some(mapped_child) => Ok(Some(out.add_attack(*mv, mapped_child))),
+            match copy_subdag_into_budgeted_rec(
+                src,
+                *child,
+                out,
+                map,
+                map_tracker,
+                local_visiting,
+                lv_tracker,
+                temp_bytes,
+                ctl,
+                reserve,
+            )? {
+                Some(mapped_child) => {
+                    let add_node = vec_growth_peak_bytes::<ProofDagNode>(
+                        out.nodes.len(),
+                        out.nodes.capacity(),
+                    );
+                    reserve(
+                        out,
+                        map_tracker.bytes(),
+                        lv_tracker.bytes(),
+                        temp_bytes,
+                        add_node,
+                    )?;
+                    let pid = out.add_attack(*mv, mapped_child);
+                    reserve(out, map_tracker.bytes(), lv_tracker.bytes(), temp_bytes, 0)?;
+                    Ok(Some(pid))
+                }
                 None => Ok(None),
             }
         }
         ProofDagNode::Defend { replies } => {
+            let req_replies_bytes = replies
+                .len()
+                .saturating_mul(std::mem::size_of::<(Move, ProofId)>());
+            reserve(
+                out,
+                map_tracker.bytes(),
+                lv_tracker.bytes(),
+                temp_bytes,
+                req_replies_bytes,
+            )?;
             let mut out_replies = Vec::with_capacity(replies.len());
+            let actual_replies_bytes = out_replies
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Move, ProofId)>());
+            let child_temp_bytes = temp_bytes.saturating_add(actual_replies_bytes);
+            reserve(
+                out,
+                map_tracker.bytes(),
+                lv_tracker.bytes(),
+                child_temp_bytes,
+                0,
+            )?;
             let mut ok = true;
             for &(mv, cid) in replies {
-                match copy_subdag_into(src, cid, out, map, local_visiting, ctl)? {
+                match copy_subdag_into_budgeted_rec(
+                    src,
+                    cid,
+                    out,
+                    map,
+                    map_tracker,
+                    local_visiting,
+                    lv_tracker,
+                    child_temp_bytes,
+                    ctl,
+                    reserve,
+                )? {
                     Some(mapped_cid) => out_replies.push((mv, mapped_cid)),
                     None => {
                         ok = false;
@@ -2176,15 +2429,42 @@ pub(crate) fn copy_subdag_into(
                 }
             }
             if ok {
-                Ok(Some(out.add_defend(out_replies)))
+                let add_node =
+                    vec_growth_peak_bytes::<ProofDagNode>(out.nodes.len(), out.nodes.capacity());
+                reserve(
+                    out,
+                    map_tracker.bytes(),
+                    lv_tracker.bytes(),
+                    child_temp_bytes,
+                    add_node,
+                )?;
+                let pid = out.add_defend(out_replies);
+                reserve(out, map_tracker.bytes(), lv_tracker.bytes(), temp_bytes, 0)?;
+                Ok(Some(pid))
             } else {
+                drop(out_replies);
+                reserve(out, map_tracker.bytes(), lv_tracker.bytes(), temp_bytes, 0)?;
                 Ok(None)
             }
         }
     };
     local_visiting.remove(&src_id);
     if let Ok(Some(mapped)) = res {
+        let map_growth = if !map.contains_key(&src_id) {
+            map_tracker.growth_peak::<(ProofId, ProofId)>(map.len(), map.capacity())
+        } else {
+            0
+        };
+        reserve(
+            out,
+            map_tracker.bytes(),
+            lv_tracker.bytes(),
+            temp_bytes,
+            map_growth,
+        )?;
         map.insert(src_id, mapped);
+        map_tracker.observe::<(ProofId, ProofId)>(map.capacity());
+        reserve(out, map_tracker.bytes(), lv_tracker.bytes(), temp_bytes, 0)?;
     }
     res
 }
@@ -2510,6 +2790,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn verify_dag_strict_reconstructs_full_pv_even_when_ok_memo_is_saturated_at_16() {
+        // 3-ply strict mate (toybox_01).
+        let board = Board::from_sfen("3sks3/9/4+P4/9/9/+B8/9/9/9 b S2rb4gs4n4l17p 1").unwrap();
+        let mut build_ctl = Control::new(None, None, Some(200_000));
+        let dag = build_proof_dag_for_with_control(&board, Color::Black, 3, &mut build_ctl)
+            .dag
+            .expect("3-ply mate must build ProofDag");
+
+        // Pre-saturate `ok_memo` for `(dag.root, BoardCoreKey)` with 16 distinct
+        // non-covering exact envelopes so the 17th entry cannot be pushed into `ok_memo`.
+        let mut ok_memo: StrictVerifyOkMap = HashMap::new();
+        let core_key = (dag.root, BoardCoreKey::from_board(&board));
+        let mut dummy_entries = Vec::with_capacity(16);
+        for i in 1..=16u8 {
+            let mut b_other = board.clone();
+            b_other.hand_black[0] = i; // distinct pawn count, not covering `board` (0 pawns)
+            b_other.hand_white[0] = i;
+            dummy_entries.push((StrictHandEnvelope::exact(&b_other, Color::Black), 99, None));
+        }
+        ok_memo.insert(core_key, dummy_entries);
+
+        let mut ctl = Control::unlimited();
+        let vp = verify_dag_strict_with_ok_memo(
+            &board,
+            &dag,
+            Color::Black,
+            None,
+            &mut ok_memo,
+            &mut ctl,
+        )
+        .expect("verification must not stop")
+        .expect("proof must verify");
+
+        assert_eq!(vp.upper_bound, 3);
+        assert_eq!(
+            vp.pv.len(),
+            3,
+            "PV reconstruction must not truncate when ok_memo reaches its 16-entry cap"
+        );
     }
 }
 

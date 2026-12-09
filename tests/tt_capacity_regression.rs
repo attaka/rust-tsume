@@ -41,7 +41,7 @@ fn rt_min_tt_clusters_overflow_is_clamped_without_panicking() {
     // `small_3` has a strict 3-ply mate, so minimization reaches the bounded-TT
     // allocation path (`min_tt_clusters` / `BoundedTt::with_clusters`) instead
     // of the `best_plies <= 1` early return.
-    let board = Board::from_sfen_unchecked("3bkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
+    let board = Board::from_sfen("3lkb3/7B1/4P4/2N3N2/9/9/9/9/9 b p 1").unwrap();
     let (dag, ub) = prove_exact_dag(&board, 200_000);
     assert_eq!(ub, 3);
 

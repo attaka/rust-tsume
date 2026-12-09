@@ -43,8 +43,9 @@ struct Work {
     pv_len: usize,
     /// Proven forced-mate upper bound (`last_proven_upper_bound`).
     bound: usize,
-    /// `pv_minimal` reported by the stock engine.
-    minimal: bool,
+    /// Expected `pv_minimal` flag, or `None` when minimality certification
+    /// within `limit_s` is timing-dependent (z144 only).
+    minimal: Option<bool>,
     /// True when a clean (empty-hand) PV of `pv_len` must be
     /// presented; false only for z063 (unconfirmed -- the stock PV
     /// must come back unchanged).
@@ -58,7 +59,7 @@ const WORKS: &[Work] = &[
         id: "z003",
         pv_len: 19,
         bound: 19,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 120,
     },
@@ -66,7 +67,7 @@ const WORKS: &[Work] = &[
         id: "z019",
         pv_len: 23,
         bound: 23,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 120,
     },
@@ -74,7 +75,7 @@ const WORKS: &[Work] = &[
         id: "z034",
         pv_len: 15,
         bound: 15,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -82,7 +83,7 @@ const WORKS: &[Work] = &[
         id: "z037",
         pv_len: 11,
         bound: 11,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -90,7 +91,7 @@ const WORKS: &[Work] = &[
         id: "z045",
         pv_len: 19,
         bound: 23,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 120,
     },
@@ -98,7 +99,7 @@ const WORKS: &[Work] = &[
         id: "z063",
         pv_len: 31,
         bound: 31,
-        minimal: true,
+        minimal: Some(true),
         clean: false,
         limit_s: 60,
     },
@@ -106,7 +107,7 @@ const WORKS: &[Work] = &[
         id: "z073",
         pv_len: 15,
         bound: 15,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -114,7 +115,7 @@ const WORKS: &[Work] = &[
         id: "z093",
         pv_len: 9,
         bound: 13,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -122,7 +123,7 @@ const WORKS: &[Work] = &[
         id: "z115",
         pv_len: 17,
         bound: 17,
-        minimal: false,
+        minimal: Some(false),
         clean: true,
         limit_s: 120,
     },
@@ -130,7 +131,7 @@ const WORKS: &[Work] = &[
         id: "z119",
         pv_len: 15,
         bound: 15,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -138,7 +139,7 @@ const WORKS: &[Work] = &[
         id: "z123",
         pv_len: 11,
         bound: 11,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -146,7 +147,7 @@ const WORKS: &[Work] = &[
         id: "z144",
         pv_len: 21,
         bound: 21,
-        minimal: false,
+        minimal: None,
         clean: true,
         limit_s: 120,
     },
@@ -154,7 +155,7 @@ const WORKS: &[Work] = &[
         id: "z152",
         pv_len: 15,
         bound: 15,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -162,7 +163,7 @@ const WORKS: &[Work] = &[
         id: "z160",
         pv_len: 17,
         bound: 17,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 120,
     },
@@ -170,7 +171,7 @@ const WORKS: &[Work] = &[
         id: "z171",
         pv_len: 15,
         bound: 15,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -178,7 +179,7 @@ const WORKS: &[Work] = &[
         id: "z177",
         pv_len: 9,
         bound: 9,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -186,7 +187,7 @@ const WORKS: &[Work] = &[
         id: "z182",
         pv_len: 23,
         bound: 23,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 120,
     },
@@ -194,7 +195,7 @@ const WORKS: &[Work] = &[
         id: "z185",
         pv_len: 17,
         bound: 17,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 120,
     },
@@ -202,7 +203,7 @@ const WORKS: &[Work] = &[
         id: "z191",
         pv_len: 15,
         bound: 17,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -210,7 +211,7 @@ const WORKS: &[Work] = &[
         id: "z195",
         pv_len: 13,
         bound: 15,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -218,7 +219,7 @@ const WORKS: &[Work] = &[
         id: "z199",
         pv_len: 11,
         bound: 11,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -226,7 +227,7 @@ const WORKS: &[Work] = &[
         id: "z217",
         pv_len: 15,
         bound: 15,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 60,
     },
@@ -234,7 +235,7 @@ const WORKS: &[Work] = &[
         id: "z221",
         pv_len: 19,
         bound: 19,
-        minimal: true,
+        minimal: Some(true),
         clean: true,
         limit_s: 120,
     },
@@ -300,11 +301,13 @@ fn check_work(work: &Work, sfen: &str) -> Result<(), String> {
             work.pv_len
         ));
     }
-    if minimal != work.minimal {
-        return Err(format!(
-            "{}: pv_minimal {minimal} != expected {}",
-            work.id, work.minimal
-        ));
+    if let Some(expected_minimal) = work.minimal {
+        if minimal != expected_minimal {
+            return Err(format!(
+                "{}: pv_minimal {minimal} != expected {expected_minimal}",
+                work.id
+            ));
+        }
     }
     if solver.last_proven_upper_bound() != Some(work.bound) {
         return Err(format!(

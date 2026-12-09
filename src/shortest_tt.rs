@@ -40,6 +40,12 @@ impl MoveList {
         Self { v: Vec::new() }
     }
 
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            v: Vec::with_capacity(cap),
+        }
+    }
+
     pub(crate) fn as_slice(&self) -> &[Move] {
         &self.v
     }
@@ -325,6 +331,16 @@ enum BLookupHit {
     Miss,
 }
 
+/// Result of probing the parent `BoundedTt` for a root-child AND node
+/// before launching root-parallel disproof workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RootChildProbe {
+    /// Already covered by a path-independent disproof (`dlen >= rem_c`).
+    Disproven,
+    /// Not yet disproven; carries parent TT `amount` and `pn` hint.
+    Undecided { amount: u32, pn: u32 },
+}
+
 /// Upper bound on the cluster count honored by [`BoundedTt::with_clusters`].
 /// `RT_MIN_TT_CLUSTERS` is a power-of-two cluster count for capacity
 /// experiments; requests above this bound (≈1.5 GiB of clusters) are clamped
@@ -348,6 +364,124 @@ pub(super) fn clamp_cluster_count(requested: usize) -> usize {
 /// up to `max_clusters`.
 const INITIAL_TT_CLUSTERS: usize = 1 << 11;
 
+pub(super) const CLUSTER_BYTES: usize = std::mem::size_of::<BCluster>();
+
+/// Shared byte-budget tracker across parent TT, worker TTs, `SharedBounds`,
+/// and `ProofDag` extraction in root-parallel disproof.
+pub(super) struct SharedMemBudget {
+    pub(super) used_bytes: std::sync::atomic::AtomicUsize,
+    pub(super) peak_bytes: std::sync::atomic::AtomicUsize,
+    pub(super) limit_bytes: usize,
+}
+
+impl SharedMemBudget {
+    pub(super) fn new(initial_bytes: usize, limit_bytes: usize) -> Self {
+        Self {
+            used_bytes: std::sync::atomic::AtomicUsize::new(initial_bytes),
+            peak_bytes: std::sync::atomic::AtomicUsize::new(initial_bytes),
+            limit_bytes,
+        }
+    }
+
+    #[allow(deprecated)]
+    pub(super) fn try_reserve(&self, add_bytes: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        match self
+            .used_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = cur.checked_add(add_bytes)?;
+                (next <= self.limit_bytes).then_some(next)
+            }) {
+            Ok(prev) => {
+                let next = prev.saturating_add(add_bytes);
+                self.peak_bytes.fetch_max(next, Ordering::AcqRel);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[allow(deprecated)]
+    pub(super) fn release(&self, sub_bytes: usize) {
+        use std::sync::atomic::Ordering;
+        let _ = self
+            .used_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(sub_bytes))
+            });
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn peak_bytes(&self) -> usize {
+        self.peak_bytes.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// RAII owner for a transient or in-flight [`SharedMemBudget`] reservation.
+/// Releases `reserved_bytes` on drop unless explicitly disarmed after another
+/// owner (e.g. [`BoundedTt`] or [`SharedBounds`]) takes responsibility.
+pub(super) struct BudgetReservationGuard {
+    mem_budget: Option<Arc<SharedMemBudget>>,
+    reserved_bytes: usize,
+}
+
+impl BudgetReservationGuard {
+    pub(super) fn try_reserve(
+        mem_budget: Option<Arc<SharedMemBudget>>,
+        bytes: usize,
+    ) -> Result<Self, StopReason> {
+        if bytes > 0 {
+            if let Some(ref mb) = mem_budget {
+                if !mb.try_reserve(bytes) {
+                    return Err(StopReason::MemoryBudget);
+                }
+            }
+        }
+        Ok(Self {
+            mem_budget,
+            reserved_bytes: bytes,
+        })
+    }
+
+    pub(super) fn try_reserve_additional(&mut self, add_bytes: usize) -> Result<(), StopReason> {
+        if add_bytes > 0 {
+            if let Some(ref mb) = self.mem_budget {
+                if !mb.try_reserve(add_bytes) {
+                    return Err(StopReason::MemoryBudget);
+                }
+            }
+            self.reserved_bytes = self.reserved_bytes.saturating_add(add_bytes);
+        }
+        Ok(())
+    }
+
+    pub(super) fn release(&mut self, bytes: usize) {
+        let sub = bytes.min(self.reserved_bytes);
+        if sub > 0 {
+            if let Some(ref mb) = self.mem_budget {
+                mb.release(sub);
+            }
+            self.reserved_bytes -= sub;
+        }
+    }
+
+    pub(super) fn disarm(mut self) {
+        self.reserved_bytes = 0;
+        self.mem_budget = None;
+    }
+}
+
+impl Drop for BudgetReservationGuard {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            if let Some(ref mb) = self.mem_budget {
+                mb.release(self.reserved_bytes);
+            }
+            self.reserved_bytes = 0;
+        }
+    }
+}
+
 pub(super) struct BoundedTt {
     clusters: Vec<BCluster>,
     mask: usize,
@@ -357,6 +491,7 @@ pub(super) struct BoundedTt {
     use_small_tree_gc: bool,
     gc_next_trigger: usize,
     gc_count: u64,
+    mem_budget: Option<Arc<SharedMemBudget>>,
     /// H-S2/S2-A: aggregation operator for this table (`None` =
     /// aggregation disabled, the default). Fixed at construction.
     s2a_op: Option<S2aOp>,
@@ -369,18 +504,50 @@ pub(super) struct BoundedTt {
 
 impl BoundedTt {
     pub(super) fn with_clusters(num_clusters: usize) -> Self {
-        Self::with_clusters_op(num_clusters, s2a_config())
+        Self::with_clusters_op_and_budget(num_clusters, s2a_config(), None)
     }
 
+    #[cfg(test)]
+    pub(super) fn with_clusters_and_budget(
+        num_clusters: usize,
+        mem_budget: Option<Arc<SharedMemBudget>>,
+    ) -> Self {
+        Self::with_clusters_op_and_budget(num_clusters, s2a_config(), mem_budget)
+    }
+
+    pub(super) fn with_clusters_and_guard(
+        num_clusters: usize,
+        mem_budget: Option<Arc<SharedMemBudget>>,
+        guard: BudgetReservationGuard,
+    ) -> Self {
+        let tt = Self::with_clusters_op_and_budget(num_clusters, s2a_config(), mem_budget);
+        guard.disarm();
+        tt
+    }
+
+    #[cfg(test)]
     fn with_clusters_op(num_clusters: usize, s2a_op: Option<S2aOp>) -> Self {
+        Self::with_clusters_op_and_budget(num_clusters, s2a_op, None)
+    }
+
+    fn with_clusters_op_and_budget(
+        num_clusters: usize,
+        s2a_op: Option<S2aOp>,
+        mem_budget: Option<Arc<SharedMemBudget>>,
+    ) -> Self {
         let max_n = clamp_cluster_count(num_clusters);
         assert!(
             max_n >= 1 && max_n.is_power_of_two(),
             "max_clusters must be a power of two"
         );
         let init_n = max_n.min(INITIAL_TT_CLUSTERS);
+        let clusters = vec![BCluster::default(); init_n];
+        #[cfg(test)]
+        if INJECT_TT_CTOR_PANIC.with(|f| f.replace(false)) {
+            panic!("injected BoundedTt constructor panic before Self ownership");
+        }
         Self {
-            clusters: vec![BCluster::default(); init_n],
+            clusters,
             mask: init_n - 1,
             max_clusters: max_n,
             generation: 0,
@@ -388,11 +555,27 @@ impl BoundedTt {
             use_small_tree_gc: env_flag_default_on("RT_SMALL_TREE_GC"),
             gc_next_trigger: (max_n * B_CLUSTER_WAYS * 3) / 4,
             gc_count: 0,
+            mem_budget,
             s2a_op,
             agg_hits: std::cell::Cell::new(0),
             agg_folds: 0,
             agg_converts: 0,
         }
+    }
+
+    #[inline]
+    pub(super) fn initial_clusters_for(max_clusters: usize) -> usize {
+        clamp_cluster_count(max_clusters).min(INITIAL_TT_CLUSTERS)
+    }
+
+    #[inline]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.clusters.capacity() * CLUSTER_BYTES
+    }
+
+    #[inline]
+    pub(super) fn max_bytes(&self) -> usize {
+        self.max_clusters * CLUSTER_BYTES
     }
 
     /// Lossless in-place power-of-two table doubling.
@@ -401,7 +584,8 @@ impl BoundedTt {
     /// unshifted `key_lo: u64` in `tags[w]` with `(tag as usize) & (old_n - 1) == i`,
     /// so under `new_mask = (old_n * 2) - 1` it maps to either `i` or `i + old_n`.
     /// Splitting each cluster into `i` and the freshly zeroed `i + old_n` loses
-    /// zero entries and degrades gracefully if reservation fails under OOM.
+    /// zero entries and degrades gracefully if reservation fails under OOM or
+    /// when the shared 512 MiB memory budget would be exceeded.
     #[cold]
     fn grow_in_place(&mut self) {
         let old_n = self.clusters.len();
@@ -413,12 +597,39 @@ impl BoundedTt {
             return;
         }
         debug_assert!(old_n.is_power_of_two() && new_n.is_power_of_two());
+        // `Vec::try_reserve_exact(old_n)` allocates a new `new_n` buffer while
+        // the old `old_n` buffer is still live, so the transient peak above
+        // `old_n * CLUSTER_BYTES` is `new_n * CLUSTER_BYTES`.
+        let old_bytes = old_n.saturating_mul(CLUSTER_BYTES);
+        let peak_add_bytes = new_n.saturating_mul(CLUSTER_BYTES);
+        let Ok(mut peak_guard) =
+            BudgetReservationGuard::try_reserve(self.mem_budget.clone(), peak_add_bytes)
+        else {
+            self.max_clusters = old_n;
+            self.gc_next_trigger = (old_n * B_CLUSTER_WAYS * 3) / 4;
+            return;
+        };
+        #[cfg(test)]
+        if INJECT_TT_GROW_PANIC.with(|f| f.get() == 1) {
+            INJECT_TT_GROW_PANIC.with(|f| f.set(0));
+            panic!("injected BoundedTt grow_in_place panic while peak_guard is live");
+        }
         if self.clusters.try_reserve_exact(old_n).is_err() {
             self.max_clusters = old_n;
             self.gc_next_trigger = (old_n * B_CLUSTER_WAYS * 3) / 4;
             return;
         }
+        // Old buffer is now freed and `self.clusters.capacity()` is `new_n`,
+        // so `BoundedTt` owns the net `old_bytes` increase; release `old_bytes`
+        // from the transient guard and disarm it.
+        peak_guard.release(old_bytes);
+        peak_guard.disarm();
         self.clusters.resize(new_n, BCluster::default());
+        #[cfg(test)]
+        if INJECT_TT_GROW_PANIC.with(|f| f.get() == 2) {
+            INJECT_TT_GROW_PANIC.with(|f| f.set(0));
+            panic!("injected BoundedTt grow_in_place panic after ownership transfer");
+        }
         self.mask = new_n - 1;
         for i in 0..old_n {
             let old = self.clusters[i];
@@ -542,6 +753,52 @@ impl BoundedTt {
             attack_move,
             use_dom,
         );
+    }
+
+    /// Probe the parent TT for a root-child AND node to guide LPT / proof-first
+    /// scheduling in root-parallel disproof.
+    pub(super) fn probe_root_child(
+        &self,
+        child_board: &Board,
+        attacker: Color,
+        rem_c: MateLen,
+        use_dominance: bool,
+    ) -> RootChildProbe {
+        let cur_atk = pack_hand(child_board.hand(attacker));
+        let cur_def = pack_hand(child_board.hand(attacker.opp()));
+        let key_lo = child_board.board_hash;
+        let key_hi = child_board.board_hash2;
+        let cluster = &self.clusters[self.cluster_idx(key_lo)];
+        let mut exact_amount = 0u32;
+        let mut exact_pn = INF;
+        for i in 0..B_CLUSTER_WAYS {
+            if cluster.tags[i] != key_lo {
+                continue;
+            }
+            let e = cluster.slots[i];
+            if !e.valid() || e.key_hi != key_hi || e.is_or() || e.is_agg() {
+                continue;
+            }
+            let dlen = MateLen(e.disproven_len);
+            if dlen >= rem_c
+                && ((e.hand_atk == cur_atk && e.hand_def == cur_def)
+                    || (use_dominance
+                        && hand_geq(e.hand_atk, cur_atk)
+                        && hand_geq(cur_def, e.hand_def)))
+            {
+                return RootChildProbe::Disproven;
+            }
+            if e.hand_atk == cur_atk && e.hand_def == cur_def {
+                exact_amount = exact_amount.max(e.amount);
+                if e.pn > 0 {
+                    exact_pn = exact_pn.min(e.pn);
+                }
+            }
+        }
+        RootChildProbe::Undecided {
+            amount: exact_amount,
+            pn: exact_pn,
+        }
     }
 
     /// Whether S2-A aggregation is active for this table. Kept as
@@ -961,6 +1218,14 @@ impl BoundedTt {
     }
 }
 
+impl Drop for BoundedTt {
+    fn drop(&mut self) {
+        if let Some(ref mb) = self.mem_budget {
+            mb.release(self.allocated_bytes());
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BChildState {
     hash: u64,
@@ -1097,6 +1362,7 @@ pub(super) struct BoundedTtDfpn<'a, 'b, 'c> {
     m3_real: Vec<Move>,
     m3_inter: Vec<Move>,
     m3_ply1: Vec<Move>,
+    mem_budget: Option<Arc<SharedMemBudget>>,
     _marker: std::marker::PhantomData<&'b ()>,
 }
 
@@ -1143,12 +1409,24 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             m3_real: Vec::with_capacity(32),
             m3_inter: Vec::with_capacity(64),
             m3_ply1: Vec::with_capacity(32),
+            mem_budget: None,
             _marker: std::marker::PhantomData,
         }
     }
 
     pub(super) fn stored_entries(&self) -> usize {
         self.tt.stored_entries()
+    }
+
+    /// Override `seq_or_rem` for this solver instance (used by root-parallel
+    /// workers so Worker 0 runs proof-oriented `seq=7` while disproof workers
+    /// run `seq=rem`).
+    pub(super) fn set_seq_or_rem(&mut self, rem: MateLen) {
+        self.seq_or_rem = rem;
+    }
+
+    pub(super) fn set_mem_budget(&mut self, mb: Arc<SharedMemBudget>) {
+        self.mem_budget = Some(mb);
     }
 
     pub(super) fn solve(
@@ -1159,6 +1437,36 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
     ) -> BoundedSearchResult {
         let mut work = board.clone();
         let out = self.search_node(&mut work, root_is_attacker, rem, INF, INF, None);
+        BoundedSearchResult {
+            pn: out.pn,
+            dn: out.dn,
+            hd: out.hd,
+            disproven_len: out.disproven_len,
+            stop_reason: self.stop_reason,
+        }
+    }
+
+    /// Solve a child node under a root ancestor `root_hash` on the active path.
+    ///
+    /// Pushing `root_hash` onto `self.path` before descending guarantees two
+    /// soundness invariants for root-parallel child workers:
+    /// 1. Any cycle returning to the root position is detected immediately as
+    ///    an on-path repetition (`hd = true`).
+    /// 2. `self.path.len() >= 2` (`is_root == false`), so the root-only
+    ///    `root_cycle_disproof` relaxation never clears `hd` on a child branch.
+    pub(super) fn solve_with_root_ancestor(
+        &mut self,
+        root_hash: u64,
+        board: &Board,
+        child_is_attacker: bool,
+        rem: MateLen,
+    ) -> BoundedSearchResult {
+        self.path.push(root_hash);
+        self.path_counts[(root_hash & 255) as usize] += 1;
+        let mut work = board.clone();
+        let out = self.search_node(&mut work, child_is_attacker, rem, INF, INF, None);
+        self.path.pop();
+        self.path_counts[(root_hash & 255) as usize] -= 1;
         BoundedSearchResult {
             pn: out.pn,
             dn: out.dn,
@@ -1918,7 +2226,24 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
 
         if !is_or && !in_check(board, self.attacker_color.opp()) {
             if reprove_avoid.is_none() {
-                self.bounds.record_unbounded_disproof(board);
+                self.tt.store(
+                    board.board_hash,
+                    board.board_hash2,
+                    false,
+                    cur_atk_bits,
+                    cur_def_bits,
+                    INF,
+                    0,
+                    MateLen::UNBOUNDED,
+                    MateLen::UNBOUNDED_PLUS_1,
+                    rem,
+                    1,
+                    None,
+                    self.use_dominance,
+                );
+                if is_root {
+                    self.bounds.record_unbounded_disproof(board);
+                }
             }
             return NodeOut {
                 pn: INF,
@@ -2060,7 +2385,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     None,
                     self.use_dominance,
                 );
-                if reprove_avoid.is_none() {
+                if is_root && reprove_avoid.is_none() {
                     self.bounds.record_unbounded_disproof(board);
                 }
                 return NodeOut {
@@ -3043,8 +3368,14 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             HashMap::new();
         let mut exact_memo: HashMap<ExactBoardKey, (ProofId, usize, StrictHandEnvelope)> =
             HashMap::new();
-        let mut subdag_maps: HashMap<usize, HashMap<ProofId, ProofId>> = HashMap::new();
+        let mut subdag_maps: HashMap<
+            usize,
+            (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker),
+        > = HashMap::new();
         let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+        let mut trackers = ExtractTrackers::new();
+        let mut guard = ExtractMemGuard::new(self.mem_budget.clone());
+        guard.sync_and_reserve(trackers.footprint(&dag), 0)?;
         let mut work = board.clone();
         let root_opt = self.extract_rec(
             &mut work,
@@ -3055,6 +3386,9 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             &mut exact_memo,
             &mut subdag_maps,
             &mut on_stack,
+            &mut trackers,
+            0,
+            &mut guard,
         )?;
         match root_opt {
             Some((root_pid, _, _)) => {
@@ -3065,9 +3399,122 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         }
     }
 
-    fn ordered_or_proof_candidates(&self, board: &mut Board, rem: MateLen) -> Vec<Move> {
-        let mut checks = MoveList::new();
+    /// Extract a root `ProofDag` from a proven root-child AND node (`child_board`
+    /// reached via `root_mv`) using this worker's TT, wrapping the extracted
+    /// child proof under `Attack(root_mv, child_pid)`.
+    ///
+    /// Returns the `ExtractMemGuard` alongside the `ProofDag` so the caller
+    /// keeps `dag.estimated_bytes()` reserved in `SharedMemBudget` until the
+    /// `ProofDag` is no longer competing with other workers.
+    pub(super) fn extract_child_and_proof_dag(
+        &mut self,
+        root_board: &Board,
+        root_mv: Move,
+        child_board: &Board,
+        rem_c: MateLen,
+    ) -> Result<Option<(ProofDag, ExtractMemGuard)>, StopReason> {
+        let mut dag = ProofDag::new();
+        let mut memo: HashMap<BoardCoreKey, Vec<(ProofId, usize, StrictHandEnvelope)>> =
+            HashMap::new();
+        let mut exact_memo: HashMap<ExactBoardKey, (ProofId, usize, StrictHandEnvelope)> =
+            HashMap::new();
+        let mut subdag_maps: HashMap<
+            usize,
+            (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker),
+        > = HashMap::new();
+        let mut on_stack: HashSet<ExactBoardKey> = HashSet::new();
+        let mut trackers = ExtractTrackers::new();
+        let mut guard = ExtractMemGuard::new(self.mem_budget.clone());
+        let init_on_stack = trackers.on_stack.growth_peak::<ExactBoardKey>(0, 0);
+        guard.sync_and_reserve(trackers.footprint(&dag), init_on_stack)?;
+        on_stack.insert(ExactBoardKey::from_board(root_board));
+        trackers
+            .on_stack
+            .observe::<ExactBoardKey>(on_stack.capacity());
+        guard.sync_exact(trackers.footprint(&dag));
+        let mut work = child_board.clone();
+        let child_opt = self.extract_rec(
+            &mut work,
+            false,
+            rem_c,
+            &mut dag,
+            &mut memo,
+            &mut exact_memo,
+            &mut subdag_maps,
+            &mut on_stack,
+            &mut trackers,
+            0,
+            &mut guard,
+        )?;
+        match child_opt {
+            Some((child_pid, _, _)) => {
+                let add_node = dag_node_growth_peak_bytes(&dag);
+                guard.sync_and_reserve(trackers.footprint(&dag), add_node)?;
+                let root_pid = dag.add_attack(root_mv, child_pid);
+                dag.set_root(root_pid);
+                drop(memo);
+                drop(exact_memo);
+                drop(subdag_maps);
+                drop(on_stack);
+                guard.sync_exact(dag.estimated_bytes());
+                Ok(Some((dag, guard)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Power-of-two capacity upper bound covering every `checking_moves_into` and
+    /// `evasion_moves_into` call under the standard 40-piece Shogi piece-count invariant
+    /// (`<= 2R, 2B, 4G, 4S, 4N, 4L, 18P, 2K`, allowing any subset to be promoted):
+    ///
+    /// - **Board moves (with promote/unpromote variants)**:
+    ///   `2*(R/+R <= 32) + 2*(B/+B <= 32) + 4*(G <= 6) + 4*(S/+S <= 10)`
+    ///   `+ 4*(N/+N <= 6) + 4*(L/+L <= 16) + 18*(P/+P <= 6) + 1*(K <= 8) = 396`.
+    /// - **`checking_moves_into` (including illegal `root_in_check == true` roots)**:
+    ///   Even when `in_check(board, opp)` disables the attack-set filter and scans all
+    ///   pseudo-legal board moves, board moves are `<= 396` and `drop_check_squares` yields
+    ///   at most `1(P) + 2(N) + 5(S) + 6(G) + 8(L) + 16(B) + 16(R) = 54` drop checks;
+    ///   total `<= 450 < 1024`.
+    /// - **`evasion_moves_into` (in-check AND-node invariant + non-in-check fallback)**:
+    ///   Every AND node in tsume search/extraction is in check (`search_inner` returns
+    ///   `Disproven(UNBOUNDED)` immediately if `!is_or && !in_check(board, opp)`, and
+    ///   `extract_rec` only enters AND nodes via `checking_moves_into`), where `evs <= 396`
+    ///   and `inter <= 396 + 7*7 = 445 < 1024`. Even if `evasion_moves_into` hits its
+    ///   non-in-check fallback (`checkers.is_empty()` -> `evs.extend(legal_moves(board))`,
+    ///   `inter` empty) on an arbitrary 40-piece Shogi board, `legal_moves` is bounded by
+    ///   `<= 593` (legal max) and independently by `396` board moves `+ 7*81 = 567` drops
+    ///   `= 963 < 1024`.
+    ///
+    /// The 40-piece material invariant is enforced at runtime at the common entry
+    /// boundary `minimize_strict_mate_with_bounds_par` via
+    /// `crate::board::validate_material(board)` before entering any `BoundedTtDfpn`
+    /// search or extraction path (out-of-material boards return
+    /// `ShortestOutcome::Incomplete` immediately), and is preserved across all child
+    /// states by `make_move`/`apply` transitions.
+    ///
+    /// As defense-in-depth, callers also reconcile actual `Vec::capacity()` via
+    /// `guard.sync_and_reserve(...)` immediately after move generation returns.
+    const MAX_SHOGI_LEGAL_MOVES_CAP: usize = 1024;
+
+    fn ordered_or_proof_candidates(
+        &self,
+        board: &mut Board,
+        rem: MateLen,
+        base_bytes: usize,
+        guard: &mut ExtractMemGuard,
+    ) -> Result<Vec<Move>, StopReason> {
+        let checks_pre =
+            Self::MAX_SHOGI_LEGAL_MOVES_CAP.saturating_mul(std::mem::size_of::<Move>());
+        guard.sync_and_reserve(base_bytes, checks_pre)?;
+        let mut checks = MoveList::with_capacity(Self::MAX_SHOGI_LEGAL_MOVES_CAP);
         checking_moves_into(board, &mut checks);
+        let checks_bytes = checks
+            .v
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Move>());
+        guard.sync_and_reserve(base_bytes, checks_bytes)?;
+        let checks_base = base_bytes.saturating_add(checks_bytes);
+
         let cur_atk = pack_hand(board.hand(self.attacker_color));
         let cur_def = pack_hand(board.hand(self.attacker_color.opp()));
         let hint_mv = match self.tt.lookup_keys(
@@ -3085,8 +3532,26 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             _ => None,
         };
         let rem_c = rem.sub_plies(1);
-        let mut mated_cands = Vec::new();
-        let mut tt_proven_cands: Vec<(MateLen, Move)> = Vec::new();
+        let cands_pre = checks.len().saturating_mul(
+            std::mem::size_of::<Move>().saturating_add(std::mem::size_of::<(MateLen, Move)>()),
+        );
+        guard.sync_and_reserve(checks_base, cands_pre)?;
+        let mut mated_cands = Vec::with_capacity(checks.len());
+        let mut tt_proven_cands: Vec<(MateLen, Move)> = Vec::with_capacity(checks.len());
+        let internal_bytes = checks_bytes
+            .saturating_add(
+                mated_cands
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Move>()),
+            )
+            .saturating_add(
+                tt_proven_cands
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(MateLen, Move)>()),
+            );
+        let internal_base = base_bytes.saturating_add(internal_bytes);
+        guard.sync_and_reserve(internal_base, 0)?;
+
         for &mv in checks.as_slice() {
             let undo = board.make_move(mv);
             let mated = !any_evasion(board);
@@ -3116,7 +3581,13 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             }
         }
         tt_proven_cands.sort_unstable_by_key(|&(len, _)| len);
-        let mut out = Vec::with_capacity(mated_cands.len() + tt_proven_cands.len() + 1);
+        let out_cap = mated_cands
+            .len()
+            .saturating_add(tt_proven_cands.len())
+            .saturating_add(1);
+        let out_pre = out_cap.saturating_mul(std::mem::size_of::<Move>());
+        guard.sync_and_reserve(internal_base, out_pre)?;
+        let mut out = Vec::with_capacity(out_cap);
         if let Some(h) = hint_mv {
             if mated_cands.contains(&h) || tt_proven_cands.iter().any(|&(_, m)| m == h) {
                 out.push(h);
@@ -3132,7 +3603,10 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 out.push(m);
             }
         }
-        out
+        drop(checks);
+        let out_bytes = out.capacity().saturating_mul(std::mem::size_of::<Move>());
+        guard.sync_exact(base_bytes.saturating_add(out_bytes));
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3144,8 +3618,11 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
         dag: &mut ProofDag,
         memo: &mut HashMap<BoardCoreKey, Vec<(ProofId, usize, StrictHandEnvelope)>>,
         exact_memo: &mut HashMap<ExactBoardKey, (ProofId, usize, StrictHandEnvelope)>,
-        subdag_maps: &mut HashMap<usize, HashMap<ProofId, ProofId>>,
+        subdag_maps: &mut HashMap<usize, (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker)>,
         on_stack: &mut HashSet<ExactBoardKey>,
+        trackers: &mut ExtractTrackers,
+        temp_bytes: usize,
+        guard: &mut ExtractMemGuard,
     ) -> Result<Option<(ProofId, usize, StrictHandEnvelope)>, StopReason> {
         self.ctl.step()?;
         let use_env =
@@ -3168,9 +3645,21 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                 return Ok(Some((pid, plies, env)));
             }
         }
-        if !on_stack.insert(key) {
+        if on_stack.contains(&key) {
             return Ok(None);
         }
+        let on_stack_growth = trackers
+            .on_stack
+            .growth_peak::<ExactBoardKey>(on_stack.len(), on_stack.capacity());
+        guard.sync_and_reserve(
+            trackers.footprint(dag).saturating_add(temp_bytes),
+            on_stack_growth,
+        )?;
+        on_stack.insert(key);
+        trackers
+            .on_stack
+            .observe::<ExactBoardKey>(on_stack.capacity());
+        guard.sync_exact(trackers.footprint(dag).saturating_add(temp_bytes));
 
         let rem_c = rem.sub_plies(1);
         let out: Result<Option<(ProofId, usize, StrictHandEnvelope)>, StopReason> = if !is_or {
@@ -3183,22 +3672,78 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
             } else if rem <= MateLen::ZERO {
                 Ok(None)
             } else {
-                let mut evs = MoveList::new();
-                let mut inter = MoveList::new();
+                const EV_PAIR_PRE_RESERVE: usize =
+                    2 * BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP * std::mem::size_of::<Move>();
+                guard.sync_and_reserve(
+                    trackers.footprint(dag).saturating_add(temp_bytes),
+                    EV_PAIR_PRE_RESERVE,
+                )?;
+                let mut evs = MoveList::with_capacity(Self::MAX_SHOGI_LEGAL_MOVES_CAP);
+                let mut inter = MoveList::with_capacity(Self::MAX_SHOGI_LEGAL_MOVES_CAP);
                 evasion_moves_into(board, &mut evs, &mut inter);
+                let mut evs_bytes = evs
+                    .v
+                    .capacity()
+                    .saturating_add(inter.v.capacity())
+                    .saturating_mul(std::mem::size_of::<Move>());
+                guard.sync_and_reserve(
+                    trackers.footprint(dag).saturating_add(temp_bytes),
+                    evs_bytes,
+                )?;
+                let needed_evs = evs.len().saturating_add(inter.len());
+                if needed_evs > evs.v.capacity() {
+                    let grow_peak = needed_evs
+                        .max(evs.v.capacity().saturating_mul(2))
+                        .saturating_mul(std::mem::size_of::<Move>());
+                    guard.sync_and_reserve(
+                        trackers
+                            .footprint(dag)
+                            .saturating_add(temp_bytes)
+                            .saturating_add(evs_bytes),
+                        grow_peak,
+                    )?;
+                    evs.v.reserve(inter.len());
+                }
                 for &mv in inter.as_slice() {
                     evs.push(mv);
                 }
+                drop(inter);
+                evs_bytes = evs.v.capacity().saturating_mul(std::mem::size_of::<Move>());
+                let ev_temp_bytes = temp_bytes.saturating_add(evs_bytes);
+                guard.sync_exact(trackers.footprint(dag).saturating_add(ev_temp_bytes));
                 if evs.is_empty() {
+                    drop(evs);
+                    guard.sync_exact(trackers.footprint(dag).saturating_add(temp_bytes));
                     Ok(Some((
                         ProofDag::MATED_ID,
                         0,
                         StrictHandEnvelope::for_mated(board, self.attacker_color),
                     )))
                 } else {
+                    let req_replies_and_envs = evs.len().saturating_mul(
+                        std::mem::size_of::<(Move, ProofId)>().saturating_add(
+                            std::mem::size_of::<(Move, Option<Piece>, StrictHandEnvelope)>(),
+                        ),
+                    );
+                    guard.sync_and_reserve(
+                        trackers.footprint(dag).saturating_add(ev_temp_bytes),
+                        req_replies_and_envs,
+                    )?;
                     let mut replies = Vec::with_capacity(evs.len());
                     let mut envs_buf: Vec<(Move, Option<Piece>, StrictHandEnvelope)> =
                         Vec::with_capacity(evs.len());
+                    let replies_bytes = replies
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(Move, ProofId)>());
+                    let envs_bytes = envs_buf.capacity().saturating_mul(std::mem::size_of::<(
+                        Move,
+                        Option<Piece>,
+                        StrictHandEnvelope,
+                    )>());
+                    let child_temp_bytes = ev_temp_bytes
+                        .saturating_add(replies_bytes)
+                        .saturating_add(envs_bytes);
+                    guard.sync_exact(trackers.footprint(dag).saturating_add(child_temp_bytes));
                     let mut max_sub = 0usize;
                     let mut all_ok = true;
                     for &mv in evs.as_slice() {
@@ -3217,6 +3762,9 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             exact_memo,
                             subdag_maps,
                             on_stack,
+                            trackers,
+                            child_temp_bytes,
+                            guard,
                         );
                         board.unmake_move(mv, undo);
                         match sub? {
@@ -3233,11 +3781,25 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             }
                         }
                     }
+                    drop(evs);
                     if all_ok {
                         let env =
                             StrictHandEnvelope::for_defend(board, self.attacker_color, &envs_buf);
-                        Ok(Some((dag.add_defend(replies), 1 + max_sub, env)))
+                        drop(envs_buf);
+                        let add_bytes = dag_node_growth_peak_bytes(dag);
+                        guard.sync_and_reserve(
+                            trackers
+                                .footprint(dag)
+                                .saturating_add(temp_bytes.saturating_add(replies_bytes)),
+                            add_bytes,
+                        )?;
+                        let pid = dag.add_defend(replies);
+                        guard.sync_exact(trackers.footprint(dag).saturating_add(temp_bytes));
+                        Ok(Some((pid, 1 + max_sub, env)))
                     } else {
+                        drop(envs_buf);
+                        drop(replies);
+                        guard.sync_exact(trackers.footprint(dag).saturating_add(temp_bytes));
                         Ok(None)
                     }
                 }
@@ -3252,19 +3814,88 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         let src = Arc::clone(&ip.dag);
                         let src_id = ip.proof_id;
                         let exact_plies = ip.exact_plies;
-                        let map = subdag_maps.entry(Arc::as_ptr(&src) as usize).or_default();
+                        let subdag_outer_growth =
+                            if !subdag_maps.contains_key(&(Arc::as_ptr(&src) as usize)) {
+                                trackers.subdag_outer.growth_peak::<(
+                                    usize,
+                                    (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker),
+                                )>(
+                                    subdag_maps.len(), subdag_maps.capacity()
+                                )
+                            } else {
+                                0
+                            };
+                        guard.sync_and_reserve(
+                            trackers.footprint(dag).saturating_add(temp_bytes),
+                            subdag_outer_growth,
+                        )?;
+                        let src_ptr = Arc::as_ptr(&src) as usize;
+                        let _ = subdag_maps.entry(src_ptr).or_default();
+                        trackers.subdag_outer.observe::<(
+                            usize,
+                            (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker),
+                        )>(subdag_maps.capacity());
+                        let base_other_bytes = trackers
+                            .memo
+                            .bytes()
+                            .saturating_add(trackers.memo_inner_bytes)
+                            .saturating_add(trackers.exact_memo.bytes())
+                            .saturating_add(trackers.on_stack.bytes())
+                            .saturating_add(trackers.subdag_outer.bytes());
+                        let (map, map_tracker) =
+                            subdag_maps.get_mut(&src_ptr).expect("entry just inserted");
+                        let old_map_bytes = map_tracker.bytes();
+                        let other_subdag_bytes =
+                            trackers.subdag_inner_bytes.saturating_sub(old_map_bytes);
                         let mut lv = HashSet::new();
-                        if let Some(pid) =
-                            copy_subdag_into(&src, src_id, dag, map, &mut lv, self.ctl)?
-                        {
+                        let mut reserve_fn =
+                            |cur_dag: &ProofDag,
+                             cur_map_bytes: usize,
+                             cur_lv_bytes: usize,
+                             copy_temp: usize,
+                             add_bytes: usize| {
+                                let cur_bytes = cur_dag
+                                    .estimated_bytes()
+                                    .saturating_add(base_other_bytes)
+                                    .saturating_add(other_subdag_bytes)
+                                    .saturating_add(cur_map_bytes)
+                                    .saturating_add(cur_lv_bytes)
+                                    .saturating_add(temp_bytes)
+                                    .saturating_add(copy_temp);
+                                if add_bytes == 0 {
+                                    guard.sync_exact(cur_bytes);
+                                    Ok(())
+                                } else {
+                                    guard.sync_and_reserve(cur_bytes, add_bytes)
+                                }
+                            };
+                        let copy_res = crate::proof::copy_subdag_into_budgeted(
+                            &src,
+                            src_id,
+                            dag,
+                            map,
+                            map_tracker,
+                            &mut lv,
+                            self.ctl,
+                            &mut reserve_fn,
+                        );
+                        trackers.subdag_inner_bytes =
+                            other_subdag_bytes.saturating_add(map_tracker.bytes());
+                        if let Some(pid) = copy_res? {
                             let env = StrictHandEnvelope::exact(board, self.attacker_color);
                             found = Some((pid, exact_plies, env));
                         }
+                        drop(lv);
+                        guard.sync_exact(trackers.footprint(dag).saturating_add(temp_bytes));
                     }
                 }
             }
             if found.is_none() {
-                for mv in self.ordered_or_proof_candidates(board, rem) {
+                let base_bytes = trackers.footprint(dag).saturating_add(temp_bytes);
+                let cands = self.ordered_or_proof_candidates(board, rem, base_bytes, guard)?;
+                let cands_bytes = cands.capacity().saturating_mul(std::mem::size_of::<Move>());
+                let child_temp_bytes = temp_bytes.saturating_add(cands_bytes);
+                for mv in cands {
                     let undo = board.make_move(mv);
                     let sub = self.extract_rec(
                         board,
@@ -3275,15 +3906,24 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                         exact_memo,
                         subdag_maps,
                         on_stack,
+                        trackers,
+                        child_temp_bytes,
+                        guard,
                     );
                     board.unmake_move(mv, undo);
                     if let Some((cid, cp, cenv)) = sub? {
+                        let add_bytes = dag_node_growth_peak_bytes(dag);
+                        guard.sync_and_reserve(
+                            trackers.footprint(dag).saturating_add(child_temp_bytes),
+                            add_bytes,
+                        )?;
                         let env =
                             StrictHandEnvelope::for_attack(board, self.attacker_color, mv, cenv);
                         found = Some((dag.add_attack(mv, cid), 1 + cp, env));
                         break;
                     }
                 }
+                guard.sync_exact(trackers.footprint(dag).saturating_add(temp_bytes));
             }
             if found.is_none() {
                 let saved_path = std::mem::take(&mut self.path);
@@ -3298,7 +3938,11 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                     return Err(r);
                 }
                 if res.pn == 0 {
-                    for mv in self.ordered_or_proof_candidates(board, rem) {
+                    let base_bytes = trackers.footprint(dag).saturating_add(temp_bytes);
+                    let cands = self.ordered_or_proof_candidates(board, rem, base_bytes, guard)?;
+                    let cands_bytes = cands.capacity().saturating_mul(std::mem::size_of::<Move>());
+                    let child_temp_bytes = temp_bytes.saturating_add(cands_bytes);
+                    for mv in cands {
                         let undo = board.make_move(mv);
                         let sub = self.extract_rec(
                             board,
@@ -3309,9 +3953,17 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             exact_memo,
                             subdag_maps,
                             on_stack,
+                            trackers,
+                            child_temp_bytes,
+                            guard,
                         );
                         board.unmake_move(mv, undo);
                         if let Some((cid, cp, cenv)) = sub? {
+                            let add_bytes = dag_node_growth_peak_bytes(dag);
+                            guard.sync_and_reserve(
+                                trackers.footprint(dag).saturating_add(child_temp_bytes),
+                                add_bytes,
+                            )?;
                             let env = StrictHandEnvelope::for_attack(
                                 board,
                                 self.attacker_color,
@@ -3322,6 +3974,7 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
                             break;
                         }
                     }
+                    guard.sync_exact(trackers.footprint(dag).saturating_add(temp_bytes));
                 }
             }
             Ok(found)
@@ -3329,18 +3982,190 @@ impl<'a, 'b, 'c> BoundedTtDfpn<'a, 'b, 'c> {
 
         on_stack.remove(&key);
         if let Ok(Some(entry)) = out {
+            let mut stored_in_env_memo = false;
             if use_env {
-                let slot = memo.entry(core_key).or_default();
-                if slot.len() < 16 {
-                    slot.push(entry);
-                } else {
-                    exact_memo.insert(key, entry);
+                let need_new_key = !memo.contains_key(&core_key);
+                if need_new_key {
+                    let outer_growth = trackers.memo.growth_peak::<(
+                        BoardCoreKey,
+                        Vec<(ProofId, usize, StrictHandEnvelope)>,
+                    )>(
+                        memo.len(), memo.capacity()
+                    );
+                    let inner_init = 4usize.saturating_mul(std::mem::size_of::<(
+                        ProofId,
+                        usize,
+                        StrictHandEnvelope,
+                    )>());
+                    guard.sync_and_reserve(
+                        trackers.footprint(dag).saturating_add(temp_bytes),
+                        outer_growth.saturating_add(inner_init),
+                    )?;
+                    let v = vec![entry];
+                    trackers.memo_inner_bytes =
+                        trackers
+                            .memo_inner_bytes
+                            .saturating_add(v.capacity().saturating_mul(std::mem::size_of::<(
+                                ProofId,
+                                usize,
+                                StrictHandEnvelope,
+                            )>(
+                            )));
+                    memo.insert(core_key, v);
+                    trackers
+                        .memo
+                        .observe::<(BoardCoreKey, Vec<(ProofId, usize, StrictHandEnvelope)>)>(
+                            memo.capacity(),
+                        );
+                    stored_in_env_memo = true;
+                } else if let Some(slot) = memo.get(&core_key) {
+                    if slot.len() < 16 {
+                        let vec_growth = if slot.len() == slot.capacity() {
+                            slot.capacity().max(4).saturating_mul(2).saturating_mul(
+                                std::mem::size_of::<(ProofId, usize, StrictHandEnvelope)>(),
+                            )
+                        } else {
+                            0
+                        };
+                        guard.sync_and_reserve(
+                            trackers.footprint(dag).saturating_add(temp_bytes),
+                            vec_growth,
+                        )?;
+                        if let Some(slot_mut) = memo.get_mut(&core_key) {
+                            let old_cap = slot_mut.capacity();
+                            slot_mut.push(entry);
+                            let new_cap = slot_mut.capacity();
+                            if new_cap > old_cap {
+                                trackers.memo_inner_bytes = trackers
+                                    .memo_inner_bytes
+                                    .saturating_add((new_cap - old_cap).saturating_mul(
+                                        std::mem::size_of::<(ProofId, usize, StrictHandEnvelope)>(),
+                                    ));
+                            }
+                        }
+                        stored_in_env_memo = true;
+                    }
                 }
-            } else {
-                exact_memo.insert(key, entry);
             }
+            if !stored_in_env_memo {
+                let exact_growth = if !exact_memo.contains_key(&key) {
+                    trackers
+                        .exact_memo
+                        .growth_peak::<(ExactBoardKey, (ProofId, usize, StrictHandEnvelope))>(
+                            exact_memo.len(),
+                            exact_memo.capacity(),
+                        )
+                } else {
+                    0
+                };
+                guard.sync_and_reserve(
+                    trackers.footprint(dag).saturating_add(temp_bytes),
+                    exact_growth,
+                )?;
+                exact_memo.insert(key, entry);
+                trackers
+                    .exact_memo
+                    .observe::<(ExactBoardKey, (ProofId, usize, StrictHandEnvelope))>(
+                        exact_memo.capacity(),
+                    );
+            }
+            guard.sync_exact(trackers.footprint(dag).saturating_add(temp_bytes));
         }
         out
+    }
+}
+
+pub(super) struct ExtractMemGuard {
+    mem_budget: Option<Arc<SharedMemBudget>>,
+    reserved_bytes: usize,
+}
+
+impl ExtractMemGuard {
+    fn new(mem_budget: Option<Arc<SharedMemBudget>>) -> Self {
+        Self {
+            mem_budget,
+            reserved_bytes: 0,
+        }
+    }
+
+    fn sync_and_reserve(
+        &mut self,
+        current_bytes: usize,
+        additional_bytes: usize,
+    ) -> Result<(), StopReason> {
+        let needed = current_bytes.saturating_add(additional_bytes);
+        if needed > self.reserved_bytes {
+            let delta = needed - self.reserved_bytes;
+            if let Some(ref mb) = self.mem_budget {
+                if !mb.try_reserve(delta) {
+                    return Err(StopReason::MemoryBudget);
+                }
+            }
+            self.reserved_bytes = needed;
+        }
+        Ok(())
+    }
+
+    fn sync_exact(&mut self, exact_bytes: usize) {
+        if self.reserved_bytes > exact_bytes {
+            let release_bytes = self.reserved_bytes - exact_bytes;
+            if let Some(ref mb) = self.mem_budget {
+                mb.release(release_bytes);
+            }
+            self.reserved_bytes = exact_bytes;
+        }
+    }
+}
+
+impl Drop for ExtractMemGuard {
+    fn drop(&mut self) {
+        if let Some(ref mb) = self.mem_budget {
+            mb.release(self.reserved_bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECT_TT_CTOR_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INJECT_TT_GROW_PANIC: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Default)]
+struct ExtractTrackers {
+    memo: crate::proof::HashMemTracker,
+    memo_inner_bytes: usize,
+    exact_memo: crate::proof::HashMemTracker,
+    subdag_outer: crate::proof::HashMemTracker,
+    subdag_inner_bytes: usize,
+    on_stack: crate::proof::HashMemTracker,
+}
+
+impl ExtractTrackers {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn footprint(&self, dag: &ProofDag) -> usize {
+        dag.estimated_bytes()
+            .saturating_add(self.memo.bytes())
+            .saturating_add(self.memo_inner_bytes)
+            .saturating_add(self.exact_memo.bytes())
+            .saturating_add(self.on_stack.bytes())
+            .saturating_add(self.subdag_outer.bytes())
+            .saturating_add(self.subdag_inner_bytes)
+    }
+}
+
+fn dag_node_growth_peak_bytes(dag: &ProofDag) -> usize {
+    if dag.nodes.len() == dag.nodes.capacity() {
+        dag.nodes
+            .capacity()
+            .max(4)
+            .saturating_mul(2)
+            .saturating_mul(std::mem::size_of::<crate::proof::ProofDagNode>())
+    } else {
+        0
     }
 }
 
@@ -4074,18 +4899,24 @@ mod s2a_tests {
     #[test]
     fn shared_bounds_non_root_cap_preserves_root() {
         let mut bounds = SharedBounds::new(Color::Black, false);
-        // Fill non-root entries up to cap with distinct hand counts.
+        // Fill non-root entries past cap with distinct hand counts.
         let base = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/9 b - 1").unwrap();
         let mut b = base.clone();
         let cap = SharedBounds::max_non_root_disproofs();
-        for i in 0..(cap.min(32) + 8) {
-            b.hand_black[0] = (i % 18) as u8;
-            b.hand_black[1] = ((i / 18) % 4) as u8;
+        for i in 0..(cap + 64) {
+            b.hand_black[0] = (i % 19) as u8;
+            b.hand_black[1] = ((i / 19) % 5) as u8;
+            b.hand_black[2] = ((i / 95) % 5) as u8;
+            b.hand_black[3] = ((i / 475) % 5) as u8;
+            b.hand_black[4] = ((i / 2375) % 5) as u8;
+            b.hand_black[5] = ((i / 11875) % 3) as u8;
             bounds.record_disproof_non_root(&b, MateLen::from_plies(3));
         }
+        assert_eq!(bounds.disproof_entries(), cap);
         // Root record_disproof always succeeds regardless of non-root cap.
         let root_b = Board::from_sfen("3lkl3/9/4P4/9/9/9/9/9/9 b - 1").unwrap();
         bounds.record_disproof(&root_b, MateLen::from_plies(5));
+        assert_eq!(bounds.disproof_entries(), cap + 1);
         let (dlen, _) = bounds.final_range(&root_b, Color::Black);
         assert_eq!(dlen, MateLen::from_plies(5));
     }
@@ -4264,5 +5095,356 @@ mod s2a_tests {
             false_count > 100,
             "expected >100 proven-safe hand-kind checks, got {false_count}"
         );
+    }
+
+    #[test]
+    fn non_root_unbounded_leaf_stays_in_tt_without_bypassing_shared_bounds_cap() {
+        // 1. Root itself has zero legal checks: root UNBOUNDED is still recorded in SharedBounds.
+        let checkless_root = Board::from_sfen("4k4/9/9/9/9/9/9/9/9 b - 1").unwrap();
+        let mut tt = BoundedTt::with_clusters_op(256, None);
+        let mut bounds = SharedBounds::new(Color::Black, true);
+        let mut ctl = Control::new(None, None, Some(10_000));
+        let mut solver = BoundedTtDfpn::new(&mut tt, &mut bounds, false, &mut ctl);
+        let res = solver.solve(&checkless_root, true, MateLen::from_plies(5));
+        assert_eq!(res.dn, 0);
+        assert_eq!(res.disproven_len, MateLen::UNBOUNDED);
+        assert_eq!(
+            bounds.final_range(&checkless_root, Color::Black).0,
+            MateLen::UNBOUNDED
+        );
+
+        // 2. Non-root checkless leaf: after 1. P*5b, White captures K5a-5b and
+        //    Black has zero pieces left -> checkless UNBOUNDED leaf. BoundedTt must
+        //    store UNBOUNDED while SharedBounds must NOT accumulate the non-root leaf.
+        let root = Board::from_sfen("3pkp3/3p1p3/9/9/9/9/9/9/9 b P 1").unwrap();
+        let mut tt2 = BoundedTt::with_clusters_op(256, None);
+        let mut bounds2 = SharedBounds::new(Color::Black, true);
+        let mut ctl2 = Control::new(None, None, Some(50_000));
+        let mut solver2 = BoundedTtDfpn::new(&mut tt2, &mut bounds2, false, &mut ctl2);
+        let res2 = solver2.solve(&root, true, MateLen::from_plies(5));
+        assert_eq!(res2.dn, 0);
+        assert_eq!(res2.disproven_len, MateLen::UNBOUNDED);
+        assert_eq!(
+            bounds2.final_range(&root, Color::Black).0,
+            MateLen::UNBOUNDED
+        );
+        let p_drop = crate::movegen::checking_moves(&root)
+            .into_iter()
+            .find(|m| m.from.is_none())
+            .expect("expected a Pawn drop check");
+        let after_drop = root.apply(p_drop);
+        let evs = crate::movegen::legal_moves(&after_drop);
+        let mut found_checkless_in_tt = false;
+        for ev in evs {
+            let child = after_drop.apply(ev);
+            if crate::movegen::checking_moves(&child).is_empty() {
+                let atk = pack_hand(child.hand(Color::Black));
+                let def = pack_hand(child.hand(Color::White));
+                if let BLookupHit::Disproven { dlen, .. } = tt2.lookup_keys(
+                    child.board_hash,
+                    child.board_hash2,
+                    atk,
+                    def,
+                    true,
+                    MateLen::from_plies(19),
+                    true,
+                ) {
+                    assert_eq!(dlen, MateLen::UNBOUNDED);
+                    found_checkless_in_tt = true;
+                    // And SharedBounds did NOT accumulate this non-root checkless leaf.
+                    assert_eq!(
+                        bounds2.final_range(&child, Color::Black).0,
+                        MateLen::MINUS_1
+                    );
+                }
+            }
+        }
+        assert!(
+            found_checkless_in_tt,
+            "non-root checkless leaf must retain UNBOUNDED disproof in BoundedTt"
+        );
+    }
+
+    #[test]
+    fn grow_in_place_reserves_transient_reallocation_peak_and_caps_at_limit() {
+        let init_bytes = INITIAL_TT_CLUSTERS * CLUSTER_BYTES;
+        let max_clusters = INITIAL_TT_CLUSTERS * 2;
+        // Net increment for doubling is `init_bytes` (total 2 * init_bytes),
+        // but transient coexistence peak during `try_reserve_exact` is `3 * init_bytes`.
+        let net_only_limit = init_bytes * 2;
+        let mb_tight = Arc::new(SharedMemBudget::new(init_bytes, net_only_limit));
+        {
+            let mut tt =
+                BoundedTt::with_clusters_and_budget(max_clusters, Some(Arc::clone(&mb_tight)));
+            tt.grow_in_place();
+            assert_eq!(
+                tt.clusters.len(),
+                INITIAL_TT_CLUSTERS,
+                "grow_in_place must NOT grow when transient old+new peak exceeds limit"
+            );
+            assert!(mb_tight.peak_bytes() <= net_only_limit);
+        }
+
+        // With `3 * init_bytes` allowed, doubling succeeds, `peak_bytes()` records
+        // `3 * init_bytes`, and live `used_bytes` settles at `2 * init_bytes` (then 0 on Drop).
+        let peak_limit = init_bytes * 3;
+        let mb_ok = Arc::new(SharedMemBudget::new(init_bytes, peak_limit));
+        {
+            let mut tt =
+                BoundedTt::with_clusters_and_budget(max_clusters, Some(Arc::clone(&mb_ok)));
+            tt.grow_in_place();
+            assert_eq!(tt.clusters.len(), max_clusters);
+            assert_eq!(mb_ok.peak_bytes(), peak_limit);
+            assert_eq!(
+                mb_ok.used_bytes.load(std::sync::atomic::Ordering::Acquire),
+                init_bytes * 2
+            );
+        }
+        assert_eq!(
+            mb_ok.used_bytes.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn bounded_tt_ctor_and_grow_panics_release_mem_budget() {
+        let max_clusters = INITIAL_TT_CLUSTERS * 2;
+        let init_bytes = INITIAL_TT_CLUSTERS * CLUSTER_BYTES;
+        // Non-zero baseline catches BOTH leaks (> baseline) AND double-releases (< baseline).
+        let baseline = init_bytes;
+
+        // 1. Panic inside `with_clusters_op_and_budget` before `BoundedTt` takes ownership.
+        let mb_ctor = Arc::new(SharedMemBudget::new(baseline, baseline + init_bytes * 4));
+        let guard = BudgetReservationGuard::try_reserve(Some(Arc::clone(&mb_ctor)), init_bytes)
+            .expect("initial reservation must succeed");
+        INJECT_TT_CTOR_PANIC.with(|f| f.set(true));
+        let res_ctor = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            BoundedTt::with_clusters_and_guard(max_clusters, Some(Arc::clone(&mb_ctor)), guard)
+        }));
+        assert!(res_ctor.is_err(), "injected ctor panic should unwind");
+        assert_eq!(
+            mb_ctor
+                .used_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+            baseline,
+            "BudgetReservationGuard must release initial TT reservation exactly once on ctor panic"
+        );
+
+        // 2a. Panic inside `grow_in_place` while `peak_guard` is live (before `try_reserve_exact`).
+        let mb_grow_pre = Arc::new(SharedMemBudget::new(baseline, baseline + init_bytes * 4));
+        let guard_pre =
+            BudgetReservationGuard::try_reserve(Some(Arc::clone(&mb_grow_pre)), init_bytes)
+                .expect("initial reservation must succeed");
+        let mut tt_pre = BoundedTt::with_clusters_and_guard(
+            max_clusters,
+            Some(Arc::clone(&mb_grow_pre)),
+            guard_pre,
+        );
+        INJECT_TT_GROW_PANIC.with(|f| f.set(1));
+        let res_grow_pre = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            tt_pre.grow_in_place();
+        }));
+        assert!(
+            res_grow_pre.is_err(),
+            "injected pre-transfer grow panic should unwind"
+        );
+        assert_eq!(
+            mb_grow_pre
+                .used_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+            baseline,
+            "peak_guard + BoundedTt::drop must restore exact baseline on pre-transfer grow panic"
+        );
+
+        // 2b. Panic inside `grow_in_place` after `peak_guard.disarm()` and `resize(new_n)`.
+        let mb_grow_post = Arc::new(SharedMemBudget::new(baseline, baseline + init_bytes * 4));
+        let guard_post =
+            BudgetReservationGuard::try_reserve(Some(Arc::clone(&mb_grow_post)), init_bytes)
+                .expect("initial reservation must succeed");
+        let mut tt_post = BoundedTt::with_clusters_and_guard(
+            max_clusters,
+            Some(Arc::clone(&mb_grow_post)),
+            guard_post,
+        );
+        INJECT_TT_GROW_PANIC.with(|f| f.set(2));
+        let res_grow_post = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            tt_post.grow_in_place();
+        }));
+        assert!(
+            res_grow_post.is_err(),
+            "injected post-transfer grow panic should unwind"
+        );
+        assert_eq!(
+            mb_grow_post
+                .used_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+            baseline,
+            "BoundedTt::drop must release new_n * CLUSTER_BYTES exactly once on post-transfer grow panic"
+        );
+    }
+
+    #[test]
+    fn max_shogi_legal_moves_cap_covers_root_in_check_and_non_check_evasion() {
+        // 1. Dense illegal `root_in_check == true` position (White king already in check by
+        // Black Rook; Black has promoted pieces + all 7 piece types in hand, within standard
+        // 40-piece Shogi counts). Exercises the full-scan fallback in `checking_moves_into`.
+        let b_root_check = Board::from_sfen(
+            "4k4/1+B1+P1+P1+P1/2+S1R1+S2/1+N1+P1+P1+N1/2+L1+P1+L2/1G1+P1+P1G1/2+P1+P1+P2/9/4K4 b RGSNLBP 1",
+        )
+        .expect("valid dense root_in_check SFEN");
+        assert!(
+            in_check(&b_root_check, Color::White),
+            "root_in_check path requires opponent king to be already in check"
+        );
+        let mut checks = MoveList::with_capacity(BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP);
+        checking_moves_into(&b_root_check, &mut checks);
+        assert!(!checks.is_empty());
+        assert!(
+            checks.len() <= 450,
+            "checking_moves_into on root_in_check ({}) must stay within combinatorial bound 450",
+            checks.len()
+        );
+        assert!(
+            checks.len() < BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP,
+            "checking_moves_into ({}) must stay strictly below MAX_SHOGI_LEGAL_MOVES_CAP ({})",
+            checks.len(),
+            BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP
+        );
+        assert_eq!(
+            checks.v.capacity(),
+            BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP,
+            "MoveList must not reallocate beyond MAX_SHOGI_LEGAL_MOVES_CAP"
+        );
+
+        // 2. Dense non-in-check position (White to move, White king not in check, White has
+        // promoted pieces on board + all 7 piece types in hand, within standard 40-piece
+        // Shogi counts). Exercises the `checkers.is_empty()` -> `legal_moves` fallback in
+        // `evasion_moves_into`.
+        let b_non_check = Board::from_sfen(
+            "4k4/1+b1+p1+p1+p1/2+s1+r1+s2/1+n1+p1+p1+n1/2+l1+p1+l2/1g1+p1+p1g1/2+p1+p1+p2/9/4K4 w rgsnlbp 1",
+        )
+        .expect("valid dense non-in-check SFEN");
+        assert!(
+            !in_check(&b_non_check, Color::White),
+            "non-in-check fallback path requires defender king not to be in check"
+        );
+        let mut evs = MoveList::with_capacity(BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP);
+        let mut inter = MoveList::with_capacity(BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP);
+        evasion_moves_into(&b_non_check, &mut evs, &mut inter);
+        assert!(!evs.is_empty());
+        assert!(
+            inter.is_empty(),
+            "non-in-check fallback must leave interposition list empty"
+        );
+        assert!(
+            evs.len() <= 963,
+            "evasion_moves_into non-in-check fallback ({}) must stay within combinatorial bound 963",
+            evs.len()
+        );
+        assert!(
+            evs.len() < BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP,
+            "evasion_moves_into fallback ({}) must stay strictly below MAX_SHOGI_LEGAL_MOVES_CAP ({})",
+            evs.len(),
+            BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP
+        );
+        assert!(
+            evs.v.capacity() <= BoundedTtDfpn::MAX_SHOGI_LEGAL_MOVES_CAP,
+            "MoveList must not reallocate beyond MAX_SHOGI_LEGAL_MOVES_CAP (got {})",
+            evs.v.capacity()
+        );
+    }
+
+    #[test]
+    fn extract_trackers_incremental_footprint_matches_exact_sum() {
+        type MemoEntry = (ProofId, usize, StrictHandEnvelope);
+        let dag = ProofDag::new();
+        let mut memo: HashMap<BoardCoreKey, Vec<MemoEntry>> = HashMap::new();
+        let mut subdag_maps: HashMap<
+            usize,
+            (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker),
+        > = HashMap::new();
+        let mut trackers = ExtractTrackers::new();
+        let b = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/9 b G 1").unwrap();
+        let env = StrictHandEnvelope::exact(&b, Color::Black);
+
+        for k in 0..8usize {
+            let p_str = if k == 0 {
+                "G".to_string()
+            } else {
+                format!("{k}PG")
+            };
+            let bk = Board::from_sfen(&format!("4k4/9/4P4/9/9/9/9/9/9 b {p_str} 1")).unwrap();
+            let core_key = BoardCoreKey::from_board(&bk);
+            let entry: MemoEntry = (ProofDag::MATED_ID, 1, env);
+            match memo.entry(core_key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let v = vec![entry];
+                    trackers.memo_inner_bytes = trackers.memo_inner_bytes.saturating_add(
+                        v.capacity()
+                            .saturating_mul(std::mem::size_of::<MemoEntry>()),
+                    );
+                    e.insert(v);
+                    trackers
+                        .memo
+                        .observe::<(BoardCoreKey, Vec<MemoEntry>)>(memo.capacity());
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let slot = e.get_mut();
+                    let old_cap = slot.capacity();
+                    slot.push(entry);
+                    let new_cap = slot.capacity();
+                    if new_cap > old_cap {
+                        trackers.memo_inner_bytes = trackers.memo_inner_bytes.saturating_add(
+                            (new_cap - old_cap).saturating_mul(std::mem::size_of::<MemoEntry>()),
+                        );
+                    }
+                }
+            }
+        }
+        // Force inner Vec growth on an existing key (1 -> 4 -> 8 -> 16).
+        let first_key = *memo.keys().next().unwrap();
+        for _ in 0..15 {
+            let slot = memo.get_mut(&first_key).unwrap();
+            let old_cap = slot.capacity();
+            slot.push((ProofDag::MATED_ID, 1, env));
+            let new_cap = slot.capacity();
+            if new_cap > old_cap {
+                trackers.memo_inner_bytes = trackers.memo_inner_bytes.saturating_add(
+                    (new_cap - old_cap).saturating_mul(std::mem::size_of::<MemoEntry>()),
+                );
+            }
+        }
+        // Update two subdag_maps trackers incrementally.
+        for ptr in [1usize, 2usize] {
+            let (map, map_tracker) = subdag_maps.entry(ptr).or_default();
+            let old_bytes = map_tracker.bytes();
+            let other = trackers.subdag_inner_bytes.saturating_sub(old_bytes);
+            for idx in 0..10u32 {
+                map.insert(ProofId(idx), ProofId(idx));
+            }
+            map_tracker.observe::<(ProofId, ProofId)>(map.capacity());
+            trackers.subdag_inner_bytes = other.saturating_add(map_tracker.bytes());
+        }
+        trackers.subdag_outer.observe::<(
+            usize,
+            (HashMap<ProofId, ProofId>, crate::proof::HashMemTracker),
+        )>(subdag_maps.capacity());
+
+        let exact_memo_inner: usize = memo
+            .values()
+            .map(|v| v.capacity() * std::mem::size_of::<MemoEntry>())
+            .sum();
+        let exact_subdag_inner: usize = subdag_maps.values().map(|(_, t)| t.bytes()).sum();
+        let expected = dag
+            .estimated_bytes()
+            .saturating_add(trackers.memo.bytes())
+            .saturating_add(exact_memo_inner)
+            .saturating_add(trackers.exact_memo.bytes())
+            .saturating_add(trackers.on_stack.bytes())
+            .saturating_add(trackers.subdag_outer.bytes())
+            .saturating_add(exact_subdag_inner);
+        assert_eq!(trackers.memo_inner_bytes, exact_memo_inner);
+        assert_eq!(trackers.subdag_inner_bytes, exact_subdag_inner);
+        assert_eq!(trackers.footprint(&dag), expected);
     }
 }
