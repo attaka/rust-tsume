@@ -2264,7 +2264,13 @@ impl DfpnSolver {
                     self.attacker_color,
                     &mut post_ctl,
                 );
-                let registration_stopped = registered.is_err() || post_ctl.check_now().is_err();
+                // PR #229 fix6 item 4: the registration-stop downgrade is a
+                // `solve_controlled` contract. Under the old `solve`
+                // (`shared = None`), keep the base behavior: discard the
+                // registration result and continue the existing path
+                // (ProofDagOnly returns the verified DAG; Full refines).
+                let registration_stopped =
+                    shared.is_some() && (registered.is_err() || post_ctl.check_now().is_err());
                 if let Some(sh) = shared.as_deref_mut() {
                     sh.absorb_child(&post_ctl);
                 }
