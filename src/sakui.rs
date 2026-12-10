@@ -266,7 +266,12 @@ pub fn evaluate_unbounded_check_candidate_controlled(
     }
 
     // Pass 2: bounded df-pn solver pass with shared total budget and early
-    // exit on Unknown.
+    // exit on Unknown. The raw search keeps its own `eff_budget` visit
+    // cap; its executed nodes, the certificate extraction, and the
+    // certificate verification are all billed directly to `ctl` by
+    // `DfpnSolver::solve_controlled` (PR #229 fix4: no post-hoc clamp
+    // charging, and a budget exhaustion downgrades the verdict to
+    // `Unknown` instead of the certificate pass running unbudgeted).
     for grandchild in need_solver {
         if ctl.check_now().is_err() {
             return ProofBound::unknown();
@@ -280,26 +285,14 @@ pub fn evaluate_unbounded_check_candidate_controlled(
         solver.set_tt_mb(4);
         solver.set_proof_only(true);
         solver.set_cancellation(stop_arc.clone(), ctl.deadline());
-        match solver.solve(&grandchild) {
-            crate::dfpn::DfpnResult::NoMate { visits, .. } => {
-                // Charge executed nodes clamped to `eff_budget` (at least 1
-                // since `eff_budget >= 1`), keeping `ctl.nodes_used() <= budget`.
-                let executed = visits
-                    .saturating_add(solver.est_nodes())
-                    .min(eff_budget)
-                    .max(1);
-                ctl.charge_nodes(executed);
-                // Independently verified unbounded disproof for this evasion.
+        match solver.solve_controlled(&grandchild, ctl) {
+            crate::dfpn::DfpnResult::NoMate { .. } => {
+                // Independently verified unbounded disproof for this
+                // evasion, with the raw search and the disproof
+                // certificate's re-verification already billed to `ctl`.
                 return ProofBound::proven_no_mate();
             }
-            crate::dfpn::DfpnResult::Mate {
-                visits, pv_minimal, ..
-            } => {
-                let executed = visits
-                    .saturating_add(solver.est_nodes())
-                    .min(eff_budget)
-                    .max(1);
-                ctl.charge_nodes(executed);
+            crate::dfpn::DfpnResult::Mate { pv_minimal, .. } => {
                 if let Some(ub) = solver.last_proven_upper_bound() {
                     max_ub = max_ub.max(2 + ub);
                     if !pv_minimal {
@@ -309,19 +302,10 @@ pub fn evaluate_unbounded_check_candidate_controlled(
                     return ProofBound::unknown();
                 }
             }
-            crate::dfpn::DfpnResult::Unknown { visits, .. } => {
-                // `TtSolver::search_node` increments `visits` before checking
-                // `visits > visit_budget`, so a budget-exhausted probe reports
-                // `visits == eff_budget + 1` (1 rejected over-budget probe).
-                // Clamping to `eff_budget` charges executed nodes only and
-                // guarantees `ctl.nodes_used() <= budget` strictly.
-                let executed = visits
-                    .saturating_add(solver.est_nodes())
-                    .min(eff_budget)
-                    .max(1);
-                ctl.charge_nodes(executed);
-                // Early exit on Unknown: do not keep spawning fresh solvers
-                // for remaining evasions once this candidate is already undecided.
+            crate::dfpn::DfpnResult::Unknown { .. } => {
+                // Early exit on Unknown: do not keep spawning fresh
+                // solvers for remaining evasions once this candidate is
+                // already undecided.
                 return ProofBound::unknown();
             }
         }
@@ -829,7 +813,12 @@ impl DeciderCascade {
                         Control::new(self.stop.as_deref(), self.deadline, Some(s1_budget));
                     let (v, visits) =
                         prover.prove_within(board, board.turn, nominal_plies, &mut ctl);
-                    let charged = visits.min(s1_budget);
+                    // PR #229 fix4: `prove_within` bills both its search
+                    // and its DAG extraction / verification to the same
+                    // `ctl`, so the executed-node delta (excluding one
+                    // rejected over-budget probe) is the true cascade
+                    // consumption — not the self-reported raw `visits`.
+                    let charged = executed_nodes_from_step_control(&ctl, Some(s1_budget));
                     *pool = pool.saturating_sub(charged);
                     self.stats.stage1_nodes += visits;
                     match v {

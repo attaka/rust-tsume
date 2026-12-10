@@ -1316,8 +1316,11 @@ impl TtSolver {
     /// verdicts must not be consumed as determinations. The public
     /// boundary is [`TtSolver::solve_verified`]; research code reaches
     /// this search through `solve_unverified` (feature
-    /// `research-tt-raw`).
-    fn solve(&mut self, board: &Board) -> TtSearchStats {
+    /// `research-tt-raw`). `DfpnSolver::solve_inner_tt` (PR #229 fix4)
+    /// also calls this entry point directly so it can bill the raw
+    /// search's executed nodes to the caller's shared [`Control`]
+    /// before running [`TtSolver::certify_raw`] on that control.
+    pub(crate) fn solve_raw(&mut self, board: &Board) -> TtSearchStats {
         self.tt.clear();
         self.attacker_color = board.turn;
         self.visits = 0;
@@ -1420,7 +1423,7 @@ impl TtSolver {
         board: &Board,
         ctl: &mut Control,
     ) -> Result<TtVerifiedStats, StopReason> {
-        let raw = self.solve(board);
+        let raw = self.solve_raw(board);
         self.certify_raw(board, raw, ctl)
     }
 
@@ -1441,7 +1444,7 @@ impl TtSolver {
         injected: TtRawVerdict,
         ctl: &mut Control,
     ) -> Result<TtVerifiedStats, StopReason> {
-        let mut raw = self.solve(board);
+        let mut raw = self.solve_raw(board);
         raw.verdict = injected;
         self.certify_raw(board, raw, ctl)
     }
@@ -1452,7 +1455,13 @@ impl TtSolver {
     /// the independent replay-based verifiers. Any certification
     /// failure downgrades to [`TtVerifiedVerdict::Unknown`]; a control
     /// abort propagates as `Err` (callers map it to `Unknown`).
-    fn certify_raw(
+    ///
+    /// Crate-internal (PR #229 fix4): `DfpnSolver::solve_inner_tt`
+    /// invokes this directly on the caller's shared [`Control`] after
+    /// billing the raw search's executed nodes, so the certificate
+    /// extraction and verification are charged to that control and a
+    /// budget exhaustion downgrades the verdict to `Unknown`.
+    pub(crate) fn certify_raw(
         &mut self,
         board: &Board,
         raw: TtSearchStats,
@@ -1499,7 +1508,7 @@ impl TtSolver {
     /// (finding F5).
     #[cfg(feature = "research-tt-raw")]
     pub fn solve_unverified(&mut self, board: &Board) -> TtSearchStats {
-        self.solve(board)
+        self.solve_raw(board)
     }
 
     /// Extract a positional defender strategy (see
@@ -3236,7 +3245,7 @@ mod tests {
             let board = Board::from_sfen(sfen).unwrap();
             let mut engine = TtSolver::with_clusters_for_test(64);
             engine.configure(true, true, 500_000, None, None);
-            if engine.solve(&board).verdict != TtRawVerdict::NoMate {
+            if engine.solve_raw(&board).verdict != TtRawVerdict::NoMate {
                 continue;
             }
             let mut ctl = Control::new(None, None, Some(1_000_000));
@@ -3620,7 +3629,7 @@ mod tests {
             let board = Board::from_sfen(sfen).unwrap();
             let mut solver = TtSolver::with_clusters_for_test(64);
             solver.configure(true, true, budget, None, None);
-            let stats = solver.solve(&board);
+            let stats = solver.solve_raw(&board);
             assert_eq!(stats.verdict, expect_verdict, "sfen={sfen}");
             assert!(
                 solver.child_arena.is_empty(),

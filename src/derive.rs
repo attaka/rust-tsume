@@ -703,7 +703,13 @@ fn check_yozume_on_p_star_with_usage(
         }
     }
 
-    (report, total_ctl.nodes_used())
+    // PR #229 fix4: report executed nodes only (excluding one rejected
+    // over-budget probe) so the Stage 7 charge strictly satisfies
+    // `<= alt_budget` and the caller's cumulative accounting holds.
+    (
+        report,
+        executed_nodes_from_step_control(&total_ctl, Some(alt_budget)),
+    )
 }
 
 /// Derive the composed line without consulting the composer's solution.
