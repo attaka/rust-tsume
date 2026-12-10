@@ -1747,6 +1747,7 @@ impl DfpnSolver {
                         ProvenBound::Known(vp.upper_bound),
                         0,
                         0,
+                        shared,
                     );
                 }
                 Err(StopReason::Cancelled | StopReason::Deadline) => {
@@ -1977,7 +1978,7 @@ impl DfpnSolver {
                 return DfpnResult::Unknown { visits, nodes };
             };
             self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
-            if let Some(sh) = shared {
+            if let Some(sh) = shared.as_deref_mut() {
                 sh.absorb_child(&post_ctl);
             }
             self.last_proven_bound = match bound {
@@ -1995,7 +1996,7 @@ impl DfpnSolver {
                     pv_minimal: false,
                 };
             }
-            self.refine_mate(board, pv, bound, visits, nodes)
+            self.refine_mate(board, pv, bound, visits, nodes, shared)
         } else if root_dn == 0 {
             DfpnResult::NoMate { visits, nodes }
         } else {
@@ -2264,7 +2265,7 @@ impl DfpnSolver {
                     &mut post_ctl,
                 );
                 let registration_stopped = registered.is_err() || post_ctl.check_now().is_err();
-                if let Some(sh) = shared {
+                if let Some(sh) = shared.as_deref_mut() {
                     sh.absorb_child(&post_ctl);
                 }
                 if registration_stopped {
@@ -2302,6 +2303,7 @@ impl DfpnSolver {
                     ProvenBound::Known(vp.upper_bound),
                     visits,
                     nodes,
+                    shared,
                 )
             }
         }
@@ -2475,6 +2477,7 @@ impl DfpnSolver {
         bound: ProvenBound,
         visits: u64,
         nodes: usize,
+        mut shared: Option<&mut Control>,
     ) -> DfpnResult {
         let stop_arc = self.stop.clone();
         let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
@@ -2483,7 +2486,23 @@ impl DfpnSolver {
         // `refine_deadline`); `post_ctl` keeps the real deadline
         // because it also funds the finish itself.
         let refine_deadline = self.refine_deadline();
-        if post_ctl.check_now().is_err() {
+        // PR #229 fix6 item 2: under `solve_controlled` (shared = Some)
+        // the Full refinement is billed to the shared control. Each
+        // internal control -- `post_ctl` (finish), `seed_ctl`
+        // (seeding), `min_ctl` (minimization) -- keeps its existing
+        // deadline/budget (the legacy timing semantics are unchanged),
+        // but its actual consumption is charged into `shared`, and the
+        // legacy AND/OR `Solver::solve` nodes are charged after the
+        // fact. A shared control that is exhausted, cancelled, or past
+        // its deadline downgrades the verdict to `Unknown` instead of
+        // an unbudgeted `Mate`. The legacy `solve` (shared = None)
+        // keeps its independent controls, unchanged.
+        if let Some(sh) = shared.as_deref_mut() {
+            if sh.check_now().is_err() {
+                self.aborted = sh.is_aborted_externally();
+                return DfpnResult::Unknown { visits, nodes };
+            }
+        } else if post_ctl.check_now().is_err() {
             // The deadline has already passed, but `pv` is a verified
             // mate line (checked by the caller before refinement):
             // return it unrefined instead of discarding the proof
@@ -2505,9 +2524,25 @@ impl DfpnSolver {
                     let t_andor = Instant::now();
                     let andor_res = andor.solve(board, ub);
                     self.last_timings.refine_andor_us = t_andor.elapsed().as_micros() as u64;
+                    // fix6 item 2: the legacy AND/OR solver runs on its
+                    // own node limit, so its executed nodes are charged
+                    // into `shared` after the fact; a shared budget that
+                    // this charge exhausts downgrades to `Unknown`.
+                    let andor_nodes = match &andor_res {
+                        crate::solver::SolveResult::Mate { nodes, .. } => *nodes,
+                        crate::solver::SolveResult::NoMateWithinDepth { nodes } => *nodes,
+                        crate::solver::SolveResult::Unknown { nodes } => *nodes,
+                    };
+                    if let Some(sh) = shared.as_deref_mut() {
+                        sh.charge_nodes(andor_nodes);
+                        if sh.check_now().is_err() {
+                            self.aborted = sh.is_aborted_externally();
+                            return DfpnResult::Unknown { visits, nodes };
+                        }
+                    }
                     match andor_res {
                         crate::solver::SolveResult::Mate { pv: pv2, .. } => {
-                            return self.finish_with_mudaai(
+                            let result = self.finish_with_mudaai(
                                 board,
                                 pv2,
                                 true,
@@ -2515,13 +2550,14 @@ impl DfpnSolver {
                                 nodes,
                                 &mut post_ctl,
                             );
+                            return self.refine_mate_finish(shared, &post_ctl, result);
                         }
                         crate::solver::SolveResult::Unknown { .. }
                             if post_ctl.check_now().is_err() =>
                         {
                             // Refinement ran out of time; the incoming
                             // verified line still stands (Issue #117).
-                            return self.finish_with_mudaai(
+                            let result = self.finish_with_mudaai(
                                 board,
                                 fallback_pv,
                                 false,
@@ -2529,6 +2565,7 @@ impl DfpnSolver {
                                 nodes,
                                 &mut post_ctl,
                             );
+                            return self.refine_mate_finish(shared, &post_ctl, result);
                         }
                         _ => {}
                     }
@@ -2545,6 +2582,17 @@ impl DfpnSolver {
                             Control::new(stop_arc.as_deref(), refine_deadline, Some(seed_budget));
                         let cert_res = self.certify_acyclic_unbounded_disproofs(&mut seed_ctl);
                         seed_used = seed_ctl.nodes_used();
+                        // fix6 item 2: bill the seeding's actual
+                        // consumption to `shared`; a budget that this
+                        // charge exhausts (or an already stopped shared
+                        // control) downgrades to `Unknown`.
+                        if let Some(sh) = shared.as_deref_mut() {
+                            sh.charge_nodes(seed_used);
+                            if sh.check_now().is_err() {
+                                self.aborted = sh.is_aborted_externally();
+                                return DfpnResult::Unknown { visits, nodes };
+                            }
+                        }
                         match cert_res {
                             Ok(certified) => {
                                 seeded_count = certified.len();
@@ -2563,7 +2611,7 @@ impl DfpnSolver {
                                 // incoming verified line still stands:
                                 // finish with it instead of discarding
                                 // the proof (Issue #117).
-                                return self.finish_with_mudaai(
+                                let result = self.finish_with_mudaai(
                                     board,
                                     fallback_pv,
                                     false,
@@ -2571,6 +2619,7 @@ impl DfpnSolver {
                                     nodes,
                                     &mut post_ctl,
                                 );
+                                return self.refine_mate_finish(shared, &post_ctl, result);
                             }
                             Err(StopReason::Cancelled | StopReason::Deadline) => {
                                 // Only the pulled-back refine deadline
@@ -2629,6 +2678,18 @@ impl DfpnSolver {
                         &mut min_ctl,
                     );
                     self.last_timings.refine_andor_us = t_min.elapsed().as_micros() as u64;
+                    // fix6 item 2: bill the minimization's actual
+                    // consumption to `shared`; a budget that this charge
+                    // exhausts (or an already stopped shared control)
+                    // downgrades to `Unknown` before any salvage or
+                    // finish can report a definite verdict.
+                    if let Some(sh) = shared.as_deref_mut() {
+                        sh.charge_nodes(min_ctl.nodes_used());
+                        if sh.check_now().is_err() {
+                            self.aborted = sh.is_aborted_externally();
+                            return DfpnResult::Unknown { visits, nodes };
+                        }
+                    }
                     match outcome {
                         ShortestOutcome::ExactMinimal {
                             strict_plies,
@@ -2656,7 +2717,7 @@ impl DfpnSolver {
                                     self.last_covering_proof_dag = Some(Arc::clone(&proof_dag));
                                 }
                             }
-                            return self.finish_with_mudaai(
+                            let result = self.finish_with_mudaai(
                                 board,
                                 pv2,
                                 true,
@@ -2664,6 +2725,7 @@ impl DfpnSolver {
                                 nodes,
                                 &mut post_ctl,
                             );
+                            return self.refine_mate_finish(shared, &post_ctl, result);
                         }
                         ShortestOutcome::Incomplete {
                             best_plies,
@@ -2686,6 +2748,23 @@ impl DfpnSolver {
                             if matches!(stop_reason, Some(StopReason::Cancelled))
                                 || post_ctl.check_now().is_err()
                             {
+                                // fix6 item 2: under `solve_controlled` the
+                                // shared control has already stopped
+                                // (cancelled, past its deadline, or
+                                // exhausted), so the verified-line salvage
+                                // below would report an unbudgeted `Mate`;
+                                // downgrade to `Unknown` instead, per the
+                                // "exhaustion -> Unknown" contract (which
+                                // takes precedence over the Issue #117
+                                // salvage). The legacy `solve` keeps the
+                                // short-cap salvage, unchanged.
+                                if shared.is_some() {
+                                    return self.refine_mate_finish(
+                                        shared,
+                                        &post_ctl,
+                                        DfpnResult::Unknown { visits, nodes },
+                                    );
+                                }
                                 self.aborted = true;
                                 // Salvage a verified improvement: when the
                                 // bounded loop was cut by the deadline after
@@ -2787,7 +2866,37 @@ impl DfpnSolver {
         // refinement did not complete: fall back to the proven witness
         // line with futile-interposition pairs filtered out, and never
         // claim `pv_minimal: true`.
-        self.finish_with_mudaai(board, fallback_pv, false, visits, nodes, &mut post_ctl)
+        let result =
+            self.finish_with_mudaai(board, fallback_pv, false, visits, nodes, &mut post_ctl);
+        self.refine_mate_finish(shared, &post_ctl, result)
+    }
+
+    /// Finalize a `refine_mate` result under a shared control (PR #229
+    /// fix6 item 2): bill the finish control's actual consumption into
+    /// `shared` and, when the shared control is now exhausted,
+    /// cancelled, or past its deadline, downgrade a definite `Mate` to
+    /// `Unknown` instead of reporting an unbudgeted verdict. Without a
+    /// shared control (`shared = None`) the result is returned
+    /// unchanged, preserving the legacy `solve` and direct-call
+    /// behaviour exactly.
+    fn refine_mate_finish(
+        &mut self,
+        shared: Option<&mut Control>,
+        post_ctl: &Control,
+        result: DfpnResult,
+    ) -> DfpnResult {
+        let Some(sh) = shared else {
+            return result;
+        };
+        sh.charge_nodes(post_ctl.nodes_used());
+        if sh.check_now().is_err() {
+            self.aborted = sh.is_aborted_externally();
+            return match result {
+                DfpnResult::Mate { visits, nodes, .. } => DfpnResult::Unknown { visits, nodes },
+                other => other,
+            };
+        }
+        result
     }
 
     /// Least-fixed-point acyclic disproof certifier over `self.nodes` (Item 1).
@@ -4616,7 +4725,7 @@ mod tests {
         let b = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
         let pv = vec![Move::from_usi("G*1b").unwrap()];
         let mut solver = DfpnSolver::new(1_000_000);
-        match solver.refine_mate(&b, pv.clone(), ProvenBound::Unknown, 5, 10) {
+        match solver.refine_mate(&b, pv.clone(), ProvenBound::Unknown, 5, 10, None) {
             DfpnResult::Mate {
                 pv: out_pv,
                 pv_minimal,
@@ -4630,7 +4739,7 @@ mod tests {
             }
             other => panic!("expected Mate with pv_minimal=false, got {other:?}"),
         }
-        match solver.refine_mate(&b, pv, ProvenBound::Known(1), 5, 10) {
+        match solver.refine_mate(&b, pv, ProvenBound::Known(1), 5, 10, None) {
             DfpnResult::Mate { pv_minimal, .. } => {
                 assert!(pv_minimal, "Known bound should allow refinement");
             }
@@ -5035,7 +5144,14 @@ mod tests {
         solver.set_visit_budget(1_000_000);
         solver.set_cancellation(None, Some(Instant::now() - Duration::from_millis(5)));
         let t0 = Instant::now();
-        let res = solver.refine_mate(&board, initial_pv, ProvenBound::Known(initial_ub), 0, 0);
+        let res = solver.refine_mate(
+            &board,
+            initial_pv,
+            ProvenBound::Known(initial_ub),
+            0,
+            0,
+            None,
+        );
         let elapsed = t0.elapsed();
         match res {
             DfpnResult::Mate { pv, pv_minimal, .. } => {
