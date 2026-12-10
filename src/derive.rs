@@ -6,7 +6,7 @@
 //! within budget when alternative checking moves can improve `(n, r)`,
 //! applies `mudaai::filter_pv` post-hoc to produce an operational shortened
 //! candidate line (while preserving the strict-model representative line
-//! separately from the covering-proof mate upper bound), checks unbounded
+//! separately from the proven strict forced-mate upper bound), checks unbounded
 //! side solutions `C(x)` across `P_star^A` under #222 §3・§5 (`R_0` and
 //! `R_strict`), and checks the operational candidate line and defender
 //! variations.
@@ -138,7 +138,7 @@ impl YozumeReport {
     }
 }
 
-/// A derived covering-proof mate upper bound, strict-model representative line,
+/// A derived strict forced-mate upper bound, strict-model representative line,
 /// operational shortened candidate line, and independent checks.
 ///
 /// # Source Compatibility (Breaking API Change — Issue #233 Stage 1)
@@ -160,10 +160,14 @@ pub struct SakuiDerivation {
     /// Strict-model representative line (single PV) prior to `mudaai::filter_pv`.
     ///
     /// This representative line alone is **not** a forced-mate proof: proving a
-    /// forced mate requires covering every defender reply via the independently
-    /// verified covering `ProofDag`, whose certified upper bound is reported
-    /// separately in [`SakuiDerivation::bound`] and
-    /// [`SakuiDerivation::proof_dag_nodes`].
+    /// forced mate requires covering every legal defender reply. The proven
+    /// forced-mate upper bound (`vp.upper_bound.min(value.plies)`) is reported
+    /// separately in [`SakuiDerivation::bound`] (see its documentation for the
+    /// case split between the independently verified covering `ProofDag` bound
+    /// and bounded `(n, r)` refinement via `exact_memo`), while
+    /// [`SakuiDerivation::proof_dag_nodes`] records only the node count of the
+    /// verified covering `ProofDag` (certificate-reference metadata, not a ply
+    /// bound).
     ///
     /// Provenance depends on refinement:
     /// - When [`SakuiDerivation::value_refined`] is `true`, this line is
@@ -175,12 +179,40 @@ pub struct SakuiDerivation {
     ///   not certify an exact strict shortest mate length.
     pub strict_line: Vec<Move>,
     /// Certification status of the composition-convention candidate (`line`),
-    /// kept separate from the covering-proof mate upper bound (`bound` /
-    /// `proof_dag_nodes`) and the strict-model representative line (`strict_line`).
+    /// kept separate from the proven strict forced-mate upper bound (`bound`),
+    /// the covering `ProofDag` node-count metadata (`proof_dag_nodes`), and the
+    /// strict-model representative line (`strict_line`).
     pub candidate_status: CandidateStatus,
-    /// Proven forced-mate upper bound certified by the independently verified
-    /// covering `ProofDag` (distinct from the single representative PV in
-    /// `strict_line`).
+    /// Proven forced-mate upper bound under strict (all-legal, mudaai-allowing)
+    /// rules, computed as `vp.upper_bound.min(value.plies)` (distinct from the
+    /// single representative PV in [`SakuiDerivation::strict_line`]).
+    ///
+    /// Its certification basis depends on [`SakuiDerivation::value_refined`]
+    /// and on whether refinement tightens the covering `ProofDag` upper bound
+    /// `vp.upper_bound`:
+    /// - **Fallback (`value_refined == false`)**: `refine_nr_line` falls back
+    ///   to `vp.value` (`value.plies == vp.upper_bound`), so
+    ///   `bound == vp.upper_bound` is certified directly by the independently
+    ///   verified covering `ProofDag` (`verify_proof_dag_covering`, whose node
+    ///   count is recorded in [`SakuiDerivation::proof_dag_nodes`]), which
+    ///   covers every legal defender reply from the root.
+    /// - **Refined, unchanged (`value_refined == true` and
+    ///   `value.plies == vp.upper_bound`)**: `bound` equals `vp.upper_bound`
+    ///   (independently verified by the covering `ProofDag`) and is
+    ///   additionally confirmed as the exact basic-model `(n, r)` optimum by
+    ///   `exact_memo`.
+    /// - **Refined, tightened (`value_refined == true` and
+    ///   `value.plies < vp.upper_bound`)**: the covering `ProofDag`
+    ///   independently certifies forced-mate existence and the looser upper
+    ///   bound `vp.upper_bound`, while the tighter reported value
+    ///   `bound == value.plies` is established by completed bounded basic-model
+    ///   `(n, r)` minimax refinement (`refine_nr_line` / `eval_nr_rec` /
+    ///   `exact_memo`), which exhaustively covers every legal defender reply
+    ///   within the ply cap and certifies `value` as the exact basic-model
+    ///   `(n, r)` optimum.
+    ///
+    /// In all three cases `bound` is a proven forced-mate upper bound (and when
+    /// `value_refined == true`, the exact basic-model `(n, r)` mate length).
     pub bound: usize,
     /// Aggregated `(n, r)` value under #222 §2 carried across branches.
     /// Guaranteed to be the exact `(n, r)` optimum only when `value_refined`
@@ -190,7 +222,8 @@ pub struct SakuiDerivation {
     /// and reconstructed a verified optimal line, certifying `value` as the
     /// exact `(n, r)` optimum across all attacker and defender branches.
     pub value_refined: bool,
-    /// Number of nodes in the independently verified covering `ProofDag`.
+    /// Number of nodes in the independently verified covering `ProofDag`
+    /// (certificate-reference metadata identifying DAG size; not a ply bound).
     pub proof_dag_nodes: usize,
     /// True only when the line holds and attacker uniqueness holds under `R_0`.
     pub unique: bool,
@@ -670,7 +703,7 @@ fn check_yozume_on_p_star(
     report
 }
 
-/// Derive the covering-proof mate bound, strict-model representative line, and
+/// Derive the proven strict forced-mate upper bound, strict-model representative line, and
 /// operational shortened candidate line without consulting the composer's
 /// solution.
 pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOutcome {

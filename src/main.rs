@@ -302,10 +302,11 @@ fn main() {
         die("--sakui cannot be combined with --dfpn, --proof-only, or --explain");
     }
     if check {
-        // REQ-001 / Issue #233 Stage 1: report `[mate_proof]` (covering-proof
-        // mate bound plus strict-model representative line, clearly separated
-        // so the representative PV is not mistaken for a standalone forced-mate
-        // proof), convention candidate, candidate certification status, and
+        // REQ-001 / Issue #233 Stage 1: report `[mate_proof]` (proven strict
+        // forced-mate upper bound — covering ProofDag bound tightened by (n, r)
+        // refinement when applicable — plus strict-model representative line,
+        // clearly separated so the representative PV is not mistaken for a
+        // standalone forced-mate proof), convention candidate, candidate certification status, and
         // completeness assessment in four separated sections while preserving
         // existing compatibility lines. C2 naming (PR #107): the strict bound
         // is `proven_bound_strict` and the operational candidate length is

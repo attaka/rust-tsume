@@ -106,10 +106,12 @@ pub struct Solution {
     /// Strict-model representative line (single PV) prior to `mudaai::filter_pv`.
     ///
     /// This single representative line is **not** a standalone forced-mate proof
-    /// (proving forced mate requires covering every defender reply); forced-mate
-    /// upper-bound certification is carried separately by
-    /// [`Solution::proven_bound_strict`] and [`LengthBreakdown::strict`] (backed
-    /// by the independently verified covering `ProofDag`).
+    /// (proving forced mate requires covering every legal defender reply); the
+    /// proven forced-mate upper bound is carried separately by
+    /// [`Solution::proven_bound_strict`] and [`LengthBreakdown::strict`] (see
+    /// [`Solution::proven_bound_strict`] for the case split between the
+    /// independently verified covering `ProofDag` bound and bounded `(n, r)`
+    /// refinement via `exact_memo`).
     ///
     /// Provenance depends on refinement: reconstructed from `exact_memo` when
     /// bounded basic-model `(n, r)` refinement completed
@@ -119,9 +121,9 @@ pub struct Solution {
     /// an exact strict shortest mate length.
     pub strict_line: Vec<Move>,
     /// Certification status of the operational candidate (`line`) under
-    /// composition evaluation conventions, kept separate from the
-    /// covering-proof mate upper bound (`proven_bound_strict` /
-    /// `lengths.strict`) and the strict-model representative line (`strict_line`).
+    /// composition evaluation conventions, kept separate from the proven strict
+    /// forced-mate upper bound (`proven_bound_strict` / `lengths.strict`) and
+    /// the strict-model representative line (`strict_line`).
     pub candidate_status: CandidateStatus,
     /// Operational shortened candidate length (`== line.len()`). This is an
     /// operational derivation (not certified); reported as
@@ -131,11 +133,30 @@ pub struct Solution {
     /// [`LengthBreakdown::composition_evaluated`]. Always `false` for the
     /// current operational derivation (C2 naming: `nominal_certified`).
     pub nominal_certified: bool,
-    /// Proven forced-mate upper bound under strict (mudaai-allowing) rules,
-    /// certified via the verified covering `ProofDag` (distinct from the single
-    /// representative PV in [`Solution::strict_line`]; C2 name:
-    /// `proven_bound_strict`). May exceed `nominal_len` when futile
-    /// interpositions lengthen the strict value (REQ-003: report both separately).
+    /// Proven forced-mate upper bound under strict (all-legal, mudaai-allowing)
+    /// rules, mirroring [`crate::derive::SakuiDerivation::bound`]
+    /// (`vp.upper_bound.min(value.plies)`) and distinct from the single
+    /// representative PV in [`Solution::strict_line`] (C2 name:
+    /// `proven_bound_strict`).
+    ///
+    /// Certification basis depends on [`crate::derive::SakuiDerivation::value_refined`]:
+    /// - **Fallback (`value_refined == false`) or unchanged refinement
+    ///   (`value_refined == true` with `value.plies == vp.upper_bound`)**:
+    ///   `proven_bound_strict` equals the upper bound `vp.upper_bound`
+    ///   certified directly by the independently verified covering `ProofDag`
+    ///   (`verify_proof_dag_covering`; when refined, also confirmed as the
+    ///   exact basic-model `(n, r)` optimum by `exact_memo`).
+    /// - **Tightened refinement (`value_refined == true` with
+    ///   `value.plies < vp.upper_bound`)**: the covering `ProofDag`
+    ///   independently certifies forced-mate existence and the looser upper
+    ///   bound `vp.upper_bound`, while the tighter reported value `value.plies`
+    ///   is established by completed bounded basic-model `(n, r)` minimax
+    ///   refinement (`exact_memo`), which exhaustively covers every legal
+    ///   defender reply within the ply cap.
+    ///
+    /// In both cases the reported value is a proven forced-mate upper bound.
+    /// May exceed `nominal_len` when futile interpositions lengthen the strict
+    /// value (REQ-003: report both separately).
     pub proven_bound_strict: usize,
     /// Separated strict, mudaai-excluded, and composition-evaluated lengths
     /// with explicit claim kinds, bounds, certification status, applied rules,
@@ -350,7 +371,7 @@ fn classify_defects(flags: &SakuiFlags) -> Vec<Defect> {
 
 /// Check the completeness of a position under [`ConventionRuleset::DEFAULT`].
 ///
-/// This reuses the covering-proof mate bound, strict-model representative
+/// This reuses the proven strict forced-mate upper bound, strict-model representative
 /// line, operational shortened candidate line, and alternative verdicts
 /// ([`crate::derive::derive_sakui`]) and reclassifies them under the
 /// completeness contract above. The solve result and the completeness
@@ -435,6 +456,13 @@ pub fn classify_check_outcome(
                 .map(|a| a.unknown_alternatives)
                 .sum();
             let root_is_attacker_not_mated = !is_mated(board);
+            // Record the independently verified covering `ProofDag` metadata
+            // (`d.proof_dag_nodes` nodes; not a ply bound), which independently
+            // certifies forced-mate existence and `vp.upper_bound`. When
+            // `d.value_refined` tightened `d.bound` below `vp.upper_bound`,
+            // the tightened bound additionally relies on `exact_memo`
+            // refinement; kept unchanged here so `LengthBreakdown::strict`
+            // certification semantics are not altered unilaterally.
             let cert_ref = CertificateRef::covering_proof_dag(d.proof_dag_nodes);
             let lengths = LengthBreakdown::from_derived(
                 d.bound,

@@ -323,7 +323,9 @@ impl LengthKind {
 pub enum ClaimKind {
     /// Exact strict forced-mate length (lower == upper independently proved).
     StrictMateExact,
-    /// Strict forced-mate upper bound backed by an independent `ProofDag`.
+    /// Strict forced-mate upper bound backed by an independently verified
+    /// covering `ProofDag` (and, when bounded `(n, r)` refinement tightens the
+    /// covering bound, completed `(n, r)` minimax refinement via `exact_memo`).
     StrictMateUpperBound,
     /// Operational PV mudaai-filtered length (not independently certified).
     OperationalMudaaiLength,
@@ -346,7 +348,15 @@ impl ClaimKind {
     }
 }
 
-/// Reference to the independent certificate backing a certified measurement.
+/// Reference to the independent certificate metadata attached to a certified
+/// strict measurement.
+///
+/// Records the independently verified covering `ProofDag` (`verify_proof_dag_covering`)
+/// and its node count (certificate identification metadata, not a ply bound).
+/// When `derive_sakui`'s bounded `(n, r)` refinement tightens
+/// `bound = vp.upper_bound.min(value.plies)` below `vp.upper_bound`, the
+/// tightened bound additionally relies on completed `(n, r)` minimax refinement
+/// via `exact_memo`.
 ///
 /// `#[non_exhaustive]` prevents external crates from forging a `CertificateRef`
 /// via struct-literal construction.
@@ -355,7 +365,8 @@ impl ClaimKind {
 pub struct CertificateRef {
     /// Independent verifier that accepted the certificate.
     pub verifier: &'static str,
-    /// Number of nodes in the verified `ProofDag`.
+    /// Number of nodes in the verified covering `ProofDag` (certificate
+    /// identification metadata, not a mate-length bound).
     pub proof_dag_nodes: usize,
 }
 
@@ -509,7 +520,7 @@ impl fmt::Display for CandidateStatusReason {
 }
 
 /// Certification status of the composition-convention candidate (`line`)
-/// separated from the covering-proof mate upper bound
+/// separated from the proven strict forced-mate upper bound
 /// (`bound` / `proven_bound_strict`) and the strict-model representative line
 /// (`strict_line`) (Issue #233 Stage 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -639,8 +650,12 @@ pub struct LengthBreakdown {
 }
 
 impl LengthBreakdown {
-    /// Construct a separated breakdown for a proven mate backed by an
-    /// independently verified covering `ProofDag` (`cert_ref`).
+    /// Construct a separated breakdown for a proven mate whose covering
+    /// `ProofDag` was independently verified (`cert_ref`) and whose strict
+    /// forced-mate upper bound is `proven_bound_strict`
+    /// (`vp.upper_bound.min(value.plies)`; see
+    /// [`crate::derive::SakuiDerivation::bound`] for the fallback vs `(n, r)`
+    /// refinement case split).
     ///
     /// Crate-private (`pub(crate)`) so external callers cannot forge a
     /// certificate-backed `LengthBreakdown` from raw integers.

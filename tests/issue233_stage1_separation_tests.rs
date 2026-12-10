@@ -1,4 +1,4 @@
-//! Issue #233 Stage 1 regression tests: separation of covering-proof mate
+//! Issue #233 Stage 1 regression tests: separation of proven strict forced-mate
 //! upper bound (`bound` / `proven_bound_strict`), strict-model representative
 //! line (`strict_line`), and composition-convention candidate (`line` /
 //! `candidate_status`) without changing existing verdicts or completeness.
@@ -14,7 +14,8 @@ fn z076_separates_strict_representative_line_and_not_certified_shortened_candida
     // strict-model representative line has 9 plies (with 3 futile interposition
     // pairs; reconstructed from `exact_memo` when refined or from the covering
     // `ProofDag` on fallback), while `mudaai::filter_pv` shortens it post-hoc
-    // to 3 plies. The covering proof certifies `bound == 9` independently.
+    // to 3 plies. `bound == 9` (`vp.upper_bound.min(value.plies)`) is proven
+    // separately from the post-hoc shortened candidate.
     let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
 
     let d = match derive_sakui(&board, 2_000_000, 2_000_000) {
@@ -47,7 +48,7 @@ fn z076_separates_strict_representative_line_and_not_certified_shortened_candida
     );
     assert!(!d.candidate_status.is_certified());
 
-    // (c) Covering-proof forced-mate upper bound is preserved independently of
+    // (c) Proven strict forced-mate upper bound is preserved independently of
     // the shortened candidate and distinct from the single representative PV.
     assert_eq!(d.bound, 9);
 
