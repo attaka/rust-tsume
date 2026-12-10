@@ -142,6 +142,22 @@ impl<'a> Control<'a> {
         self.nodes_used
     }
 
+    /// Executed nodes, excluding a rejected over-budget probe when
+    /// `step` stopped with `NodeBudget` after incrementing. Charging
+    /// this to a parent keeps the parent's accounting from exceeding
+    /// its budget by the rejected probe.
+    pub fn executed_nodes(&self) -> u64 {
+        if self.stopped == Some(StopReason::NodeBudget)
+            && self
+                .node_budget
+                .is_some_and(|limit| self.nodes_used > limit)
+        {
+            self.nodes_used - 1
+        } else {
+            self.nodes_used
+        }
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
@@ -199,7 +215,7 @@ impl<'a> Control<'a> {
     /// `self` and propagate external/memory stops (not a child's local
     /// `NodeBudget` cap unless `self`'s own budget is now exceeded).
     pub fn absorb_child(&mut self, child: &Control) {
-        self.nodes_used = self.nodes_used.saturating_add(child.nodes_used);
+        self.nodes_used = self.nodes_used.saturating_add(child.executed_nodes());
         if let Some(r @ (StopReason::Cancelled | StopReason::Deadline | StopReason::MemoryBudget)) =
             child.stopped
         {

@@ -2598,7 +2598,7 @@ impl DfpnSolver {
                         crate::solver::SolveResult::Unknown { nodes } => *nodes,
                     };
                     if let Some(sh) = shared.as_deref_mut() {
-                        sh.charge_nodes(andor_nodes);
+                        sh.charge_nodes(andor_nodes.min(andor_limit));
                         if sh.check_now().is_err() {
                             self.aborted = sh.is_aborted_externally();
                             return DfpnResult::Unknown { visits, nodes };
@@ -2667,7 +2667,7 @@ impl DfpnSolver {
                             ),
                         };
                         let cert_res = self.certify_acyclic_unbounded_disproofs(&mut seed_ctl);
-                        seed_used = seed_ctl.nodes_used();
+                        seed_used = seed_ctl.executed_nodes();
                         // fix6 item 2: bill the seeding's actual
                         // consumption to `shared`; a budget that this
                         // charge exhausts (or an already stopped shared
@@ -2789,7 +2789,7 @@ impl DfpnSolver {
                     // downgrades to `Unknown` before any salvage or
                     // finish can report a definite verdict.
                     if let Some(sh) = shared.as_deref_mut() {
-                        sh.charge_nodes(min_ctl.nodes_used());
+                        sh.charge_nodes(min_ctl.executed_nodes());
                         if sh.check_now().is_err() {
                             self.aborted = sh.is_aborted_externally();
                             return DfpnResult::Unknown { visits, nodes };
@@ -2998,7 +2998,7 @@ impl DfpnSolver {
         let Some(sh) = shared else {
             return result;
         };
-        sh.charge_nodes(post_ctl.nodes_used());
+        sh.charge_nodes(post_ctl.executed_nodes());
         if sh.check_now().is_err() {
             self.aborted = sh.is_aborted_externally();
             return match result {
