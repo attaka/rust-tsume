@@ -13,9 +13,10 @@ use rust_tsume::derive::{
     check_yozume_on_line_controlled_with_usage, derive_sakui_controlled,
     SakuiOutcome as DeriveOutcome,
 };
-use rust_tsume::dfpn::{DfpnResult, DfpnSolver};
+use rust_tsume::dfpn::{DfpnResult, DfpnSolver, SolveMode};
 use rust_tsume::movegen::{checking_moves, evasion_moves, is_mated};
 use rust_tsume::mudaai::{filter_pv_controlled, select_nominal_pv_with_limit};
+use rust_tsume::proof::verify_proof_dag_covering;
 use rust_tsume::sakui::{
     analyze_line_controlled, analyze_line_controlled_with_usage, defender_uniqueness,
     evaluate_unbounded_check_candidate_controlled, verify_sakui_budgeted_controlled_with_usage,
@@ -31,6 +32,11 @@ fn parse_line(moves: &[&str]) -> Vec<Move> {
         .iter()
         .map(|s| Move::from_usi(s).expect("valid USI move"))
         .collect()
+}
+
+/// The 3-ply synthetic mate board (see `three_ply_board_and_line`).
+fn three_ply_board() -> Board {
+    Board::from_sfen("6Sbk/9/9/7GP/4P4/3B5/9/9/9 b - 1").unwrap()
 }
 
 /// 3-ply synthetic mate with multiple attacker checks and defender evasions.
@@ -895,5 +901,361 @@ fn forced_cascade_plan_bills_decider_pool_with_certificate_nodes() {
     assert!(
         decider > stage123_sum,
         "decider pool billing must cover the cascade's Stage 1-3 consumption including certificate extraction (decider={decider}, stage1+stage2+stage3={stage123_sum}): {usage:?}"
+    );
+}
+
+#[test]
+fn solve_controlled_cache_hit_respects_shared_budget() {
+    // PR #229 fix5 item-1 regression (warm root cache hit): under
+    // `solve_controlled` the root ProofPieces lookup runs as a child
+    // of the shared control and its covering-DAG verification is
+    // billed there, so a cache hit may only surface a definite `Mate`
+    // when the shared budget actually covers that verification. A
+    // zero (or one-node) shared budget must downgrade the hit to
+    // `Unknown`. Pre-fix5 the lookup ran on an independent control,
+    // ignored `shared` entirely, and returned `Mate { visits: 0 }`
+    // even with `shared = 0`.
+    let board = three_ply_board();
+
+    // Warm the instance cache (PPT registration) with an uncontrolled
+    // `solve` in ProofDagOnly mode.
+    let mut solver = DfpnSolver::new(100_000);
+    solver.set_tt_mb(4);
+    solver.set_solve_mode(SolveMode::ProofDagOnly);
+    assert!(matches!(solver.solve(&board), DfpnResult::Mate { .. }));
+    assert!(
+        solver.proof_pieces_len() > 0,
+        "warm-up solve must register the proof"
+    );
+
+    // ProofOnly + shared 0: no budget for the covering verification
+    // -> the hit must downgrade to Unknown, never Mate.
+    solver.set_solve_mode(SolveMode::ProofOnly);
+    let mut ctl_zero = Control::new(None, None, Some(0));
+    assert!(
+        matches!(
+            solver.solve_controlled(&board, &mut ctl_zero),
+            DfpnResult::Unknown { .. }
+        ),
+        "ProofOnly cache hit with shared 0 must downgrade to Unknown"
+    );
+
+    // ProofOnly + shared 1: one node is strictly below the covering
+    // verification's cost -> Unknown.
+    let mut ctl_one = Control::new(None, None, Some(1));
+    assert!(
+        matches!(
+            solver.solve_controlled(&board, &mut ctl_one),
+            DfpnResult::Unknown { .. }
+        ),
+        "ProofOnly cache hit with shared 1 must downgrade to Unknown"
+    );
+
+    // ProofDagOnly + shared 0: the same contract through the DAG mode.
+    solver.set_solve_mode(SolveMode::ProofDagOnly);
+    let mut ctl_dag_zero = Control::new(None, None, Some(0));
+    assert!(
+        matches!(
+            solver.solve_controlled(&board, &mut ctl_dag_zero),
+            DfpnResult::Unknown { .. }
+        ),
+        "ProofDagOnly cache hit with shared 0 must downgrade to Unknown"
+    );
+
+    // Sufficient shared budget: the hit surfaces as Mate carrying the
+    // cache-hit marker `visits == 0` (no raw search ran; the covering
+    // and exact-DAG verification were paid from `shared`).
+    let mut ctl_full = Control::new(None, None, Some(1_000_000));
+    match solver.solve_controlled(&board, &mut ctl_full) {
+        DfpnResult::Mate { visits, .. } => assert_eq!(
+            visits, 0,
+            "warm cache hit must carry the visits:0 marker (no raw search)"
+        ),
+        other => panic!("warm hit under a sufficient budget must be Mate, got {other:?}"),
+    }
+}
+
+#[test]
+fn solve_controlled_downgrades_on_proof_dag_registration_exhaustion() {
+    // PR #229 fix5 item-2 regression: a shared-budget stop during the
+    // proof-DAG registration (the TT engine Mate path's final
+    // certificate pass) must downgrade the verdict -- ProofDagOnly
+    // returns Unknown and Full never enters refine_mate -- instead of
+    // discarding the registration result and claiming Mate.
+    // Cold/warm re-solves provide the independent observation: after
+    // a starved run the instance cache must still be cold (re-solve
+    // runs a raw search, visits > 0); after a budget-exact run the
+    // registration completed (re-solve hits the cache, visits == 0).
+    // Pre-fix5 the starved budget still returned Mate because the
+    // registration result was discarded unconditionally.
+    let board = three_ply_board();
+
+    // Measure the full shared consumption of a cold ProofDagOnly
+    // solve: raw search + certification + registration.
+    let mut probe = DfpnSolver::new(100_000);
+    probe.set_tt_mb(4);
+    probe.set_use_tt_engine(true);
+    probe.set_solve_mode(SolveMode::ProofDagOnly);
+    let mut ctl_meas = Control::unlimited();
+    match probe.solve_controlled(&board, &mut ctl_meas) {
+        DfpnResult::Mate { visits, .. } => {
+            assert!(visits > 0, "measurement run must be a cold raw solve")
+        }
+        other => panic!("cold ProofDagOnly solve must be Mate, got {other:?}"),
+    }
+    let used_full = ctl_meas.nodes_used();
+    assert!(used_full > 0, "the solve must have consumed shared nodes");
+
+    // One node short: the raw search and certification still fit, the
+    // registration is cut mid-walk -> Unknown, and the cache stays
+    // cold (nothing was registered).
+    let mut starved = DfpnSolver::new(100_000);
+    starved.set_tt_mb(4);
+    starved.set_use_tt_engine(true);
+    starved.set_solve_mode(SolveMode::ProofDagOnly);
+    let mut ctl_starved = Control::new(None, None, Some(used_full - 1));
+    assert!(
+        matches!(
+            starved.solve_controlled(&board, &mut ctl_starved),
+            DfpnResult::Unknown { .. }
+        ),
+        "a shared budget one node short must cut the registration and downgrade to Unknown"
+    );
+    assert_eq!(
+        starved.proof_pieces_len(),
+        0,
+        "a cut registration must leave the instance cache cold"
+    );
+    // Independent cold observation: the unlimited re-solve must run a
+    // raw search (the starved run registered nothing).
+    let mut ctl_re = Control::unlimited();
+    match starved.solve_controlled(&board, &mut ctl_re) {
+        DfpnResult::Mate { visits, .. } => {
+            assert!(visits > 0, "cold re-solve must run a raw search")
+        }
+        other => panic!("unlimited re-solve must be Mate, got {other:?}"),
+    }
+
+    // Budget-exact: the registration completes on its final node ->
+    // Mate, and the re-solve observes the completed registration as a
+    // warm cache hit.
+    let mut exact = DfpnSolver::new(100_000);
+    exact.set_tt_mb(4);
+    exact.set_use_tt_engine(true);
+    exact.set_solve_mode(SolveMode::ProofDagOnly);
+    let mut ctl_exact = Control::new(None, None, Some(used_full));
+    assert!(
+        matches!(
+            exact.solve_controlled(&board, &mut ctl_exact),
+            DfpnResult::Mate { .. }
+        ),
+        "the budget-exact run must complete the registration and mate"
+    );
+    assert!(exact.proof_pieces_len() > 0);
+    let mut ctl_re2 = Control::unlimited();
+    match exact.solve_controlled(&board, &mut ctl_re2) {
+        DfpnResult::Mate { visits, .. } => {
+            assert_eq!(visits, 0, "warm re-solve must hit the registered cache")
+        }
+        other => panic!("warm re-solve must be Mate, got {other:?}"),
+    }
+
+    // Full mode: the same one-node-short budget must stay Unknown -- a
+    // cut registration must never enter refine_mate.
+    let mut full = DfpnSolver::new(100_000);
+    full.set_tt_mb(4);
+    full.set_use_tt_engine(true);
+    full.set_solve_mode(SolveMode::Full);
+    let mut ctl_full = Control::new(None, None, Some(used_full - 1));
+    assert!(
+        matches!(
+            full.solve_controlled(&board, &mut ctl_full),
+            DfpnResult::Unknown { .. }
+        ),
+        "Full mode with a cut registration must downgrade to Unknown before refine_mate"
+    );
+}
+
+#[test]
+fn solve_controlled_cache_hit_bills_and_individually_exhausts_covering_verification() {
+    // PR #229 fix5 item-1/item-3 regression: the warm ProofOnly cache
+    // hit must bill its covering-DAG verification to the shared
+    // control (pre-fix5 the lookup ran unbudgeted, so `used_warm == 0`
+    // and even an insufficient shared budget still returned Mate), and
+    // the billed interval must be exact: `used_warm` mates while
+    // `used_warm - 1` downgrades to Unknown. The warm cost is
+    // cross-checked against an independent `verify_proof_dag_covering`
+    // measurement on the stored covering DAG under a separate control,
+    // so an implementation that under-reports its own consumption
+    // cannot pass against its own numbers alone.
+    let board = three_ply_board();
+
+    let mut solver = DfpnSolver::new(100_000);
+    solver.set_tt_mb(4);
+    solver.set_solve_mode(SolveMode::ProofDagOnly);
+    assert!(matches!(solver.solve(&board), DfpnResult::Mate { .. }));
+    assert!(
+        solver.proof_pieces_len() > 0,
+        "warm-up must register the proof"
+    );
+
+    // Warm ProofOnly hit under a generous budget: billed, and the
+    // result carries the cache-hit marker (visits == 0).
+    solver.set_solve_mode(SolveMode::ProofOnly);
+    let mut ctl_warm = Control::new(None, None, Some(1_000_000));
+    match solver.solve_controlled(&board, &mut ctl_warm) {
+        DfpnResult::Mate { visits, .. } => assert_eq!(visits, 0),
+        other => panic!("warm ProofOnly hit must be Mate, got {other:?}"),
+    }
+    let used_warm = ctl_warm.nodes_used();
+    assert!(
+        used_warm > 0,
+        "the warm hit must bill its covering verification to shared"
+    );
+
+    // Independent measurement: replay the covering verification of
+    // the hit's stored covering DAG under a separate control.
+    let dag = Arc::clone(
+        solver
+            .last_covering_proof_dag()
+            .expect("the warm hit must expose its covering DAG"),
+    );
+    let mut probe_ctl = Control::unlimited();
+    assert!(
+        verify_proof_dag_covering(&board, &dag, board.turn, &mut probe_ctl)
+            .expect("independent covering verification must not abort")
+            .is_some(),
+        "the registered covering DAG must independently verify"
+    );
+    assert_eq!(
+        used_warm,
+        probe_ctl.nodes_used(),
+        "the warm hit must bill exactly the covering verification's independently measured cost"
+    );
+
+    // Exact interval on the individually billed pass: the measured
+    // cost fits exactly -> Mate; one node short -> the covering
+    // verification itself is cut -> Unknown.
+    let mut ctl_exact = Control::new(None, None, Some(used_warm));
+    assert!(
+        matches!(
+            solver.solve_controlled(&board, &mut ctl_exact),
+            DfpnResult::Mate { .. }
+        ),
+        "a shared budget equal to the warm cost must still mate"
+    );
+    let mut ctl_short = Control::new(None, None, Some(used_warm - 1));
+    assert!(
+        matches!(
+            solver.solve_controlled(&board, &mut ctl_short),
+            DfpnResult::Unknown { .. }
+        ),
+        "a shared budget one node below the warm cost must cut the covering verification"
+    );
+}
+
+#[test]
+fn solve_controlled_tt_raw_search_capped_to_shared_budget() {
+    // PR #229 fix5 item-1/item-3 regression (TT raw search): under
+    // `solve_controlled` the raw TT search's visit budget is capped to
+    // the shared control's remaining budget before the search starts,
+    // so a zero shared budget executes and bills no raw node at all
+    // and returns Unknown. Pre-fix5 the raw search ran on the
+    // solver-wide `visit_budget` and billed its executed visits
+    // (> 0) to the caller. A sufficient budget still solves cold.
+    let board = three_ply_board();
+    let mut solver = DfpnSolver::new(100_000);
+    solver.set_tt_mb(4);
+    solver.set_use_tt_engine(true);
+    solver.set_solve_mode(SolveMode::ProofOnly);
+
+    // Cold cache, shared 0: no node may be executed or billed.
+    let mut ctl_zero = Control::new(None, None, Some(0));
+    assert!(
+        matches!(
+            solver.solve_controlled(&board, &mut ctl_zero),
+            DfpnResult::Unknown { .. }
+        ),
+        "a zero shared budget must downgrade the cold TT solve to Unknown"
+    );
+    assert_eq!(
+        ctl_zero.nodes_used(),
+        0,
+        "a zero shared budget must not execute or bill any raw-search node"
+    );
+
+    // Sufficient budget: the cold raw search solves and certifies.
+    let mut ctl_full = Control::new(None, None, Some(1_000_000));
+    match solver.solve_controlled(&board, &mut ctl_full) {
+        DfpnResult::Mate { visits, .. } => {
+            assert!(visits > 0, "the cold solve must have run the raw search")
+        }
+        other => panic!("cold solve under a sufficient budget must be Mate, got {other:?}"),
+    }
+}
+
+#[test]
+fn solve_controlled_legacy_raw_search_respects_shared_budget() {
+    // PR #229 fix5 item-1/item-3 regression (legacy raw search): under
+    // `solve_controlled` the legacy df-pn search draws both its visits
+    // and its estimation searches from the shared budget and bills
+    // them, so `used_legacy - 1` downgrades to Unknown while the
+    // budget-exact run still mates. Pre-fix5 the legacy raw search
+    // ignored `shared` and billed nothing, so even `used_legacy - 1`
+    // returned Mate. (The `shared = 0` sub-assertion is N/A for the
+    // before/after comparison: the fix4 post-proof extraction gate
+    // already downgraded it to Unknown pre-fix5.)
+    let board = three_ply_board();
+    let mut solver = DfpnSolver::new(100_000);
+    solver.set_use_tt_engine(false);
+    solver.set_solve_mode(SolveMode::ProofOnly);
+
+    // Measure the full shared consumption of a cold legacy solve:
+    // raw df-pn visits + estimation searches + post-proof
+    // extraction/bound.
+    let mut ctl_meas = Control::unlimited();
+    match solver.solve_controlled(&board, &mut ctl_meas) {
+        DfpnResult::Mate { visits, .. } => {
+            assert!(visits > 0, "the measurement run must be a cold raw solve")
+        }
+        other => panic!("legacy 3-ply solve must mate deterministically, got {other:?}"),
+    }
+    let used_legacy = ctl_meas.nodes_used();
+    assert!(
+        used_legacy > 0,
+        "the legacy solve must consume shared nodes"
+    );
+
+    // One node short: the billed raw/estimation consumption leaves the
+    // post-proof passes one node short -> Unknown.
+    let mut ctl_short = Control::new(None, None, Some(used_legacy - 1));
+    assert!(
+        matches!(
+            solver.solve_controlled(&board, &mut ctl_short),
+            DfpnResult::Unknown { .. }
+        ),
+        "a shared budget one node short must downgrade the legacy solve to Unknown"
+    );
+
+    // Zero shared budget: Unknown (pre-fix5 N/A: the fix4 extraction
+    // gate already downgraded this before fix5).
+    let mut ctl_zero = Control::new(None, None, Some(0));
+    assert!(
+        matches!(
+            solver.solve_controlled(&board, &mut ctl_zero),
+            DfpnResult::Unknown { .. }
+        ),
+        "a zero shared budget must downgrade the legacy solve to Unknown"
+    );
+
+    // Budget-exact: raw visits, estimation, and the post-proof passes
+    // all fit -> Mate.
+    let mut ctl_exact = Control::new(None, None, Some(used_legacy));
+    assert!(
+        matches!(
+            solver.solve_controlled(&board, &mut ctl_exact),
+            DfpnResult::Mate { .. }
+        ),
+        "the budget-exact legacy solve must still mate"
     );
 }
