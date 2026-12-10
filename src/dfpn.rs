@@ -153,6 +153,17 @@ fn finish_reserve(remaining: Duration) -> Duration {
     (remaining / 6).min(Duration::from_millis(FINISH_RESERVE_MS))
 }
 
+/// `min` over two optional deadlines (either may be `None` = unbounded),
+/// used to combine a shared control's deadline with the solver's own
+/// (possibly pulled-back) refinement deadline.
+fn min_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, y) => y,
+    }
+}
+
 /// How `DfpnSolver` computes initial `(pn, dn)` priors on newly created nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EstMode {
@@ -1965,7 +1976,7 @@ impl DfpnSolver {
             };
         }
         if root_pn == 0 {
-            self.populate_proof_pieces();
+            self.populate_proof_pieces(shared.as_deref_mut());
             let t_pv = Instant::now();
             let stop_arc = self.stop.clone();
             // PR #229 fix4: the legacy engine's fresh-proof extraction
@@ -2501,7 +2512,20 @@ impl DfpnSolver {
         mut shared: Option<&mut Control>,
     ) -> DfpnResult {
         let stop_arc = self.stop.clone();
-        let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+        // PR #229 fix7 item 1 (P1-1): under `solve_controlled`
+        // (shared = Some) `post_ctl` funds the finish steps as a child
+        // of the shared control, capped at the shared remaining budget
+        // and inheriting the shared stop flag / deadline, so the finish
+        // cannot run unbudgeted before it is charged back. Where a
+        // search stage (seeding, minimization, or the legacy AND/OR
+        // search) consumes the shared budget before the finish,
+        // `post_ctl` is re-derived below from the post-charge
+        // remainder. Under the legacy `solve` (shared = None) it stays
+        // the independent unlimited control.
+        let mut post_ctl = match shared.as_deref() {
+            Some(sh) => sh.sub_budget(u64::MAX),
+            None => Control::new(stop_arc.as_deref(), self.deadline, None),
+        };
         // Minimization runs against a pulled-back deadline so the
         // finish steps keep their reserved share (see
         // `refine_deadline`); `post_ctl` keeps the real deadline
@@ -2539,9 +2563,28 @@ impl DfpnSolver {
         if let ProvenBound::Known(ub) = bound {
             match self.minimization_policy {
                 MinimizationPolicy::LegacyAndOr => {
-                    let mut andor = crate::solver::Solver::new(self.visit_budget);
+                    // PR #229 fix7 item 1 (P1-1): cap the legacy AND/OR
+                    // node limit at the shared remaining budget and pass
+                    // the shared stop flag / deadline so it cannot run
+                    // unbudgeted before its nodes are charged back. The
+                    // `Solver` API accepts a node limit plus an
+                    // `Arc<AtomicBool>` stop flag / `Instant` deadline;
+                    // the solver's own `self.stop` Arc is reused for the
+                    // stop flag (it is the same flag the shared control
+                    // references when wired via `set_cancellation`).
+                    let andor_limit = match shared.as_deref() {
+                        Some(sh) => self
+                            .visit_budget
+                            .min(sh.remaining_budget().unwrap_or(u64::MAX)),
+                        None => self.visit_budget,
+                    };
+                    let mut andor = crate::solver::Solver::new(andor_limit);
                     andor.set_exclude_mudaai(false);
-                    andor.set_cancellation(self.stop.clone(), refine_deadline);
+                    let andor_deadline = match shared.as_deref() {
+                        Some(sh) => min_deadline(refine_deadline, sh.deadline()),
+                        None => refine_deadline,
+                    };
+                    andor.set_cancellation(self.stop.clone(), andor_deadline);
                     let t_andor = Instant::now();
                     let andor_res = andor.solve(board, ub);
                     self.last_timings.refine_andor_us = t_andor.elapsed().as_micros() as u64;
@@ -2560,6 +2603,10 @@ impl DfpnSolver {
                             self.aborted = sh.is_aborted_externally();
                             return DfpnResult::Unknown { visits, nodes };
                         }
+                        // fix7 item 1: re-derive the finish control from
+                        // the post-AND/OR remainder so the finish cannot
+                        // overrun the shared budget.
+                        post_ctl = sh.sub_budget(u64::MAX);
                     }
                     match andor_res {
                         crate::solver::SolveResult::Mate { pv: pv2, .. } => {
@@ -2599,8 +2646,26 @@ impl DfpnSolver {
                     let mut seeded_count = 0usize;
                     let mut seed_used = 0u64;
                     if self.disproof_seed_policy == DisproofSeedPolicy::CertifiedAcyclic {
-                        let mut seed_ctl =
-                            Control::new(stop_arc.as_deref(), refine_deadline, Some(seed_budget));
+                        // PR #229 fix7 item 1 (P1-1): under `solve_controlled`
+                        // the seeding control is capped *before execution* at
+                        // the shared remaining budget and inherits the shared
+                        // stop flag / deadline (the latter minimized against
+                        // the pulled-back refine deadline), so seeding cannot
+                        // run unbudgeted before its nodes are charged back.
+                        // The legacy `solve` (shared = None) keeps the
+                        // independent control.
+                        let mut seed_ctl = match shared.as_deref() {
+                            Some(sh) => Control::new(
+                                sh.stop_flag(),
+                                min_deadline(refine_deadline, sh.deadline()),
+                                Some(seed_budget.min(sh.remaining_budget().unwrap_or(u64::MAX))),
+                            ),
+                            None => Control::new(
+                                stop_arc.as_deref(),
+                                refine_deadline,
+                                Some(seed_budget),
+                            ),
+                        };
                         let cert_res = self.certify_acyclic_unbounded_disproofs(&mut seed_ctl);
                         seed_used = seed_ctl.nodes_used();
                         // fix6 item 2: bill the seeding's actual
@@ -2613,6 +2678,10 @@ impl DfpnSolver {
                                 self.aborted = sh.is_aborted_externally();
                                 return DfpnResult::Unknown { visits, nodes };
                             }
+                            // fix7 item 1: re-derive the finish control from
+                            // the post-seeding remainder so the finish cannot
+                            // overrun the shared budget on a stale snapshot.
+                            post_ctl = sh.sub_budget(u64::MAX);
                         }
                         match cert_res {
                             Ok(certified) => {
@@ -2682,11 +2751,26 @@ impl DfpnSolver {
                     // Use a dedicated Control for minimization so a NodeBudget / MemoryBudget
                     // sticky stop inside `seed_ctl` never aborts Phase S minimization, while
                     // accounting for the steps spent by seeding against `visit_budget`.
-                    let mut min_ctl = Control::new(
-                        stop_arc.as_deref(),
-                        refine_deadline,
-                        Some(self.visit_budget.saturating_sub(seed_used)),
-                    );
+                    // PR #229 fix7 item 1 (P1-1): under `solve_controlled`
+                    // the minimization control is capped *before execution*
+                    // at `min(own budget, shared remaining)`, and inherits
+                    // the shared stop flag / deadline. It is built only
+                    // after the seeding consumption was charged into
+                    // `shared`, so the shared remainder it observes is the
+                    // true post-seeding budget (no overrun on a stale
+                    // snapshot). The legacy `solve` keeps its independent
+                    // control.
+                    let min_budget = self.visit_budget.saturating_sub(seed_used);
+                    let mut min_ctl = match shared.as_deref() {
+                        Some(sh) => Control::new(
+                            sh.stop_flag(),
+                            min_deadline(refine_deadline, sh.deadline()),
+                            Some(min_budget.min(sh.remaining_budget().unwrap_or(u64::MAX))),
+                        ),
+                        None => {
+                            Control::new(stop_arc.as_deref(), refine_deadline, Some(min_budget))
+                        }
+                    };
                     let t_min = Instant::now();
                     let initial_proof = self.last_proof_dag.clone();
                     let outcome = minimize_strict_mate_with_bounds(
@@ -2710,6 +2794,11 @@ impl DfpnSolver {
                             self.aborted = sh.is_aborted_externally();
                             return DfpnResult::Unknown { visits, nodes };
                         }
+                        // fix7 item 1 (P1-1): re-derive the finish
+                        // control from the post-minimization remainder so
+                        // the finish cannot overrun the shared budget on
+                        // a stale snapshot taken before minimization.
+                        post_ctl = sh.sub_budget(u64::MAX);
                     }
                     match outcome {
                         ShortestOutcome::ExactMinimal {
@@ -4086,11 +4175,21 @@ impl DfpnSolver {
     /// validation verifies path-independent soundness; non-root nodes
     /// still skip `history_dependent` entries. Falls back to the bounded
     /// exhaustive `ProofDag` builder only when direct extraction fails.
-    fn populate_proof_pieces(&mut self) {
-        let pool = self.visit_budget.min(2_000_000);
+    fn populate_proof_pieces(&mut self, mut shared: Option<&mut Control>) {
+        let pool = match shared.as_deref() {
+            Some(sh) => sh
+                .remaining_budget()
+                .unwrap_or(u64::MAX)
+                .min(self.visit_budget.min(2_000_000)),
+            None => self.visit_budget.min(2_000_000),
+        };
         let stop_arc = self.stop.clone();
         let deadline = self.deadline;
-        let mut ctl = Control::new(stop_arc.as_deref(), deadline, Some(pool));
+        let mut ctl = match shared.as_deref() {
+            Some(sh) => sh.sub_budget(pool),
+            None => Control::new(stop_arc.as_deref(), deadline, Some(pool)),
+        };
+        let base_deadline = ctl.deadline();
         let mut walk_ctl = ctl.sub_budget(pool / 2);
         let mut inserted = 0;
 
@@ -4196,16 +4295,23 @@ impl DfpnSolver {
             && ctl.check_now().is_ok()
         {
             if let Ok(ProvenBound::Known(bound)) = self.proven_upper_bound(0, &mut ctl) {
-                let rebuild_deadline = match (deadline, self.root_rebuild_budget.max_ms) {
+                let rebuild_deadline = match (base_deadline, self.root_rebuild_budget.max_ms) {
                     (Some(d), Some(ms)) => Some(d.min(Instant::now() + Duration::from_millis(ms))),
                     (None, Some(ms)) => Some(Instant::now() + Duration::from_millis(ms)),
                     (d, None) => d,
                 };
-                let mut rebuild_ctl = Control::new(
-                    stop_arc.as_deref(),
-                    rebuild_deadline,
-                    Some(self.root_rebuild_budget.max_nodes),
-                );
+                let rebuild_cap = self
+                    .root_rebuild_budget
+                    .max_nodes
+                    .min(ctl.remaining_budget().unwrap_or(u64::MAX));
+                let mut rebuild_ctl = match shared.as_deref() {
+                    Some(_) => ctl.sub_budget(rebuild_cap),
+                    None => Control::new(
+                        stop_arc.as_deref(),
+                        rebuild_deadline,
+                        Some(self.root_rebuild_budget.max_nodes),
+                    ),
+                };
                 let t_reb = Instant::now();
                 let outcome = build_proof_dag_for_with_control(
                     &root_board,
@@ -4224,7 +4330,11 @@ impl DfpnSolver {
                 self.last_timings.pp_root_rebuild_sfen_us = outcome.stats.sfen_key_us;
                 self.last_timings.pp_root_rebuild_stop = outcome.stop_reason;
                 if let Some(dag) = outcome.dag {
-                    let mut verify_ctl = Control::new(stop_arc.as_deref(), deadline, Some(pool));
+                    let verify_cap = pool.min(ctl.remaining_budget().unwrap_or(u64::MAX));
+                    let mut verify_ctl = match shared.as_deref() {
+                        Some(_) => ctl.sub_budget(verify_cap),
+                        None => Control::new(stop_arc.as_deref(), base_deadline, Some(pool)),
+                    };
                     let t_rver = Instant::now();
                     if matches!(
                         check_proof_dag_for_controlled(
@@ -4247,8 +4357,13 @@ impl DfpnSolver {
                         );
                     }
                     self.last_timings.pp_root_verify_us += t_rver.elapsed().as_micros() as u64;
+                    ctl.absorb_child(&verify_ctl);
                 }
+                ctl.absorb_child(&rebuild_ctl);
             }
+        }
+        if let Some(sh) = shared.as_mut() {
+            sh.absorb_child(&ctl);
         }
     }
 
