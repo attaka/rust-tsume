@@ -2228,14 +2228,32 @@ impl DfpnSolver {
                 }
                 self.last_covering_proof_dag = Some(Arc::clone(&dag_arc));
                 self.last_proof_dag = Some(Arc::clone(&dag_arc));
-                let _ = self.ppt.insert_dag_controlled(
+                // PR #229 fix5 item 2: the PPT registration is the last
+                // shared-funded certificate pass on this exit path, so a
+                // stop during it must gate the verdict. If the
+                // registration was cut short (`Err`), or it completed but
+                // left `post_ctl` stopped (budget exhausted on its final
+                // charge, or a cancellation/deadline that arrived between
+                // the hand-requirement walk's internal checks), this exit
+                // claims no definite value: `ProofDagOnly` downgrades to
+                // `Unknown` and `Full` never enters `refine_mate`. A
+                // registration that completes without a stop keeps the
+                // existing behaviour regardless of its return value.
+                // `ProofOnly` returns before this point, so Stage 7's
+                // path is unchanged.
+                let registered = self.ppt.insert_dag_controlled(
                     board,
                     dag_arc,
                     self.attacker_color,
                     &mut post_ctl,
                 );
+                let registration_stopped = registered.is_err() || post_ctl.check_now().is_err();
                 if let Some(sh) = shared {
                     sh.absorb_child(&post_ctl);
+                }
+                if registration_stopped {
+                    self.aborted = post_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown { visits, nodes };
                 }
                 if self.solve_mode == SolveMode::ProofDagOnly {
                     return DfpnResult::Mate {
