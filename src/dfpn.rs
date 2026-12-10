@@ -311,6 +311,11 @@ pub struct DfpnSolver {
     /// billable visit count `visits - 1`; every other abort bills the
     /// full `visits`.
     budget_aborted: bool,
+    /// PR #229 fix6 item 1: set when the combined df-pn/estimate
+    /// allowance is exhausted *before* the current visit probe. The
+    /// rejected probe was not counted, so the billable visit count is
+    /// `visits` (no `-1`), unlike the post-increment visit-budget abort.
+    budget_aborted_pre: bool,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
     /// Profiling accumulators (roadmap 1-1), active only when the
@@ -1029,6 +1034,7 @@ impl DfpnSolver {
             arena_cap: 3_000_000,
             aborted: false,
             budget_aborted: false,
+            budget_aborted_pre: false,
             stop: None,
             deadline: None,
             prof: std::env::var_os("RT_DFPN_PROFILE").is_some(),
@@ -1607,6 +1613,7 @@ impl DfpnSolver {
         self.dominance_hits = 0;
         self.aborted = false;
         self.budget_aborted = false;
+        self.budget_aborted_pre = false;
         self.last_proof_ms = 0;
         self.last_proven_bound = None;
         self.last_timings = SolveTimings::default();
@@ -1824,7 +1831,9 @@ impl DfpnSolver {
         // external cancellation, deadline, or a clean completion) bills
         // the full `visits`, so estimation-shrunk caps can no longer
         // mislabel a non-budget abort and under-count actual work.
-        let legacy_executed = if self.budget_aborted {
+        let legacy_executed = if self.budget_aborted_pre {
+            self.visits
+        } else if self.budget_aborted {
             self.visits - 1
         } else {
             self.visits
@@ -1905,12 +1914,18 @@ impl DfpnSolver {
                 (0, _) => {
                     let t_pv = Instant::now();
                     let stop_arc = self.stop.clone();
-                    // PR #229 fix4: the legacy engine's ProofOnly
-                    // extraction runs on the caller's shared control as
-                    // an unlimited sub-budget, absorbed back at every
-                    // exit.
+                    // PR #229 fix6 item-3: the post-proof extraction is bounded by
+                    // the shared control's remaining budget, not an
+                    // unlimited sub-budget; otherwise the raw cap could
+                    // be spent and the extraction would still work past
+                    // the shared budget. The absorbed child keeps the
+                    // caller's accounting exact.
+                    let remaining = shared
+                        .as_deref()
+                        .and_then(|sh| sh.remaining_budget())
+                        .unwrap_or(u64::MAX);
                     let mut post_ctl = match shared.as_deref() {
-                        Some(sh) => sh.sub_budget(u64::MAX),
+                        Some(sh) => sh.sub_budget(remaining),
                         None => Control::new(stop_arc.as_deref(), self.deadline, None),
                     };
                     let pv = match self.extract_pv(root, &mut post_ctl) {
@@ -3064,6 +3079,18 @@ impl DfpnSolver {
     }
 
     fn dfpn(&mut self, idx: usize, thpn: u32, thdn: u32) {
+        // PR #229 fix6 item 1: under a finite shared budget, the df-pn
+        // visits and the estimation searches share the combined
+        // allowance. Check the total *before* incrementing so the
+        // rejected probe is not billed as executed work; the caller
+        // bills `visits` in that case (`budget_aborted_pre`).
+        if let Some(combined) = self.est_pool {
+            if self.visits + self.est_nodes >= combined {
+                self.aborted = true;
+                self.budget_aborted_pre = true;
+                return;
+            }
+        }
         self.visits += 1;
         // PR #229 fix6 item 1: distinguish the abort cause so the legacy
         // accounting can bill the rejected probe only for a visit-budget

@@ -1259,3 +1259,110 @@ fn solve_controlled_legacy_raw_search_respects_shared_budget() {
         "the budget-exact legacy solve must still mate"
     );
 }
+
+#[test]
+fn solve_controlled_legacy_budget_cap_is_independent_of_reported_accounting() {
+    // PR #229 fix6 item-3 regression: the legacy budget cap must be
+    // observable independently of the implementation's own reported
+    // `nodes_used()`. `visits` from the result and `est_nodes()` from
+    // the solver are the actual raw-search work; the budget is one
+    // short of that work. The new code must stop the raw search at the
+    // budget and return Unknown; the pre-fix6 code may overshoot the
+    // budget (and/or still return a definite value).
+    let board = three_ply_board();
+    let mut probe = DfpnSolver::new(100_000);
+    probe.set_use_tt_engine(false);
+    probe.set_solve_mode(SolveMode::ProofOnly);
+    let mut ctl_probe = Control::unlimited();
+    let probe_visits = match probe.solve_controlled(&board, &mut ctl_probe) {
+        DfpnResult::Mate { visits, .. } => {
+            assert!(visits > 0, "measurement run must be a cold raw solve");
+            visits
+        }
+        other => panic!("cold legacy 3-ply solve must mate, got {other:?}"),
+    };
+    let budget = probe_visits + probe.est_nodes() - 1;
+    assert!(budget > 0, "the probe must have raw work to cap");
+
+    let mut short = DfpnSolver::new(100_000);
+    short.set_use_tt_engine(false);
+    short.set_solve_mode(SolveMode::ProofOnly);
+    let mut ctl_short = Control::new(None, None, Some(budget));
+    let result = short.solve_controlled(&board, &mut ctl_short);
+    let (visits, est) = match &result {
+        DfpnResult::Mate { visits, .. }
+        | DfpnResult::NoMate { visits, .. }
+        | DfpnResult::Unknown { visits, .. } => (*visits, short.est_nodes()),
+    };
+    let actual = visits + est;
+    assert!(
+        actual <= budget,
+        "legacy raw search exceeded the shared budget: actual {actual} > budget {budget}"
+    );
+    assert!(
+        matches!(result, DfpnResult::Unknown { .. }),
+        "a budget one short of the raw work must not return a definite value, got {result:?}"
+    );
+}
+
+#[test]
+fn solve_legacy_registration_stop_matches_base() {
+    // PR #229 fix6 item-4 regression: the registration-stop downgrade
+    // must be limited to `solve_controlled`. The old `solve` (no shared
+    // control) must keep the base Mate on the same board/budget where
+    // the controlled path downgrades one node short.
+    let board = three_ply_board();
+    let mut probe = DfpnSolver::new(100_000);
+    probe.set_tt_mb(4);
+    probe.set_use_tt_engine(true);
+    probe.set_solve_mode(SolveMode::ProofDagOnly);
+    let mut ctl_meas = Control::unlimited();
+    let measured_visits = match probe.solve_controlled(&board, &mut ctl_meas) {
+        DfpnResult::Mate { visits, .. } => {
+            assert!(visits > 0, "measurement run must be a cold raw solve");
+            visits
+        }
+        other => panic!("cold ProofDagOnly solve must mate, got {other:?}"),
+    };
+    let used_full = ctl_meas.nodes_used();
+    assert!(measured_visits > 0 && used_full > 0);
+
+    // Old `solve` (shared = None) must not apply the registration-stop
+    // downgrade; it returns the base Mate.
+    let mut legacy = DfpnSolver::new(100_000);
+    legacy.set_tt_mb(4);
+    legacy.set_use_tt_engine(true);
+    legacy.set_solve_mode(SolveMode::ProofDagOnly);
+    assert!(
+        matches!(legacy.solve(&board), DfpnResult::Mate { .. }),
+        "old solve must return the base Mate under the registration-stop board"
+    );
+
+    // Controlled path keeps the downgrade one node short and the exact
+    // budget still mates.
+    let mut starved = DfpnSolver::new(100_000);
+    starved.set_tt_mb(4);
+    starved.set_use_tt_engine(true);
+    starved.set_solve_mode(SolveMode::ProofDagOnly);
+    let mut ctl_starved = Control::new(None, None, Some(used_full - 1));
+    assert!(
+        matches!(
+            starved.solve_controlled(&board, &mut ctl_starved),
+            DfpnResult::Unknown { .. }
+        ),
+        "controlled one node short must downgrade to Unknown"
+    );
+
+    let mut exact = DfpnSolver::new(100_000);
+    exact.set_tt_mb(4);
+    exact.set_use_tt_engine(true);
+    exact.set_solve_mode(SolveMode::ProofDagOnly);
+    let mut ctl_exact = Control::new(None, None, Some(used_full));
+    assert!(
+        matches!(
+            exact.solve_controlled(&board, &mut ctl_exact),
+            DfpnResult::Mate { .. }
+        ),
+        "controlled budget-exact must still mate"
+    );
+}
