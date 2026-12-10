@@ -1366,3 +1366,114 @@ fn solve_legacy_registration_stop_matches_base() {
         "controlled budget-exact must still mate"
     );
 }
+
+#[test]
+fn full_refinement_cache_hit_caps_before_execution_and_downgrades() {
+    // PR #229 fix7 P2-1 regression (Full refinement, warm exact-DAG
+    // cache hit): the refinement must be capped by the shared budget
+    // before it runs. One node short of the measured warm Full cost
+    // must stop and downgrade, and the shared control must not execute
+    // past its limit (fix6 charged after the fact and could overrun).
+    let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
+
+    let mut solver = DfpnSolver::new(200_000);
+    solver.set_tt_mb(4);
+    solver.set_solve_mode(SolveMode::Full);
+    // Warm the instance with an uncontrolled Full solve so the root
+    // proof DAG / proof pieces are registered.
+    assert!(
+        matches!(solver.solve(&board), DfpnResult::Mate { .. }),
+        "warm-up Full solve must mate"
+    );
+
+    // Warm controlled hit: no raw search (visits == 0), refinement
+    // billed to shared; measure the warm cost.
+    let mut ctl_warm = Control::new(None, None, Some(10_000_000));
+    match solver.solve_controlled(&board, &mut ctl_warm) {
+        DfpnResult::Mate { visits, .. } => assert_eq!(
+            visits, 0,
+            "Full warm cache hit must carry the visits:0 marker"
+        ),
+        other => panic!("warm Full hit must mate, got {other:?}"),
+    }
+    let used_warm = ctl_warm.nodes_used();
+    assert!(
+        used_warm > 0,
+        "warm Full hit must bill verification/refinement"
+    );
+
+    // A clearly insufficient budget (half the measured warm cost):
+    // the pre-cap must stop before the refinement runs and downgrade.
+    let budget = (used_warm / 2).max(1);
+    let mut ctl_short = Control::new(None, None, Some(budget));
+    let res = solver.solve_controlled(&board, &mut ctl_short);
+    assert!(
+        matches!(res, DfpnResult::Unknown { .. }),
+        "a half-budget warm Full call must downgrade, got {res:?}"
+    );
+    assert!(
+        ctl_short.nodes_used() <= budget,
+        "pre-execution cap violated: used {} > budget {}",
+        ctl_short.nodes_used(),
+        budget
+    );
+}
+
+#[test]
+fn full_refinement_new_proof_caps_before_execution_and_downgrades() {
+    // PR #229 fix7 P2-1 regression (Full refinement, cold new proof):
+    // with a budget one node short of the measured full cold cost, the
+    // raw search fits but the refinement must stop before execution and
+    // downgrade; shared must not overrun (fix6 post-hoc charging).
+    let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
+
+    // Measure the full cold Full cost.
+    let mut probe = DfpnSolver::new(200_000);
+    probe.set_tt_mb(4);
+    probe.set_solve_mode(SolveMode::Full);
+    let mut ctl_probe = Control::unlimited();
+    match probe.solve_controlled(&board, &mut ctl_probe) {
+        DfpnResult::Mate { visits, .. } => {
+            assert!(visits > 0, "cold Full solve must run the raw search")
+        }
+        other => panic!("cold Full solve must mate, got {other:?}"),
+    }
+    let used_full = ctl_probe.nodes_used();
+
+    // Measure the raw-search-only cost (ProofDagOnly, same engine) so
+    // the one-node-short budget is above the raw search and the
+    // shortfall is in the refinement.
+    let mut raw = DfpnSolver::new(200_000);
+    raw.set_tt_mb(4);
+    raw.set_solve_mode(SolveMode::ProofDagOnly);
+    let mut ctl_raw = Control::unlimited();
+    match raw.solve_controlled(&board, &mut ctl_raw) {
+        DfpnResult::Mate { .. } => {}
+        other => panic!("cold ProofDagOnly solve must mate, got {other:?}"),
+    }
+    let used_raw = ctl_raw.nodes_used();
+    assert!(
+        used_full > used_raw + 100,
+        "expected a meaningful Full refinement gap: full={used_full}, raw={used_raw}"
+    );
+
+    // A budget halfway between the raw search and the full cold
+    // cost: the raw search fits, but refinement must stop before
+    // execution and downgrade; shared must not overrun.
+    let budget = used_raw + (used_full - used_raw) / 2;
+    let mut short = DfpnSolver::new(200_000);
+    short.set_tt_mb(4);
+    short.set_solve_mode(SolveMode::Full);
+    let mut ctl_short = Control::new(None, None, Some(budget));
+    let res = short.solve_controlled(&board, &mut ctl_short);
+    assert!(
+        matches!(res, DfpnResult::Unknown { .. }),
+        "a half-way cold Full budget must downgrade, got {res:?}"
+    );
+    assert!(
+        ctl_short.nodes_used() <= budget,
+        "pre-execution cap violated: used {} > budget {}",
+        ctl_short.nodes_used(),
+        budget
+    );
+}
