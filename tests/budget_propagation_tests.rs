@@ -14,12 +14,13 @@ use rust_tsume::derive::{
     SakuiOutcome as DeriveOutcome,
 };
 use rust_tsume::dfpn::{DfpnResult, DfpnSolver};
+use rust_tsume::movegen::{checking_moves, evasion_moves, is_mated};
 use rust_tsume::mudaai::{filter_pv_controlled, select_nominal_pv_with_limit};
 use rust_tsume::sakui::{
     analyze_line_controlled, analyze_line_controlled_with_usage, defender_uniqueness,
     evaluate_unbounded_check_candidate_controlled, verify_sakui_budgeted_controlled_with_usage,
-    verify_sakui_controlled, AltBudgetPlan, DeciderCascadeConfig, DefenderUniqueness, PlyBudget,
-    ProofBound, SakuiOutcome,
+    verify_sakui_controlled, AltBudgetPlan, DeciderCascadeConfig, DeciderMode, DefenderUniqueness,
+    PlyBudget, ProofBound, SakuiOutcome,
 };
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -55,6 +56,50 @@ fn interposition_board_and_line() -> (Board, Vec<Move>) {
     let board = Board::from_sfen("3R5/9/9/9/3p1p3/3pkp3/3NpN3/4G4/4K4 b Gs 1").unwrap();
     let line = parse_line(&["G*5e"]);
     (board, line)
+}
+
+/// Replicate the raw solver visits billed by Pass 1 / Pass 2 of
+/// `evaluate_unbounded_check_candidate_controlled` using fresh solvers
+/// (same config: `new(per_evasion)`, `set_tt_mb(4)`, `set_proof_only(true)`),
+/// mirroring the early exits on no-check escape / NoMate / Unknown.
+///
+/// The shared-Control run must bill strictly more than this raw sum because
+/// `DfpnSolver::solve_controlled` also charges its certificate extraction
+/// and certificate verification to the Control (PR #229 fix4); the pre-fix
+/// code charged only the raw visits and ran the certificate pass unbudgeted.
+fn raw_visits_sum(board: &Board, mv: Move, per_evasion: u64) -> u64 {
+    let child = board.apply(mv);
+    if is_mated(&child) {
+        return 0;
+    }
+    let (mut real, inters) = evasion_moves(&child);
+    real.extend(inters);
+    let mut sum = 0u64;
+    for ev in real {
+        let grandchild = child.apply(ev);
+        let checks = checking_moves(&grandchild);
+        if checks.is_empty() {
+            return sum; // proven_no_mate early exit
+        }
+        if checks.iter().any(|&c| is_mated(&grandchild.apply(c))) {
+            continue;
+        }
+        let mut solver = DfpnSolver::new(per_evasion);
+        solver.set_tt_mb(4);
+        solver.set_proof_only(true);
+        match solver.solve(&grandchild) {
+            DfpnResult::NoMate { visits, .. } => {
+                sum += visits;
+                return sum;
+            }
+            DfpnResult::Mate { visits, .. } => sum += visits,
+            DfpnResult::Unknown { visits, .. } => {
+                sum += visits;
+                return sum;
+            }
+        }
+    }
+    sum
 }
 
 #[test]
@@ -649,14 +694,21 @@ fn check_composition_with_control_propagates_stop_deadline_and_midrun_exhaustion
 
 #[test]
 fn check_composition_shares_alt_budget_cumulatively_across_stages_4_to_7() {
-    // Cross-stage final-API regression test (PR #229 review #3 P1-3 Option A):
+    // Cross-stage final-API regression test (PR #229 review #3 P1-3 Option A,
+    // revised in fix4 to assert the actual cumulative sharing order):
     // Verify through `check_composition_with_control_and_usage` on the 11-ply
     // corridor position that:
     // 1. Stages 4–7 share `alt_budget` cumulatively so
     //    `stage4 + stage5 + stage6 + stage7 <= alt_budget` strictly.
-    // 2. Anti-starvation caps Stage 5 at `<= alt_budget / 4` (and Stage 7 at
-    //    `remaining / 3`) so Stages 6 and 7 both receive and consume budget.
-    // 3. Mid-run exhaustion across Stages 4–7 preserves `MateStatus::ProvenMate`,
+    // 2. Stage 4 consumes first; Stage 5's anti-starvation cap is
+    //    `remaining_after4 / 4` — the budget REMAINING after Stage 4's actual
+    //    consumption, not `alt_budget / 4`.
+    // 3. Stage 7 (run before Stage 6) is capped at `remaining_after5 / 3`
+    //    directly against the post-Stage-5 remainder.
+    // 4. Stage 6 receives the entire post-Stage-7 remainder
+    //    (`remaining_after5 - stage7`), and Stages 6 and 7 both actually
+    //    consume budget (`> 0`).
+    // 5. Mid-run exhaustion across Stages 4–7 preserves `MateStatus::ProvenMate`,
     //    never fabricates defects, and stays `Completeness::Unknown`.
     let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
     let shared_alt_budget = 200u64;
@@ -674,22 +726,34 @@ fn check_composition_shares_alt_budget_cumulatively_across_stages_4_to_7() {
         usage.stage4_filter_nodes > 0,
         "Stage 4 filter must consume nodes: {usage:?}"
     );
+    let remaining_after4 = shared_alt_budget.saturating_sub(usage.stage4_filter_nodes);
     assert!(
         usage.stage5_verify_sakui_nodes > 0,
         "Stage 5 verify_sakui must consume nodes: {usage:?}"
     );
     assert!(
-        usage.stage5_verify_sakui_nodes <= shared_alt_budget / 4,
-        "Stage 5 anti-starvation cap must hold (<= {}): {usage:?}",
-        shared_alt_budget / 4
+        usage.stage5_verify_sakui_nodes <= remaining_after4 / 4,
+        "Stage 5 anti-starvation cap must be based on the budget remaining after Stage 4 (<= {}): {usage:?}",
+        remaining_after4 / 4
+    );
+    let remaining_after5 = remaining_after4.saturating_sub(usage.stage5_verify_sakui_nodes);
+    assert!(
+        usage.stage7_yozume_nodes > 0,
+        "Stage 7 yozume must receive budget and consume nodes: {usage:?}"
+    );
+    assert!(
+        usage.stage7_yozume_nodes <= remaining_after5 / 3,
+        "Stage 7 anti-starvation cap must hold against the post-Stage-5 remainder (<= {}): {usage:?}",
+        remaining_after5 / 3
     );
     assert!(
         usage.stage6_analyze_line_nodes > 0,
         "Stage 6 analyze_line must receive budget and consume nodes: {usage:?}"
     );
     assert!(
-        usage.stage7_yozume_nodes > 0,
-        "Stage 7 yozume must receive budget and consume nodes: {usage:?}"
+        usage.stage6_analyze_line_nodes <= remaining_after5 - usage.stage7_yozume_nodes,
+        "Stage 6 must fit in the entire budget remaining after Stage 7 (<= {}): {usage:?}",
+        remaining_after5 - usage.stage7_yozume_nodes
     );
     assert!(
         usage.total() <= shared_alt_budget,
@@ -706,5 +770,130 @@ fn check_composition_shares_alt_budget_cumulatively_across_stages_4_to_7() {
         res.unverified.yozume_undetermined || res.unverified.surplus_undetermined,
         "mid-run exhaustion must surface unverified flags: {:?}",
         res.unverified
+    );
+}
+
+#[test]
+fn evaluate_unbounded_check_candidate_controlled_bills_certificates_and_downgrades_starved_verdicts_to_unknown(
+) {
+    // PR #229 fix4 item-1 regression (corridor root): the shared-Control
+    // accounting of `evaluate_unbounded_check_candidate_controlled` must bill
+    // every Pass 2 `DfpnSolver::solve_controlled` sub-search's certificate
+    // extraction / verification in addition to its raw solver visits, so
+    // `used > raw_visits_sum` on both measured root checking moves
+    // (`9a8b+`: 39 > 15; `1b6b+`: 163 > 102). Pre-fix, only the raw visits
+    // were charged to the Control (`used == raw`) and the certificate pass
+    // ran unbudgeted.
+    //
+    // The same accounting guarantees the starved-budget contract: with a
+    // total budget of `used - 1` (one node below the full measured
+    // consumption) the run MUST downgrade to `ProofBound::unknown()` — the
+    // budget-exhausted certificate pass must never certify the definite
+    // verdict reached under full budget (`9a8b+`: `upper_only(13)` side
+    // solution; `1b6b+`: `proven_no_mate`). Pre-fix, the unbudgeted
+    // certificate pass certified those definite verdicts anyway.
+    let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
+    for (usi, full_bound) in [
+        ("9a8b+", ProofBound::upper_only(13)),
+        ("1b6b+", ProofBound::proven_no_mate()),
+    ] {
+        let mv = Move::from_usi(usi).expect("valid USI checking move");
+        assert!(
+            checking_moves(&board).contains(&mv),
+            "{usi} must be a corridor-root checking move"
+        );
+
+        // Full budget: raw solver visits AND certificate nodes are all billed.
+        let mut ctl_full = Control::unlimited();
+        let bound_full = evaluate_unbounded_check_candidate_controlled(
+            &board,
+            mv,
+            1_000_000,
+            &mut ctl_full,
+            None,
+        );
+        assert_eq!(
+            bound_full, full_bound,
+            "{usi}: full-budget bound changed (search semantics regression?)"
+        );
+        let used = ctl_full.nodes_used();
+        let raw_sum = raw_visits_sum(&board, mv, 1_000_000);
+        assert!(
+            raw_sum > 0,
+            "{usi}: raw solver visits must be non-trivial for a meaningful used > raw assertion"
+        );
+        assert!(
+            used > raw_sum,
+            "{usi}: shared-Control accounting must bill certificate extraction/verification beyond raw solver visits (used={used}, raw={raw_sum})"
+        );
+
+        // Starved budget `used - 1`: the certificate pass is itself budgeted,
+        // so exhaustion must downgrade the verdict to Unknown instead of
+        // certifying the full-budget definite bound.
+        let starved_budget = used - 1;
+        let mut ctl_starved = Control::new(None, None, Some(starved_budget));
+        let bound_starved = evaluate_unbounded_check_candidate_controlled(
+            &board,
+            mv,
+            1_000_000,
+            &mut ctl_starved,
+            None,
+        );
+        assert_eq!(
+            bound_starved,
+            ProofBound::unknown(),
+            "{usi}: budget {starved_budget} (one below full consumption {used}) must downgrade to Unknown instead of certifying {full_bound:?}"
+        );
+    }
+}
+
+#[test]
+fn forced_cascade_plan_bills_decider_pool_with_certificate_nodes() {
+    // PR #229 fix4 item-2 regression (corridor + forced cascade plan): with
+    // `DeciderMode::KhPlusSolver`, `stage1_pct = 100`, minimal engagement
+    // thresholds, and `fast_nodes = 1` (so undecided alternatives fall
+    // through to the decider), Stage 1 must actually decide mates
+    // (`stage1_mate_hits >= 1`) and the decider pool's true executed-node
+    // billing (`usage.decider_nodes`) must strictly exceed the per-stage raw
+    // telemetry `stage1_nodes + stage2_nodes + stage3_nodes`, because the
+    // pool also pays for Stage 1's DAG extraction / verification that the
+    // self-reported `stage*_nodes` counters exclude. Pre-fix, the pool was
+    // under-charged on this exact setup (decider 86,888 < sum 87,050);
+    // post-fix the measured values satisfy decider > sum (18,133 > 17,868).
+    let board = Board::from_sfen("B1k6/S7R/ppppppppp/9/9/9/9/9/9 b - 1").unwrap();
+    let mut solver = DfpnSolver::new(200_000);
+    let line = match solver.solve(&board) {
+        DfpnResult::Mate { pv, .. } => pv,
+        other => panic!("expected mate on corridor position, got {other:?}"),
+    };
+
+    let plan = AltBudgetPlan {
+        default: PlyBudget {
+            fast_nodes: 1,
+            decider_multiplier: 4000,
+        },
+        per_ply: Vec::new(),
+        cascade: DeciderCascadeConfig {
+            mode: DeciderMode::KhPlusSolver,
+            stage1_pct: 100,
+            min_plies_for_cascade: 1,
+            min_pool_for_cascade: 1,
+            ..DeciderCascadeConfig::default()
+        },
+        total_node_budget: None,
+    };
+    let (rep, usage) =
+        verify_sakui_budgeted_controlled_with_usage(&board, &line, &plan, None, None);
+    assert!(rep.line_valid, "corridor line itself must stay validated");
+    let cs = rep.cascade_stats;
+    assert!(
+        cs.stage1_mate_hits >= 1,
+        "forced Stage 1 plan must produce KH strict-mate hits on the corridor, got {cs:?}"
+    );
+    let decider = usage.decider_nodes;
+    let stage123_sum = cs.stage1_nodes + cs.stage2_nodes + cs.stage3_nodes;
+    assert!(
+        decider > stage123_sum,
+        "decider pool billing must cover the cascade's Stage 1-3 consumption including certificate extraction (decider={decider}, stage1+stage2+stage3={stage123_sum}): {usage:?}"
     );
 }
