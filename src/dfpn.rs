@@ -304,6 +304,13 @@ pub struct DfpnSolver {
     visit_budget: u64,
     arena_cap: usize,
     aborted: bool,
+    /// PR #229 fix6 item 1: set when the legacy raw search aborts on the
+    /// *visit* budget (as opposed to the arena cap, external
+    /// cancellation, or the deadline). Only a visit-budget abort rejects
+    /// the current (already-counted) visit probe, so only then is the
+    /// billable visit count `visits - 1`; every other abort bills the
+    /// full `visits`.
+    budget_aborted: bool,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
     /// Profiling accumulators (roadmap 1-1), active only when the
@@ -342,14 +349,17 @@ pub struct DfpnSolver {
     /// (sum of budget spent in `estimate` calls). Counted always:
     /// df-pn visit counts alone hide this cost (review round 2).
     est_nodes: u64,
-    /// PR #229 fix5 item 1: while a `solve_controlled` legacy raw
-    /// search runs under a *finite* shared budget, this is the single
-    /// remaining allowance out of which both df-pn visits and
-    /// estimation searches draw (each estimate call caps and bills
-    /// itself against this pool and shrinks the visit allowance by
-    /// the same amount). `None` outside that window and for
-    /// unlimited/absent shared controls -- the legacy `solve` path
-    /// never touches it.
+    /// PR #229 fix6 item 1: while a `solve_controlled` legacy raw
+    /// search runs under a *finite* shared budget, this is the fixed
+    /// combined allowance (`min(saved_visit_budget, shared remainder)`)
+    /// out of which both df-pn visits and estimation searches draw.
+    /// Unlike fix5 it is *not* shrunk as work is billed: the remaining
+    /// allowance is recomputed as `est_pool - visits - est_nodes`
+    /// before each estimate call, and the df-pn visit allowance
+    /// (`visit_budget`) is left at the full combined cap so a
+    /// non-budget abort never under-counts executed visits. `None`
+    /// outside that window and for unlimited/absent shared controls --
+    /// the legacy `solve` path never touches it.
     est_pool: Option<u64>,
     /// Deepest path length reached during the last search.
     max_depth: usize,
@@ -1018,6 +1028,7 @@ impl DfpnSolver {
             visit_budget,
             arena_cap: 3_000_000,
             aborted: false,
+            budget_aborted: false,
             stop: None,
             deadline: None,
             prof: std::env::var_os("RT_DFPN_PROFILE").is_some(),
@@ -1595,6 +1606,7 @@ impl DfpnSolver {
         self.last_arena_root = None;
         self.dominance_hits = 0;
         self.aborted = false;
+        self.budget_aborted = false;
         self.last_proof_ms = 0;
         self.last_proven_bound = None;
         self.last_timings = SolveTimings::default();
@@ -1754,7 +1766,7 @@ impl DfpnSolver {
         if self.use_tt_engine {
             return self.solve_inner_tt(board, shared);
         }
-        // PR #229 fix5 item 1 (legacy raw search): under
+        // PR #229 fix6 item 1 (legacy raw search): under
         // `solve_controlled`, cap the raw search's visit budget to the
         // shared control's remaining budget before exploring, and bill
         // the executed visits plus the estimation consumption to
@@ -1766,17 +1778,19 @@ impl DfpnSolver {
         // their own budgets. The legacy `solve` (shared = None) is
         // unchanged.
         let saved_visit_budget = self.visit_budget;
-        // fix5 item 1: under a *finite* shared budget, df-pn visits and
-        // estimation searches draw from one pool of size
-        // `legacy_budget` (the shared remainder, capped by the
-        // solver's own visit budget). `run_estimate_with` caps each
-        // estimate call to the pool and shrinks `visit_budget` by the
-        // amount drawn, so the combined `visits + est` consumption
-        // stays within the shared remainder instead of running the
-        // whole search on per-call estimation budgets and billing the
-        // overshoot afterwards. An unlimited shared control (no node
-        // budget) and the legacy `solve` (shared = None) keep the
-        // uncapped estimation of today.
+        // fix6 item 1: under a *finite* shared budget, df-pn visits and
+        // estimation searches share one combined allowance of size
+        // `legacy_budget` (the shared remainder, capped by the solver's
+        // own visit budget). The df-pn `visit_budget` is set to that
+        // full allowance and is *not* shrunk by estimation (fix5 did,
+        // which let an estimation-shrunk cap mislabel a non-budget
+        // abort as a visit-budget abort and under-count). Instead
+        // `run_estimate_with` recomputes the remaining allowance
+        // `legacy_budget - visits - est_nodes` before each estimate
+        // call, so an estimate already respects the visits executed
+        // before it. An unlimited shared control (no node budget) and
+        // the legacy `solve` (shared = None) keep the uncapped
+        // estimation of today.
         let (legacy_budget, est_pool) = match shared.as_deref() {
             Some(sh) => match sh.remaining_budget() {
                 Some(rem) => {
@@ -1803,11 +1817,13 @@ impl DfpnSolver {
         self.last_arena_root = Some(root);
         let t0 = Instant::now();
         self.dfpn(root, INF, INF);
-        // A search aborted on the (possibly estimation-shrunk)
-        // combined cap rejected its current visit probe, so only the
-        // previously executed visits are billable. This must be
-        // computed while the shrunk `visit_budget` is still in place.
-        let legacy_executed = if self.aborted && self.visits > self.visit_budget {
+        // fix6 item 1: only a visit-budget abort rejected the current
+        // (already-counted) visit probe, so only then is the billable
+        // visit count `visits - 1`. Any other abort (arena cap,
+        // external cancellation, deadline, or a clean completion) bills
+        // the full `visits`, so estimation-shrunk caps can no longer
+        // mislabel a non-budget abort and under-count actual work.
+        let legacy_executed = if self.budget_aborted {
             self.visits - 1
         } else {
             self.visits
@@ -2934,8 +2950,18 @@ impl DfpnSolver {
 
     fn dfpn(&mut self, idx: usize, thpn: u32, thdn: u32) {
         self.visits += 1;
-        if self.visits > self.visit_budget || self.nodes.len() > self.arena_cap {
+        // PR #229 fix6 item 1: distinguish the abort cause so the legacy
+        // accounting can bill the rejected probe only for a visit-budget
+        // stop. An arena-cap stop (or an external stop below) bills the
+        // full `visits` conservatively rather than under-counting.
+        if self.nodes.len() > self.arena_cap {
             self.aborted = true;
+            self.budget_aborted = false;
+            return;
+        }
+        if self.visits > self.visit_budget {
+            self.aborted = true;
+            self.budget_aborted = true;
             return;
         }
         if (self.visits == 1 || self.visits.is_multiple_of(64)) && self.cancelled() {
@@ -3060,17 +3086,30 @@ impl DfpnSolver {
         depth: usize,
         budget: u64,
     ) -> (u32, u32, Option<EstWitness>, bool) {
-        // PR #229 fix5 item 1: during a `solve_controlled` legacy raw
+        // PR #229 fix6 item 1: during a `solve_controlled` legacy raw
         // search with a finite shared budget, each estimate call draws
-        // from the shared pool (`est_pool`). A drained pool skips the
-        // estimate entirely -- `(1, 1, None, false)` is the same
-        // unestimated tuple `estimate` itself returns on step failure,
-        // and df-pn soundness does not depend on estimation. A
-        // non-empty pool caps the call to `pool - 1` so the control's
-        // one rejected step cannot push the draw past the pool.
+        // from the *same* combined allowance as df-pn visits. `est_pool`
+        // holds the fixed allowance; the remainder still available to
+        // this estimate is `est_pool - visits - est_nodes`, i.e. the
+        // visits and estimates already executed are subtracted up front
+        // (fix5 only shrank the visit allowance after the fact, so an
+        // estimate could overspend while visits were already consumed).
+        // A drained remainder skips the estimate entirely --
+        // `(1, 1, None, false)` is the same unestimated tuple
+        // `estimate` itself returns on step failure, and df-pn soundness
+        // does not depend on estimation. A non-empty remainder caps the
+        // call to `remainder - 1` so the control's one rejected step
+        // cannot push the draw past the remainder.
         let budget = match self.est_pool {
-            Some(0) => return (1, 1, None, false),
-            Some(pool) => budget.min(pool - 1),
+            Some(total) => {
+                let remaining = total
+                    .saturating_sub(self.visits)
+                    .saturating_sub(self.est_nodes);
+                if remaining == 0 {
+                    return (1, 1, None, false);
+                }
+                budget.min(remaining - 1)
+            }
             None => budget,
         };
         let stop_arc = self.stop.clone();
@@ -3091,15 +3130,13 @@ impl DfpnSolver {
             &mut self.frontier,
         );
         self.est_nodes += ctl.nodes_used();
-        if let Some(pool) = self.est_pool {
-            // fix5 item 1: bill the actual draw to the pool and shrink
-            // the df-pn visit allowance by the same amount, so the
-            // combined `visits + est` consumption stays within the
-            // shared remainder.
-            let drawn = ctl.nodes_used();
-            self.est_pool = Some(pool.saturating_sub(drawn));
-            self.visit_budget = self.visit_budget.saturating_sub(drawn);
-        }
+        // fix6 item 1: the actual draw is folded into `est_nodes`
+        // (above), which `run_estimate_with` subtracts along with
+        // `visits` when recomputing the remaining allowance. Neither
+        // `est_pool` nor `visit_budget` is shrunk here: leaving
+        // `visit_budget` at the full combined cap is what lets the
+        // legacy accounting above bill a rejected probe only on a true
+        // visit-budget abort.
         if ctl.is_aborted_externally() {
             self.aborted = true;
         }
