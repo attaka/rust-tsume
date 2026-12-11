@@ -13,7 +13,7 @@ use rust_tsume::derive::{
     check_yozume_on_line_controlled_with_usage, derive_sakui_controlled,
     SakuiOutcome as DeriveOutcome,
 };
-use rust_tsume::dfpn::{DfpnResult, DfpnSolver, SolveMode};
+use rust_tsume::dfpn::{DfpnResult, DfpnSolver, RootRebuildBudget, SolveMode};
 use rust_tsume::movegen::{checking_moves, evasion_moves, is_mated};
 use rust_tsume::mudaai::{filter_pv_controlled, select_nominal_pv_with_limit};
 use rust_tsume::proof::verify_proof_dag_covering;
@@ -1474,6 +1474,36 @@ fn full_refinement_new_proof_caps_before_execution_and_downgrades() {
         ctl_short.nodes_used() <= budget,
         "pre-execution cap violated: used {} > budget {}",
         ctl_short.nodes_used(),
+        budget
+    );
+}
+
+#[test]
+fn populate_rebuild_verify_joint_budget() {
+    let board = Board::from_sfen("6Sbk/9/9/7GP/4P4/3B5/9/9/9 b - 1").unwrap();
+    let mut solver = DfpnSolver::new(10_000_000);
+    solver.set_tt_mb(4);
+    solver.set_use_tt_engine(false);
+    solver.set_keep_proofs(false);
+    solver.set_solve_mode(SolveMode::Full);
+    solver.set_root_rebuild_budget(RootRebuildBudget {
+        max_nodes: 50_000,
+        max_ms: None,
+    });
+    let budget = 91u64;
+    let mut ctl = Control::new(None, None, Some(budget));
+    let _res = solver.solve_controlled(&board, &mut ctl);
+    let timings = solver.last_timings();
+    assert!(
+        timings.pp_root_rebuilt || timings.pp_root_rebuild_nodes > 0,
+        "rebuild fallback must run (rebuilt={} rebuild_nodes={})",
+        timings.pp_root_rebuilt,
+        timings.pp_root_rebuild_nodes
+    );
+    assert!(
+        ctl.nodes_used() <= budget,
+        "rebuild+verify exceeded shared budget: used {} > {}",
+        ctl.nodes_used(),
         budget
     );
 }

@@ -4330,6 +4330,18 @@ impl DfpnSolver {
                 self.last_timings.pp_root_rebuild_sfen_us = outcome.stats.sfen_key_us;
                 self.last_timings.pp_root_rebuild_stop = outcome.stop_reason;
                 if let Some(dag) = outcome.dag {
+                    // P1-1: charge the rebuild's actual consumption into
+                    // `ctl` *before* deriving the verify child, so that
+                    // rebuild + verify are jointly capped by the shared
+                    // remaining budget instead of each phase independently
+                    // reusing the same pre-rebuild remainder (which could
+                    // let their combined execution exceed the shared
+                    // budget). The legacy (`shared == None`) path keeps its
+                    // independent rebuild/verify budgets and absorbs the
+                    // rebuild at the end, unchanged.
+                    if shared.is_some() {
+                        ctl.absorb_child(&rebuild_ctl);
+                    }
                     let verify_cap = pool.min(ctl.remaining_budget().unwrap_or(u64::MAX));
                     let mut verify_ctl = match shared.as_deref() {
                         Some(_) => ctl.sub_budget(verify_cap),
@@ -4358,8 +4370,12 @@ impl DfpnSolver {
                     }
                     self.last_timings.pp_root_verify_us += t_rver.elapsed().as_micros() as u64;
                     ctl.absorb_child(&verify_ctl);
+                    if shared.is_none() {
+                        ctl.absorb_child(&rebuild_ctl);
+                    }
+                } else {
+                    ctl.absorb_child(&rebuild_ctl);
                 }
-                ctl.absorb_child(&rebuild_ctl);
             }
         }
         if let Some(sh) = shared.as_mut() {
