@@ -31,6 +31,12 @@ pub struct Control<'a> {
     memory_budget_bytes: Option<usize>,
     nodes_used: u64,
     stopped: Option<StopReason>,
+    /// True iff the current `NodeBudget` stop was caused by `step()`
+    /// rejecting an over-budget probe. The `step()` increment that tripped
+    /// the cap did not execute work, so `executed_nodes()` may exclude it.
+    /// Cleared as soon as real consumption (`charge_nodes` /
+    /// `absorb_child`) is billed, because the overage is then genuine.
+    rejected_step_probe: bool,
 }
 
 impl<'a> Control<'a> {
@@ -46,6 +52,7 @@ impl<'a> Control<'a> {
             memory_budget_bytes: None,
             nodes_used: 0,
             stopped: None,
+            rejected_step_probe: false,
         }
     }
 
@@ -57,6 +64,7 @@ impl<'a> Control<'a> {
             memory_budget_bytes: None,
             nodes_used: 0,
             stopped: None,
+            rejected_step_probe: false,
         }
     }
 
@@ -75,6 +83,9 @@ impl<'a> Control<'a> {
         if let Some(limit) = self.node_budget {
             if self.nodes_used > limit {
                 self.stopped = Some(StopReason::NodeBudget);
+                // This increment is the rejected probe: it tripped the
+                // cap before any work was done for it.
+                self.rejected_step_probe = true;
                 return Err(StopReason::NodeBudget);
             }
         }
@@ -142,12 +153,14 @@ impl<'a> Control<'a> {
         self.nodes_used
     }
 
-    /// Executed nodes, excluding a rejected over-budget probe when
-    /// `step` stopped with `NodeBudget` after incrementing. Charging
-    /// this to a parent keeps the parent's accounting from exceeding
-    /// its budget by the rejected probe.
+    /// Executed nodes, excluding the single rejected over-budget probe
+    /// only when that probe is exactly what stopped `step` with
+    /// `NodeBudget`. Real over-budget consumption billed through
+    /// `charge_nodes` / `absorb_child` is returned in full: dropping a
+    /// node from it would under-count the parent.
     pub fn executed_nodes(&self) -> u64 {
-        if self.stopped == Some(StopReason::NodeBudget)
+        if self.rejected_step_probe
+            && self.stopped == Some(StopReason::NodeBudget)
             && self
                 .node_budget
                 .is_some_and(|limit| self.nodes_used > limit)
@@ -167,7 +180,14 @@ impl<'a> Control<'a> {
     }
 
     /// Charge `n` externally counted nodes/visits against this control's budget.
+    ///
+    /// Any real charge invalidates a pending rejected-step-probe exclusion:
+    /// from now on the overage reflects executed work and must be billed in
+    /// full.
     pub fn charge_nodes(&mut self, n: u64) {
+        if n > 0 {
+            self.rejected_step_probe = false;
+        }
         self.nodes_used = self.nodes_used.saturating_add(n);
         if self.stopped.is_none() {
             if let Some(limit) = self.node_budget {
@@ -208,6 +228,9 @@ impl<'a> Control<'a> {
             memory_budget_bytes: self.memory_budget_bytes,
             nodes_used: 0,
             stopped: self.stopped,
+            // The child starts fresh: its own consumption/refusal is
+            // tracked on the child and never inherited from the parent.
+            rejected_step_probe: false,
         }
     }
 
@@ -231,7 +254,13 @@ impl<'a> Control<'a> {
     /// `self` and propagate external/memory stops (not a child's local
     /// `NodeBudget` cap unless `self`'s own budget is now exceeded).
     pub fn absorb_child(&mut self, child: &Control) {
-        self.nodes_used = self.nodes_used.saturating_add(child.executed_nodes());
+        let child_executed = child.executed_nodes();
+        // Absorbing real child work means any overage on this control is no
+        // longer attributable to a single rejected probe; bill in full.
+        if child_executed > 0 {
+            self.rejected_step_probe = false;
+        }
+        self.nodes_used = self.nodes_used.saturating_add(child_executed);
         if let Some(r @ (StopReason::Cancelled | StopReason::Deadline | StopReason::MemoryBudget)) =
             child.stopped
         {

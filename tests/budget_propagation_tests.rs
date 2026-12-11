@@ -1695,3 +1695,123 @@ fn controlled_refine_downgrades_on_preset_shared_stop() {
         "a pre-set shared stop flag must downgrade the controlled solve to Unknown"
     );
 }
+
+/// PR #229 fix8 item 4 (P2-2): `Control::executed_nodes()` drops the extra
+/// node only when `step()` itself rejected an over-budget probe. The
+/// `budget` successful steps executed real work and must all be billed.
+#[test]
+fn executed_nodes_excludes_only_rejected_step_probe() {
+    let budget = 5u64;
+    let mut ctl = Control::new(None, None, Some(budget));
+    for i in 0..budget {
+        assert_eq!(ctl.step(), Ok(()), "step {i} must stay within budget");
+    }
+    assert_eq!(ctl.step(), Err(StopReason::NodeBudget));
+    assert_eq!(
+        ctl.nodes_used(),
+        budget + 1,
+        "the rejected probe is still counted in raw nodes_used"
+    );
+    assert_eq!(ctl.stop_reason(), Some(StopReason::NodeBudget));
+    assert_eq!(
+        ctl.executed_nodes(),
+        budget,
+        "only the rejected step probe may be excluded"
+    );
+}
+
+/// PR #229 fix8 item 4 (P2-2): real over-budget consumption billed through
+/// `charge_nodes` is genuine work and must be returned in full.
+///
+/// Regression vs base 982a8de: the old unconditional `NodeBudget` branch
+/// returned `budget` here, under-counting the parent by one node.
+#[test]
+fn executed_nodes_bills_real_charge_overage_in_full() {
+    let budget = 5u64;
+    let mut ctl = Control::new(None, None, Some(budget));
+    ctl.charge_nodes(budget + 1);
+    assert_eq!(ctl.nodes_used(), budget + 1);
+    assert_eq!(ctl.stop_reason(), Some(StopReason::NodeBudget));
+    assert_eq!(
+        ctl.executed_nodes(),
+        budget + 1,
+        "real charge overage must not be reduced by the probe exclusion"
+    );
+
+    // A real charge after a rejected probe invalidates the exclusion: the
+    // overage now includes executed work.
+    let mut ctl = Control::new(None, None, Some(budget));
+    for _ in 0..budget {
+        assert_eq!(ctl.step(), Ok(()));
+    }
+    assert_eq!(ctl.step(), Err(StopReason::NodeBudget));
+    assert_eq!(ctl.executed_nodes(), budget);
+    ctl.charge_nodes(1);
+    assert_eq!(ctl.nodes_used(), budget + 2);
+    assert_eq!(
+        ctl.executed_nodes(),
+        budget + 2,
+        "charge_nodes must clear the rejected-probe exclusion"
+    );
+}
+
+/// PR #229 fix8 item 4 (P2-2): `absorb_child` keeps the old intent (a child's
+/// rejected probe is not charged) but bills a child's *real* overage in full,
+/// including when that overage tips the parent over its own cap.
+#[test]
+fn absorb_child_distinguishes_real_overage_from_rejected_probe() {
+    // (a) Child's real overage: cap 5, charge 6 -> parent bills 6.
+    let mut parent = Control::new(None, None, Some(100));
+    let mut child = parent.sub_budget(5);
+    child.charge_nodes(6);
+    assert_eq!(child.executed_nodes(), 6);
+    parent.absorb_child(&child);
+    assert_eq!(parent.nodes_used(), 6);
+    assert_eq!(parent.executed_nodes(), 6);
+
+    // (b) Child's rejected step probe: cap 5, 6 steps -> parent bills 5.
+    let mut parent = Control::new(None, None, Some(100));
+    let mut child = parent.sub_budget(5);
+    for _ in 0..5 {
+        assert_eq!(child.step(), Ok(()));
+    }
+    assert_eq!(child.step(), Err(StopReason::NodeBudget));
+    assert_eq!(child.executed_nodes(), 5);
+    parent.absorb_child(&child);
+    assert_eq!(parent.nodes_used(), 5);
+    assert_eq!(parent.executed_nodes(), 5);
+
+    // (c) Child's real overage that exhausts the parent's own cap: parent
+    // stops on NodeBudget but must still report the full absorbed amount.
+    let mut parent = Control::new(None, None, Some(10));
+    let mut child = parent.sub_budget(10);
+    child.charge_nodes(12);
+    assert_eq!(child.executed_nodes(), 12);
+    parent.absorb_child(&child);
+    assert_eq!(parent.nodes_used(), 12);
+    assert_eq!(parent.stop_reason(), Some(StopReason::NodeBudget));
+    assert_eq!(
+        parent.executed_nodes(),
+        12,
+        "a real absorbed overage must not lose one node to probe exclusion"
+    );
+}
+
+/// PR #229 fix8 item 4 (P2-2): `sub_budget` children start with a fresh
+/// probe state and never inherit the parent's rejected-step flag.
+#[test]
+fn sub_budget_child_does_not_inherit_rejected_step_probe() {
+    let mut parent = Control::new(None, None, Some(2));
+    assert_eq!(parent.step(), Ok(()));
+    assert_eq!(parent.step(), Ok(()));
+    assert_eq!(parent.step(), Err(StopReason::NodeBudget));
+    assert_eq!(parent.executed_nodes(), 2);
+
+    let child = parent.sub_budget(2);
+    assert_eq!(child.nodes_used(), 0);
+    assert_eq!(
+        child.executed_nodes(),
+        0,
+        "a fresh child must not inherit the parent's rejected probe exclusion"
+    );
+}
