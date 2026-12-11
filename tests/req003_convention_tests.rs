@@ -113,6 +113,7 @@ fn req003_mainline_surplus_stays_defect_and_ruleset_metadata_stays_decoupled_fro
         same_length_surplus_hand: SameLengthSurplusPolicy::Undetermined,
         variable_length_defence: VariableLengthPolicy::Undetermined,
         author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+        ..ConventionRuleset::DEFAULT
     };
     let r_und = check_composition_with_ruleset(&board, 100_000, 2_000_000, &undetermined_surplus);
 

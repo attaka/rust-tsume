@@ -111,6 +111,71 @@ impl AuthorIntentPolicy {
     }
 }
 
+/// Policy governing attacker uniqueness `Unique_R(x)` across `P_star^A` (#222 §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniquenessPolicy {
+    /// Default convention `R_0` (#222 §5, 2026-12-08):
+    /// `Unique_{R_0}(x) <=> (N >= 3 && d(x) == 1) || (|C(x)/~_x| == 1)`,
+    /// with `Extra_{R_0} == true`.
+    /// Allows final-move yozume (`d(x) == 1`) for `N >= 3`, while disallowing
+    /// it for 1-ply problems (`N == 1`).
+    R0,
+    /// Strict convention `R_strict` (legacy `R_0`):
+    /// `Unique_{R_strict}(x) <=> |C(x)/~_x| == 1`.
+    /// Treats final-move yozume as a defect at every length.
+    RStrict,
+}
+
+impl UniquenessPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::R0 => "r0",
+            Self::RStrict => "r_strict",
+        }
+    }
+
+    /// Evaluate `Unique_R(x)` (#222 §5) given total mate length `total_plies`
+    /// (`N`), remaining mate length `remaining_plies` (`d(x)`), and the number
+    /// of `~_x`-equivalence classes of forced-mate checking moves
+    /// `distinct_mate_classes` (`|C(x)/~_x|`).
+    pub const fn is_unique(
+        self,
+        total_plies: usize,
+        remaining_plies: usize,
+        distinct_mate_classes: usize,
+    ) -> bool {
+        match self {
+            Self::R0 => (total_plies >= 3 && remaining_plies == 1) || distinct_mate_classes == 1,
+            Self::RStrict => distinct_mate_classes == 1,
+        }
+    }
+}
+
+/// Policy governing equal-length defender variations (`変同`,
+/// `DefenderUniqueness::NotUnique`) under an explicit convention (#222 §5).
+///
+/// Under default convention `R_0` (`Extra_{R_0} == true`), equal-length
+/// defender variations are recorded as a detection fact (`AllowedNote`) and do
+/// not break completeness. An individual convention may opt into `Defect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonLimitedDefencePolicy {
+    /// Record equal-length defender variations as a detection fact / note
+    /// rather than a defect (`Extra_{R_0} == true`).
+    AllowedNote,
+    /// Classify proven equal-length defender variations as
+    /// `Defect::NonLimitedDefence`.
+    Defect,
+}
+
+impl NonLimitedDefencePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowedNote => "allowed_note",
+            Self::Defect => "defect",
+        }
+    }
+}
+
 /// Versioned composition convention ruleset, separated from search (REQ-003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConventionRuleset {
@@ -118,6 +183,10 @@ pub struct ConventionRuleset {
     pub id: &'static str,
     /// Semantic version string of this convention ruleset.
     pub version: &'static str,
+    /// How attacker uniqueness `Unique_R(x)` is evaluated (#222 §5).
+    pub uniqueness: UniquenessPolicy,
+    /// How equal-length defender variations (`変同`) are evaluated (#222 §5).
+    pub non_limited_defence: NonLimitedDefencePolicy,
     /// How same-length alternative surplus hand (`同手数駒余り`) is evaluated.
     pub same_length_surplus_hand: SameLengthSurplusPolicy,
     /// How variable-length defence (`変長`) is evaluated.
@@ -127,15 +196,47 @@ pub struct ConventionRuleset {
 }
 
 impl ConventionRuleset {
-    /// Default conservative ruleset (REQ-003):
-    /// - Same-length alternative surplus hand policy is `Defect` (checked
-    ///   status is surfaced explicitly until full-domain checker exists).
+    /// Default ruleset aligned with #222 §5 `R_0` (`Extra_{R_0} == true`):
+    /// - Attacker uniqueness follows `R_0`: final-move yozume (`d(x) == 1`) is
+    ///   allowed for `N >= 3` and disallowed for `N == 1`.
+    /// - Equal-length defender variations (`変同`) and same-length alternative
+    ///   surplus hand (`同手数駒余り`) are detection facts (`AllowedNote`), not
+    ///   defects (`Extra_{R_0} == true`). Main-line surplus hand (`本手順駒余り`,
+    ///   i.e., `V(x_0) != (N, 1)`) remains `Defect::SurplusHand`.
     /// - Variable-length defence criteria remain `Undetermined` (not promoted
     ///   to an arbitrary default).
     /// - Composer intent is never asserted from the board alone.
     pub const DEFAULT: Self = Self {
         id: "tsume-convention-default",
         version: "0.1.0-draft",
+        uniqueness: UniquenessPolicy::R0,
+        non_limited_defence: NonLimitedDefencePolicy::AllowedNote,
+        same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
+        variable_length_defence: VariableLengthPolicy::Undetermined,
+        author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+    };
+
+    /// Strict attacker-uniqueness ruleset (`R_strict`, legacy `R_0`): identical
+    /// to `DEFAULT` except that final-move yozume (`d(x) == 1`) is also
+    /// classified as `Defect::SideSolution` for `N >= 3`.
+    pub const STRICT: Self = Self {
+        id: "tsume-convention-strict",
+        version: "0.1.0-draft",
+        uniqueness: UniquenessPolicy::RStrict,
+        non_limited_defence: NonLimitedDefencePolicy::AllowedNote,
+        same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
+        variable_length_defence: VariableLengthPolicy::Undetermined,
+        author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+    };
+
+    /// Individual ruleset (`Extra_R` opt-in) that additionally classifies
+    /// equal-length defender variations (`変同`) and same-length alternative
+    /// surplus hand (`同手数駒余り`) as defects.
+    pub const STRICT_DEFENDER: Self = Self {
+        id: "tsume-convention-strict-defender",
+        version: "0.1.0-draft",
+        uniqueness: UniquenessPolicy::R0,
+        non_limited_defence: NonLimitedDefencePolicy::Defect,
         same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
         variable_length_defence: VariableLengthPolicy::Undetermined,
         author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
@@ -148,6 +249,8 @@ impl ConventionRuleset {
     pub const SURPLUS_ALLOWED_NOTE: Self = Self {
         id: "tsume-convention-surplus-note",
         version: "0.1.0-draft",
+        uniqueness: UniquenessPolicy::R0,
+        non_limited_defence: NonLimitedDefencePolicy::AllowedNote,
         same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
         variable_length_defence: VariableLengthPolicy::Undetermined,
         author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
@@ -180,9 +283,11 @@ impl fmt::Display for ConventionRuleset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}@{} (same_length_surplus={}, variable_length={}, author_intent={})",
+            "{}@{} (uniqueness={}, non_limited_defence={}, same_length_surplus={}, variable_length={}, author_intent={})",
             self.id,
             self.version,
+            self.uniqueness.as_str(),
+            self.non_limited_defence.as_str(),
             self.same_length_surplus_hand.as_str(),
             self.variable_length_defence.as_str(),
             self.author_intent.as_str(),
@@ -431,13 +536,16 @@ impl LengthBreakdown {
     ///
     ///   Otherwise `strict` is `CertifiedUpperBound` (`bounds = [?, ub]`),
     ///   never overclaiming an uncertified lower bound.
-    /// - If `mudaai_len > proven_bound_strict` (which cannot happen for a
-    ///   valid mudaai reduction since `D_nominal <= D_strict`), the
-    ///   operational lengths degrade defensively to `Unknown` (`observed: None`)
-    ///   instead of emitting an inconsistent breakdown.
+    /// - If `mudaai_len` is `None` (e.g., Stage 4 mudaai filtering was
+    ///   interrupted before completion) or `mudaai_len > proven_bound_strict`
+    ///   (which cannot happen for a valid mudaai reduction since
+    ///   `D_nominal <= D_strict`), `strict` retains its certified bound while
+    ///   `mudaai_excluded` and `composition_evaluated` degrade to `Unknown`
+    ///   (`observed: None`) so an unfiltered raw PV length is never reported
+    ///   as a post-filtering nominal length.
     pub(crate) fn from_derived(
         proven_bound_strict: usize,
-        mudaai_len: usize,
+        mudaai_len: Option<usize>,
         root_is_attacker_not_mated: bool,
         cert_ref: CertificateRef,
         ruleset: &ConventionRuleset,
@@ -463,13 +571,13 @@ impl LengthBreakdown {
                 ClaimKind::StrictMateUpperBound,
             )
         };
-        let (mudaai_excluded, composition_evaluated) = if mudaai_len <= proven_bound_strict {
-            (
+        let (mudaai_excluded, composition_evaluated) = match mudaai_len {
+            Some(len) if len <= proven_bound_strict => (
                 LengthMeasurement {
                     kind: LengthKind::MudaaiExcluded,
                     claim_kind: ClaimKind::OperationalMudaaiLength,
                     applied_rule: MUDAAI_OPERATIONAL_RULE.to_string(),
-                    observed: Some(mudaai_len),
+                    observed: Some(len),
                     bounds: LengthBounds::unknown(),
                     certification: CertificationStatus::Uncertified,
                     certificate_ref: None,
@@ -478,14 +586,13 @@ impl LengthBreakdown {
                     kind: LengthKind::CompositionEvaluated,
                     claim_kind: ClaimKind::CompositionEvaluatedCandidate,
                     applied_rule: ruleset.label(),
-                    observed: Some(mudaai_len),
+                    observed: Some(len),
                     bounds: LengthBounds::unknown(),
                     certification: CertificationStatus::Uncertified,
                     certificate_ref: None,
                 },
-            )
-        } else {
-            (
+            ),
+            _ => (
                 LengthMeasurement {
                     kind: LengthKind::MudaaiExcluded,
                     claim_kind: ClaimKind::Unknown,
@@ -504,7 +611,7 @@ impl LengthBreakdown {
                     certification: CertificationStatus::Unknown,
                     certificate_ref: None,
                 },
-            )
+            ),
         };
         Self {
             strict: LengthMeasurement {
@@ -599,7 +706,12 @@ mod tests {
         assert_eq!(r.id, "tsume-convention-default");
         assert_eq!(r.version, "0.1.0-draft");
         assert_eq!(r.label(), "tsume-convention-default@0.1.0-draft");
-        assert_eq!(r.same_length_surplus_hand, SameLengthSurplusPolicy::Defect);
+        assert_eq!(r.uniqueness, UniquenessPolicy::R0);
+        assert_eq!(r.non_limited_defence, NonLimitedDefencePolicy::AllowedNote);
+        assert_eq!(
+            r.same_length_surplus_hand,
+            SameLengthSurplusPolicy::AllowedNote
+        );
         assert_eq!(
             r.variable_length_defence,
             VariableLengthPolicy::Undetermined
@@ -616,7 +728,7 @@ mod tests {
     fn length_breakdown_separates_strict_mudaai_and_composition_eval() {
         let r = ConventionRuleset::DEFAULT;
         let cert = CertificateRef::covering_proof_dag(42);
-        let b = LengthBreakdown::from_derived(9, 3, true, cert, &r);
+        let b = LengthBreakdown::from_derived(9, Some(3), true, cert, &r);
 
         assert_eq!(b.strict.kind, LengthKind::StrictRedundant);
         assert_eq!(b.strict.claim_kind, ClaimKind::StrictMateUpperBound);
@@ -658,20 +770,42 @@ mod tests {
         );
         assert_eq!(b.composition_evaluated.certificate_ref, None);
         assert_eq!(b.composition_evaluated.applied_rule, r.label());
+
+        // When mudaai filtering aborted (`None`), strict stays certified while
+        // mudaai_excluded and composition_evaluated become Unknown.
+        let u = LengthBreakdown::from_derived(3, None, true, cert, &r);
+        assert_eq!(u.strict.observed, Some(3));
+        assert_eq!(u.strict.bounds, LengthBounds::upper_only(3));
+        assert_eq!(
+            u.strict.certification,
+            CertificationStatus::CertifiedUpperBound
+        );
+        assert_eq!(u.mudaai_excluded.observed, None);
+        assert_eq!(u.mudaai_excluded.claim_kind, ClaimKind::Unknown);
+        assert_eq!(
+            u.mudaai_excluded.certification,
+            CertificationStatus::Unknown
+        );
+        assert_eq!(u.composition_evaluated.observed, None);
+        assert_eq!(u.composition_evaluated.claim_kind, ClaimKind::Unknown);
+        assert_eq!(
+            u.composition_evaluated.certification,
+            CertificationStatus::Unknown
+        );
     }
 
     #[test]
     fn exactness_gate_requires_root_state_consistency() {
         let cert = CertificateRef::covering_proof_dag(2);
         // 1-ply mate from an unmated attacker-to-move root -> CertifiedExact.
-        let b1 = LengthBreakdown::from_derived(1, 1, true, cert, &ConventionRuleset::DEFAULT);
+        let b1 = LengthBreakdown::from_derived(1, Some(1), true, cert, &ConventionRuleset::DEFAULT);
         assert_eq!(b1.strict.bounds, LengthBounds::exact(1));
         assert_eq!(b1.strict.certification, CertificationStatus::CertifiedExact);
         assert_eq!(b1.strict.claim_kind, ClaimKind::StrictMateExact);
 
         // If root_is_attacker_not_mated is false, bound=1 is NOT promoted to CertifiedExact.
         let b1_mated =
-            LengthBreakdown::from_derived(1, 1, false, cert, &ConventionRuleset::DEFAULT);
+            LengthBreakdown::from_derived(1, Some(1), false, cert, &ConventionRuleset::DEFAULT);
         assert_eq!(b1_mated.strict.bounds, LengthBounds::upper_only(1));
         assert_eq!(
             b1_mated.strict.certification,
@@ -681,7 +815,7 @@ mod tests {
         // Contradictory bound=0 on an unmated attacker root degrades to Unknown
         // (never certifies `<= 0`).
         let b0_unmated =
-            LengthBreakdown::from_derived(0, 0, true, cert, &ConventionRuleset::DEFAULT);
+            LengthBreakdown::from_derived(0, Some(0), true, cert, &ConventionRuleset::DEFAULT);
         assert_eq!(b0_unmated.strict.observed, None);
         assert_eq!(b0_unmated.strict.bounds, LengthBounds::unknown());
         assert_eq!(
@@ -693,12 +827,13 @@ mod tests {
         // Empty certificate (0 nodes) also degrades to Unknown.
         let zero_cert = CertificateRef::covering_proof_dag(0);
         let b_empty =
-            LengthBreakdown::from_derived(1, 1, true, zero_cert, &ConventionRuleset::DEFAULT);
+            LengthBreakdown::from_derived(1, Some(1), true, zero_cert, &ConventionRuleset::DEFAULT);
         assert_eq!(b_empty.strict.certification, CertificationStatus::Unknown);
         assert_eq!(b_empty.strict.certificate_ref, None);
 
         // Inconsistent mudaai_len > proven_bound_strict degrades operational lengths to Unknown.
-        let bad = LengthBreakdown::from_derived(3, 5, true, cert, &ConventionRuleset::DEFAULT);
+        let bad =
+            LengthBreakdown::from_derived(3, Some(5), true, cert, &ConventionRuleset::DEFAULT);
         assert_eq!(bad.mudaai_excluded.observed, None);
         assert_eq!(
             bad.mudaai_excluded.certification,

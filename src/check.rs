@@ -9,12 +9,17 @@
 
 use crate::board::{Board, Move};
 use crate::convention::{
-    CertificateRef, ConventionNote, ConventionRuleset, LengthBreakdown, SameLengthSurplusPolicy,
-    VariableLengthPolicy,
+    CertificateRef, ConventionNote, ConventionRuleset, LengthBreakdown, NonLimitedDefencePolicy,
+    SameLengthSurplusPolicy, UniquenessPolicy, VariableLengthPolicy,
 };
-use crate::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome};
+use crate::derive::{
+    derive_sakui_controlled, SakuiFlags, SakuiOutcome as DeriveOutcome, Stage4To7Usage,
+};
 use crate::movegen::is_mated;
 use crate::sakui::DefenderUniqueness;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// Three-valued mate outcome preserved independently of completeness
 /// classification so proven `NoMate` is never conflated with `Unknown`
@@ -87,12 +92,22 @@ pub enum Defect {
 /// The solve result, reported independently of the completeness assessment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Solution {
-    /// Nominal (mudaai-filtered) longest-defence line.
+    /// Nominal (mudaai-filtered) longest-defence line. Empty when
+    /// [`Solution::nominal_filtered`] is `false` (Stage 4 filtering aborted),
+    /// so an unfiltered raw PV is never presented as the post-filtering
+    /// nominal/sakui line.
     pub line: Vec<Move>,
-    /// Nominal mate length (`== line.len()`), the composed value. This is an
-    /// operational derivation (not certified); reported as
-    /// `nominal_certified=uncertified` at the CLI.
-    pub nominal_len: usize,
+    /// Raw (unfiltered) proven line from the covering proof / `(n, r)`
+    /// refinement, preserved even when Stage 4 filtering aborts.
+    pub raw_line: Vec<Move>,
+    /// Nominal mate length (`Some(line.len())`) when Stage 4 mudaai filtering
+    /// completed; `None` when Stage 4 filtering aborted so an unfiltered raw
+    /// PV length is never returned as the post-filtering nominal length. Even
+    /// when `Some`, this is an operational derivation (not certified); reported
+    /// as `nominal_certified=uncertified` at the CLI.
+    pub nominal_len: Option<usize>,
+    /// True iff Stage 4 mudaai filtering completed (`nominal_len.is_some()`).
+    pub nominal_filtered: bool,
     /// Whether [`Solution::nominal_len`] is certified, derived directly from
     /// [`LengthBreakdown::composition_evaluated`]. Always `false` for the
     /// current operational derivation (C2 naming: `nominal_certified`).
@@ -124,6 +139,10 @@ pub struct Unverified {
     /// Total alternative moves whose mate / non-mate status could not be
     /// proven (sum of `AltCheck::unknown_alternatives`).
     pub unknown_alternatives: usize,
+    /// True when Stage 4 (`mudaai::filter_pv_controlled`) aborted due to
+    /// budget, deadline, or cancellation, leaving the nominal line and
+    /// nominal length undetermined.
+    pub nominal_filter_undetermined: bool,
     /// True when the equal-length variation check did not finish within
     /// `alt_budget` (`SakuiFlags::defender_uniqueness == Undetermined`). In
     /// that case the absence of [`Defect::NonLimitedDefence`] is not proven.
@@ -132,6 +151,10 @@ pub struct Unverified {
     /// (`SakuiFlags::surplus_undetermined`). In that case neither the presence
     /// nor the absence of [`Defect::SurplusHand`] is established (#222 §5).
     pub surplus_undetermined: bool,
+    /// True when `P_star^A` enumeration or unbounded `C(x)` verification left
+    /// at least one required attacker state undecided under the applied
+    /// `UniquenessPolicy` and §5 proof boundary.
+    pub yozume_undetermined: bool,
     /// True when the applied [`ConventionRuleset`] contains at least one
     /// undetermined policy (such as `variable_length_defence == Undetermined`).
     pub convention_policy_undetermined: bool,
@@ -155,9 +178,19 @@ pub struct CheckResult {
     pub defects: Vec<Defect>,
     /// Defender variations: some alternative defence also mates within the
     /// nominal remaining length (of any length). This is a *detection fact*,
-    /// reported separately from the equal-length [`Defect::NonLimitedDefence`]
-    /// (REQ-005: separate detection from defect evaluation).
+    /// reported separately from defect evaluation (REQ-005 / #222 §5).
     pub variations: bool,
+    /// Equal-length defender variation (`変同`, `DefenderUniqueness::NotUnique`):
+    /// a *detection fact* separated from defect evaluation (#222 §5). Allowed
+    /// under `R_0` (`Extra_{R_0} == true`), and classified as
+    /// [`Defect::NonLimitedDefence`] only when the applied ruleset sets
+    /// `NonLimitedDefencePolicy::Defect` (e.g., `ConventionRuleset::STRICT_DEFENDER`).
+    pub non_limited_defence: bool,
+    /// Final-move yozume (`d(x) == 1` with `|C(x)/~_x| >= 2`): a *detection
+    /// fact* separated from defect evaluation (#222 §3・§5). Allowed under
+    /// `R_0` for `N >= 3`, and classified as [`Defect::SideSolution`] under
+    /// `R_strict` (or when `N == 1`).
+    pub final_move_yozume: bool,
     /// Explicit record of unverified ranges (REQ-005).
     pub unverified: Unverified,
     /// Versioned convention ruleset applied to composition evaluation (REQ-003).
@@ -205,10 +238,16 @@ pub fn classify_defects_with_ruleset(
     ruleset: &ConventionRuleset,
 ) -> (Vec<Defect>, Vec<ConventionNote>) {
     let mut defects = Vec::new();
-    if flags.tsumekawari {
+    let side_solution_defect = match ruleset.uniqueness {
+        UniquenessPolicy::R0 => flags.tsumekawari,
+        UniquenessPolicy::RStrict => flags.tsumekawari || flags.final_move_yozume,
+    };
+    if side_solution_defect {
         defects.push(Defect::SideSolution);
     }
-    if flags.defender_uniqueness == DefenderUniqueness::NotUnique {
+    if flags.defender_uniqueness == DefenderUniqueness::NotUnique
+        && ruleset.non_limited_defence == NonLimitedDefencePolicy::Defect
+    {
         defects.push(Defect::NonLimitedDefence);
     }
     if flags.surplus && !flags.surplus_undetermined {
@@ -216,6 +255,62 @@ pub fn classify_defects_with_ruleset(
     }
     let notes = ruleset_notes(ruleset);
     (defects, notes)
+}
+
+/// True when `ruleset` classifies an extra condition (`Extra_R`: equal-length
+/// defender variation, same-length alternative surplus hand, or variable-length
+/// defence) as a defect, and that condition is either undetermined or not yet
+/// checked by the current engine (PR #229 review #2 P1).
+///
+/// Under default `R_0` (`ConventionRuleset::DEFAULT`) and `R_strict`
+/// (`ConventionRuleset::STRICT`), none of these extra conditions are defects,
+/// so this returns `false` and leaves `R_0` / `R_strict` completeness
+/// unchanged.
+pub const fn extra_conditions_undetermined(
+    ruleset: &ConventionRuleset,
+    defender_uniqueness: DefenderUniqueness,
+) -> bool {
+    let non_limited_undetermined =
+        matches!(ruleset.non_limited_defence, NonLimitedDefencePolicy::Defect)
+            && matches!(defender_uniqueness, DefenderUniqueness::Undetermined);
+    let same_length_surplus_unchecked = matches!(
+        ruleset.same_length_surplus_hand,
+        SameLengthSurplusPolicy::Defect
+    );
+    let variable_length_unchecked = matches!(
+        ruleset.variable_length_defence,
+        VariableLengthPolicy::Defect
+    );
+    non_limited_undetermined || same_length_surplus_unchecked || variable_length_unchecked
+}
+
+/// Compute [`Completeness`] from already-evaluated ruleset defects and
+/// ruleset-specific undetermined flags (#222 §5 / PR #229 P1-3).
+pub fn classify_completeness(
+    defects: &[Defect],
+    yozume_undetermined: bool,
+    surplus_undetermined: bool,
+) -> Completeness {
+    classify_completeness_with_extra(defects, yozume_undetermined, surplus_undetermined, false)
+}
+
+/// Compute [`Completeness`] from already-evaluated ruleset defects, core
+/// `#222 §5` undetermined flags (`yozume_undetermined`, `surplus_undetermined`),
+/// and ruleset-required extra-condition undetermined/unchecked state
+/// (`extra_undetermined`, e.g., `ConventionRuleset::STRICT_DEFENDER`).
+pub fn classify_completeness_with_extra(
+    defects: &[Defect],
+    yozume_undetermined: bool,
+    surplus_undetermined: bool,
+    extra_undetermined: bool,
+) -> Completeness {
+    if !defects.is_empty() {
+        Completeness::Incomplete
+    } else if yozume_undetermined || surplus_undetermined || extra_undetermined {
+        Completeness::Unknown
+    } else {
+        Completeness::CompleteWithNotes
+    }
 }
 
 #[cfg(test)]
@@ -229,25 +324,87 @@ fn classify_defects(flags: &SakuiFlags) -> Vec<Defect> {
 /// ([`crate::derive::derive_sakui`]) and reclassifies them under the
 /// completeness contract above. The solve result and the completeness
 /// assessment are returned separately.
+///
+/// `alt_budget` is the cumulative executed-node budget shared across
+/// Stages 4–7 (`filter_pv_controlled`, `verify_sakui_controlled`,
+/// `analyze_line_controlled`, and `check_yozume_on_p_star`), with sequential
+/// subtraction and anti-starvation caps (`remaining / 4` for Stage 5 and
+/// `remaining / 3` for Stage 7, leaving the entire remainder for Stage 6).
 pub fn check_composition(board: &Board, node_limit: u64, alt_budget: u64) -> CheckResult {
     check_composition_with_ruleset(board, node_limit, alt_budget, &ConventionRuleset::DEFAULT)
 }
 
 /// Check the completeness of a position under an explicit, versioned
 /// [`ConventionRuleset`] separated from search (REQ-003).
+///
+/// `alt_budget` is shared cumulatively across Stages 4–7 (see
+/// [`check_composition`]).
 pub fn check_composition_with_ruleset(
     board: &Board,
     node_limit: u64,
     alt_budget: u64,
     ruleset: &ConventionRuleset,
 ) -> CheckResult {
-    match derive_sakui(board, node_limit, alt_budget) {
+    check_composition_with_control(board, node_limit, alt_budget, ruleset, None, None)
+}
+
+/// Controlled form of [`check_composition_with_ruleset`] that propagates
+/// cancellation (`stop`) and a wall-clock `deadline` through all derivation
+/// and verification stages (Stages 1–7).
+///
+/// `alt_budget` is the cumulative executed-node budget shared across
+/// Stages 4–7 (`stage4 + stage5 + stage6 + stage7 <= alt_budget` strictly,
+/// excluding rejected over-budget probe attempts).
+pub fn check_composition_with_control(
+    board: &Board,
+    node_limit: u64,
+    alt_budget: u64,
+    ruleset: &ConventionRuleset,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> CheckResult {
+    check_composition_with_control_and_usage(board, node_limit, alt_budget, ruleset, stop, deadline)
+        .0
+}
+
+/// Controlled form of [`check_composition_with_ruleset`] that also returns
+/// the cumulative Stages 4–7 executed-node usage accounted against
+/// `alt_budget`.
+pub fn check_composition_with_control_and_usage(
+    board: &Board,
+    node_limit: u64,
+    alt_budget: u64,
+    ruleset: &ConventionRuleset,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> (CheckResult, Stage4To7Usage) {
+    let outcome = derive_sakui_controlled(board, node_limit, alt_budget, stop, deadline);
+    let usage = match &outcome {
+        DeriveOutcome::Derived(d) => d.stage4_to_7_usage,
+        DeriveOutcome::NoMate | DeriveOutcome::Unknown => Stage4To7Usage::default(),
+    };
+    (classify_check_outcome(board, outcome, ruleset), usage)
+}
+
+/// Classify a [`DeriveOutcome`] for `board` under an explicit, versioned
+/// [`ConventionRuleset`] into a [`CheckResult`].
+///
+/// [`check_composition_with_ruleset`] delegates directly to this function
+/// without duplicating any classification logic.
+pub fn classify_check_outcome(
+    board: &Board,
+    outcome: DeriveOutcome,
+    ruleset: &ConventionRuleset,
+) -> CheckResult {
+    match outcome {
         DeriveOutcome::NoMate => CheckResult {
             mate_status: MateStatus::NoMate,
             solution: None,
             completeness: Completeness::Unknown,
             defects: Vec::new(),
             variations: false,
+            non_limited_defence: false,
+            final_move_yozume: false,
             unverified: Unverified {
                 convention_policy_undetermined: ruleset.has_undetermined_policy(),
                 ..Unverified::default()
@@ -261,6 +418,8 @@ pub fn check_composition_with_ruleset(
             completeness: Completeness::Unknown,
             defects: Vec::new(),
             variations: false,
+            non_limited_defence: false,
+            final_move_yozume: false,
             unverified: Unverified {
                 convention_policy_undetermined: ruleset.has_undetermined_policy(),
                 ..Unverified::default()
@@ -269,17 +428,19 @@ pub fn check_composition_with_ruleset(
             convention_notes: ruleset_notes(ruleset),
         },
         DeriveOutcome::Derived(d) => {
+            let nominal_len = (!d.filter_aborted).then_some(d.line.len());
             let (defects, convention_notes) = classify_defects_with_ruleset(&d.flags, ruleset);
-            let completeness = if defects.is_empty() {
-                // No defect proven, but the alternative check is bounded (and
-                // convention rules such as variable-length / same-length
-                // surplus criteria remain undetermined/unchecked), so
-                // full-domain completeness is not established (REQ-005:
-                // "Complete" requires every required verification to finish).
-                Completeness::CompleteWithNotes
-            } else {
-                Completeness::Incomplete
-            };
+            let yozume_undetermined = d.filter_aborted
+                || d.yozume
+                    .is_undetermined_under(d.line.len(), ruleset.uniqueness);
+            let extra_undetermined =
+                extra_conditions_undetermined(ruleset, d.flags.defender_uniqueness);
+            let completeness = classify_completeness_with_extra(
+                &defects,
+                yozume_undetermined,
+                d.flags.surplus_undetermined || d.filter_aborted,
+                extra_undetermined,
+            );
             let unknown_alternatives: usize = d
                 .report
                 .defences
@@ -287,7 +448,6 @@ pub fn check_composition_with_ruleset(
                 .chain(&d.report.attackers)
                 .map(|a| a.unknown_alternatives)
                 .sum();
-            let nominal_len = d.line.len();
             let root_is_attacker_not_mated = !is_mated(board);
             let cert_ref = CertificateRef::covering_proof_dag(d.proof_dag_nodes);
             let lengths = LengthBreakdown::from_derived(
@@ -301,9 +461,11 @@ pub fn check_composition_with_ruleset(
             CheckResult {
                 mate_status: MateStatus::ProvenMate,
                 solution: Some(Solution {
-                    nominal_len,
-                    nominal_certified,
                     line: d.line,
+                    raw_line: d.raw_line,
+                    nominal_len,
+                    nominal_filtered: !d.filter_aborted,
+                    nominal_certified,
                     proven_bound_strict: d.bound,
                     lengths,
                     author_intent_asserted: ruleset.author_intent.asserts_intent(),
@@ -311,12 +473,16 @@ pub fn check_composition_with_ruleset(
                 completeness,
                 defects,
                 variations: d.flags.variations,
+                non_limited_defence: d.flags.defender_uniqueness == DefenderUniqueness::NotUnique,
+                final_move_yozume: d.flags.final_move_yozume,
                 unverified: Unverified {
                     report_holds: Some(d.report.holds),
                     unknown_alternatives,
+                    nominal_filter_undetermined: d.filter_aborted,
                     defender_uniqueness_undetermined: d.flags.defender_uniqueness
                         == DefenderUniqueness::Undetermined,
                     surplus_undetermined: d.flags.surplus_undetermined,
+                    yozume_undetermined,
                     convention_policy_undetermined: ruleset.has_undetermined_policy(),
                 },
                 ruleset: *ruleset,
@@ -336,6 +502,8 @@ mod tests {
             defender_uniqueness,
             strict_unique: defender_uniqueness == DefenderUniqueness::Unique,
             tsumekawari: false,
+            final_move_yozume: false,
+            yozume_undetermined: false,
             variations,
             surplus: false,
             surplus_undetermined: false,
@@ -350,12 +518,17 @@ mod tests {
         assert!(classify_defects(&f).is_empty());
     }
 
-    // The defect comes from the equal-length classification itself, even when
-    // the generic `variations` flag is false.
+    // Under #222 §5 `R_0` (`Extra_{R_0} == true`), equal-length defender
+    // variation (`変同`) is a detection fact, not a defect; under an individual
+    // ruleset opting into `NonLimitedDefencePolicy::Defect` (`STRICT_DEFENDER`),
+    // it is classified as `Defect::NonLimitedDefence`.
     #[test]
     fn equal_length_variation_is_non_limited() {
         let f = flags(false, DefenderUniqueness::NotUnique);
-        assert_eq!(classify_defects(&f), vec![Defect::NonLimitedDefence]);
+        assert!(classify_defects(&f).is_empty());
+        let (strict_defects, _) =
+            classify_defects_with_ruleset(&f, &ConventionRuleset::STRICT_DEFENDER);
+        assert_eq!(strict_defects, vec![Defect::NonLimitedDefence]);
     }
 
     // Unproven uniqueness must not be reported as a defect.

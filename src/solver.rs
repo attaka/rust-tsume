@@ -240,8 +240,14 @@ impl Solver {
         self.deadline = deadline;
     }
 
-    fn cancelled(&self) -> bool {
-        if let Some(s) = &self.stop {
+    /// Cooperative cancellation check against an explicitly supplied
+    /// stop flag (plus the solver's own deadline). It does *not* fall
+    /// back to `self.stop`: the caller decides which flag governs, so a
+    /// shared `Control`'s borrowed stop flag (PR #229 fix8 item 2) can
+    /// cancel an AND/OR search without being silently replaced by the
+    /// solver's own `Arc`.
+    fn cancelled(&self, stop: Option<&AtomicBool>) -> bool {
+        if let Some(s) = stop {
             if s.load(Ordering::Relaxed) {
                 return true;
             }
@@ -379,7 +385,23 @@ impl Solver {
     }
 
     pub fn solve(&mut self, board: &Board, max_plies: usize) -> SolveResult {
-        self.solve_with_cache_policy(board, max_plies, true)
+        let stop = self.stop.clone();
+        self.solve_with_cache_policy(board, max_plies, true, stop.as_deref())
+    }
+
+    /// [`Solver::solve`] driven by an explicit (borrowed) stop flag
+    /// instead of `self.stop` (PR #229 fix8 item 2). The deadline, node
+    /// limit, and cache configuration still come from the solver; only
+    /// the cancellation flag is supplied by the caller, so a shared
+    /// `Control`'s stop flag can cancel the search in progress without
+    /// being aliased to this solver's own `Arc<AtomicBool>`.
+    pub fn solve_with_stop(
+        &mut self,
+        board: &Board,
+        max_plies: usize,
+        stop: Option<&AtomicBool>,
+    ) -> SolveResult {
+        self.solve_with_cache_policy(board, max_plies, true, stop)
     }
 
     /// Persistent-cache form of [`Solver::solve`]: reuses `ExactBoardKey`-keyed
@@ -396,7 +418,8 @@ impl Solver {
     ) -> SolveResult {
         self.node_limit = node_limit;
         self.cache_stats.persistent_calls += 1;
-        self.solve_with_cache_policy(board, max_plies, false)
+        let stop = self.stop.clone();
+        self.solve_with_cache_policy(board, max_plies, false, stop.as_deref())
     }
 
     fn solve_with_cache_policy(
@@ -404,8 +427,9 @@ impl Solver {
         board: &Board,
         max_plies: usize,
         clear_caches: bool,
+        stop: Option<&AtomicBool>,
     ) -> SolveResult {
-        let result = self.run_deepening(board, max_plies, clear_caches);
+        let result = self.run_deepening(board, max_plies, clear_caches, stop);
         // Safety net: a returned PV is verified independently; if a
         // transposition-table defect ever produced a bad line, redo
         // the search once with the table disabled (preserving `use_tt`).
@@ -421,7 +445,7 @@ impl Solver {
                 }
                 let prev_use_tt = self.use_tt;
                 self.use_tt = false;
-                let retry = self.run_deepening(board, max_plies, true);
+                let retry = self.run_deepening(board, max_plies, true, stop);
                 self.use_tt = prev_use_tt;
                 if let SolveResult::Mate {
                     pv: pv2,
@@ -450,6 +474,7 @@ impl Solver {
         board: &Board,
         max_plies: usize,
         clear_caches: bool,
+        stop: Option<&AtomicBool>,
     ) -> SolveResult {
         if clear_caches {
             self.clear_caches();
@@ -470,9 +495,9 @@ impl Solver {
             let mut path = HashSet::new();
             path.insert(board.key());
             let found = if self.exclude_mudaai {
-                self.search_excl_attacker(board, depth, &mut path)
+                self.search_excl_attacker(board, depth, stop, &mut path)
             } else {
-                self.search(board, depth, true, &mut path)
+                self.search(board, depth, true, stop, &mut path)
             };
             if let Some(pv) = found {
                 return SolveResult::Mate {
@@ -513,7 +538,8 @@ impl Solver {
     /// predicate to the exclusion search instead of re-implementing
     /// its counting. It adds no semantics of its own.
     pub fn solve_defender(&mut self, board: &Board, max_plies: usize) -> SolveResult {
-        self.solve_defender_with_cache_policy(board, max_plies, true)
+        let stop = self.stop.clone();
+        self.solve_defender_with_cache_policy(board, max_plies, true, stop.as_deref())
     }
 
     /// Persistent-cache form of [`Solver::solve_defender`].
@@ -525,7 +551,8 @@ impl Solver {
     ) -> SolveResult {
         self.node_limit = node_limit;
         self.cache_stats.persistent_calls += 1;
-        self.solve_defender_with_cache_policy(board, max_plies, false)
+        let stop = self.stop.clone();
+        self.solve_defender_with_cache_policy(board, max_plies, false, stop.as_deref())
     }
 
     fn solve_defender_with_cache_policy(
@@ -533,6 +560,7 @@ impl Solver {
         board: &Board,
         max_plies: usize,
         clear_caches: bool,
+        stop: Option<&AtomicBool>,
     ) -> SolveResult {
         let exclude_mudaai = self.exclude_mudaai;
         let verify_def = |pv: &[Move]| {
@@ -542,7 +570,7 @@ impl Solver {
                 verify_pv_for(board, pv, board.turn.opp())
             }
         };
-        let result = self.run_defender(board, max_plies, clear_caches);
+        let result = self.run_defender(board, max_plies, clear_caches, stop);
         // Safety net, mirroring `solve`: a returned PV is verified
         // independently; if a transposition-table defect ever
         // produced a bad line, redo the search once with the table
@@ -555,7 +583,7 @@ impl Solver {
                 }
                 let prev_use_tt = self.use_tt;
                 self.use_tt = false;
-                let retry = self.run_defender(board, max_plies, true);
+                let retry = self.run_defender(board, max_plies, true, stop);
                 self.use_tt = prev_use_tt;
                 if let SolveResult::Mate {
                     pv: pv2,
@@ -573,7 +601,13 @@ impl Solver {
         result
     }
 
-    fn run_defender(&mut self, board: &Board, max_plies: usize, clear_caches: bool) -> SolveResult {
+    fn run_defender(
+        &mut self,
+        board: &Board,
+        max_plies: usize,
+        clear_caches: bool,
+        stop: Option<&AtomicBool>,
+    ) -> SolveResult {
         if clear_caches {
             self.clear_caches();
             self.cached_attacker = Some(board.turn.opp());
@@ -587,9 +621,9 @@ impl Solver {
         let mut path = HashSet::new();
         path.insert(board.key());
         let found = if self.exclude_mudaai {
-            self.search_excl_defender(board, max_plies, &mut path)
+            self.search_excl_defender(board, max_plies, stop, &mut path)
         } else {
-            self.search(board, max_plies, false, &mut path)
+            self.search(board, max_plies, false, stop, &mut path)
         };
         match found {
             Some(pv) => SolveResult::Mate {
@@ -604,13 +638,13 @@ impl Solver {
         }
     }
 
-    fn count_node(&mut self) -> bool {
+    fn count_node(&mut self, stop: Option<&AtomicBool>) -> bool {
         self.nodes += 1;
         if self.nodes > self.node_limit {
             self.aborted = true;
             return false;
         }
-        if self.nodes.is_multiple_of(1024) && self.cancelled() {
+        if self.nodes.is_multiple_of(1024) && self.cancelled(stop) {
             self.aborted = true;
             return false;
         }
@@ -623,9 +657,10 @@ impl Solver {
         &mut self,
         board: &Board,
         plies_left: usize,
+        stop: Option<&AtomicBool>,
         path: &mut HashSet<u64>,
     ) -> Option<Vec<Move>> {
-        if !self.count_node() {
+        if !self.count_node(stop) {
             return None;
         }
         if plies_left == 0 {
@@ -648,7 +683,7 @@ impl Solver {
                 continue; // repetition = attacker failure on this branch
             }
             path.insert(key);
-            let sub = self.search_excl_defender(&next, plies_left - 1, path);
+            let sub = self.search_excl_defender(&next, plies_left - 1, stop, path);
             path.remove(&key);
             if self.aborted {
                 return None;
@@ -693,9 +728,10 @@ impl Solver {
         &mut self,
         board: &Board,
         plies_left: usize,
+        stop: Option<&AtomicBool>,
         path: &mut HashSet<u64>,
     ) -> Option<Vec<Move>> {
-        if !self.count_node() {
+        if !self.count_node(stop) {
             return None;
         }
         let key0 = ExactBoardKey::from_board(board);
@@ -782,7 +818,7 @@ impl Solver {
                 return None; // defender can repeat -> escapes mate
             }
             path.insert(key);
-            let sub = self.search_excl_attacker(&next, plies_left - 1, path);
+            let sub = self.search_excl_attacker(&next, plies_left - 1, stop, path);
             path.remove(&key);
             if self.aborted {
                 return None;
@@ -805,7 +841,7 @@ impl Solver {
         let l0 = best_len;
         // Pass 2: interpositions, judged one by one.
         for d in &inters {
-            match self.eval_interposition(board, key0, *d, plies_left, l0, path) {
+            match self.eval_interposition(board, key0, *d, plies_left, l0, stop, path) {
                 Inter::Futile => {}
                 Inter::Meaningful(pv) => {
                     if pv.len() > best_len {
@@ -894,6 +930,7 @@ impl Solver {
     /// `l0`, and the futility probe of the full branch only whether
     /// it stays within `l0`. The unbounded branch value is computed
     /// only for an interposition that turns out meaningful.
+    #[allow(clippy::too_many_arguments)]
     fn eval_interposition(
         &mut self,
         board: &Board,
@@ -901,6 +938,7 @@ impl Solver {
         d: Move,
         plies_left: usize,
         l0: usize,
+        stop: Option<&AtomicBool>,
         path: &mut HashSet<u64>,
     ) -> Inter {
         // Ambient path at this node (root..=node), snapshotted once:
@@ -952,7 +990,7 @@ impl Solver {
                 continue;
             }
             path.insert(ckey);
-            let sub = self.search_excl_defender(&after_cap, probe, path);
+            let sub = self.search_excl_defender(&after_cap, probe, stop, path);
             path.remove(&ckey);
             if self.aborted {
                 path.remove(&akey);
@@ -976,7 +1014,7 @@ impl Solver {
                     continue;
                 }
                 path.insert(rkey);
-                let sub = self.search_excl_defender(&after_r, sub_probe, path);
+                let sub = self.search_excl_defender(&after_r, sub_probe, stop, path);
                 path.remove(&rkey);
                 if self.aborted {
                     path.remove(&akey);
@@ -1001,7 +1039,7 @@ impl Solver {
                     continue;
                 }
                 path.insert(rkey);
-                let sub = self.search_excl_defender(&after_r, plies_left - 2, path);
+                let sub = self.search_excl_defender(&after_r, plies_left - 2, stop, path);
                 path.remove(&rkey);
                 if self.aborted {
                     path.remove(&akey);
@@ -1042,6 +1080,7 @@ impl Solver {
         board: &Board,
         plies_left: usize,
         attacker_turn: bool,
+        stop: Option<&AtomicBool>,
         path: &mut HashSet<u64>,
     ) -> Option<Vec<Move>> {
         self.nodes += 1;
@@ -1049,7 +1088,7 @@ impl Solver {
             self.aborted = true;
             return None;
         }
-        if self.nodes.is_multiple_of(1024) && self.cancelled() {
+        if self.nodes.is_multiple_of(1024) && self.cancelled(stop) {
             self.aborted = true;
             return None;
         }
@@ -1080,7 +1119,7 @@ impl Solver {
                 }
                 if plies_left >= 2 {
                     path.insert(key);
-                    let sub = self.search(&next, plies_left - 1, false, path);
+                    let sub = self.search(&next, plies_left - 1, false, stop, path);
                     path.remove(&key);
                     if self.aborted {
                         return None;
@@ -1119,7 +1158,7 @@ impl Solver {
                     return None; // defender can repeat -> escapes mate
                 }
                 path.insert(key);
-                let sub = self.search(&next, plies_left - 1, true, path);
+                let sub = self.search(&next, plies_left - 1, true, stop, path);
                 path.remove(&key);
                 if self.aborted {
                     return None;

@@ -76,7 +76,7 @@ fn t18_issue219_final_promote_unpromote_pair_is_same_solution_under_r0() {
     let r = check_composition(&board, 20_000, 2_000_000);
     assert_eq!(r.mate_status, MateStatus::ProvenMate);
     let sol = r.solution.expect("proven mate solution");
-    assert_eq!(sol.nominal_len, 1);
+    assert_eq!(sol.nominal_len, Some(1));
     assert_eq!(sol.proven_bound_strict, 1);
     assert_eq!(r.completeness, Completeness::CompleteWithNotes);
     assert!(!r.defects.contains(&Defect::SideSolution));
@@ -119,7 +119,7 @@ fn non_final_promote_unpromote_pair_is_not_same_solution() {
     let r = check_composition(&board, 50_000, 2_000_000);
     assert_eq!(r.mate_status, MateStatus::ProvenMate);
     let sol = r.solution.expect("proven 3-ply mate");
-    assert_eq!(sol.nominal_len, 3);
+    assert_eq!(sol.nominal_len, Some(3));
     assert_eq!(r.completeness, Completeness::Incomplete);
     assert!(r.defects.contains(&Defect::SideSolution));
 }

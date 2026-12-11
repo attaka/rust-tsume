@@ -153,6 +153,17 @@ fn finish_reserve(remaining: Duration) -> Duration {
     (remaining / 6).min(Duration::from_millis(FINISH_RESERVE_MS))
 }
 
+/// `min` over two optional deadlines (either may be `None` = unbounded),
+/// used to combine a shared control's deadline with the solver's own
+/// (possibly pulled-back) refinement deadline.
+fn min_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, y) => y,
+    }
+}
+
 /// How `DfpnSolver` computes initial `(pn, dn)` priors on newly created nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EstMode {
@@ -304,6 +315,18 @@ pub struct DfpnSolver {
     visit_budget: u64,
     arena_cap: usize,
     aborted: bool,
+    /// PR #229 fix6 item 1: set when the legacy raw search aborts on the
+    /// *visit* budget (as opposed to the arena cap, external
+    /// cancellation, or the deadline). Only a visit-budget abort rejects
+    /// the current (already-counted) visit probe, so only then is the
+    /// billable visit count `visits - 1`; every other abort bills the
+    /// full `visits`.
+    budget_aborted: bool,
+    /// PR #229 fix6 item 1: set when the combined df-pn/estimate
+    /// allowance is exhausted *before* the current visit probe. The
+    /// rejected probe was not counted, so the billable visit count is
+    /// `visits` (no `-1`), unlike the post-increment visit-budget abort.
+    budget_aborted_pre: bool,
     stop: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,
     /// Profiling accumulators (roadmap 1-1), active only when the
@@ -342,6 +365,18 @@ pub struct DfpnSolver {
     /// (sum of budget spent in `estimate` calls). Counted always:
     /// df-pn visit counts alone hide this cost (review round 2).
     est_nodes: u64,
+    /// PR #229 fix6 item 1: while a `solve_controlled` legacy raw
+    /// search runs under a *finite* shared budget, this is the fixed
+    /// combined allowance (`min(saved_visit_budget, shared remainder)`)
+    /// out of which both df-pn visits and estimation searches draw.
+    /// Unlike fix5 it is *not* shrunk as work is billed: the remaining
+    /// allowance is recomputed as `est_pool - visits - est_nodes`
+    /// before each estimate call, and the df-pn visit allowance
+    /// (`visit_budget`) is left at the full combined cap so a
+    /// non-budget abort never under-counts executed visits. `None`
+    /// outside that window and for unlimited/absent shared controls --
+    /// the legacy `solve` path never touches it.
+    est_pool: Option<u64>,
     /// Deepest path length reached during the last search.
     max_depth: usize,
     /// Wall time of the df-pn phase of the last `solve`, in
@@ -1009,6 +1044,8 @@ impl DfpnSolver {
             visit_budget,
             arena_cap: 3_000_000,
             aborted: false,
+            budget_aborted: false,
+            budget_aborted_pre: false,
             stop: None,
             deadline: None,
             prof: std::env::var_os("RT_DFPN_PROFILE").is_some(),
@@ -1051,6 +1088,7 @@ impl DfpnSolver {
             attacker_color: Color::Black,
             solve_mode: SolveMode::Full,
             est_nodes: 0,
+            est_pool: None,
             max_depth: 0,
             last_proof_ms: 0,
             hd_unshared: 0,
@@ -1496,8 +1534,43 @@ impl DfpnSolver {
     }
 
     pub fn solve(&mut self, board: &Board) -> DfpnResult {
+        self.solve_impl(board, None)
+    }
+
+    /// [`DfpnSolver::solve`] bound to a shared [`Control`].
+    ///
+    /// The raw search keeps its own `visit_budget` cap as in [`DfpnSolver::solve`],
+    /// and its executed nodes are charged into `shared` before certification.
+    /// Every post-search certificate pass — proof-DAG extraction, strict
+    /// covering verification, disproof-certificate extraction and its
+    /// re-verification — then consumes `shared` directly, so the certificate
+    /// work is billed as executed nodes against the caller's budget and an
+    /// exhausted budget downgrades the verdict to `Unknown` instead of the
+    /// certificate pass running unbudgeted (PR #229 fix4 item 1: tie Stage 7's
+    /// certificate extraction/verification to the common budget and charge the
+    /// control's actual consumption; never clamp reported usage after the fact).
+    ///
+    /// Scope note (PR #229 fix5 item 1): the shared control covers every
+    /// path of the solve — the root ProofPieces cache lookup and its
+    /// exact-DAG recovery (child controls capped at the shared remaining
+    /// budget, consumption absorbed back into `shared`), the legacy
+    /// engine's raw exploration (visit budget capped to the shared
+    /// remaining budget, with executed visits and estimation steps
+    /// billed to `shared`), the TT engine's raw search (visit budget
+    /// capped to the shared remaining budget before `solve_raw`,
+    /// executed visits billed before certification), and every
+    /// certificate pass as in fix4. A shared budget that is exhausted,
+    /// stopped, or past its deadline downgrades each path to `Unknown`
+    /// instead of reporting an unbudgeted definite verdict. The legacy
+    /// engine's subsequent `refine_mate` minimization still keeps its
+    /// own internally bounded controls, as in [`DfpnSolver::solve`].
+    pub fn solve_controlled(&mut self, board: &Board, shared: &mut Control) -> DfpnResult {
+        self.solve_impl(board, Some(shared))
+    }
+
+    fn solve_impl(&mut self, board: &Board, shared: Option<&mut Control>) -> DfpnResult {
         let t_total = Instant::now();
-        let res = self.solve_inner(board);
+        let res = self.solve_inner(board, shared);
         self.last_timings.total_us = t_total.elapsed().as_micros() as u64;
         let (final_dag_nodes, final_dag_bytes) = match (
             self.last_proof_dag.as_ref(),
@@ -1518,7 +1591,7 @@ impl DfpnSolver {
         res
     }
 
-    fn solve_inner(&mut self, board: &Board) -> DfpnResult {
+    fn solve_inner(&mut self, board: &Board, mut shared: Option<&mut Control>) -> DfpnResult {
         // A solver instance may be reused for another position: reset
         // all per-search state first. (Before this reset, a second
         // `solve` appended a new root but searched from index 0 --
@@ -1550,6 +1623,8 @@ impl DfpnSolver {
         self.last_arena_root = None;
         self.dominance_hits = 0;
         self.aborted = false;
+        self.budget_aborted = false;
+        self.budget_aborted_pre = false;
         self.last_proof_ms = 0;
         self.last_proven_bound = None;
         self.last_timings = SolveTimings::default();
@@ -1567,16 +1642,47 @@ impl DfpnSolver {
         // mating line and current-board upper bound for this position.
         {
             let t_root_pp = Instant::now();
-            let mut root_ctl = Control::new(
-                self.stop.as_deref(),
-                self.deadline,
-                Some(self.visit_budget.min(500_000)),
-            );
+            // PR #229 fix5 item 1: under `solve_controlled`, the root
+            // lookup runs as a child of the shared control, capped at
+            // min(shared remaining, visit_budget.min(500_000)), and its
+            // actual consumption is absorbed back into `shared`; a
+            // cache hit is only reported as a definite verdict when the
+            // covering verification completed inside that budget. The
+            // legacy `solve` path (shared = None) keeps the independent
+            // control, unchanged.
+            let mut root_ctl = match shared.as_deref() {
+                Some(sh) => sh.sub_budget(self.visit_budget.min(500_000)),
+                None => Control::new(
+                    self.stop.as_deref(),
+                    self.deadline,
+                    Some(self.visit_budget.min(500_000)),
+                ),
+            };
             let lookup = self
                 .ppt
                 .lookup_dag_controlled(board, self.attacker_color, &mut root_ctl);
+            if let Some(sh) = shared.as_deref_mut() {
+                sh.absorb_child(&root_ctl);
+            }
             match lookup {
                 Ok(Some((vp, dag))) if verify_pv(board, &vp.pv) => {
+                    // fix5 item 1: the covering verification above ran
+                    // (and was billed) under the shared child control;
+                    // report the hit's definite verdict only when that
+                    // child completed and the shared control is still
+                    // alive. A stopped/exhausted shared budget downgrades
+                    // the cache hit to `Unknown` here.
+                    if let Some(sh) = shared.as_deref_mut() {
+                        if root_ctl.stop_reason().is_some() || sh.check_now().is_err() {
+                            self.last_timings.root_pp_lookup_us =
+                                t_root_pp.elapsed().as_micros() as u64;
+                            self.aborted = sh.is_aborted_externally();
+                            return DfpnResult::Unknown {
+                                visits: 0,
+                                nodes: 0,
+                            };
+                        }
+                    }
                     self.last_proof_ms = 0;
                     self.last_proven_bound = Some(vp.upper_bound);
                     self.last_covering_proof_dag = Some(Arc::clone(&dag));
@@ -1591,80 +1697,52 @@ impl DfpnSolver {
                         };
                     }
                     // Exact-DAG recovery gets its own step budget,
-                    // separate from the lookup's. The lookup above has
-                    // already spent steps on `verify_proof_dag_covering`
-                    // (a full DAG traversal); sharing one budget made
-                    // this strict check run out of steps on large DAGs
-                    // and silently degrade the cache hit to a
-                    // proof-less refinement (Issue #65). The deadline
-                    // and stop flag remain shared, so the overall
-                    // time bound is unchanged.
-                    let mut exact_ctl = Control::new(
-                        self.stop.as_deref(),
-                        self.deadline,
-                        Some(self.visit_budget.min(500_000)),
-                    );
-                    let exact_dag = match check_proof_dag_for_controlled(
+                    // separate from the lookup's (Issue #65: sharing one
+                    // budget made this strict check run out of steps on
+                    // large DAGs and silently degrade the cache hit to
+                    // a proof-less refinement). PR #229 fix5 item 1:
+                    // under `solve_controlled` that separate budget is a
+                    // second child of the shared control, created after
+                    // the lookup's consumption was absorbed, so the
+                    // lookup and the exact recovery each see the current
+                    // remainder and neither cap exceeds it; both
+                    // consumptions are absorbed back into `shared`, and
+                    // a budget stop of the shared child downgrades the
+                    // hit to `Unknown` instead of an unbudgeted
+                    // definite verdict. The legacy `solve` path
+                    // (shared = None) keeps its independent control and
+                    // its Issue #65 degrade-to-refinement behaviour.
+                    let mut exact_ctl = match shared.as_deref() {
+                        Some(sh) => sh.sub_budget(self.visit_budget.min(500_000)),
+                        None => Control::new(
+                            self.stop.as_deref(),
+                            self.deadline,
+                            Some(self.visit_budget.min(500_000)),
+                        ),
+                    };
+                    let exact_dag = match self.recover_exact_dag_controlled(
                         board,
                         &dag,
-                        self.attacker_color,
                         &mut exact_ctl,
+                        shared.is_some(),
                     ) {
-                        Ok(true) => Some(dag),
-                        Ok(false) => match specialize_proof_dag_for_controlled(
-                            board,
-                            &dag,
-                            self.attacker_color,
-                            &mut exact_ctl,
-                        ) {
-                            Ok(Some(spec)) => match check_proof_dag_for_controlled(
-                                board,
-                                &spec,
-                                self.attacker_color,
-                                &mut exact_ctl,
-                            ) {
-                                Ok(true) => Some(Arc::new(spec)),
-                                Ok(false) => None,
-                                Err(e) => {
-                                    self.last_timings.root_pp_lookup_us =
-                                        t_root_pp.elapsed().as_micros() as u64;
-                                    if matches!(e, StopReason::Cancelled | StopReason::Deadline) {
-                                        self.aborted = true;
-                                        return DfpnResult::Unknown {
-                                            visits: 0,
-                                            nodes: 0,
-                                        };
-                                    }
-                                    None
-                                }
-                            },
-                            Ok(None) => None,
-                            Err(e) => {
-                                self.last_timings.root_pp_lookup_us =
-                                    t_root_pp.elapsed().as_micros() as u64;
-                                if matches!(e, StopReason::Cancelled | StopReason::Deadline) {
-                                    self.aborted = true;
-                                    return DfpnResult::Unknown {
-                                        visits: 0,
-                                        nodes: 0,
-                                    };
-                                }
-                                None
-                            }
-                        },
-                        Err(e) => {
+                        Ok(d) => d,
+                        Err(_) => {
                             self.last_timings.root_pp_lookup_us =
                                 t_root_pp.elapsed().as_micros() as u64;
-                            if matches!(e, StopReason::Cancelled | StopReason::Deadline) {
-                                self.aborted = true;
-                                return DfpnResult::Unknown {
-                                    visits: 0,
-                                    nodes: 0,
-                                };
+                            self.aborted = exact_ctl.is_aborted_externally();
+                            if let Some(sh) = shared.as_deref_mut() {
+                                sh.absorb_child(&exact_ctl);
                             }
-                            None
+                            return DfpnResult::Unknown {
+                                visits: 0,
+                                nodes: 0,
+                            };
                         }
                     };
+                    if let Some(sh) = shared.as_deref_mut() {
+                        sh.absorb_child(&exact_ctl);
+                    }
                     self.last_proof_dag = exact_dag;
                     self.last_timings.root_pp_lookup_us = t_root_pp.elapsed().as_micros() as u64;
                     if self.solve_mode == SolveMode::ProofDagOnly {
@@ -1687,6 +1765,7 @@ impl DfpnSolver {
                         ProvenBound::Known(vp.upper_bound),
                         0,
                         0,
+                        shared,
                     );
                 }
                 Err(StopReason::Cancelled | StopReason::Deadline) => {
@@ -1704,8 +1783,45 @@ impl DfpnSolver {
             }
         }
         if self.use_tt_engine {
-            return self.solve_inner_tt(board);
+            return self.solve_inner_tt(board, shared);
         }
+        // PR #229 fix6 item 1 (legacy raw search): under
+        // `solve_controlled`, cap the raw search's visit budget to the
+        // shared control's remaining budget before exploring, and bill
+        // the executed visits plus the estimation consumption to
+        // `shared` afterwards; an exhausted/stopped shared budget
+        // downgrades the verdict to `Unknown` before any certificate
+        // pass runs. The cap is temporary — the solver's configured
+        // `visit_budget` is restored right after the raw search so the
+        // post-certificate passes and later reuses of the instance keep
+        // their own budgets. The legacy `solve` (shared = None) is
+        // unchanged.
+        let saved_visit_budget = self.visit_budget;
+        // fix6 item 1: under a *finite* shared budget, df-pn visits and
+        // estimation searches share one combined allowance of size
+        // `legacy_budget` (the shared remainder, capped by the solver's
+        // own visit budget). The df-pn `visit_budget` is set to that
+        // full allowance and is *not* shrunk by estimation (fix5 did,
+        // which let an estimation-shrunk cap mislabel a non-budget
+        // abort as a visit-budget abort and under-count). Instead
+        // `run_estimate_with` recomputes the remaining allowance
+        // `legacy_budget - visits - est_nodes` before each estimate
+        // call, so an estimate already respects the visits executed
+        // before it. An unlimited shared control (no node budget) and
+        // the legacy `solve` (shared = None) keep the uncapped
+        // estimation of today.
+        let (legacy_budget, est_pool) = match shared.as_deref() {
+            Some(sh) => match sh.remaining_budget() {
+                Some(rem) => {
+                    let cap = saved_visit_budget.min(rem);
+                    (cap, Some(cap))
+                }
+                None => (saved_visit_budget, None),
+            },
+            None => (saved_visit_budget, None),
+        };
+        self.visit_budget = legacy_budget;
+        self.est_pool = est_pool;
         let root = self.nodes.len();
         self.nodes.push(Node {
             board: board.clone(),
@@ -1720,6 +1836,22 @@ impl DfpnSolver {
         self.last_arena_root = Some(root);
         let t0 = Instant::now();
         self.dfpn(root, INF, INF);
+        // fix6 item 1: only a visit-budget abort rejected the current
+        // (already-counted) visit probe, so only then is the billable
+        // visit count `visits - 1`. Any other abort (arena cap,
+        // external cancellation, deadline, or a clean completion) bills
+        // the full `visits`, so estimation-shrunk caps can no longer
+        // mislabel a non-budget abort and under-count actual work.
+        let legacy_executed = if self.budget_aborted_pre {
+            self.visits
+        } else if self.budget_aborted {
+            self.visits - 1
+        } else {
+            self.visits
+        };
+        self.visit_budget = saved_visit_budget;
+        self.est_pool = None;
+        let legacy_est = self.est_nodes;
         let t_proof = t0.elapsed();
         let visits = self.visits;
         let nodes = self.nodes.len();
@@ -1741,6 +1873,17 @@ impl DfpnSolver {
         }
         self.last_proof_ms = t_proof.as_millis();
         self.last_timings.proof_search_us = t_proof.as_micros() as u64;
+        // fix5 item 1: bill the legacy raw search's executed visits and
+        // estimation steps to the shared control; a budget that this
+        // charge exhausts (or an already stopped/deadline shared
+        // control) downgrades to `Unknown` before any verdict is read.
+        if let Some(sh) = shared.as_deref_mut() {
+            sh.charge_nodes(legacy_executed + legacy_est);
+            if sh.check_now().is_err() {
+                self.aborted = sh.is_aborted_externally();
+                return DfpnResult::Unknown { visits, nodes };
+            }
+        }
         if self.aborted {
             return DfpnResult::Unknown { visits, nodes };
         }
@@ -1782,19 +1925,41 @@ impl DfpnSolver {
                 (0, _) => {
                     let t_pv = Instant::now();
                     let stop_arc = self.stop.clone();
-                    let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+                    // PR #229 fix6 item-3: the post-proof extraction is bounded by
+                    // the shared control's remaining budget, not an
+                    // unlimited sub-budget; otherwise the raw cap could
+                    // be spent and the extraction would still work past
+                    // the shared budget. The absorbed child keeps the
+                    // caller's accounting exact.
+                    let remaining = shared
+                        .as_deref()
+                        .and_then(|sh| sh.remaining_budget())
+                        .unwrap_or(u64::MAX);
+                    let mut post_ctl = match shared.as_deref() {
+                        Some(sh) => sh.sub_budget(remaining),
+                        None => Control::new(stop_arc.as_deref(), self.deadline, None),
+                    };
                     let pv = match self.extract_pv(root, &mut post_ctl) {
                         Ok(Some(pv)) if verify_pv(board, &pv) => pv,
                         _ => {
                             self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                            if let Some(sh) = shared.as_deref_mut() {
+                                sh.absorb_child(&post_ctl);
+                            }
                             return DfpnResult::Unknown { visits, nodes };
                         }
                     };
                     let Ok(bound) = self.proven_upper_bound(root, &mut post_ctl) else {
                         self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                        if let Some(sh) = shared.as_deref_mut() {
+                            sh.absorb_child(&post_ctl);
+                        }
                         return DfpnResult::Unknown { visits, nodes };
                     };
                     self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    if let Some(sh) = shared.as_deref_mut() {
+                        sh.absorb_child(&post_ctl);
+                    }
                     self.last_proven_bound = match bound {
                         ProvenBound::Known(ub) => Some(ub),
                         ProvenBound::Unknown => None,
@@ -1811,22 +1976,37 @@ impl DfpnSolver {
             };
         }
         if root_pn == 0 {
-            self.populate_proof_pieces();
+            self.populate_proof_pieces(shared.as_deref_mut());
             let t_pv = Instant::now();
             let stop_arc = self.stop.clone();
-            let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+            // PR #229 fix4: the legacy engine's fresh-proof extraction
+            // runs on the caller's shared control as an unlimited
+            // sub-budget, absorbed back at every exit.
+            let mut post_ctl = match shared.as_deref() {
+                Some(sh) => sh.sub_budget(u64::MAX),
+                None => Control::new(stop_arc.as_deref(), self.deadline, None),
+            };
             let pv = match self.extract_pv(root, &mut post_ctl) {
                 Ok(Some(pv)) if verify_pv(board, &pv) => pv,
                 _ => {
                     self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                    if let Some(sh) = shared.as_deref_mut() {
+                        sh.absorb_child(&post_ctl);
+                    }
                     return DfpnResult::Unknown { visits, nodes };
                 }
             };
             let Ok(bound) = self.proven_upper_bound(root, &mut post_ctl) else {
                 self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+                if let Some(sh) = shared.as_deref_mut() {
+                    sh.absorb_child(&post_ctl);
+                }
                 return DfpnResult::Unknown { visits, nodes };
             };
             self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
+            if let Some(sh) = shared.as_deref_mut() {
+                sh.absorb_child(&post_ctl);
+            }
             self.last_proven_bound = match bound {
                 ProvenBound::Known(ub) => Some(ub),
                 ProvenBound::Unknown => None,
@@ -1842,7 +2022,7 @@ impl DfpnSolver {
                     pv_minimal: false,
                 };
             }
-            self.refine_mate(board, pv, bound, visits, nodes)
+            self.refine_mate(board, pv, bound, visits, nodes, shared)
         } else if root_dn == 0 {
             DfpnResult::NoMate { visits, nodes }
         } else {
@@ -1850,14 +2030,93 @@ impl DfpnSolver {
         }
     }
 
-    fn solve_inner_tt(&mut self, board: &Board) -> DfpnResult {
+    /// Exact-DAG recovery for a warm root cache hit: re-verify the
+    /// covering DAG strictly under `exact_ctl`, specializing it for the
+    /// current defender hand first when the strict check fails.
+    ///
+    /// Stop mapping (PR #229 fix5 item 1): `Cancelled`/`Deadline` always
+    /// propagate as `Err` (the caller reports `Unknown`). Under
+    /// `solve_controlled` (`budget_stop_fatal = true`) a local
+    /// budget/memory stop of the shared child also propagates as `Err`:
+    /// the shared budget ran out mid-verification, so no definite
+    /// verdict may be reported from this cache hit. In the legacy
+    /// `solve` path (`budget_stop_fatal = false`) a budget stop keeps
+    /// the Issue #65 behaviour — the exact DAG is dropped (`Ok(None)`)
+    /// and the hit degrades to the refinement path instead.
+    fn recover_exact_dag_controlled(
+        &self,
+        board: &Board,
+        covering: &Arc<ProofDag>,
+        exact_ctl: &mut Control,
+        budget_stop_fatal: bool,
+    ) -> Result<Option<Arc<ProofDag>>, StopReason> {
+        let fatal = |e: StopReason| -> bool {
+            budget_stop_fatal || matches!(e, StopReason::Cancelled | StopReason::Deadline)
+        };
+        match check_proof_dag_for_controlled(board, covering, self.attacker_color, exact_ctl) {
+            Ok(true) => Ok(Some(Arc::clone(covering))),
+            Ok(false) => match specialize_proof_dag_for_controlled(
+                board,
+                covering,
+                self.attacker_color,
+                exact_ctl,
+            ) {
+                Ok(Some(spec)) => {
+                    match check_proof_dag_for_controlled(
+                        board,
+                        &spec,
+                        self.attacker_color,
+                        exact_ctl,
+                    ) {
+                        Ok(true) => Ok(Some(Arc::new(spec))),
+                        Ok(false) => Ok(None),
+                        Err(e) if fatal(e) => Err(e),
+                        Err(_) => Ok(None),
+                    }
+                }
+                Ok(None) => Ok(None),
+                Err(e) if fatal(e) => Err(e),
+                Err(_) => Ok(None),
+            },
+            Err(e) if fatal(e) => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Executed visits of a `TtSolver` raw search: `search_node`
+    /// increments `visits` before the `visits > visit_budget` check, so
+    /// a search that aborted on its own visit budget reports one
+    /// rejected over-budget probe; drop it (TT-engine counterpart of
+    /// `sakui::executed_nodes_from_step_control`).
+    fn tt_executed_visits(visits: u64, visit_budget: u64) -> u64 {
+        if visits > visit_budget {
+            visits - 1
+        } else {
+            visits
+        }
+    }
+
+    fn solve_inner_tt(&mut self, board: &Board, mut shared: Option<&mut Control>) -> DfpnResult {
         use crate::tt_dfpn::{verify_disproof_certificate, TtSolver, TtVerifiedVerdict};
 
         let mut engine = TtSolver::new(self.tt_mb);
+        // PR #229 fix5 item 1 (TT raw search): under `solve_controlled`,
+        // cap the raw engine's visit budget to the shared control's
+        // remaining budget so the raw search cannot execute more nodes
+        // than the caller has left; the executed visits are then billed
+        // to `shared` before certification (fix4 contract below,
+        // unchanged). The legacy `solve` (shared = None) keeps the
+        // solver-wide `visit_budget` cap.
+        let raw_budget = match shared.as_deref() {
+            Some(sh) => self
+                .visit_budget
+                .min(sh.remaining_budget().unwrap_or(self.visit_budget)),
+            None => self.visit_budget,
+        };
         engine.configure(
             self.use_dominance,
             self.delayed_interpositions,
-            self.visit_budget,
+            raw_budget,
             self.stop.clone(),
             self.deadline,
         );
@@ -1867,14 +2126,49 @@ impl DfpnSolver {
         // additionally re-verified here before it may become a
         // user-facing `NoMate`. Anything uncertified downgrades to
         // `Unknown`.
-        let stop_arc0 = self.stop.clone();
-        let mut solve_ctl = Control::new(stop_arc0.as_deref(), self.deadline, None);
-        let Ok(vstats) = engine.solve_verified(board, &mut solve_ctl) else {
-            self.aborted = solve_ctl.is_aborted_externally();
-            return DfpnResult::Unknown {
-                visits: 0,
-                nodes: 0,
-            };
+        //
+        // PR #229 fix4: with a shared control (`solve_controlled`), the
+        // raw search's executed nodes are billed to it first, and every
+        // post-search certificate pass -- `certify_raw` (proof-DAG /
+        // disproof-certificate extraction plus verification), the
+        // disproof re-verification, the strict proof re-verification
+        // fallback, and the PPT insert -- runs on the shared control
+        // (fresh unlimited controls in the legacy `solve` path), so
+        // budget exhaustion downgrades the verdict to `Unknown` instead
+        // of the certificate work running unbudgeted.
+        let raw = engine.solve_raw(board);
+        let raw_executed = Self::tt_executed_visits(raw.visits, raw_budget);
+        let vstats = match shared.as_deref_mut() {
+            Some(sh) => {
+                sh.charge_nodes(raw_executed);
+                if sh.check_now().is_err() {
+                    self.aborted = sh.is_aborted_externally();
+                    return DfpnResult::Unknown {
+                        visits: 0,
+                        nodes: 0,
+                    };
+                }
+                let Ok(v) = engine.certify_raw(board, raw, sh) else {
+                    self.aborted = sh.is_aborted_externally();
+                    return DfpnResult::Unknown {
+                        visits: 0,
+                        nodes: 0,
+                    };
+                };
+                v
+            }
+            None => {
+                let stop_arc0 = self.stop.clone();
+                let mut solve_ctl = Control::new(stop_arc0.as_deref(), self.deadline, None);
+                let Ok(v) = engine.certify_raw(board, raw, &mut solve_ctl) else {
+                    self.aborted = solve_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown {
+                        visits: 0,
+                        nodes: 0,
+                    };
+                };
+                v
+            }
         };
         let stats = vstats.raw;
         self.last_timings.tt_hits = stats.tt_hits;
@@ -1897,11 +2191,25 @@ impl DfpnSolver {
         match vstats.verdict {
             TtVerifiedVerdict::NoMate(cert) => {
                 let stop_arc = self.stop.clone();
-                let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+                // Shared control: the re-verification consumes the
+                // caller's remaining budget and is absorbed back at both
+                // exits.
+                let mut post_ctl = match shared.as_deref() {
+                    Some(sh) => sh.sub_budget(u64::MAX),
+                    None => Control::new(stop_arc.as_deref(), self.deadline, None),
+                };
                 match verify_disproof_certificate(board, &cert, &mut post_ctl) {
-                    Ok(true) => DfpnResult::NoMate { visits, nodes },
+                    Ok(true) => {
+                        if let Some(sh) = shared.as_deref_mut() {
+                            sh.absorb_child(&post_ctl);
+                        }
+                        DfpnResult::NoMate { visits, nodes }
+                    }
                     _ => {
                         self.aborted = post_ctl.is_aborted_externally();
+                        if let Some(sh) = shared.as_deref_mut() {
+                            sh.absorb_child(&post_ctl);
+                        }
                         DfpnResult::Unknown { visits, nodes }
                     }
                 }
@@ -1913,7 +2221,13 @@ impl DfpnSolver {
             TtVerifiedVerdict::Mate(dag_arc) => {
                 let t_pv = Instant::now();
                 let stop_arc = self.stop.clone();
-                let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+                // Shared control: the strict re-verification fallback and
+                // the PPT insert consume the caller's remaining budget and
+                // are absorbed back at every exit.
+                let mut post_ctl = match shared.as_deref() {
+                    Some(sh) => sh.sub_budget(u64::MAX),
+                    None => Control::new(stop_arc.as_deref(), self.deadline, None),
+                };
                 let dag = &*dag_arc;
                 let vp = match vstats.verified_proof {
                     Some(vp) => vp,
@@ -1927,18 +2241,27 @@ impl DfpnSolver {
                         _ => {
                             self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
                             self.aborted = post_ctl.is_aborted_externally();
+                            if let Some(sh) = shared.as_deref_mut() {
+                                sh.absorb_child(&post_ctl);
+                            }
                             return DfpnResult::Unknown { visits, nodes };
                         }
                     },
                 };
                 self.last_timings.pv_extract_us = t_pv.elapsed().as_micros() as u64;
                 if !verify_pv(board, &vp.pv) {
+                    if let Some(sh) = shared.as_deref_mut() {
+                        sh.absorb_child(&post_ctl);
+                    }
                     return DfpnResult::Unknown { visits, nodes };
                 }
                 self.last_proven_bound = Some(vp.upper_bound);
                 self.last_timings.proof_dag_nodes = dag.len();
                 self.last_timings.proof_dag_bytes = dag.estimated_bytes();
                 if self.solve_mode == SolveMode::ProofOnly {
+                    if let Some(sh) = shared.as_deref_mut() {
+                        sh.absorb_child(&post_ctl);
+                    }
                     return DfpnResult::Mate {
                         pv: vp.pv,
                         visits,
@@ -1948,12 +2271,39 @@ impl DfpnSolver {
                 }
                 self.last_covering_proof_dag = Some(Arc::clone(&dag_arc));
                 self.last_proof_dag = Some(Arc::clone(&dag_arc));
-                let _ = self.ppt.insert_dag_controlled(
+                // PR #229 fix5 item 2: the PPT registration is the last
+                // shared-funded certificate pass on this exit path, so a
+                // stop during it must gate the verdict. If the
+                // registration was cut short (`Err`), or it completed but
+                // left `post_ctl` stopped (budget exhausted on its final
+                // charge, or a cancellation/deadline that arrived between
+                // the hand-requirement walk's internal checks), this exit
+                // claims no definite value: `ProofDagOnly` downgrades to
+                // `Unknown` and `Full` never enters `refine_mate`. A
+                // registration that completes without a stop keeps the
+                // existing behaviour regardless of its return value.
+                // `ProofOnly` returns before this point, so Stage 7's
+                // path is unchanged.
+                let registered = self.ppt.insert_dag_controlled(
                     board,
                     dag_arc,
                     self.attacker_color,
                     &mut post_ctl,
                 );
+                // PR #229 fix6 item 4: the registration-stop downgrade is a
+                // `solve_controlled` contract. Under the old `solve`
+                // (`shared = None`), keep the base behavior: discard the
+                // registration result and continue the existing path
+                // (ProofDagOnly returns the verified DAG; Full refines).
+                let registration_stopped =
+                    shared.is_some() && (registered.is_err() || post_ctl.check_now().is_err());
+                if let Some(sh) = shared.as_deref_mut() {
+                    sh.absorb_child(&post_ctl);
+                }
+                if registration_stopped {
+                    self.aborted = post_ctl.is_aborted_externally();
+                    return DfpnResult::Unknown { visits, nodes };
+                }
                 if self.solve_mode == SolveMode::ProofDagOnly {
                     return DfpnResult::Mate {
                         pv: vp.pv,
@@ -1985,6 +2335,7 @@ impl DfpnSolver {
                     ProvenBound::Known(vp.upper_bound),
                     visits,
                     nodes,
+                    shared,
                 )
             }
         }
@@ -2065,11 +2416,23 @@ impl DfpnSolver {
         // never degrade a proven mate.
         let final_line = if self.pv_select {
             let t_select = Instant::now();
-            let selected = crate::mudaai::select_nominal_pv(
+            // When no wall-clock deadline is set, bound PV selection by the
+            // solver's `visit_budget` so callers without a deadline do not
+            // silently fall back to `SELECT_NOMINAL_NODE_LIMIT` (500M).
+            // When a deadline is set, let `selection_node_limit` scale with
+            // the remaining time budget (e.g. z045 needs >150M nodes under a
+            // 120s solve even when `visit_budget` is 100M).
+            let select_max_nodes = if self.deadline.is_none() {
+                Some(self.visit_budget)
+            } else {
+                None
+            };
+            let selected = crate::mudaai::select_nominal_pv_with_limit(
                 board,
                 &final_line,
                 self.stop.clone(),
                 self.selection_deadline(),
+                select_max_nodes,
             );
             self.last_timings.mudaai_filter_us = self
                 .last_timings
@@ -2146,15 +2509,45 @@ impl DfpnSolver {
         bound: ProvenBound,
         visits: u64,
         nodes: usize,
+        mut shared: Option<&mut Control>,
     ) -> DfpnResult {
         let stop_arc = self.stop.clone();
-        let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+        // PR #229 fix7 item 1 (P1-1): under `solve_controlled`
+        // (shared = Some) `post_ctl` funds the finish steps as a child
+        // of the shared control, capped at the shared remaining budget
+        // and inheriting the shared stop flag / deadline, so the finish
+        // cannot run unbudgeted before it is charged back. Where a
+        // search stage (seeding, minimization, or the legacy AND/OR
+        // search) consumes the shared budget before the finish,
+        // `post_ctl` is re-derived below from the post-charge
+        // remainder. Under the legacy `solve` (shared = None) it stays
+        // the independent unlimited control.
+        let mut post_ctl = match shared.as_deref() {
+            Some(sh) => sh.sub_budget(u64::MAX),
+            None => Control::new(stop_arc.as_deref(), self.deadline, None),
+        };
         // Minimization runs against a pulled-back deadline so the
         // finish steps keep their reserved share (see
         // `refine_deadline`); `post_ctl` keeps the real deadline
         // because it also funds the finish itself.
         let refine_deadline = self.refine_deadline();
-        if post_ctl.check_now().is_err() {
+        // PR #229 fix6 item 2: under `solve_controlled` (shared = Some)
+        // the Full refinement is billed to the shared control. Each
+        // internal control -- `post_ctl` (finish), `seed_ctl`
+        // (seeding), `min_ctl` (minimization) -- keeps its existing
+        // deadline/budget (the legacy timing semantics are unchanged),
+        // but its actual consumption is charged into `shared`, and the
+        // legacy AND/OR `Solver::solve` nodes are charged after the
+        // fact. A shared control that is exhausted, cancelled, or past
+        // its deadline downgrades the verdict to `Unknown` instead of
+        // an unbudgeted `Mate`. The legacy `solve` (shared = None)
+        // keeps its independent controls, unchanged.
+        if let Some(sh) = shared.as_deref_mut() {
+            if sh.check_now().is_err() {
+                self.aborted = sh.is_aborted_externally();
+                return DfpnResult::Unknown { visits, nodes };
+            }
+        } else if post_ctl.check_now().is_err() {
             // The deadline has already passed, but `pv` is a verified
             // mate line (checked by the caller before refinement):
             // return it unrefined instead of discarding the proof
@@ -2170,15 +2563,63 @@ impl DfpnSolver {
         if let ProvenBound::Known(ub) = bound {
             match self.minimization_policy {
                 MinimizationPolicy::LegacyAndOr => {
-                    let mut andor = crate::solver::Solver::new(self.visit_budget);
+                    // PR #229 fix7 item 1 (P1-1): cap the legacy AND/OR
+                    // node limit at the shared remaining budget. fix8
+                    // item 2 (P1-2): when a shared `Control` is present
+                    // its own stop flag is forwarded into the AND/OR
+                    // search via `Solver::solve_with_stop`, so an
+                    // external cancellation is observed mid-search even
+                    // though the `Control` was built from a different
+                    // `AtomicBool` than the solver's `self.stop`. In the
+                    // no-shared path the solver keeps its own stop flag
+                    // (unchanged legacy behaviour).
+                    let andor_limit = match shared.as_deref() {
+                        Some(sh) => self
+                            .visit_budget
+                            .min(sh.remaining_budget().unwrap_or(u64::MAX)),
+                        None => self.visit_budget,
+                    };
+                    let mut andor = crate::solver::Solver::new(andor_limit);
                     andor.set_exclude_mudaai(false);
-                    andor.set_cancellation(self.stop.clone(), refine_deadline);
+                    let andor_deadline = match shared.as_deref() {
+                        Some(sh) => min_deadline(refine_deadline, sh.deadline()),
+                        None => refine_deadline,
+                    };
+                    let shared_stop = shared.as_deref().and_then(|sh| sh.stop_flag());
+                    if shared.is_some() {
+                        andor.set_cancellation(None, andor_deadline);
+                    } else {
+                        andor.set_cancellation(self.stop.clone(), andor_deadline);
+                    }
                     let t_andor = Instant::now();
-                    let andor_res = andor.solve(board, ub);
+                    let andor_res = match shared.as_deref() {
+                        Some(_) => andor.solve_with_stop(board, ub, shared_stop),
+                        None => andor.solve(board, ub),
+                    };
                     self.last_timings.refine_andor_us = t_andor.elapsed().as_micros() as u64;
+                    // fix6 item 2: the legacy AND/OR solver runs on its
+                    // own node limit, so its executed nodes are charged
+                    // into `shared` after the fact; a shared budget that
+                    // this charge exhausts downgrades to `Unknown`.
+                    let andor_nodes = match &andor_res {
+                        crate::solver::SolveResult::Mate { nodes, .. } => *nodes,
+                        crate::solver::SolveResult::NoMateWithinDepth { nodes } => *nodes,
+                        crate::solver::SolveResult::Unknown { nodes } => *nodes,
+                    };
+                    if let Some(sh) = shared.as_deref_mut() {
+                        sh.charge_nodes(andor_nodes.min(andor_limit));
+                        if sh.check_now().is_err() {
+                            self.aborted = sh.is_aborted_externally();
+                            return DfpnResult::Unknown { visits, nodes };
+                        }
+                        // fix7 item 1: re-derive the finish control from
+                        // the post-AND/OR remainder so the finish cannot
+                        // overrun the shared budget.
+                        post_ctl = sh.sub_budget(u64::MAX);
+                    }
                     match andor_res {
                         crate::solver::SolveResult::Mate { pv: pv2, .. } => {
-                            return self.finish_with_mudaai(
+                            let result = self.finish_with_mudaai(
                                 board,
                                 pv2,
                                 true,
@@ -2186,13 +2627,14 @@ impl DfpnSolver {
                                 nodes,
                                 &mut post_ctl,
                             );
+                            return self.refine_mate_finish(shared, &post_ctl, result);
                         }
                         crate::solver::SolveResult::Unknown { .. }
                             if post_ctl.check_now().is_err() =>
                         {
                             // Refinement ran out of time; the incoming
                             // verified line still stands (Issue #117).
-                            return self.finish_with_mudaai(
+                            let result = self.finish_with_mudaai(
                                 board,
                                 fallback_pv,
                                 false,
@@ -2200,6 +2642,7 @@ impl DfpnSolver {
                                 nodes,
                                 &mut post_ctl,
                             );
+                            return self.refine_mate_finish(shared, &post_ctl, result);
                         }
                         _ => {}
                     }
@@ -2212,10 +2655,43 @@ impl DfpnSolver {
                     let mut seeded_count = 0usize;
                     let mut seed_used = 0u64;
                     if self.disproof_seed_policy == DisproofSeedPolicy::CertifiedAcyclic {
-                        let mut seed_ctl =
-                            Control::new(stop_arc.as_deref(), refine_deadline, Some(seed_budget));
+                        // PR #229 fix7 item 1 (P1-1): under `solve_controlled`
+                        // the seeding control is capped *before execution* at
+                        // the shared remaining budget and inherits the shared
+                        // stop flag / deadline (the latter minimized against
+                        // the pulled-back refine deadline), so seeding cannot
+                        // run unbudgeted before its nodes are charged back.
+                        // The legacy `solve` (shared = None) keeps the
+                        // independent control.
+                        let mut seed_ctl = match shared.as_deref() {
+                            Some(sh) => Control::new(
+                                sh.stop_flag(),
+                                min_deadline(refine_deadline, sh.deadline()),
+                                Some(seed_budget.min(sh.remaining_budget().unwrap_or(u64::MAX))),
+                            ),
+                            None => Control::new(
+                                stop_arc.as_deref(),
+                                refine_deadline,
+                                Some(seed_budget),
+                            ),
+                        };
                         let cert_res = self.certify_acyclic_unbounded_disproofs(&mut seed_ctl);
-                        seed_used = seed_ctl.nodes_used();
+                        seed_used = seed_ctl.executed_nodes();
+                        // fix6 item 2: bill the seeding's actual
+                        // consumption to `shared`; a budget that this
+                        // charge exhausts (or an already stopped shared
+                        // control) downgrades to `Unknown`.
+                        if let Some(sh) = shared.as_deref_mut() {
+                            sh.charge_nodes(seed_used);
+                            if sh.check_now().is_err() {
+                                self.aborted = sh.is_aborted_externally();
+                                return DfpnResult::Unknown { visits, nodes };
+                            }
+                            // fix7 item 1: re-derive the finish control from
+                            // the post-seeding remainder so the finish cannot
+                            // overrun the shared budget on a stale snapshot.
+                            post_ctl = sh.sub_budget(u64::MAX);
+                        }
                         match cert_res {
                             Ok(certified) => {
                                 seeded_count = certified.len();
@@ -2234,7 +2710,7 @@ impl DfpnSolver {
                                 // incoming verified line still stands:
                                 // finish with it instead of discarding
                                 // the proof (Issue #117).
-                                return self.finish_with_mudaai(
+                                let result = self.finish_with_mudaai(
                                     board,
                                     fallback_pv,
                                     false,
@@ -2242,6 +2718,7 @@ impl DfpnSolver {
                                     nodes,
                                     &mut post_ctl,
                                 );
+                                return self.refine_mate_finish(shared, &post_ctl, result);
                             }
                             Err(StopReason::Cancelled | StopReason::Deadline) => {
                                 // Only the pulled-back refine deadline
@@ -2283,11 +2760,26 @@ impl DfpnSolver {
                     // Use a dedicated Control for minimization so a NodeBudget / MemoryBudget
                     // sticky stop inside `seed_ctl` never aborts Phase S minimization, while
                     // accounting for the steps spent by seeding against `visit_budget`.
-                    let mut min_ctl = Control::new(
-                        stop_arc.as_deref(),
-                        refine_deadline,
-                        Some(self.visit_budget.saturating_sub(seed_used)),
-                    );
+                    // PR #229 fix7 item 1 (P1-1): under `solve_controlled`
+                    // the minimization control is capped *before execution*
+                    // at `min(own budget, shared remaining)`, and inherits
+                    // the shared stop flag / deadline. It is built only
+                    // after the seeding consumption was charged into
+                    // `shared`, so the shared remainder it observes is the
+                    // true post-seeding budget (no overrun on a stale
+                    // snapshot). The legacy `solve` keeps its independent
+                    // control.
+                    let min_budget = self.visit_budget.saturating_sub(seed_used);
+                    let mut min_ctl = match shared.as_deref() {
+                        Some(sh) => Control::new(
+                            sh.stop_flag(),
+                            min_deadline(refine_deadline, sh.deadline()),
+                            Some(min_budget.min(sh.remaining_budget().unwrap_or(u64::MAX))),
+                        ),
+                        None => {
+                            Control::new(stop_arc.as_deref(), refine_deadline, Some(min_budget))
+                        }
+                    };
                     let t_min = Instant::now();
                     let initial_proof = self.last_proof_dag.clone();
                     let outcome = minimize_strict_mate_with_bounds(
@@ -2300,6 +2792,23 @@ impl DfpnSolver {
                         &mut min_ctl,
                     );
                     self.last_timings.refine_andor_us = t_min.elapsed().as_micros() as u64;
+                    // fix6 item 2: bill the minimization's actual
+                    // consumption to `shared`; a budget that this charge
+                    // exhausts (or an already stopped shared control)
+                    // downgrades to `Unknown` before any salvage or
+                    // finish can report a definite verdict.
+                    if let Some(sh) = shared.as_deref_mut() {
+                        sh.charge_nodes(min_ctl.executed_nodes());
+                        if sh.check_now().is_err() {
+                            self.aborted = sh.is_aborted_externally();
+                            return DfpnResult::Unknown { visits, nodes };
+                        }
+                        // fix7 item 1 (P1-1): re-derive the finish
+                        // control from the post-minimization remainder so
+                        // the finish cannot overrun the shared budget on
+                        // a stale snapshot taken before minimization.
+                        post_ctl = sh.sub_budget(u64::MAX);
+                    }
                     match outcome {
                         ShortestOutcome::ExactMinimal {
                             strict_plies,
@@ -2327,7 +2836,7 @@ impl DfpnSolver {
                                     self.last_covering_proof_dag = Some(Arc::clone(&proof_dag));
                                 }
                             }
-                            return self.finish_with_mudaai(
+                            let result = self.finish_with_mudaai(
                                 board,
                                 pv2,
                                 true,
@@ -2335,6 +2844,7 @@ impl DfpnSolver {
                                 nodes,
                                 &mut post_ctl,
                             );
+                            return self.refine_mate_finish(shared, &post_ctl, result);
                         }
                         ShortestOutcome::Incomplete {
                             best_plies,
@@ -2357,6 +2867,23 @@ impl DfpnSolver {
                             if matches!(stop_reason, Some(StopReason::Cancelled))
                                 || post_ctl.check_now().is_err()
                             {
+                                // fix6 item 2: under `solve_controlled` the
+                                // shared control has already stopped
+                                // (cancelled, past its deadline, or
+                                // exhausted), so the verified-line salvage
+                                // below would report an unbudgeted `Mate`;
+                                // downgrade to `Unknown` instead, per the
+                                // "exhaustion -> Unknown" contract (which
+                                // takes precedence over the Issue #117
+                                // salvage). The legacy `solve` keeps the
+                                // short-cap salvage, unchanged.
+                                if shared.is_some() {
+                                    return self.refine_mate_finish(
+                                        shared,
+                                        &post_ctl,
+                                        DfpnResult::Unknown { visits, nodes },
+                                    );
+                                }
                                 self.aborted = true;
                                 // Salvage a verified improvement: when the
                                 // bounded loop was cut by the deadline after
@@ -2458,7 +2985,37 @@ impl DfpnSolver {
         // refinement did not complete: fall back to the proven witness
         // line with futile-interposition pairs filtered out, and never
         // claim `pv_minimal: true`.
-        self.finish_with_mudaai(board, fallback_pv, false, visits, nodes, &mut post_ctl)
+        let result =
+            self.finish_with_mudaai(board, fallback_pv, false, visits, nodes, &mut post_ctl);
+        self.refine_mate_finish(shared, &post_ctl, result)
+    }
+
+    /// Finalize a `refine_mate` result under a shared control (PR #229
+    /// fix6 item 2): bill the finish control's actual consumption into
+    /// `shared` and, when the shared control is now exhausted,
+    /// cancelled, or past its deadline, downgrade a definite `Mate` to
+    /// `Unknown` instead of reporting an unbudgeted verdict. Without a
+    /// shared control (`shared = None`) the result is returned
+    /// unchanged, preserving the legacy `solve` and direct-call
+    /// behaviour exactly.
+    fn refine_mate_finish(
+        &mut self,
+        shared: Option<&mut Control>,
+        post_ctl: &Control,
+        result: DfpnResult,
+    ) -> DfpnResult {
+        let Some(sh) = shared else {
+            return result;
+        };
+        sh.charge_nodes(post_ctl.executed_nodes());
+        if sh.check_now().is_err() {
+            self.aborted = sh.is_aborted_externally();
+            return match result {
+                DfpnResult::Mate { visits, nodes, .. } => DfpnResult::Unknown { visits, nodes },
+                other => other,
+            };
+        }
+        result
     }
 
     /// Least-fixed-point acyclic disproof certifier over `self.nodes` (Item 1).
@@ -2620,9 +3177,31 @@ impl DfpnSolver {
     }
 
     fn dfpn(&mut self, idx: usize, thpn: u32, thdn: u32) {
+        // PR #229 fix6 item 1: under a finite shared budget, the df-pn
+        // visits and the estimation searches share the combined
+        // allowance. Check the total *before* incrementing so the
+        // rejected probe is not billed as executed work; the caller
+        // bills `visits` in that case (`budget_aborted_pre`).
+        if let Some(combined) = self.est_pool {
+            if self.visits + self.est_nodes >= combined {
+                self.aborted = true;
+                self.budget_aborted_pre = true;
+                return;
+            }
+        }
         self.visits += 1;
-        if self.visits > self.visit_budget || self.nodes.len() > self.arena_cap {
+        // PR #229 fix6 item 1: distinguish the abort cause so the legacy
+        // accounting can bill the rejected probe only for a visit-budget
+        // stop. An arena-cap stop (or an external stop below) bills the
+        // full `visits` conservatively rather than under-counting.
+        if self.nodes.len() > self.arena_cap {
             self.aborted = true;
+            self.budget_aborted = false;
+            return;
+        }
+        if self.visits > self.visit_budget {
+            self.aborted = true;
+            self.budget_aborted = true;
             return;
         }
         if (self.visits == 1 || self.visits.is_multiple_of(64)) && self.cancelled() {
@@ -2747,6 +3326,32 @@ impl DfpnSolver {
         depth: usize,
         budget: u64,
     ) -> (u32, u32, Option<EstWitness>, bool) {
+        // PR #229 fix6 item 1: during a `solve_controlled` legacy raw
+        // search with a finite shared budget, each estimate call draws
+        // from the *same* combined allowance as df-pn visits. `est_pool`
+        // holds the fixed allowance; the remainder still available to
+        // this estimate is `est_pool - visits - est_nodes`, i.e. the
+        // visits and estimates already executed are subtracted up front
+        // (fix5 only shrank the visit allowance after the fact, so an
+        // estimate could overspend while visits were already consumed).
+        // A drained remainder skips the estimate entirely --
+        // `(1, 1, None, false)` is the same unestimated tuple
+        // `estimate` itself returns on step failure, and df-pn soundness
+        // does not depend on estimation. A non-empty remainder caps the
+        // call to `remainder - 1` so the control's one rejected step
+        // cannot push the draw past the remainder.
+        let budget = match self.est_pool {
+            Some(total) => {
+                let remaining = total
+                    .saturating_sub(self.visits)
+                    .saturating_sub(self.est_nodes);
+                if remaining == 0 {
+                    return (1, 1, None, false);
+                }
+                budget.min(remaining - 1)
+            }
+            None => budget,
+        };
         let stop_arc = self.stop.clone();
         let mut ctl = Control::new(stop_arc.as_deref(), self.deadline, Some(budget));
         let mut path = path;
@@ -2765,6 +3370,13 @@ impl DfpnSolver {
             &mut self.frontier,
         );
         self.est_nodes += ctl.nodes_used();
+        // fix6 item 1: the actual draw is folded into `est_nodes`
+        // (above), which `run_estimate_with` subtracts along with
+        // `visits` when recomputing the remaining allowance. Neither
+        // `est_pool` nor `visit_budget` is shrunk here: leaving
+        // `visit_budget` at the full combined cap is what lets the
+        // legacy accounting above bill a rejected probe only on a true
+        // visit-budget abort.
         if ctl.is_aborted_externally() {
             self.aborted = true;
         }
@@ -3572,11 +4184,21 @@ impl DfpnSolver {
     /// validation verifies path-independent soundness; non-root nodes
     /// still skip `history_dependent` entries. Falls back to the bounded
     /// exhaustive `ProofDag` builder only when direct extraction fails.
-    fn populate_proof_pieces(&mut self) {
-        let pool = self.visit_budget.min(2_000_000);
+    fn populate_proof_pieces(&mut self, mut shared: Option<&mut Control>) {
+        let pool = match shared.as_deref() {
+            Some(sh) => sh
+                .remaining_budget()
+                .unwrap_or(u64::MAX)
+                .min(self.visit_budget.min(2_000_000)),
+            None => self.visit_budget.min(2_000_000),
+        };
         let stop_arc = self.stop.clone();
         let deadline = self.deadline;
-        let mut ctl = Control::new(stop_arc.as_deref(), deadline, Some(pool));
+        let mut ctl = match shared.as_deref() {
+            Some(sh) => sh.sub_budget(pool),
+            None => Control::new(stop_arc.as_deref(), deadline, Some(pool)),
+        };
+        let base_deadline = ctl.deadline();
         let mut walk_ctl = ctl.sub_budget(pool / 2);
         let mut inserted = 0;
 
@@ -3682,16 +4304,23 @@ impl DfpnSolver {
             && ctl.check_now().is_ok()
         {
             if let Ok(ProvenBound::Known(bound)) = self.proven_upper_bound(0, &mut ctl) {
-                let rebuild_deadline = match (deadline, self.root_rebuild_budget.max_ms) {
+                let rebuild_deadline = match (base_deadline, self.root_rebuild_budget.max_ms) {
                     (Some(d), Some(ms)) => Some(d.min(Instant::now() + Duration::from_millis(ms))),
                     (None, Some(ms)) => Some(Instant::now() + Duration::from_millis(ms)),
                     (d, None) => d,
                 };
-                let mut rebuild_ctl = Control::new(
-                    stop_arc.as_deref(),
-                    rebuild_deadline,
-                    Some(self.root_rebuild_budget.max_nodes),
-                );
+                let rebuild_cap = self
+                    .root_rebuild_budget
+                    .max_nodes
+                    .min(ctl.remaining_budget().unwrap_or(u64::MAX));
+                let mut rebuild_ctl = match shared.as_deref() {
+                    Some(_) => ctl.sub_budget_with_deadline(rebuild_cap, rebuild_deadline),
+                    None => Control::new(
+                        stop_arc.as_deref(),
+                        rebuild_deadline,
+                        Some(self.root_rebuild_budget.max_nodes),
+                    ),
+                };
                 let t_reb = Instant::now();
                 let outcome = build_proof_dag_for_with_control(
                     &root_board,
@@ -3710,7 +4339,23 @@ impl DfpnSolver {
                 self.last_timings.pp_root_rebuild_sfen_us = outcome.stats.sfen_key_us;
                 self.last_timings.pp_root_rebuild_stop = outcome.stop_reason;
                 if let Some(dag) = outcome.dag {
-                    let mut verify_ctl = Control::new(stop_arc.as_deref(), deadline, Some(pool));
+                    // P1-1: charge the rebuild's actual consumption into
+                    // `ctl` *before* deriving the verify child, so that
+                    // rebuild + verify are jointly capped by the shared
+                    // remaining budget instead of each phase independently
+                    // reusing the same pre-rebuild remainder (which could
+                    // let their combined execution exceed the shared
+                    // budget). The legacy (`shared == None`) path keeps its
+                    // independent rebuild/verify budgets and absorbs the
+                    // rebuild at the end, unchanged.
+                    if shared.is_some() {
+                        ctl.absorb_child(&rebuild_ctl);
+                    }
+                    let verify_cap = pool.min(ctl.remaining_budget().unwrap_or(u64::MAX));
+                    let mut verify_ctl = match shared.as_deref() {
+                        Some(_) => ctl.sub_budget(verify_cap),
+                        None => Control::new(stop_arc.as_deref(), base_deadline, Some(pool)),
+                    };
                     let t_rver = Instant::now();
                     if matches!(
                         check_proof_dag_for_controlled(
@@ -3733,8 +4378,17 @@ impl DfpnSolver {
                         );
                     }
                     self.last_timings.pp_root_verify_us += t_rver.elapsed().as_micros() as u64;
+                    ctl.absorb_child(&verify_ctl);
+                    if shared.is_none() {
+                        ctl.absorb_child(&rebuild_ctl);
+                    }
+                } else {
+                    ctl.absorb_child(&rebuild_ctl);
                 }
             }
+        }
+        if let Some(sh) = shared.as_mut() {
+            sh.absorb_child(&ctl);
         }
     }
 
@@ -4244,7 +4898,7 @@ mod tests {
         let b = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 b G 1").unwrap();
         let pv = vec![Move::from_usi("G*1b").unwrap()];
         let mut solver = DfpnSolver::new(1_000_000);
-        match solver.refine_mate(&b, pv.clone(), ProvenBound::Unknown, 5, 10) {
+        match solver.refine_mate(&b, pv.clone(), ProvenBound::Unknown, 5, 10, None) {
             DfpnResult::Mate {
                 pv: out_pv,
                 pv_minimal,
@@ -4258,7 +4912,7 @@ mod tests {
             }
             other => panic!("expected Mate with pv_minimal=false, got {other:?}"),
         }
-        match solver.refine_mate(&b, pv, ProvenBound::Known(1), 5, 10) {
+        match solver.refine_mate(&b, pv, ProvenBound::Known(1), 5, 10, None) {
             DfpnResult::Mate { pv_minimal, .. } => {
                 assert!(pv_minimal, "Known bound should allow refinement");
             }
@@ -4663,7 +5317,14 @@ mod tests {
         solver.set_visit_budget(1_000_000);
         solver.set_cancellation(None, Some(Instant::now() - Duration::from_millis(5)));
         let t0 = Instant::now();
-        let res = solver.refine_mate(&board, initial_pv, ProvenBound::Known(initial_ub), 0, 0);
+        let res = solver.refine_mate(
+            &board,
+            initial_pv,
+            ProvenBound::Known(initial_ub),
+            0,
+            0,
+            None,
+        );
         let elapsed = t0.elapsed();
         match res {
             DfpnResult::Mate { pv, pv_minimal, .. } => {
