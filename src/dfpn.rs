@@ -2564,14 +2564,15 @@ impl DfpnSolver {
             match self.minimization_policy {
                 MinimizationPolicy::LegacyAndOr => {
                     // PR #229 fix7 item 1 (P1-1): cap the legacy AND/OR
-                    // node limit at the shared remaining budget and pass
-                    // the shared stop flag / deadline so it cannot run
-                    // unbudgeted before its nodes are charged back. The
-                    // `Solver` API accepts a node limit plus an
-                    // `Arc<AtomicBool>` stop flag / `Instant` deadline;
-                    // the solver's own `self.stop` Arc is reused for the
-                    // stop flag (it is the same flag the shared control
-                    // references when wired via `set_cancellation`).
+                    // node limit at the shared remaining budget. fix8
+                    // item 2 (P1-2): when a shared `Control` is present
+                    // its own stop flag is forwarded into the AND/OR
+                    // search via `Solver::solve_with_stop`, so an
+                    // external cancellation is observed mid-search even
+                    // though the `Control` was built from a different
+                    // `AtomicBool` than the solver's `self.stop`. In the
+                    // no-shared path the solver keeps its own stop flag
+                    // (unchanged legacy behaviour).
                     let andor_limit = match shared.as_deref() {
                         Some(sh) => self
                             .visit_budget
@@ -2584,9 +2585,17 @@ impl DfpnSolver {
                         Some(sh) => min_deadline(refine_deadline, sh.deadline()),
                         None => refine_deadline,
                     };
-                    andor.set_cancellation(self.stop.clone(), andor_deadline);
+                    let shared_stop = shared.as_deref().and_then(|sh| sh.stop_flag());
+                    if shared.is_some() {
+                        andor.set_cancellation(None, andor_deadline);
+                    } else {
+                        andor.set_cancellation(self.stop.clone(), andor_deadline);
+                    }
                     let t_andor = Instant::now();
-                    let andor_res = andor.solve(board, ub);
+                    let andor_res = match shared.as_deref() {
+                        Some(_) => andor.solve_with_stop(board, ub, shared_stop),
+                        None => andor.solve(board, ub),
+                    };
                     self.last_timings.refine_andor_us = t_andor.elapsed().as_micros() as u64;
                     // fix6 item 2: the legacy AND/OR solver runs on its
                     // own node limit, so its executed nodes are charged
