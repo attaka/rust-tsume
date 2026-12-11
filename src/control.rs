@@ -211,6 +211,22 @@ impl<'a> Control<'a> {
         }
     }
 
+    /// Derive a child control capped at `min(remaining_budget, cap)`,
+    /// sharing the same stop flag and memory budget, whose deadline is
+    /// the tighter of this control's deadline and `deadline`.
+    ///
+    /// This keeps a sub-phase's own wall-clock cap effective when the
+    /// enclosing shared control has a looser deadline (e.g. the root
+    /// proof-DAG rebuild's `max_ms` under `solve_controlled`).
+    pub fn sub_budget_with_deadline(&self, cap: u64, deadline: Option<Instant>) -> Control<'a> {
+        let mut child = self.sub_budget(cap);
+        child.deadline = match (self.deadline, deadline) {
+            (Some(parent), Some(own)) => Some(parent.min(own)),
+            (parent, own) => parent.or(own),
+        };
+        child
+    }
+
     /// Charge a finished child control's actual consumption back to
     /// `self` and propagate external/memory stops (not a child's local
     /// `NodeBudget` cap unless `self`'s own budget is now exceeded).
@@ -228,5 +244,57 @@ impl<'a> Control<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn sub_budget_with_deadline_takes_tighter_deadline() {
+        let base = Instant::now();
+        let far = base + Duration::from_secs(600);
+        let near = base + Duration::from_secs(10);
+
+        // Parent looser: the sub-phase deadline wins.
+        let parent = Control::new(None, Some(far), Some(100));
+        let child = parent.sub_budget_with_deadline(50, Some(near));
+        assert_eq!(child.deadline(), Some(near));
+        assert_eq!(child.remaining_budget(), Some(50));
+
+        // Parent tighter: the parent deadline wins.
+        let parent = Control::new(None, Some(near), Some(100));
+        let child = parent.sub_budget_with_deadline(50, Some(far));
+        assert_eq!(child.deadline(), Some(near));
+
+        // Missing deadlines fall back to the present one.
+        let parent = Control::new(None, Some(far), Some(100));
+        assert_eq!(
+            parent.sub_budget_with_deadline(50, None).deadline(),
+            Some(far)
+        );
+        let parent = Control::new(None, None, Some(100));
+        assert_eq!(
+            parent.sub_budget_with_deadline(50, Some(near)).deadline(),
+            Some(near)
+        );
+        assert_eq!(
+            Control::unlimited()
+                .sub_budget_with_deadline(50, None)
+                .deadline(),
+            None
+        );
+    }
+
+    #[test]
+    fn sub_budget_with_deadline_still_shares_stop_and_memory() {
+        let stop = AtomicBool::new(false);
+        let parent = Control::new(Some(&stop), None, Some(10)).with_memory_budget(1_000);
+        let mut child = parent.sub_budget_with_deadline(5, None);
+        assert_eq!(child.remaining_budget(), Some(5));
+        assert!(child.stop_flag().is_some());
+        assert!(child.check_memory(2_000).is_err());
     }
 }

@@ -4314,7 +4314,7 @@ impl DfpnSolver {
                     .max_nodes
                     .min(ctl.remaining_budget().unwrap_or(u64::MAX));
                 let mut rebuild_ctl = match shared.as_deref() {
-                    Some(_) => ctl.sub_budget(rebuild_cap),
+                    Some(_) => ctl.sub_budget_with_deadline(rebuild_cap, rebuild_deadline),
                     None => Control::new(
                         stop_arc.as_deref(),
                         rebuild_deadline,
