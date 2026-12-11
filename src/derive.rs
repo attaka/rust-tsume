@@ -235,25 +235,13 @@ enum NrRefinement {
     Fallback { value: MateValue, pv: Vec<Move> },
 }
 
-/// Refine the covering proof's representative line and `(n, r)` value by
-/// evaluating attacker and defender `(n, r)` choices within `budget`.
-/// Returns [`NrRefinement::Exact`] only when refinement completes and the
-/// reconstructed PV matches `val`; otherwise returns [`NrRefinement::Fallback`].
-fn refine_nr_line(
+fn refine_nr_line_with_ctl(
     board: &Board,
     attacker: Color,
     fallback_val: MateValue,
     fallback_pv: Vec<Move>,
-    budget: u64,
+    ctl: &mut Control,
 ) -> NrRefinement {
-    let nr_budget = budget.min(NR_REFINEMENT_MAX_NODES);
-    if nr_budget == 0 {
-        return NrRefinement::Fallback {
-            value: fallback_val,
-            pv: fallback_pv,
-        };
-    }
-    let mut ctl = Control::new(None, None, Some(nr_budget));
     let mut exact_memo: HashMap<ExactBoardKey, (MateValue, Option<Move>)> = HashMap::new();
     let mut none_memo: HashMap<(ExactBoardKey, usize), ()> = HashMap::new();
     let mut work = board.clone();
@@ -261,7 +249,7 @@ fn refine_nr_line(
         &mut work,
         attacker,
         fallback_val.plies,
-        &mut ctl,
+        ctl,
         &mut exact_memo,
         &mut none_memo,
     ) else {
@@ -293,6 +281,50 @@ fn refine_nr_line(
             value: fallback_val,
             pv: fallback_pv,
         }
+    }
+}
+
+/// Refine the covering proof's representative line and `(n, r)` value by
+/// evaluating attacker and defender `(n, r)` choices within `budget`.
+/// Returns [`NrRefinement::Exact`] only when refinement completes and the
+/// reconstructed PV matches `val`; otherwise returns [`NrRefinement::Fallback`].
+fn refine_nr_line(
+    board: &Board,
+    attacker: Color,
+    fallback_val: MateValue,
+    fallback_pv: Vec<Move>,
+    budget: u64,
+) -> NrRefinement {
+    let nr_budget = budget.min(NR_REFINEMENT_MAX_NODES);
+    if nr_budget == 0 {
+        return NrRefinement::Fallback {
+            value: fallback_val,
+            pv: fallback_pv,
+        };
+    }
+    let mut ctl = Control::new(None, None, Some(nr_budget));
+    refine_nr_line_with_ctl(board, attacker, fallback_val, fallback_pv, &mut ctl)
+}
+
+/// Controlled version of [`refine_nr_line`] that draws from a shared parent
+/// [`Control`] (capped at `NR_REFINEMENT_MAX_NODES`), charges actual node
+/// consumption back to `ctl`, and returns `(value, value_refined, pv)`.
+pub(crate) fn refine_nr_line_controlled(
+    board: &Board,
+    attacker: Color,
+    fallback_val: MateValue,
+    fallback_pv: Vec<Move>,
+    ctl: &mut Control,
+) -> (MateValue, bool, Vec<Move>) {
+    if ctl.check_now().is_err() || ctl.remaining_budget() == Some(0) {
+        return (fallback_val, false, fallback_pv);
+    }
+    let mut sub_ctl = ctl.sub_budget(NR_REFINEMENT_MAX_NODES);
+    let res = refine_nr_line_with_ctl(board, attacker, fallback_val, fallback_pv, &mut sub_ctl);
+    ctl.absorb_child(&sub_ctl);
+    match res {
+        NrRefinement::Exact { value, pv } => (value, true, pv),
+        NrRefinement::Fallback { value, pv } => (value, false, pv),
     }
 }
 

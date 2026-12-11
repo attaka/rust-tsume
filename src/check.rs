@@ -16,6 +16,19 @@ use crate::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome};
 use crate::movegen::is_mated;
 use crate::sakui::{DefenderUniqueness, VariationClassificationReport};
 
+pub use crate::completeness::{
+    verify_completeness, verify_completeness_with_ruleset, CompletedCheck, CompletenessConfig,
+    CompletenessCounterexample, CompletenessProof, CompletenessRefutation, CompletenessResult,
+    CompletenessStats, CompletenessUnknown, CompletenessVerdict, DefenderPendingReason,
+    PendingCheck,
+};
+pub use crate::fast_solve::{
+    solve_fast, solve_fast as solve_assuming_complete, solve_fast_with_config,
+    solve_fast_with_config as solve_assuming_complete_with_config, FastSolveConfig,
+    FastSolveOutcome, FastSolveResult, FastSolveStage, FastSolveStats, FastSolveUnknown,
+    SolveAssumption,
+};
+
 /// Three-valued mate outcome preserved independently of completeness
 /// classification so proven `NoMate` is never conflated with `Unknown`
 /// (resource/budget exhaustion).
