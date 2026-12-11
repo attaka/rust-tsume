@@ -4210,7 +4210,7 @@ mod tests {
             "5rkl1/4g4/6B2/8B/6L2/9/6N2/9/9 b r3g4s3n2l18p 1",
         ];
         let boards: Vec<Board> = SFENS.iter().map(|s| Board::from_sfen(s).unwrap()).collect();
-        let mut seed = |reverse: bool| {
+        let seed = |reverse: bool| {
             let mut bounds = SharedBounds::new(Color::Black, false);
             let mut idx: Vec<usize> = (0..boards.len()).collect();
             if reverse {
