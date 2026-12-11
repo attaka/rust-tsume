@@ -4044,7 +4044,16 @@ pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use
         };
         (pack_hand(atk), pack_hand(def))
     };
-    for (k, e) in &bounds.entries {
+    // Deterministic insertion order, same as the proof seeding below:
+    // HashMap iteration order must not decide which entries win TT
+    // cluster replacement (Codex review P2-2 on the z045 fix).
+    let mut entries: Vec<_> = bounds
+        .entries
+        .iter()
+        .map(|(k, e)| ((k.board_hashes(), *k.hand_black(), *k.hand_white()), k, e))
+        .collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.position_cmp(b.1)));
+    for (_, k, e) in entries {
         if e.disproven_len > MateLen::MINUS_1 {
             let (bh1, bh2) = k.board_hashes();
             let (ha, hd) = split_hands(k);
@@ -4088,7 +4097,14 @@ pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use
         );
     }
     if use_guidance {
-        for (k, ip) in &bounds.proofs {
+        // Deterministic insertion order keeps replacement and move guidance stable.
+        let mut proofs: Vec<_> = bounds
+            .proofs
+            .iter()
+            .map(|(k, ip)| ((k.board_hashes(), *k.hand_black(), *k.hand_white()), k, ip))
+            .collect();
+        proofs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.position_cmp(b.1)));
+        for (_, k, ip) in proofs {
             let plen = MateLen::from_plies(ip.exact_plies);
             if !plen.is_unbounded() {
                 let (bh1, bh2) = k.board_hashes();
@@ -4131,6 +4147,177 @@ mod tests {
         assert_eq!(clamp_cluster_count(64), 64);
         assert_eq!(clamp_cluster_count(65), 128);
         assert_eq!(clamp_cluster_count(100), 128);
+    }
+
+    #[test]
+    fn seed_bounds_into_tt_is_insertion_order_independent() {
+        // Regression (z045 determinism, Codex P2-1/P2-2): seeding must not
+        // depend on the insertion order of `SharedBounds` entries/proofs
+        // (HashMap iteration order differs between maps/processes). Two
+        // bounds populated in opposite orders must produce byte-identical
+        // TT clusters, including cluster-replacement outcomes at the
+        // minimum cluster count.
+        const SFENS: [&str; 50] = [
+            "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+            "9/9/3p2+P2/5l3/4+p1s2/2B1k4/2S3+R2/2p6/9 b RNb4g2s3n3l14p 1",
+            "9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1",
+            "2l6/3RS4/B1nSp4/3k1+p3/9/1s2P4/9/9/9 b RSb4g3n3l15p 1",
+            "9/9/6l2/5p3/3+pp4/4k4/3R5/9/4B4 b RBG3g4s4n3l15p 1",
+            "9/9/1R7/4+r4/2+B2+p3/9/3knN3/5p3/1LP+p2N2 b BG3g4sn3l14p 1",
+            "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+            "9/9/4n4/2l6/+P3+B4/2k1S4/1+b7/9/1+p7 b RGLr3g3s3n2l16p 1",
+            "9/9/4+bSl2/9/4ks3/2+R6/5R3/9/9 b 2SNb4g3n3l18p 1",
+            "9/9/7R1/4ppk2/5gB1b/4P4/6L2/6r2/9 b GN2g4s3n3l15p 1",
+            "9/9/3l5/2+r6/9/1S1Pk+pB+R1/1p4N2/1+B3G+p2/9 b SL3g2s3n2l14p 1",
+            "3+P2+b2/1ppP5/2k6/+P2s5/+p3N4/3pN4/5s3/9/9 b RB2N2Lr4g2s2l11p 1",
+            "1R+b6/4+b4/5l3/+p3S4/2kL3+R1/1L6K/2NS5/9/2L6 b 4g2s3n17p 1",
+            "7pb/5p1k1/5n3/7g1/6PGp/9/9/9/9 b RBGNrg4s2n4l14p 1",
+            "9/9/9/3p5/6P2/2nG2+r2/4k4/2S4B1/5L3 b BGNLr2g3s2n2l16p 1",
+            "9/9/9/9/1S7/1N2P1n2/+pl1ks4/1s7/1P2+B4 b 2RGSb3g2n3l15p 1",
+            "9/9/7n1/9/5+rB1p/8k/8s/5S3/6L2 b BG2N3Lr3g2sn17p 1",
+            "4+R1l2/9/4lk1p+B/6N2/8+P/3+B5/4N4/9/9 b r4g4s2n2l16p 1",
+            "9/2+Rgl+bS2/4k4/3nbL3/4K4/2NrLPN2/9/9/9 b N3g3sl17p 1",
+            "9/7kp/5gs2/9/8N/9/9/9/9 b 2R2B3g3s3n4l17p 1",
+            "9/9/9/6+P2/1R5+bn/6P2/4g1B2/6k2/4PL1Ls b R2Gg3s3n2l15p 1",
+            "5+B3/2kSp4/1p1N1+rP2/9/3+R5/3+p5/9/9/9 b GNb3g3s2n4l14p 1",
+            "8+B/6l2/5p1p1/6k2/9/5PK2/9/6RLL/9 b Nrb4g4s3nl15p 1",
+            "8S/4B1sR1/6ppk/8p/9/7g1/9/9/9 b B2SNr3g3n4l15p 1",
+            "6+bnl/4nB1kp/5P3/7N1/6+p1L/9/9/9/9 b R2Gr2g4sn2l15p 1",
+            "5b+P2/5+B2k/9/9/6P2/7r1/9/9/9 b RGSP3g3s4n4l15p 1",
+            "4lg1+B1/5+P3/3+P2s2/9/5kl2/9/3S3+R1/9/9 b RNb3g2s3n2l16p 1",
+            "5+b3/5+B3/9/Sg7/p2+P5/S1k2r3/3L1G3/3S2+r2/1N1G5 b gs3n3l16p 1",
+            "7r1/9/9/9/8k/9/9/9/7R1 b BG2Pb3g4s4n4l16p 1",
+            "9/9/3+p5/3LkL3/3+p5/3LN+B3/9/9/9 b 2G2N2rb2g4snl16p 1",
+            "9/9/8B/6+R2/5S3/9/6Sp1/2+p3k1N/4P+r1s+p b BL4gs3n3l14p 1",
+            "9/9/5Pl1n/3n3l+R/5Bk2/9/2+p2+b2P/4N2P1/2+p6 b R2GSL2g3snl13p 1",
+            "9/9/9/6S2/6pn1/8+p/5+bk1S/4+Rp3/5+b2G b 2G2Nrg2sn4l15p 1",
+            "9/9/9/4+P4/5S3/1K1k1s+b2/1B2r+R3/2g2g3/4sS3 b 4N4L2g17p 1",
+            "9/9/6p2/3s3n1/6Sn1/4k4/+RB4+p2/2pS5/4G+Bs2 b 2Nr3g4l15p 1",
+            "4n4/9/5R3/3+R+P4/3p1Bp2/5k1+p1/9/1+B+PP5/6N2 b 2L4g4s2n2l12p 1",
+            "2n6/1P7/+P1sn5/S1k6/p8/N2+R5/P8/1+r6B/4b4 b 4L4g2sn14p 1",
+            "9/4nl3/1p5S1/9/2Bk2s2/5P3/9/1BR6/9 b G2Nr3g2sn3l16p 1",
+            "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+            "6knl/4+B4/5S1pp/7+b1/7P1/8N/9/9/9 b SL2r4g2s2n2l15p 1",
+            "9/9/9/9/5R2p/5G1kB/6+b1n/6L+s1/7L1 b 3S2NLr3gnl17p 1",
+            "b1kgp4/p1p6/n4S3/1+R7/N+pS6/1N7/9/9/9 b Br3g2sn4l14p 1",
+            "9/9/6+P2/3S1p1+B1/7S1/3p5/4pk1P1/3R1N3/6rS1 b 2Nb4gsn4l13p 1",
+            "9/5n1+P1/4pP1P1/7kp/5G3/5S2P/2b3N2/9/9 b BN2r3g3sn4l12p 1",
+            "7r1/9/6B1p/5g1Pk/5+R1l1/8l/5P3/8S/9 b B3g3s4n2l15p 1",
+            "9/9/3n5/2+bl+P1p2/1spk1S3/n4N3/2r2+r3/1+B7/P2N5 b 3G2S2Lgl14p 1",
+            "9/4n3s/2r4pg/6P1n/4B+RN1k/6p2/8S/9/9 b Pb3g2sn4l14p 1",
+            "5n1n1/5+B1g1/4lS3/3S2P2/4+pkp1B/2R3+p2/7r1/5N3/9 b GSN2gs3l14p 1",
+            "9/9/5R3/9/8+B/9/4R4/8L/8k b b4g4s4n3l18p 1",
+            "5rkl1/4g4/6B2/8B/6L2/9/6N2/9/9 b r3g4s3n2l18p 1",
+        ];
+        let boards: Vec<Board> = SFENS.iter().map(|s| Board::from_sfen(s).unwrap()).collect();
+        let mut seed = |reverse: bool| {
+            let mut bounds = SharedBounds::new(Color::Black, false);
+            let mut idx: Vec<usize> = (0..boards.len()).collect();
+            if reverse {
+                idx.reverse();
+            }
+            for &i in &idx {
+                bounds.record_disproof(&boards[i], MateLen::from_plies(5));
+                let key = ExactBoardKey::from_board(&boards[i]);
+                bounds.proofs.insert(
+                    key,
+                    IndexedProof {
+                        exact_plies: 5,
+                        dag: std::sync::Arc::new(ProofDag::new()),
+                        proof_id: ProofDag::MATED_ID,
+                        attack_move: None,
+                    },
+                );
+            }
+            let mut tt = BoundedTt::with_clusters(64);
+            seed_bounds_into_tt(&bounds, &mut tt, true);
+            tt
+        };
+        let dump = |tt: &BoundedTt| {
+            tt.clusters
+                .iter()
+                .flat_map(|c| {
+                    c.tags.iter().copied().chain(c.slots.iter().flat_map(|s| {
+                        [
+                            s.key_hi,
+                            u64::from(s.hand_atk),
+                            u64::from(s.hand_def),
+                            u64::from(s.pn),
+                            u64::from(s.dn),
+                            u64::from(s.amount),
+                            u64::from(s.disproven_len),
+                            u64::from(s.proven_len),
+                            u64::from(s.est_rem),
+                            u64::from(s.best_mv),
+                            u64::from(s.meta),
+                        ]
+                    }))
+                })
+                .collect::<Vec<u64>>()
+        };
+        // Several independently built map pairs: HashMap iteration order
+        // is randomized per map, so a single pair could in principle
+        // iterate in the same order by chance.
+        for _ in 0..8 {
+            let tt_a = seed(false);
+            let tt_b = seed(true);
+            assert!(tt_a.stored_entries() > 0);
+            assert_eq!(tt_a.stored_entries(), tt_b.stored_entries());
+            assert_eq!(dump(&tt_a), dump(&tt_b));
+        }
+    }
+
+    #[test]
+    fn position_cmp_gives_permutation_independent_total_order() {
+        // The seeding sort keys must order distinct positions identically
+        // regardless of the order they are presented in.
+        const SFENS: [&str; 4] = [
+            "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+            "9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1",
+            "9/9/6l2/5p3/3+pp4/4k4/3R5/9/4B4 b RBG3g4s4n3l15p 1",
+            "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+        ];
+        let keys: Vec<ExactBoardKey> = SFENS
+            .iter()
+            .map(|s| ExactBoardKey::from_board(&Board::from_sfen(s).unwrap()))
+            .collect();
+        let sort_keys = |mut v: Vec<ExactBoardKey>| {
+            v.sort_unstable_by(|a, b| {
+                (a.board_hashes(), *a.hand_black(), *a.hand_white())
+                    .cmp(&(b.board_hashes(), *b.hand_black(), *b.hand_white()))
+                    .then_with(|| a.position_cmp(b))
+            });
+            v
+        };
+        let mut reversed = keys.clone();
+        reversed.reverse();
+        assert!(sort_keys(keys) == sort_keys(reversed));
+    }
+
+    #[test]
+    fn position_cmp_breaks_ties_between_distinct_positions() {
+        // Direct tie-break check: `position_cmp` must strictly order any
+        // two distinct positions (all squares, then turn) and be
+        // antisymmetric, so the seeding sort never leaves a pair unordered.
+        const SFENS: [&str; 4] = [
+            "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+            "9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1",
+            "9/9/6l2/5p3/3+pp4/4k4/3R5/9/4B4 b RBG3g4s4n3l15p 1",
+            "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+        ];
+        let keys: Vec<ExactBoardKey> = SFENS
+            .iter()
+            .map(|s| ExactBoardKey::from_board(&Board::from_sfen(s).unwrap()))
+            .collect();
+        for a in &keys {
+            assert_eq!(a.position_cmp(a), std::cmp::Ordering::Equal);
+            for b in &keys {
+                if a != b {
+                    assert_ne!(a.position_cmp(b), std::cmp::Ordering::Equal);
+                    assert_eq!(a.position_cmp(b), b.position_cmp(a).reverse());
+                }
+            }
+        }
     }
 
     #[test]
