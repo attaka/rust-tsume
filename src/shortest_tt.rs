@@ -4088,7 +4088,14 @@ pub(super) fn seed_bounds_into_tt(bounds: &SharedBounds, tt: &mut BoundedTt, use
         );
     }
     if use_guidance {
-        for (k, ip) in &bounds.proofs {
+        // Deterministic insertion order keeps replacement and move guidance stable.
+        let mut proofs: Vec<_> = bounds
+            .proofs
+            .iter()
+            .map(|(k, ip)| ((k.board_hashes(), *k.hand_black(), *k.hand_white()), k, ip))
+            .collect();
+        proofs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.position_cmp(b.1)));
+        for (_, k, ip) in proofs {
             let plen = MateLen::from_plies(ip.exact_plies);
             if !plen.is_unbounded() {
                 let (bh1, bh2) = k.board_hashes();
