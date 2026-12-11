@@ -23,6 +23,8 @@ use rust_tsume::sakui::{
     verify_sakui_controlled, AltBudgetPlan, DeciderCascadeConfig, DeciderMode, DefenderUniqueness,
     PlyBudget, ProofBound, SakuiOutcome,
 };
+use rust_tsume::shortest::MinimizationPolicy;
+use rust_tsume::solver::{SolveResult, Solver};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1505,5 +1507,135 @@ fn populate_rebuild_verify_joint_budget() {
         "rebuild+verify exceeded shared budget: used {} > {}",
         ctl.nodes_used(),
         budget
+    );
+}
+
+/// z010 (strict mate in 27 plies): deep enough that the legacy AND/OR
+/// solver's 1024-node cancellation sampling boundary is crossed.
+fn z010_board() -> Board {
+    Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1").unwrap()
+}
+
+/// PR #229 fix8 item 2 (P1-2), direct primitive: `Solver::solve_with_stop`
+/// must be governed by the *caller-supplied* stop flag, not by the
+/// solver's own `self.stop`.
+///
+/// Deterministic pre-set flag / node-boundary form: `self.stop` is `None`
+/// (set explicitly), so the only thing that can abort the search is the
+/// borrowed flag passed to `solve_with_stop`. A set flag must surface as
+/// `Unknown` (never a false verdict) once the 1024-node sampling boundary
+/// is reached, while an unset flag on a fresh search yields the mate.
+#[test]
+fn solver_solve_with_stop_honors_explicit_foreign_flag() {
+    let board = z010_board();
+
+    // Set external flag, solver's own stop explicitly cleared: only the
+    // borrowed flag can cancel this search.
+    let mut cancelled = Solver::new(5_000_000);
+    cancelled.set_exclude_mudaai(false);
+    cancelled.set_cancellation(None, None);
+    let external_stop = AtomicBool::new(true);
+    match cancelled.solve_with_stop(&board, 27, Some(&external_stop)) {
+        SolveResult::Unknown { .. } => {}
+        other => panic!(
+            "a set borrowed stop flag must cancel the AND/OR search to Unknown, got {other:?}"
+        ),
+    }
+
+    // Control: the same configuration with an unset borrowed flag finds
+    // the mate, so the Unknown above is caused by the flag alone.
+    let mut reference = Solver::new(5_000_000);
+    reference.set_exclude_mudaai(false);
+    reference.set_cancellation(None, None);
+    let external_stop = AtomicBool::new(false);
+    match reference.solve_with_stop(&board, 27, Some(&external_stop)) {
+        SolveResult::Mate { .. } => {}
+        other => panic!("unset borrowed stop flag must still find the mate, got {other:?}"),
+    }
+}
+
+/// PR #229 fix8 item 2 (P1-2), LegacyAndOr refine path: when a **shared**
+/// `Control` drives the `DfpnSolver`, the legacy AND/OR refinement must be
+/// governed by the shared control's stop flag, and must **not** substitute
+/// the solver's own (unrelated) `self.stop` for it.
+///
+/// Deterministic differential (fails at b462164, passes with the fix):
+/// warm the root ProofPieces cache, then set the solver's own stop flag to
+/// a *set* foreign flag (distinct from the shared control's flag) and give
+/// the shared control a different, *unset* flag. The shared-driven refine
+/// must complete and report the minimal line; pre-fix the AND/OR search was
+/// handed `self.stop` and aborted at its first 1024-node sample, leaving
+/// the unrefined fallback (`pv_minimal == false`).
+#[test]
+fn legacy_andor_refine_observes_shared_stop_not_solver_stop() {
+    let board = z010_board();
+
+    // Warm the root ProofPieces cache with a ProofDagOnly solve so the
+    // shared solve below takes the root cache-hit refine path.
+    let mut solver = DfpnSolver::new(20_000_000);
+    solver.set_use_tt_engine(false);
+    solver.set_tt_mb(4);
+    solver.set_solve_mode(SolveMode::ProofDagOnly);
+    assert!(
+        matches!(solver.solve(&board), DfpnResult::Mate { .. }),
+        "warm-up ProofDagOnly solve must prove z010"
+    );
+    assert!(
+        solver.proof_pieces_len() > 0,
+        "warm-up solve must register the proof for the cache hit"
+    );
+
+    solver.set_solve_mode(SolveMode::Full);
+    solver.set_minimization_policy(MinimizationPolicy::LegacyAndOr);
+    // The solver's own stop flag is set but unrelated to this shared run.
+    let solver_stop = Arc::new(AtomicBool::new(true));
+    solver.set_cancellation(Some(Arc::clone(&solver_stop)), None);
+
+    // The governing shared flag is a different, unset flag.
+    let shared_stop = AtomicBool::new(false);
+    let mut shared = Control::new(Some(&shared_stop), None, Some(50_000_000));
+    match solver.solve_controlled(&board, &mut shared) {
+        DfpnResult::Mate { pv_minimal, .. } => assert!(
+            pv_minimal,
+            "shared-driven LegacyAndOr refine must complete under the unset shared flag \
+             (pre-fix the set solver self.stop aborted the AND/OR search and left pv_minimal=false)"
+        ),
+        other => panic!(
+            "shared-driven LegacyAndOr refine must return a Mate under the unset shared flag, \
+             got {other:?}"
+        ),
+    }
+}
+
+/// PR #229 fix8 item 2 (P1-2), boundary guard: a shared control whose stop
+/// flag is already set must downgrade the solve to `Unknown` before any
+/// unbudgeted refinement, even though the solver's own `self.stop` is
+/// cleared. This pins the shared flag as the governing cancellation source
+/// at the refine entry (the mid-search forwarding is covered by
+/// `solver_solve_with_stop_honors_explicit_foreign_flag` and the
+/// LegacyAndOr replacement test above).
+#[test]
+fn controlled_refine_downgrades_on_preset_shared_stop() {
+    let board = z010_board();
+
+    let mut solver = DfpnSolver::new(20_000_000);
+    solver.set_use_tt_engine(false);
+    solver.set_tt_mb(4);
+    solver.set_solve_mode(SolveMode::ProofDagOnly);
+    assert!(matches!(solver.solve(&board), DfpnResult::Mate { .. }));
+    assert!(solver.proof_pieces_len() > 0);
+
+    solver.set_solve_mode(SolveMode::Full);
+    solver.set_minimization_policy(MinimizationPolicy::LegacyAndOr);
+    solver.set_cancellation(None, None);
+
+    let shared_stop = AtomicBool::new(true);
+    let mut shared = Control::new(Some(&shared_stop), None, Some(50_000_000));
+    assert!(
+        matches!(
+            solver.solve_controlled(&board, &mut shared),
+            DfpnResult::Unknown { .. }
+        ),
+        "a pre-set shared stop flag must downgrade the controlled solve to Unknown"
     );
 }
