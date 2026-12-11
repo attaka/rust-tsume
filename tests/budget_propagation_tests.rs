@@ -7,7 +7,7 @@ use rust_tsume::check::{
     check_composition_with_control, check_composition_with_control_and_usage, Completeness,
     MateStatus,
 };
-use rust_tsume::control::Control;
+use rust_tsume::control::{Control, StopReason};
 use rust_tsume::convention::{CertificationStatus, ClaimKind, ConventionRuleset, UniquenessPolicy};
 use rust_tsume::derive::{
     check_yozume_on_line_controlled_with_usage, derive_sakui_controlled,
@@ -1507,6 +1507,62 @@ fn populate_rebuild_verify_joint_budget() {
         "rebuild+verify exceeded shared budget: used {} > {}",
         ctl.nodes_used(),
         budget
+    );
+}
+
+/// PR #229 fix8 item 3 (P2-1): a rebuild-specific `root_rebuild_budget
+/// .max_ms` must remain effective when the enclosing shared `Control`
+/// has a much looser deadline. Before the fix the shared deadline was
+/// inherited verbatim by the rebuild child control, so the rebuild ran
+/// to completion (z076: 15,573 nodes / ~136 ms) and consumed time that
+/// later stages should have kept.
+#[test]
+fn populate_rebuild_honors_rebuild_deadline_under_longer_shared_deadline() {
+    let board = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+    let mut solver = DfpnSolver::new(2_000_000);
+    solver.set_tt_mb(4);
+    solver.set_use_tt_engine(false);
+    solver.set_keep_proofs(false);
+    solver.set_solve_mode(SolveMode::Full);
+    solver.set_root_rebuild_budget(RootRebuildBudget {
+        max_nodes: 500_000,
+        max_ms: Some(1),
+    });
+    let mut ctl = Control::new(
+        None,
+        Some(Instant::now() + Duration::from_secs(60)),
+        Some(10_000_000),
+    );
+    let res = solver.solve_controlled(&board, &mut ctl);
+    let timings = solver.last_timings();
+    assert!(
+        !timings.pp_root_extracted_direct,
+        "z076 rebuild fallback must be the code path under test"
+    );
+    assert!(
+        timings.pp_root_rebuild_nodes > 0,
+        "rebuild fallback must actually run"
+    );
+    assert_eq!(
+        timings.pp_root_rebuild_stop,
+        Some(StopReason::Deadline),
+        "rebuild must stop at its own 1 ms deadline, not the 60 s shared one \
+         (nodes={}, rebuilt={})",
+        timings.pp_root_rebuild_nodes,
+        timings.pp_root_rebuilt
+    );
+    assert!(
+        !timings.pp_root_rebuilt,
+        "an interrupted rebuild must not report a rebuilt root proof"
+    );
+    assert_eq!(
+        ctl.stop_reason(),
+        Some(StopReason::Deadline),
+        "the rebuild deadline must propagate into the shared control"
+    );
+    assert!(
+        matches!(res, DfpnResult::Unknown { .. }),
+        "a deadline-interrupted rebuild must downgrade to Unknown, got {res:?}"
     );
 }
 
