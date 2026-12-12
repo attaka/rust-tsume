@@ -2,7 +2,7 @@ use rust_tsume::board::Board;
 use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
 
 const USAGE: &str = "\
-usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--analysis-json] [--work-id ID] [--cf OP] [--sakui \"<USI moves>\"] [--alt-budget N] [--alt-budget-ply PLY:N] [--decider-mode MODE] [--max-plies N] [--node-limit N]
+usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--analysis-json] [--analysis-mode rigorous|fast] [--fast-exact-policy skip|cap:<leaves>] [--stop-on-first-defect] [--work-id ID] [--cf OP] [--sakui \"<USI moves>\"] [--alt-budget N] [--alt-budget-ply PLY:N] [--decider-mode MODE] [--max-plies N] [--node-limit N]
        rust-tsume --kif-to-usi <KIF file>
        rust-tsume [usi|--usi]";
 
@@ -172,6 +172,9 @@ fn main() {
     let mut explain = false;
     let mut analyze = false;
     let mut analysis_json = false;
+    let mut requested_analysis_mode: Option<rust_tsume::analysis_mode::AnalysisMode> = None;
+    let mut fast_exact_policy_arg: Option<rust_tsume::analysis_mode::FastExactBranchPolicy> = None;
+    let mut stop_on_first_defect = false;
     let mut work_id: Option<String> = None;
     let mut cf_ops: Vec<rust_tsume::counterfactual::CfOp> = Vec::new();
     let mut check = false;
@@ -207,6 +210,39 @@ fn main() {
             }
             "--analysis-json" => {
                 analysis_json = true;
+                i += 1;
+            }
+            "--analysis-mode" => {
+                let raw = take_value(&args, &mut i, "--analysis-mode");
+                let parsed = rust_tsume::analysis_mode::AnalysisMode::parse_mode(raw)
+                    .unwrap_or_else(|| {
+                        die(&format!(
+                            "invalid --analysis-mode: {raw} (expected rigorous|fast)"
+                        ))
+                    });
+                requested_analysis_mode = Some(parsed);
+            }
+            "--fast-exact-policy" => {
+                let raw = take_value(&args, &mut i, "--fast-exact-policy");
+                let policy = if raw == "skip" {
+                    rust_tsume::analysis_mode::FastExactBranchPolicy::Skip
+                } else if let Some(rest) = raw.strip_prefix("cap:") {
+                    let max_leaves: u64 = rest.parse().unwrap_or_else(|_| {
+                        die(&format!("invalid --fast-exact-policy leaf count: {raw}"))
+                    });
+                    rust_tsume::analysis_mode::FastExactBranchPolicy::Cap {
+                        max_leaves,
+                        max_nodes: max_leaves.saturating_mul(10),
+                    }
+                } else {
+                    die(&format!(
+                        "invalid --fast-exact-policy: {raw} (expected skip|cap:<leaves>)"
+                    ));
+                };
+                fast_exact_policy_arg = Some(policy);
+            }
+            "--stop-on-first-defect" => {
+                stop_on_first_defect = true;
                 i += 1;
             }
             "--work-id" => {
@@ -283,6 +319,18 @@ fn main() {
     }
     if analysis_mode && (analyze || check || use_dfpn || proof_only || explain) {
         die("--analysis-json and --cf cannot be combined with --analyze, --check, --dfpn, --proof-only, or --explain");
+    }
+    if (requested_analysis_mode.is_some()
+        || fast_exact_policy_arg.is_some()
+        || stop_on_first_defect)
+        && !analysis_mode
+    {
+        die("--analysis-mode, --fast-exact-policy, and --stop-on-first-defect require --analysis-json or --cf");
+    }
+    if (fast_exact_policy_arg.is_some() || stop_on_first_defect)
+        && requested_analysis_mode != Some(rust_tsume::analysis_mode::AnalysisMode::Fast)
+    {
+        die("--fast-exact-policy and --stop-on-first-defect require --analysis-mode fast");
     }
     if (alt_budget.is_some() || !alt_budget_ply.is_empty()) && sakui_line.is_none() {
         die("--alt-budget and --alt-budget-ply require --sakui");
@@ -395,7 +443,13 @@ fn main() {
             }
         }
         if analysis_mode {
-            use rust_tsume::analysis_gen::{generate_record, GenConfig};
+            use rust_tsume::analysis_gen::{
+                analyze_composed_line_fast, analyze_composed_line_rigorous,
+            };
+            use rust_tsume::analysis_mode::{
+                AnalysisMode, FastAnalysisConfig, FastExactBranchPolicy, RigorousAnalysisConfig,
+            };
+            use rust_tsume::convention::ConventionRuleset;
             use rust_tsume::counterfactual::evaluate_counterfactual;
             use rust_tsume::sakui::{AltBudgetPlan, PlyBudget};
 
@@ -426,18 +480,42 @@ fn main() {
                 ));
             }
             let wid = work_id.as_deref().unwrap_or("cli");
-            let (mut record, _details) =
-                generate_record(&board, &line, wid, &plan, &GenConfig::default());
+            // D1: default existing CLI to `rigorous` when omitted, never `fast`.
+            let (effective_mode, explicit) = match requested_analysis_mode {
+                Some(m) => (m, true),
+                None => (AnalysisMode::Rigorous, false),
+            };
+            eprintln!(
+                "[req008] analysis_mode={} ({})",
+                effective_mode.as_str(),
+                if explicit { "explicit" } else { "default" }
+            );
+            let ruleset = ConventionRuleset::DEFAULT;
+            let mut run = match effective_mode {
+                AnalysisMode::Rigorous => {
+                    let mut cfg = RigorousAnalysisConfig::recommended();
+                    cfg.alt_plan = plan.clone();
+                    analyze_composed_line_rigorous(&board, &line, wid, &ruleset, &cfg, None)
+                }
+                AnalysisMode::Fast => {
+                    let mut cfg = FastAnalysisConfig::recommended();
+                    cfg.alt_plan = plan.clone();
+                    cfg.exact_branch_policy =
+                        fast_exact_policy_arg.unwrap_or(FastExactBranchPolicy::Skip);
+                    cfg.stop_on_first_defect = stop_on_first_defect;
+                    analyze_composed_line_fast(&board, &line, wid, &ruleset, &cfg, None, None)
+                }
+            };
             for op in &cf_ops {
-                record
+                run.record
                     .counterfactuals
                     .push(evaluate_counterfactual(&board, &line, op, &plan));
             }
-            if let Err(e) = record.validate() {
+            if let Err(e) = run.record.validate() {
                 eprintln!("analysis record validation error: {e}");
                 std::process::exit(1);
             }
-            print!("{}", record.to_json());
+            print!("{}", run.record.to_json());
             return;
         }
         if alt_budget.is_some() || !alt_budget_ply.is_empty() {
