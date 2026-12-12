@@ -1,5 +1,5 @@
 use rust_tsume::board::Board;
-use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
+use rust_tsume::solver::{verify_pv, SolveResult, Solver};
 
 const USAGE: &str = "\
 usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--analysis-json] [--work-id ID] [--cf OP] [--sakui \"<USI moves>\"] [--alt-budget N] [--alt-budget-ply PLY:N] [--decider-mode MODE] [--max-plies N] [--node-limit N]
@@ -166,6 +166,7 @@ fn main() {
     }
     let sfen = &args[1];
     let mut max_plies: usize = 9;
+    let mut max_plies_explicit = false;
     let mut node_limit: u64 = 2_000_000;
     let mut use_dfpn = false;
     let mut proof_only = false;
@@ -255,6 +256,7 @@ fn main() {
             }
             "--max-plies" => {
                 max_plies = parse_value(&args, &mut i, "--max-plies");
+                max_plies_explicit = true;
             }
             "--node-limit" => {
                 node_limit = parse_value(&args, &mut i, "--node-limit");
@@ -616,33 +618,66 @@ fn main() {
         }
         return;
     }
-    let mut solver = Solver::new(node_limit);
-    match solver.solve(&board, max_plies) {
-        SolveResult::Mate { plies, pv, nodes } => {
-            let usi: Vec<String> = pv.iter().map(|m| m.to_usi()).collect();
-            let verified = verify_pv_excl(&board, &pv);
-            println!(
-                "mate in {} plies (modulo count, futile pairs excluded; nominal value not certified): {} (nodes={}, pv_verified={})",
-                plies,
-                usi.join(" "),
-                nodes,
-                verified
-            );
-            let (filtered, removed) = rust_tsume::mudaai::filter_pv(&board, &pv);
-            if removed > 0 {
-                let usi_f: Vec<String> = filtered.iter().map(|m| m.to_usi()).collect();
+    if max_plies_explicit {
+        // Issue #245: only the *default* ordinary-solve path moves to the
+        // basic df-pn model. An explicit `--max-plies N` keeps the legacy
+        // depth-bounded AND/OR semantics (bounded search, never `NoMate`).
+        let mut solver = Solver::new(node_limit);
+        match solver.solve(&board, max_plies) {
+            SolveResult::Mate { plies, pv, nodes } => {
+                let usi: Vec<String> = pv.iter().map(|m| m.to_usi()).collect();
+                let verified = rust_tsume::solver::verify_pv_excl(&board, &pv);
                 println!(
-                    "without mudaai ({} pair(s) removed): {} plies (modulo line length; nominal value not certified): {}",
-                    removed,
-                    filtered.len(),
-                    usi_f.join(" ")
+                    "mate in {} plies (modulo count, futile pairs excluded; nominal value not certified): {} (nodes={}, pv_verified={})",
+                    plies,
+                    usi.join(" "),
+                    nodes,
+                    verified
                 );
+                let (filtered, removed) = rust_tsume::mudaai::filter_pv(&board, &pv);
+                if removed > 0 {
+                    let usi_f: Vec<String> = filtered.iter().map(|m| m.to_usi()).collect();
+                    println!(
+                        "without mudaai ({} pair(s) removed): {} plies (modulo line length; nominal value not certified): {}",
+                        removed,
+                        filtered.len(),
+                        usi_f.join(" ")
+                    );
+                }
+            }
+            SolveResult::NoMateWithinDepth { nodes } => {
+                println!("no mate within {} plies (nodes={})", max_plies, nodes);
+            }
+            SolveResult::Unknown { nodes } => {
+                println!("unknown (node limit reached, nodes={})", nodes);
             }
         }
-        SolveResult::NoMateWithinDepth { nodes } => {
-            println!("no mate within {} plies (nodes={})", max_plies, nodes);
+        return;
+    }
+    // Default ordinary solve (Issue #245 item 1): basic model — every move
+    // counts one ply and futile pairs are *not* excluded. The line is the
+    // `(n, r)` representative of the verified df-pn covering proof.
+    use rust_tsume::derive::{derive_basic_nr, BasicNrOutcome};
+    match derive_basic_nr(&board, node_limit, node_limit) {
+        BasicNrOutcome::Mate(line) => {
+            let usi: Vec<String> = line.pv.iter().map(|m| m.to_usi()).collect();
+            let verified = verify_pv(&board, &line.pv);
+            println!(
+                "mate in {} plies (basic model, futile pairs not excluded; no_surplus={}): {} (nodes={}, visits={}, pv_verified={}, value_refined={}, proof_dag_nodes={})",
+                line.plies,
+                line.value.no_surplus,
+                usi.join(" "),
+                line.nodes,
+                line.visits,
+                verified,
+                line.value_refined,
+                line.proof_dag_nodes
+            );
         }
-        SolveResult::Unknown { nodes } => {
+        BasicNrOutcome::NoMate { nodes } => {
+            println!("no mate (nodes={})", nodes);
+        }
+        BasicNrOutcome::Unknown { nodes } => {
             println!("unknown (node limit reached, nodes={})", nodes);
         }
     }

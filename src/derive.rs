@@ -11,7 +11,7 @@
 
 use crate::board::{Board, Move};
 use crate::control::{Control, StopReason};
-use crate::dfpn::{DfpnResult, DfpnSolver};
+use crate::dfpn::{DfpnResult, DfpnSolver, SolveMode};
 use crate::movegen::{checking_moves, evasion_moves, in_check, is_mated, legal_moves};
 use crate::mudaai;
 use crate::piece::Color;
@@ -385,6 +385,78 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 report,
                 analysis,
                 variation_classification,
+            })
+        }
+    }
+}
+
+/// Basic-model (`#222` §2) representative of a forced mate: the exact
+/// `(n, r)` value and line of the df-pn covering proof, with **no**
+/// futile-interposition (mudaai) filtering (Issue #245 item 1).
+///
+/// This is the default ordinary-solve line: all moves count one ply and
+/// removal of futile interposition pairs is left to callers that opt in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasicNrLine {
+    /// Forced-mate ply count `n` of the representative line.
+    pub plies: usize,
+    /// Representative line under `#222` §2 (attacker minimizes,
+    /// defender maximizes `(plies, no_surplus)`).
+    pub pv: Vec<Move>,
+    /// Exact `(n, r)` value when `value_refined`, otherwise the
+    /// covering-proof fallback value.
+    pub value: MateValue,
+    /// True iff bounded `(n, r)` refinement completed and the line was
+    /// reconstructed from the exact minimax.
+    pub value_refined: bool,
+    /// Proven forced-mate upper bound (min with the line length, as in
+    /// [`SakuiDerivation::bound`]).
+    pub bound: usize,
+    pub proof_dag_nodes: usize,
+    pub visits: u64,
+    pub nodes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BasicNrOutcome {
+    Mate(BasicNrLine),
+    NoMate { nodes: usize },
+    Unknown { nodes: usize },
+}
+
+/// Derive the basic-model `(n, r)` representative of `board` by reusing the
+/// existing df-pn `ProofDagOnly` covering DAG, [`verify_proof_dag_covering`],
+/// and [`refine_nr_line`]. No new `(n, r)` algorithm is introduced.
+pub fn derive_basic_nr(board: &Board, node_limit: u64, nr_budget: u64) -> BasicNrOutcome {
+    let attacker = board.turn;
+    let mut solver = DfpnSolver::new(node_limit);
+    solver.set_solve_mode(SolveMode::ProofDagOnly);
+    match solver.solve(board) {
+        DfpnResult::NoMate { nodes, .. } => BasicNrOutcome::NoMate { nodes },
+        DfpnResult::Unknown { nodes, .. } => BasicNrOutcome::Unknown { nodes },
+        DfpnResult::Mate { visits, nodes, .. } => {
+            let Some(dag) = solver.last_covering_proof_dag() else {
+                return BasicNrOutcome::Unknown { nodes };
+            };
+            let mut ctl = Control::unlimited();
+            let Ok(Some(vp)) = verify_proof_dag_covering(board, dag, attacker, &mut ctl) else {
+                return BasicNrOutcome::Unknown { nodes };
+            };
+            let proof_dag_nodes = dag.len();
+            let (value, value_refined, pv) =
+                match refine_nr_line(board, attacker, vp.value, vp.pv, nr_budget) {
+                    NrRefinement::Exact { value, pv } => (value, true, pv),
+                    NrRefinement::Fallback { value, pv } => (value, false, pv),
+                };
+            BasicNrOutcome::Mate(BasicNrLine {
+                plies: value.plies,
+                pv,
+                value,
+                value_refined,
+                bound: vp.upper_bound.min(value.plies),
+                proof_dag_nodes,
+                visits,
+                nodes,
             })
         }
     }
