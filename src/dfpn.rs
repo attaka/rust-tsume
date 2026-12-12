@@ -2601,13 +2601,24 @@ impl DfpnSolver {
                     // own node limit, so its executed nodes are charged
                     // into `shared` after the fact; a shared budget that
                     // this charge exhausts downgrades to `Unknown`.
+                    //
+                    // PR #229 fix9 item 1 (P1): `andor_res.nodes` is now
+                    // the *sum* of the initial table-enabled pass and
+                    // (when the PV verification failed) the
+                    // table-disabled re-search, which itself ran within
+                    // the remaining `andor_limit`. Charge the actual sum
+                    // in full, without `min(andor_limit)` clipping, so
+                    // a shared budget genuinely exceeded by the two
+                    // passes surfaces as `NodeBudget` here and falls
+                    // through to `Unknown` below instead of being
+                    // silently under-billed.
                     let andor_nodes = match &andor_res {
                         crate::solver::SolveResult::Mate { nodes, .. } => *nodes,
                         crate::solver::SolveResult::NoMateWithinDepth { nodes } => *nodes,
                         crate::solver::SolveResult::Unknown { nodes } => *nodes,
                     };
                     if let Some(sh) = shared.as_deref_mut() {
-                        sh.charge_nodes(andor_nodes.min(andor_limit));
+                        sh.charge_nodes(andor_nodes);
                         if sh.check_now().is_err() {
                             self.aborted = sh.is_aborted_externally();
                             return DfpnResult::Unknown { visits, nodes };

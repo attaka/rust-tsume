@@ -23,6 +23,22 @@ pub enum SolveResult {
     },
 }
 
+/// Diagnostic counters for the PV-verification safety-net re-search
+/// (PR #229 fix9 item 1). The safety net re-runs a failed-PV search once
+/// with the transposition table disabled; these counters let tests (and
+/// diagnostics) observe that a re-search ran and how the two passes
+/// split the node budget. All fields stay zero unless a re-search is
+/// actually triggered, so they carry no production cost or behaviour.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RetryTelemetry {
+    /// How many times the safety-net re-search was triggered.
+    pub retries: usize,
+    /// Nodes consumed by the most recent first (table-enabled) pass.
+    pub first_pass_nodes: u64,
+    /// Nodes consumed by the most recent re-search (table-disabled) pass.
+    pub retry_pass_nodes: u64,
+}
+
 /// Pack a move into a u32 for memo keys.
 fn move_pack(m: &Move) -> u32 {
     let from = m.from.map(|s| s as u32).unwrap_or(81);
@@ -151,6 +167,14 @@ pub struct Solver {
     /// like `aborted`.
     undecided_events: u64,
     use_tt: bool,
+    /// Test seam (default off): force the PV-verification safety net to
+    /// treat the first search's PV as unverified, exercising the
+    /// table-disabled re-search deterministically. This simulates a
+    /// transposition-table defect and has no effect when `false` (the
+    /// only value production code ever sets).
+    force_safety_net_retry: bool,
+    /// Re-search diagnostics (PR #229 fix9 item 1). See [`RetryTelemetry`].
+    retry_telemetry: RetryTelemetry,
 }
 
 impl Solver {
@@ -172,6 +196,8 @@ impl Solver {
             rep_events: 0,
             undecided_events: 0,
             use_tt: true,
+            force_safety_net_retry: false,
+            retry_telemetry: RetryTelemetry::default(),
         }
     }
 
@@ -230,6 +256,21 @@ impl Solver {
 
     pub fn exclude_mudaai(&self) -> bool {
         self.exclude_mudaai
+    }
+
+    /// Re-search diagnostics from the PV-verification safety net
+    /// (PR #229 fix9 item 1). See [`RetryTelemetry`]; all fields are
+    /// zero unless a re-search actually ran.
+    pub fn retry_telemetry(&self) -> RetryTelemetry {
+        self.retry_telemetry
+    }
+
+    /// test-only: force the PV-verification safety net to treat the
+    /// first search's PV as unverified, so the table-disabled re-search
+    /// runs deterministically. Production code never sets this, and it
+    /// has no effect on a search that did not return `Mate`.
+    pub fn set_force_safety_net_retry(&mut self, force: bool) {
+        self.force_safety_net_retry = force;
     }
 
     /// Cooperative cancellation for the USI loop: when `stop` becomes
@@ -433,37 +474,68 @@ impl Solver {
         // Safety net: a returned PV is verified independently; if a
         // transposition-table defect ever produced a bad line, redo
         // the search once with the table disabled (preserving `use_tt`).
+        //
+        // PR #229 fix9 item 1: the re-search must not get a fresh full
+        // `node_limit` on top of the first pass. The first pass's
+        // consumption is held and the re-search runs within the
+        // remaining budget (`node_limit - first.nodes`), and every exit
+        // reports the *sum* of the two passes so callers (dfpn refining
+        // with a shared Control) charge the whole work, never just the
+        // re-search.
         if let SolveResult::Mate { pv, nodes, .. } = &result {
-            let ok = if self.exclude_mudaai {
-                verify_pv_excl(board, pv)
-            } else {
-                verify_pv(board, pv)
-            };
+            let ok = !self.force_safety_net_retry
+                && if self.exclude_mudaai {
+                    verify_pv_excl(board, pv)
+                } else {
+                    verify_pv(board, pv)
+                };
             if !ok {
                 if !self.use_tt {
                     return SolveResult::Unknown { nodes: *nodes };
                 }
+                let first_nodes = *nodes;
+                let retry_limit = self.node_limit.saturating_sub(first_nodes);
+                self.retry_telemetry.retries += 1;
+                self.retry_telemetry.first_pass_nodes = first_nodes;
+                let prev_limit = self.node_limit;
                 let prev_use_tt = self.use_tt;
+                self.node_limit = retry_limit;
                 self.use_tt = false;
                 let retry = self.run_deepening(board, max_plies, true, stop);
+                self.node_limit = prev_limit;
                 self.use_tt = prev_use_tt;
-                if let SolveResult::Mate {
-                    pv: pv2,
-                    nodes: nodes2,
-                    ..
-                } = &retry
-                {
+                let retry_nodes = match &retry {
+                    SolveResult::Mate { nodes, .. } => *nodes,
+                    SolveResult::NoMateWithinDepth { nodes } => *nodes,
+                    SolveResult::Unknown { nodes } => *nodes,
+                };
+                self.retry_telemetry.retry_pass_nodes = retry_nodes;
+                if let SolveResult::Mate { pv, nodes, .. } = &retry {
                     let ok2 = if self.exclude_mudaai {
-                        verify_pv_excl(board, pv2)
+                        verify_pv_excl(board, pv)
                     } else {
-                        verify_pv(board, pv2)
+                        verify_pv(board, pv)
                     };
                     if !ok2 {
                         // Never present an unverified line as mate.
-                        return SolveResult::Unknown { nodes: *nodes2 };
+                        return SolveResult::Unknown {
+                            nodes: first_nodes + *nodes,
+                        };
                     }
                 }
-                return retry;
+                return match retry {
+                    SolveResult::Mate { plies, pv, nodes } => SolveResult::Mate {
+                        plies,
+                        pv,
+                        nodes: first_nodes + nodes,
+                    },
+                    SolveResult::NoMateWithinDepth { nodes } => SolveResult::NoMateWithinDepth {
+                        nodes: first_nodes + nodes,
+                    },
+                    SolveResult::Unknown { nodes } => SolveResult::Unknown {
+                        nodes: first_nodes + nodes,
+                    },
+                };
             }
         }
         result
