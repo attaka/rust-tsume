@@ -90,6 +90,14 @@ pub enum SakuiOutcome {
 /// `(n, r)`-aggregated covering proof line from `verify_proof_dag_covering`.
 const NR_REFINEMENT_MAX_NODES: u64 = 50_000;
 
+/// Cap on `(n, r)` refinement for the default ordinary-solve path
+/// ([`derive_basic_nr`]). This path must certify the exact `(n, r)`
+/// representative, so it uses the caller's node budget directly instead of
+/// the `derive_sakui` (`--check`) refinement cap. `--check` / `--dfpn`
+/// semantics are unchanged because they still pass
+/// [`NR_REFINEMENT_MAX_NODES`].
+const BASIC_NR_REFINEMENT_MAX_NODES: u64 = u64::MAX;
+
 pub(crate) fn defend_moves_sorted(board: &Board) -> Vec<Move> {
     if in_check(board, board.turn) {
         let (mut real, inter) = evasion_moves(board);
@@ -236,7 +244,8 @@ enum NrRefinement {
 }
 
 /// Refine the covering proof's representative line and `(n, r)` value by
-/// evaluating attacker and defender `(n, r)` choices within `budget`.
+/// evaluating attacker and defender `(n, r)` choices within `budget`, capped
+/// at `max_nodes`.
 /// Returns [`NrRefinement::Exact`] only when refinement completes and the
 /// reconstructed PV matches `val`; otherwise returns [`NrRefinement::Fallback`].
 fn refine_nr_line(
@@ -245,8 +254,9 @@ fn refine_nr_line(
     fallback_val: MateValue,
     fallback_pv: Vec<Move>,
     budget: u64,
+    max_nodes: u64,
 ) -> NrRefinement {
-    let nr_budget = budget.min(NR_REFINEMENT_MAX_NODES);
+    let nr_budget = budget.min(max_nodes);
     if nr_budget == 0 {
         return NrRefinement::Fallback {
             value: fallback_val,
@@ -312,11 +322,17 @@ pub fn derive_sakui(board: &Board, node_limit: u64, alt_budget: u64) -> SakuiOut
                 return SakuiOutcome::Unknown;
             };
             let proof_dag_nodes = dag.len();
-            let (value, value_refined, raw_pv) =
-                match refine_nr_line(board, attacker, vp.value, vp.pv, alt_budget) {
-                    NrRefinement::Exact { value, pv } => (value, true, pv),
-                    NrRefinement::Fallback { value, pv } => (value, false, pv),
-                };
+            let (value, value_refined, raw_pv) = match refine_nr_line(
+                board,
+                attacker,
+                vp.value,
+                vp.pv,
+                alt_budget,
+                NR_REFINEMENT_MAX_NODES,
+            ) {
+                NrRefinement::Exact { value, pv } => (value, true, pv),
+                NrRefinement::Fallback { value, pv } => (value, false, pv),
+            };
             let (line, dropped) = mudaai::filter_pv(board, &raw_pv);
             let report = verify_sakui(board, &line);
             let analysis = analyze_line(board, &line, alt_budget);
@@ -443,11 +459,17 @@ pub fn derive_basic_nr(board: &Board, node_limit: u64, nr_budget: u64) -> BasicN
                 return BasicNrOutcome::Unknown { nodes };
             };
             let proof_dag_nodes = dag.len();
-            let (value, value_refined, pv) =
-                match refine_nr_line(board, attacker, vp.value, vp.pv, nr_budget) {
-                    NrRefinement::Exact { value, pv } => (value, true, pv),
-                    NrRefinement::Fallback { value, pv } => (value, false, pv),
-                };
+            let (value, value_refined, pv) = match refine_nr_line(
+                board,
+                attacker,
+                vp.value,
+                vp.pv,
+                nr_budget,
+                BASIC_NR_REFINEMENT_MAX_NODES,
+            ) {
+                NrRefinement::Exact { value, pv } => (value, true, pv),
+                NrRefinement::Fallback { value, pv } => (value, false, pv),
+            };
             BasicNrOutcome::Mate(BasicNrLine {
                 plies: value.plies,
                 pv,
