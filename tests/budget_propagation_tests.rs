@@ -1815,3 +1815,159 @@ fn sub_budget_child_does_not_inherit_rejected_step_probe() {
         "a fresh child must not inherit the parent's rejected probe exclusion"
     );
 }
+
+// PR #229 fix9 item 1 (P1): the PV-verification safety net re-search runs
+// within the *remaining* node budget and the caller-facing node count is
+// the *sum* of the first pass and the re-search.
+//
+// The tests below drive the re-search deterministically through the item-1a
+// seam `Solver::set_force_safety_net_retry(true)` (which simulates a
+// transposition-table defect) and observe it through `Solver::retry_telemetry`
+// (an independent counter system), never through the return value alone.
+
+/// Item 1 (P1), "re-search completes" form: with a generous budget both the
+/// table-enabled first pass and the table-disabled re-search finish, and the
+/// reported node count is their sum. `retry_telemetry()` records one retry,
+/// the first pass matches a plain (unforced) solve, and the retry consumed
+/// nodes on top of it.
+#[test]
+fn solver_pv_retry_sums_first_and_retry_pass_nodes() {
+    let board = three_ply_board();
+
+    // Reference: a plain solve reports only the table-enabled first pass.
+    let mut reference = Solver::new(100_000);
+    reference.set_exclude_mudaai(false);
+    let first_nodes = match reference.solve(&board, 3) {
+        SolveResult::Mate { nodes, .. } => nodes,
+        other => panic!("plain 3-ply solve must mate, got {other:?}"),
+    };
+    assert_eq!(
+        reference.retry_telemetry().retries,
+        0,
+        "no re-search must fire on a plain solve"
+    );
+
+    // Force the re-search with room to complete.
+    let mut solver = Solver::new(100_000);
+    solver.set_exclude_mudaai(false);
+    solver.set_force_safety_net_retry(true);
+    let res = solver.solve(&board, 3);
+    let tel = solver.retry_telemetry();
+
+    assert_eq!(tel.retries, 1, "the forced re-search must run exactly once");
+    assert_eq!(
+        tel.first_pass_nodes, first_nodes,
+        "the first pass must match the plain solve"
+    );
+    assert!(tel.retry_pass_nodes > 0, "the re-search must consume nodes");
+
+    match res {
+        SolveResult::Mate { nodes, .. } => {
+            assert_eq!(
+                nodes,
+                tel.first_pass_nodes + tel.retry_pass_nodes,
+                "the reported node count must be the sum of the two passes"
+            );
+        }
+        other => panic!("a completed re-search must still report Mate, got {other:?}"),
+    }
+}
+
+/// Item 1 (P1), "re-search hits the cap" form: the re-search's node limit
+/// must be the *remaining* budget (`node_limit - first pass`), not a fresh
+/// full `node_limit`.
+///
+/// z010's 27-ply mate needs ~237k nodes with the transposition table on, but
+/// well over 5M with it off (measured 2026-12: 237,090 vs >5,000,000). Give
+/// the re-search only `delta` remaining nodes: it aborts at the `delta + 1`
+/// boundary (the search increments `self.nodes` and then tests `> limit`), so
+/// the reported sum stays bounded by `node_limit + 1` rather than approaching
+/// `first_nodes + node_limit` (the pre-fix double-budget behaviour).
+#[test]
+fn solver_pv_retry_caps_research_to_remaining_budget() {
+    let board = z010_board();
+
+    // Measure the table-enabled first pass so the remaining budget is
+    // expressed relative to it (robust to node-count changes).
+    let mut baseline = Solver::new(5_000_000);
+    baseline.set_exclude_mudaai(false);
+    let first_nodes = match baseline.solve(&board, 27) {
+        SolveResult::Mate { nodes, .. } => nodes,
+        other => panic!("z010 table-on solve must mate, got {other:?}"),
+    };
+
+    // Nodes left for the re-search: small enough that the table-disabled
+    // re-search (which needs >5M nodes) deterministically aborts, but large
+    // enough to leave a clear margin above the first pass.
+    let delta = 1_000u64;
+    let node_limit = first_nodes + delta;
+
+    let mut solver = Solver::new(node_limit);
+    solver.set_exclude_mudaai(false);
+    solver.set_force_safety_net_retry(true);
+    let res = solver.solve(&board, 27);
+    let tel = solver.retry_telemetry();
+
+    assert_eq!(tel.retries, 1, "the forced re-search must run once");
+    assert_eq!(
+        tel.first_pass_nodes, first_nodes,
+        "the first pass must match the plain solve"
+    );
+    // The re-search ran with limit `node_limit - first_nodes = delta` and
+    // aborted one node past it.
+    assert_eq!(
+        tel.retry_pass_nodes,
+        delta + 1,
+        "the re-search must be capped to the remaining {delta} nodes (plus the off-by-one abort node)"
+    );
+
+    match res {
+        SolveResult::Unknown { nodes } => {
+            assert_eq!(
+                nodes,
+                tel.first_pass_nodes + tel.retry_pass_nodes,
+                "the reported node count must be the sum of the two passes"
+            );
+            assert_eq!(
+                nodes,
+                node_limit + 1,
+                "the sum must stay within the shared budget (off-by-one only)"
+            );
+        }
+        other => panic!("a capped re-search must abort to Unknown, got {other:?}"),
+    }
+}
+
+/// Item 1 (P1): the conventional (no shared Control) path verdicts are
+/// unchanged. The safety net is only reachable when the first pass returns
+/// `Mate` and its PV fails independent verification, so a forced re-search
+/// must preserve a proven mate (never downgrade it to NoMate/Unknown), and a
+/// non-mate board must never trigger a re-search at all.
+#[test]
+fn solver_pv_retry_leaves_no_shared_verdicts_unchanged() {
+    // Mate board: forcing the re-search still reports Mate (with summed nodes).
+    let board = three_ply_board();
+    let mut forced = Solver::new(100_000);
+    forced.set_exclude_mudaai(false);
+    forced.set_force_safety_net_retry(true);
+    assert!(
+        matches!(forced.solve(&board, 3), SolveResult::Mate { .. }),
+        "a forced re-search must not change a proven mate into a non-mate"
+    );
+
+    // Non-mate board: the safety net keys on a `Mate` result, so it must
+    // never fire (telemetry stays zero) even when forced.
+    let nomate = Board::from_sfen("9/9/9/9/4k4/9/9/9/9 b G 1").unwrap();
+    let mut solver = Solver::new(100_000);
+    solver.set_exclude_mudaai(false);
+    solver.set_force_safety_net_retry(true);
+    match solver.solve(&nomate, 7) {
+        SolveResult::Mate { .. } => panic!("a lone king + single gold must not be a mate"),
+        SolveResult::NoMateWithinDepth { .. } | SolveResult::Unknown { .. } => {}
+    }
+    assert_eq!(
+        solver.retry_telemetry().retries,
+        0,
+        "a non-mate result must never trigger the re-search"
+    );
+}
