@@ -209,7 +209,7 @@ fn contract_ab_diverge_on_legal_shogi_position() {
 }
 
 #[test]
-fn contract_ab_diverge_in_history_proof_checker_on_legal_shogi_position() {
+fn strict_history_checker_rejects_root_revisit_on_legal_shogi_position() {
     let root = Board::from_sfen(CONTRACT_AB_DIVERGENT_SFEN).unwrap();
     let mv = |s: &str| Move::from_usi(s).unwrap();
 
@@ -263,7 +263,11 @@ fn contract_ab_diverge_in_history_proof_checker_on_legal_shogi_position() {
     assert!(check_proof_dag_for(&root, &dag_detour, Color::Black));
     assert_eq!(
         check_proof_dag_history_for(&root, &dag_detour, Color::Black, HistoryContract::ContractA),
-        HistoryVerdict::Accepted { upper_bound: 5 }
+        HistoryVerdict::Revisit {
+            contract: HistoryContract::ContractA,
+            path: vec![mv("2g1g"), mv("1f2f"), mv("1g2g"), mv("2f1f")],
+            repeated_ply: 4,
+        }
     );
     assert_eq!(
         check_proof_dag_history_for(&root, &dag_detour, Color::Black, HistoryContract::ContractB),
@@ -350,7 +354,7 @@ fn single_king_real_shogi_witness_separates_contract_a_and_b() {
     assert_eq!(pair.fresh_root, FirstMoveUniqueness::Multiple);
     assert_eq!(pair.root_visited, FirstMoveUniqueness::Unique);
 
-    // Proof-history verifier also separates the 5-ply round-trip ProofDag
+    // Both history-verifier contracts reject the 5-ply round-trip ProofDag
     // starting with `2g1g` (ply 4 revisits root, ply 5 mates with `1h1g`).
     let mut ctl = rust_tsume::control::Control::unlimited();
     let mut loop_dag =
@@ -363,8 +367,13 @@ fn single_king_real_shogi_witness_separates_contract_a_and_b() {
 
     assert_eq!(
         check_proof_dag_history_for(&board, &loop_dag, Color::Black, HistoryContract::ContractA),
-        HistoryVerdict::Accepted { upper_bound: 5 },
-        "Contract A must accept the 5-ply round-trip ProofDag"
+        HistoryVerdict::Revisit {
+            contract: HistoryContract::ContractA,
+            path: ["2g1g", "1f2f", "1g2g", "2f1f"]
+                .map(|usi| Move::from_usi(usi).unwrap())
+                .to_vec(),
+            repeated_ply: 4,
+        }
     );
     match check_proof_dag_history_for(&board, &loop_dag, Color::Black, HistoryContract::ContractB) {
         HistoryVerdict::Revisit {

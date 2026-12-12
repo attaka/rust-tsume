@@ -23,21 +23,10 @@
 //!
 //! # Contracts
 //!
-//! The checker is parameterised by the initial recorded set,
-//! matching the two history contracts of the REQ-002 P0
-//! specification (initial visited set of the history game):
-//!
-//! * [`HistoryContract::ContractA`] — the initial recorded set is
-//!   empty. The root's occurrence at ply 0 is not recorded;
-//!   positions reached at ply >= 1 are recorded.
-//! * [`HistoryContract::ContractB`] — the initial recorded set is
-//!   `{root}`.
-//!
-//! The two contracts are distinct queries; neither is a substitute
-//! for the other. Contract B records a superset of what contract A
-//! records on every line, so acceptance under B implies acceptance
-//! under A. The converse does not hold: a line whose only repeat is
-//! a first return to the root may pass A and fail B.
+//! Each query checks its root against the prior history, then records it
+//! before following any proof edge. The position-only Contract A starts
+//! with empty prior history. The Contract B convenience wrapper checks a
+//! fresh history game from this root, also with no earlier positions.
 //!
 //! Position identity is exact board data (squares, hands, side to
 //! move) via [`ExactBoardKey`] — never a hash-only comparison, in
@@ -52,13 +41,12 @@ use crate::proof::{
 use std::collections::{HashMap, HashSet};
 
 /// Which history contract a [`ProofDag`] certificate is checked
-/// against: the initial recorded (visited) set of the history game.
+/// against. Both convenience wrappers start at a fresh root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HistoryContract {
-    /// Initial recorded set is empty: the root's occurrence at
-    /// ply 0 is not recorded; positions reached at ply >= 1 are.
+    /// Position-only query. Record the root at its initial arrival.
     ContractA,
-    /// Initial recorded set is `{root}`.
+    /// History game starting at this root with no earlier positions.
     ContractB,
 }
 
@@ -128,9 +116,7 @@ struct HistoryChecker<'a> {
 impl<'a> HistoryChecker<'a> {
     /// Path-sensitive DFS. On entry, `board` is the position of
     /// node `id` and `recorded` holds the positions recorded along
-    /// the current path *including* `board` itself — except for the
-    /// root under contract A, whose ply-0 occurrence is not
-    /// recorded.
+    /// the current path including `board` itself.
     fn dfs(
         &mut self,
         board: &Board,
@@ -237,12 +223,26 @@ pub fn check_proof_dag_history_for_controlled(
     contract: HistoryContract,
     ctl: &mut Control,
 ) -> Result<HistoryVerdict, StopReason> {
+    check_from_history(board, dag, attacker, contract, HashSet::new(), ctl)
+}
+
+fn check_from_history(
+    board: &Board,
+    dag: &ProofDag,
+    attacker: Color,
+    contract: HistoryContract,
+    mut recorded: HashSet<ExactBoardKey>,
+    ctl: &mut Control,
+) -> Result<HistoryVerdict, StopReason> {
+    if !recorded.insert(ExactBoardKey::from_board(board)) {
+        return Ok(HistoryVerdict::Revisit {
+            contract,
+            path: Vec::new(),
+            repeated_ply: 0,
+        });
+    }
     if !check_proof_dag_for_controlled(board, dag, attacker, ctl)? {
         return Ok(HistoryVerdict::PositionallyInvalid);
-    }
-    let mut recorded = HashSet::new();
-    if contract == HistoryContract::ContractB {
-        recorded.insert(ExactBoardKey::from_board(board));
     }
     let mut checker = HistoryChecker {
         dag,
@@ -272,4 +272,36 @@ pub fn check_proof_dag_history_for(
     let mut ctl = Control::unlimited();
     check_proof_dag_history_for_controlled(board, dag, attacker, contract, &mut ctl)
         .unwrap_or(HistoryVerdict::PositionallyInvalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_admission_precedes_mate_leaf() {
+        let board = Board::from_sfen("8k/7GR/8P/9/9/9/9/9/K8 w - 1").unwrap();
+        let dag = ProofDag::new();
+        let contract = HistoryContract::ContractA;
+        assert_eq!(
+            check_proof_dag_history_for(&board, &dag, Color::Black, contract),
+            HistoryVerdict::Accepted { upper_bound: 0 },
+        );
+        let recorded = HashSet::from([ExactBoardKey::from_board(&board)]);
+        assert_eq!(
+            check_from_history(
+                &board,
+                &dag,
+                Color::Black,
+                contract,
+                recorded,
+                &mut Control::unlimited(),
+            ),
+            Ok(HistoryVerdict::Revisit {
+                contract,
+                path: Vec::new(),
+                repeated_ply: 0,
+            }),
+        );
+    }
 }
