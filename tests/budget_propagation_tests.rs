@@ -1725,6 +1725,11 @@ fn executed_nodes_excludes_only_rejected_step_probe() {
 ///
 /// Regression vs base 982a8de: the old unconditional `NodeBudget` branch
 /// returned `budget` here, under-counting the parent by one node.
+///
+/// fix9 item 2: the mixed case (rejected step probe, then a real charge) is
+/// covered by `executed_nodes_keeps_rejected_probe_after_real_charge`. The
+/// fix8 expectation for it (`budget + 2`) was wrong: the rejected probe never
+/// executed, so only the real charge may be added.
 #[test]
 fn executed_nodes_bills_real_charge_overage_in_full() {
     let budget = 5u64;
@@ -1737,22 +1742,39 @@ fn executed_nodes_bills_real_charge_overage_in_full() {
         budget + 1,
         "real charge overage must not be reduced by the probe exclusion"
     );
+}
 
-    // A real charge after a rejected probe invalidates the exclusion: the
-    // overage now includes executed work.
+/// PR #229 fix9 item 2 (P2): a rejected step probe stays excluded after real
+/// consumption is billed through `charge_nodes`.
+///
+/// With budget 5 the 6th `step()` is rejected (raw `nodes_used` 6, one
+/// non-executed increment). A subsequent `charge_nodes(1)` is real work, so
+/// `executed_nodes()` must be 6 — not 7 (fix8's wrong expectation) and not 5
+/// (which would under-count the real charge).
+#[test]
+fn executed_nodes_keeps_rejected_probe_after_real_charge() {
+    let budget = 5u64;
     let mut ctl = Control::new(None, None, Some(budget));
     for _ in 0..budget {
         assert_eq!(ctl.step(), Ok(()));
     }
     assert_eq!(ctl.step(), Err(StopReason::NodeBudget));
+    assert_eq!(ctl.nodes_used(), budget + 1);
     assert_eq!(ctl.executed_nodes(), budget);
+
     ctl.charge_nodes(1);
     assert_eq!(ctl.nodes_used(), budget + 2);
     assert_eq!(
         ctl.executed_nodes(),
-        budget + 2,
-        "charge_nodes must clear the rejected-probe exclusion"
+        budget + 1,
+        "charge_nodes must keep the rejected probe excluded"
     );
+    assert_eq!(ctl.stop_reason(), Some(StopReason::NodeBudget));
+
+    // Repeated real charges keep the same invariant.
+    ctl.charge_nodes(1);
+    assert_eq!(ctl.nodes_used(), budget + 3);
+    assert_eq!(ctl.executed_nodes(), budget + 2);
 }
 
 /// PR #229 fix8 item 4 (P2-2): `absorb_child` keeps the old intent (a child's
@@ -1794,6 +1816,71 @@ fn absorb_child_distinguishes_real_overage_from_rejected_probe() {
         parent.executed_nodes(),
         12,
         "a real absorbed overage must not lose one node to probe exclusion"
+    );
+}
+
+/// PR #229 fix9 item 2 (P2): absorbing real child consumption must not
+/// resurrect the parent's rejected step probe, and a child's own probe is
+/// still never billed to the parent.
+#[test]
+fn absorb_child_keeps_parent_rejected_probe_after_real_child_charge() {
+    let budget = 5u64;
+    let mut parent = Control::new(None, None, Some(budget));
+    for _ in 0..budget {
+        assert_eq!(parent.step(), Ok(()));
+    }
+    assert_eq!(parent.step(), Err(StopReason::NodeBudget));
+    assert_eq!(parent.nodes_used(), budget + 1);
+    assert_eq!(parent.executed_nodes(), budget);
+
+    // Built independently: the parent's exhausted cap must not shrink the
+    // child's own budget.
+    let mut child = Control::new(None, None, Some(3));
+    child.charge_nodes(2);
+    assert_eq!(child.executed_nodes(), 2);
+
+    parent.absorb_child(&child);
+    assert_eq!(parent.nodes_used(), budget + 1 + 2);
+    assert_eq!(
+        parent.executed_nodes(),
+        budget + 2,
+        "parent executed + child executed - the single rejected probe"
+    );
+    assert_eq!(parent.stop_reason(), Some(StopReason::NodeBudget));
+
+    // A child whose only overage is its own rejected probe stays free of
+    // charge for the parent, while the parent's probe remains excluded.
+    let mut probe_child = Control::new(None, None, Some(2));
+    assert_eq!(probe_child.step(), Ok(()));
+    assert_eq!(probe_child.step(), Ok(()));
+    assert_eq!(probe_child.step(), Err(StopReason::NodeBudget));
+    assert_eq!(probe_child.executed_nodes(), 2);
+    parent.absorb_child(&probe_child);
+    assert_eq!(parent.nodes_used(), budget + 1 + 2 + 2);
+    assert_eq!(parent.executed_nodes(), budget + 4);
+}
+
+/// PR #229 fix9 item 2 (P2): without a rejected probe, a child's real
+/// overage is still billed in full, including past the parent's own cap
+/// (the fix8 guarantee is unchanged).
+#[test]
+fn absorb_child_bills_real_overage_in_full_without_parent_probe() {
+    let mut parent = Control::new(None, None, Some(8));
+    assert_eq!(parent.step(), Ok(()));
+    assert_eq!(parent.step(), Ok(()));
+    assert_eq!(parent.step(), Ok(()));
+
+    let mut child = Control::new(None, None, Some(5));
+    child.charge_nodes(6);
+    assert_eq!(child.executed_nodes(), 6);
+
+    parent.absorb_child(&child);
+    assert_eq!(parent.nodes_used(), 9);
+    assert_eq!(parent.stop_reason(), Some(StopReason::NodeBudget));
+    assert_eq!(
+        parent.executed_nodes(),
+        9,
+        "no probe on either side: every executed node is billed"
     );
 }
 

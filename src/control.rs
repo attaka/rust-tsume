@@ -31,11 +31,16 @@ pub struct Control<'a> {
     memory_budget_bytes: Option<usize>,
     nodes_used: u64,
     stopped: Option<StopReason>,
-    /// True iff the current `NodeBudget` stop was caused by `step()`
-    /// rejecting an over-budget probe. The `step()` increment that tripped
-    /// the cap did not execute work, so `executed_nodes()` may exclude it.
-    /// Cleared as soon as real consumption (`charge_nodes` /
-    /// `absorb_child`) is billed, because the overage is then genuine.
+    /// True iff a `step()` rejection of an over-budget probe contributed the
+    /// one increment that tripped the cap. That increment did not execute
+    /// work, so `executed_nodes()` excludes it.
+    ///
+    /// This identification is *not* invalidated by later real consumption:
+    /// `charge_nodes` / `absorb_child` add genuinely executed nodes on top of
+    /// the probe, and the probe stays non-executed. Clearing the flag there
+    /// would bill the rejected increment back and over-count the parent.
+    /// At most one probe can be recorded per `Control`, because a rejected
+    /// probe stops `step()` and the raw counter never decreases.
     rejected_step_probe: bool,
 }
 
@@ -154,10 +159,13 @@ impl<'a> Control<'a> {
     }
 
     /// Executed nodes, excluding the single rejected over-budget probe
-    /// only when that probe is exactly what stopped `step` with
-    /// `NodeBudget`. Real over-budget consumption billed through
-    /// `charge_nodes` / `absorb_child` is returned in full: dropping a
-    /// node from it would under-count the parent.
+    /// that stopped `step` with `NodeBudget`.
+    ///
+    /// The exclusion is a property of the raw counter: the probe increment
+    /// is present in `nodes_used` forever, while real consumption added
+    /// later through `charge_nodes` / `absorb_child` is returned in full.
+    /// Dropping a real node would under-count the parent; billing the probe
+    /// would over-count it.
     pub fn executed_nodes(&self) -> u64 {
         if self.rejected_step_probe
             && self.stopped == Some(StopReason::NodeBudget)
@@ -181,13 +189,10 @@ impl<'a> Control<'a> {
 
     /// Charge `n` externally counted nodes/visits against this control's budget.
     ///
-    /// Any real charge invalidates a pending rejected-step-probe exclusion:
-    /// from now on the overage reflects executed work and must be billed in
-    /// full.
+    /// A pending rejected-step-probe exclusion is preserved: these nodes were
+    /// really executed and are billed in full on top of the probe, while the
+    /// rejected `step()` increment remains excluded by `executed_nodes()`.
     pub fn charge_nodes(&mut self, n: u64) {
-        if n > 0 {
-            self.rejected_step_probe = false;
-        }
         self.nodes_used = self.nodes_used.saturating_add(n);
         if self.stopped.is_none() {
             if let Some(limit) = self.node_budget {
@@ -255,11 +260,9 @@ impl<'a> Control<'a> {
     /// `NodeBudget` cap unless `self`'s own budget is now exceeded).
     pub fn absorb_child(&mut self, child: &Control) {
         let child_executed = child.executed_nodes();
-        // Absorbing real child work means any overage on this control is no
-        // longer attributable to a single rejected probe; bill in full.
-        if child_executed > 0 {
-            self.rejected_step_probe = false;
-        }
+        // The parent's own rejected probe (if any) is unrelated to the
+        // child: it stays excluded, while the child's executed nodes are
+        // billed in full. Clearing it here would over-count the parent.
         self.nodes_used = self.nodes_used.saturating_add(child_executed);
         if let Some(r @ (StopReason::Cancelled | StopReason::Deadline | StopReason::MemoryBudget)) =
             child.stopped
