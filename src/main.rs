@@ -302,142 +302,17 @@ fn main() {
         die("--sakui cannot be combined with --dfpn, --proof-only, or --explain");
     }
     if check {
-        // REQ-001 / Issue #233 Stage 1: report `[mate_proof]` (proven strict
-        // forced-mate upper bound — covering ProofDag bound tightened by (n, r)
-        // refinement when applicable — plus strict-model representative line,
-        // clearly separated so the representative PV is not mistaken for a
-        // standalone forced-mate proof), convention candidate, candidate certification status, and
-        // completeness assessment in four separated sections while preserving
-        // existing compatibility lines. C2 naming (PR #107): the strict bound
-        // is `proven_bound_strict` and the operational candidate length is
-        // `nominal_certified=uncertified`.
-        use rust_tsume::check::{check_composition, MateStatus};
-        use rust_tsume::convention::LengthBreakdown;
+        // REQ-001 / Issue #233 Stage 1 (Enhanced Plan A): report `[mate_proof]`
+        // (independently certified covering ProofDag bound `U` plus optional
+        // separately attributed `(n, r)` refinement bound `V` and strict-model
+        // representative line), convention candidate, candidate certification
+        // status, and completeness assessment in four separated sections while
+        // preserving existing compatibility lines. C2 naming (PR #107): the
+        // strict bound is `proven_bound_strict` and the operational candidate
+        // length is `nominal_certified=uncertified`.
+        use rust_tsume::check::{check_composition, format_check_report};
         let r = check_composition(&board, node_limit, 2_000_000);
-        println!("ruleset: {}", r.ruleset);
-        println!("mate_status: {}", r.mate_status.as_str());
-        match r.solution {
-            Some(sol) => {
-                let strict_usi: Vec<String> = sol.strict_line.iter().map(|m| m.to_usi()).collect();
-                let usi: Vec<String> = sol.line.iter().map(|m| m.to_usi()).collect();
-                let certified = if sol.nominal_certified {
-                    "certified"
-                } else {
-                    "uncertified"
-                };
-
-                let strict_cert_note = match &sol.lengths.strict.certificate_ref {
-                    Some(cert_ref) => format!(
-                        "{}, cert={cert_ref}",
-                        sol.lengths.strict.certification.as_str()
-                    ),
-                    None => sol.lengths.strict.certification.as_str().to_string(),
-                };
-
-                println!("[mate_proof]");
-                println!(
-                    "mate_bound_strict: <= {} plies ({strict_cert_note})",
-                    sol.proven_bound_strict
-                );
-                println!(
-                    "strict_representative_line: strict-model representative line ({} plies; not a standalone forced-mate proof): {}",
-                    sol.strict_line.len(),
-                    strict_usi.join(" ")
-                );
-                println!("length.strict: {}", sol.lengths.strict);
-
-                println!("[convention_candidate]");
-                if sol.line.len() < sol.strict_line.len() {
-                    println!(
-                        "candidate_line: operational shortened line (candidate, status={}): {} plies: {}",
-                        sol.candidate_status.kind_str(),
-                        sol.nominal_len,
-                        usi.join(" ")
-                    );
-                } else {
-                    println!(
-                        "candidate_line: operational candidate line (status={}): {} plies: {}",
-                        sol.candidate_status.kind_str(),
-                        sol.nominal_len,
-                        usi.join(" ")
-                    );
-                }
-                println!(
-                    "solution: nominal mate in {}: {} (proven_bound_strict={}, nominal_certified={})",
-                    sol.nominal_len,
-                    usi.join(" "),
-                    sol.proven_bound_strict,
-                    certified
-                );
-                println!("length.mudaai_excluded: {}", sol.lengths.mudaai_excluded);
-                println!(
-                    "length.composition_evaluated: {}",
-                    sol.lengths.composition_evaluated
-                );
-                println!("author_intent_asserted: {}", sol.author_intent_asserted);
-
-                println!("[candidate_certification]");
-                println!("candidate_status: {}", sol.candidate_status);
-            }
-            None => {
-                let unknown = LengthBreakdown::unknown(&r.ruleset);
-                let none_label = match r.mate_status {
-                    MateStatus::NoMate => "none (no mate)",
-                    MateStatus::Unknown | MateStatus::ProvenMate => "none (unknown)",
-                };
-
-                println!("[mate_proof]");
-                println!("mate_bound_strict: {none_label}");
-                println!("strict_representative_line: {none_label}");
-                println!("length.strict: {}", unknown.strict);
-
-                println!("[convention_candidate]");
-                println!("candidate_line: {none_label}");
-                println!("solution: {none_label}");
-                println!("length.mudaai_excluded: {}", unknown.mudaai_excluded);
-                println!(
-                    "length.composition_evaluated: {}",
-                    unknown.composition_evaluated
-                );
-                println!("author_intent_asserted: false");
-
-                println!("[candidate_certification]");
-                match r.mate_status {
-                    MateStatus::NoMate => println!("candidate_status: none (no mate)"),
-                    MateStatus::Unknown | MateStatus::ProvenMate => {
-                        println!("candidate_status: undetermined (mate_unknown)")
-                    }
-                }
-            }
-        }
-        println!("[completeness]");
-        println!("completeness: {:?}", r.completeness);
-        if r.defects.is_empty() {
-            println!("defects: none");
-        } else {
-            let ds: Vec<String> = r.defects.iter().map(|d| format!("{d:?}")).collect();
-            println!("defects: {}", ds.join(", "));
-        }
-        if r.convention_notes.is_empty() {
-            println!("convention_notes: none");
-        } else {
-            let ns: Vec<&str> = r.convention_notes.iter().map(|n| n.as_str()).collect();
-            println!("convention_notes: {}", ns.join(", "));
-        }
-        println!("variations: {}", r.variations);
-        let holds = match r.unverified.report_holds {
-            Some(true) => "true",
-            Some(false) => "false",
-            None => "none",
-        };
-        println!(
-            "unverified: report_holds={} unknown_alternatives={} defender_unique_undetermined={} convention_policy_undetermined={} surplus_undetermined={}",
-            holds,
-            r.unverified.unknown_alternatives,
-            r.unverified.defender_uniqueness_undetermined,
-            r.unverified.convention_policy_undetermined,
-            r.unverified.surplus_undetermined
-        );
+        print!("{}", format_check_report(&r));
         return;
     }
     if let Some(line_str) = sakui_line {

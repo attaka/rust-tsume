@@ -35,6 +35,11 @@ use std::fmt;
 /// Identifier of the strict all-legal semantics used for `D_strict`.
 pub const STRICT_SEMANTICS_RULE: &str = "strict-all-legal@v1";
 
+/// Identifier of completed bounded basic-model `(n, r)` minimax refinement
+/// (`refine_nr_line` / `eval_nr_rec` / `exact_memo`), kept separate from
+/// independent `verify_proof_dag_covering` certification.
+pub const STRICT_REFINEMENT_RULE: &str = "bounded-nr-minimax-refinement@v1";
+
 /// Identifier of the operational PV mudaai-filter derivation.
 pub const MUDAAI_OPERATIONAL_RULE: &str = "mudaai-filter-pv@operational";
 
@@ -295,12 +300,17 @@ impl fmt::Display for ConventionRuleset {
     }
 }
 
-/// Which of the three REQ-003 length definitions a [`LengthMeasurement`]
+/// Which of the separated REQ-003 length definitions a [`LengthMeasurement`]
 /// represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LengthKind {
-    /// Strict redundant length under all legal evasions (`D_strict`).
+    /// Strict redundant length under all legal evasions (`D_strict`), backed by
+    /// the independently verified covering `ProofDag`.
     StrictRedundant,
+    /// Strict basic-model `(n, r)` refined bound from `exact_memo`, reported
+    /// separately from the independently verified covering `ProofDag` bound
+    /// and never marked independently certified without re-certification.
+    StrictRefined,
     /// Mudaai-excluded length (futile interposition pairs removed).
     MudaaiExcluded,
     /// Composition-evaluated length under a versioned [`ConventionRuleset`].
@@ -311,6 +321,7 @@ impl LengthKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StrictRedundant => "strict_redundant",
+            Self::StrictRefined => "strict_refined",
             Self::MudaaiExcluded => "mudaai_excluded",
             Self::CompositionEvaluated => "composition_evaluated",
         }
@@ -323,10 +334,13 @@ impl LengthKind {
 pub enum ClaimKind {
     /// Exact strict forced-mate length (lower == upper independently proved).
     StrictMateExact,
-    /// Strict forced-mate upper bound backed by an independently verified
-    /// covering `ProofDag` (and, when bounded `(n, r)` refinement tightens the
-    /// covering bound, completed `(n, r)` minimax refinement via `exact_memo`).
+    /// Strict forced-mate upper bound backed solely by an independently
+    /// verified covering `ProofDag` (`CertificateRef::certified_upper_bound`).
     StrictMateUpperBound,
+    /// Strict forced-mate bound established by completed bounded `(n, r)`
+    /// minimax refinement (`exact_memo`), kept separate from independent
+    /// `ProofDag` certification (`RefinedNotIndependentlyCertified`).
+    StrictRefinedBound,
     /// Operational PV mudaai-filtered length (not independently certified).
     OperationalMudaaiLength,
     /// Operational composition-evaluated candidate length under a convention
@@ -341,6 +355,7 @@ impl ClaimKind {
         match self {
             Self::StrictMateExact => "strict_mate_exact",
             Self::StrictMateUpperBound => "strict_mate_upper_bound",
+            Self::StrictRefinedBound => "strict_refined_bound",
             Self::OperationalMudaaiLength => "operational_mudaai_length",
             Self::CompositionEvaluatedCandidate => "composition_evaluated_candidate",
             Self::Unknown => "unknown",
@@ -351,12 +366,14 @@ impl ClaimKind {
 /// Reference to the independent certificate metadata attached to a certified
 /// strict measurement.
 ///
-/// Records the independently verified covering `ProofDag` (`verify_proof_dag_covering`)
-/// and its node count (certificate identification metadata, not a ply bound).
-/// When `derive_sakui`'s bounded `(n, r)` refinement tightens
-/// `bound = vp.upper_bound.min(value.plies)` below `vp.upper_bound`, the
-/// tightened bound additionally relies on completed `(n, r)` minimax refinement
-/// via `exact_memo`.
+/// Records the independently verified covering `ProofDag` (`verify_proof_dag_covering`),
+/// its node count (certificate identification metadata, not a ply bound), and
+/// the machine-readable upper bound [`CertificateRef::certified_upper_bound`]
+/// directly certified by `verifier`. Any tighter value produced solely by
+/// bounded `(n, r)` refinement (`exact_memo`) is NOT attributed to this
+/// `CertificateRef` and is reported separately in
+/// [`LengthBreakdown::strict_refined`] with
+/// [`CertificationStatus::RefinedNotIndependentlyCertified`].
 ///
 /// `#[non_exhaustive]` prevents external crates from forging a `CertificateRef`
 /// via struct-literal construction.
@@ -368,20 +385,36 @@ pub struct CertificateRef {
     /// Number of nodes in the verified covering `ProofDag` (certificate
     /// identification metadata, not a mate-length bound).
     pub proof_dag_nodes: usize,
+    /// Strict forced-mate upper bound directly certified by `verifier`.
+    pub certified_upper_bound: usize,
 }
 
 impl CertificateRef {
-    pub(crate) const fn covering_proof_dag(proof_dag_nodes: usize) -> Self {
+    pub(crate) const fn covering_proof_dag(
+        proof_dag_nodes: usize,
+        certified_upper_bound: usize,
+    ) -> Self {
         Self {
             verifier: "verify_proof_dag_covering",
             proof_dag_nodes,
+            certified_upper_bound,
         }
+    }
+
+    /// Machine-readable strict forced-mate upper bound directly certified by
+    /// `verifier`.
+    pub const fn certified_upper_bound(&self) -> usize {
+        self.certified_upper_bound
     }
 }
 
 impl fmt::Display for CertificateRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}(nodes={})", self.verifier, self.proof_dag_nodes)
+        write!(
+            f,
+            "{}(nodes={}, upper_bound={})",
+            self.verifier, self.proof_dag_nodes, self.certified_upper_bound
+        )
     }
 }
 
@@ -444,6 +477,9 @@ pub enum CertificationStatus {
     /// covering `ProofDag`), while the lower bound is not independently
     /// certified equal.
     CertifiedUpperBound,
+    /// Bound established by completed bounded `(n, r)` minimax refinement
+    /// (`exact_memo`), NOT independently certified via a covering `ProofDag`.
+    RefinedNotIndependentlyCertified,
     /// Operational derivation only; not independently certified.
     Uncertified,
     /// Value could not be determined (e.g. no mate proven).
@@ -455,6 +491,7 @@ impl CertificationStatus {
         match self {
             Self::CertifiedExact => "certified_exact",
             Self::CertifiedUpperBound => "certified_upper_bound",
+            Self::RefinedNotIndependentlyCertified => "refined_not_independently_certified",
             Self::Uncertified => "uncertified",
             Self::Unknown => "unknown",
         }
@@ -612,6 +649,27 @@ pub struct LengthMeasurement {
     pub certificate_ref: Option<CertificateRef>,
 }
 
+impl LengthMeasurement {
+    /// Machine-checkable certification invariant:
+    /// - When [`CertificationStatus::is_certified`] is `true`, `observed` and
+    ///   `bounds.upper` must both equal `certificate_ref.certified_upper_bound`
+    ///   with `proof_dag_nodes > 0`.
+    /// - Otherwise, `certificate_ref` must be `None` and `bounds` must be
+    ///   [`LengthBounds::unknown`].
+    pub fn certification_invariant_holds(&self) -> bool {
+        if self.certification.is_certified() {
+            match (self.observed, self.bounds.upper, self.certificate_ref) {
+                (Some(obs), Some(ub), Some(cert)) => {
+                    obs == ub && cert.proof_dag_nodes > 0 && cert.certified_upper_bound == ub
+                }
+                _ => false,
+            }
+        } else {
+            self.certificate_ref.is_none() && self.bounds == LengthBounds::unknown()
+        }
+    }
+}
+
 impl fmt::Display for LengthMeasurement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let obs = match self.observed {
@@ -633,16 +691,22 @@ impl fmt::Display for LengthMeasurement {
     }
 }
 
-/// Explicit separation of strict redundant length, mudaai-excluded length,
-/// and composition-evaluated length (REQ-003).
+/// Explicit separation of strict redundant length, optional refined strict
+/// bound, mudaai-excluded length, and composition-evaluated length (REQ-003).
 ///
 /// `#[non_exhaustive]` prevents external crates from forging a
 /// `LengthBreakdown` via struct-literal construction.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LengthBreakdown {
-    /// Strict redundant length under all legal evasions (`D_strict`).
+    /// Independently certified strict redundant length under all legal evasions
+    /// (`D_strict`), backed by the covering `ProofDag` upper bound `U`.
     pub strict: LengthMeasurement,
+    /// Optional strict bound established by completed bounded `(n, r)` minimax
+    /// refinement (`exact_memo`), reported separately with
+    /// [`CertificationStatus::RefinedNotIndependentlyCertified`] so it is never
+    /// conflated with independent `ProofDag` certification (`U`).
+    pub strict_refined: Option<LengthMeasurement>,
     /// Operational length after removing futile interposition pairs.
     pub mudaai_excluded: LengthMeasurement,
     /// Composition-evaluated length under the applied [`ConventionRuleset`].
@@ -650,59 +714,116 @@ pub struct LengthBreakdown {
 }
 
 impl LengthBreakdown {
+    /// Iterate over every length measurement present in this breakdown.
+    pub fn measurements(&self) -> impl Iterator<Item = &LengthMeasurement> {
+        std::iter::once(&self.strict)
+            .chain(self.strict_refined.iter())
+            .chain(std::iter::once(&self.mudaai_excluded))
+            .chain(std::iter::once(&self.composition_evaluated))
+    }
+
+    /// True iff every measurement in this breakdown satisfies
+    /// [`LengthMeasurement::certification_invariant_holds`].
+    pub fn certification_invariants_hold(&self) -> bool {
+        self.measurements()
+            .all(LengthMeasurement::certification_invariant_holds)
+    }
+
+    /// True iff completed `(n, r)` refinement strictly tightened the covering
+    /// `ProofDag` bound (`V < U`).
+    pub fn is_refinement_tightened(&self) -> bool {
+        matches!(
+            (
+                self.strict.bounds.upper,
+                self.strict_refined.as_ref().and_then(|m| m.observed)
+            ),
+            (Some(u), Some(v)) if v < u
+        )
+    }
+
     /// Construct a separated breakdown for a proven mate whose covering
-    /// `ProofDag` was independently verified (`cert_ref`) and whose strict
-    /// forced-mate upper bound is `proven_bound_strict`
-    /// (`vp.upper_bound.min(value.plies)`; see
-    /// [`crate::derive::SakuiDerivation::bound`] for the fallback vs `(n, r)`
-    /// refinement case split).
+    /// `ProofDag` was independently verified (`cert_ref`) at upper bound
+    /// `covering_upper_bound` (`U = vp.upper_bound`), with optional completed
+    /// `(n, r)` minimax refinement bound `refined_plies` (`V = value.plies`).
     ///
     /// Crate-private (`pub(crate)`) so external callers cannot forge a
     /// certificate-backed `LengthBreakdown` from raw integers.
     ///
     /// Soundness:
-    /// - `strict` is marked `CertifiedExact` only when the verified upper bound
-    ///   matches a mathematically sound lower bound at the root:
-    ///   - `proven_bound_strict == 1 && root_is_attacker_not_mated` (an
-    ///     unmated attacker-to-move root requires at least 1 ply), or
-    ///   - `proven_bound_strict == 0 && !root_is_attacker_not_mated` (root
-    ///     already mated).
-    ///
-    ///   Otherwise `strict` is `CertifiedUpperBound` (`bounds = [?, ub]`),
-    ///   never overclaiming an uncertified lower bound.
-    /// - If `mudaai_len > proven_bound_strict` (which cannot happen for a
-    ///   valid mudaai reduction since `D_nominal <= D_strict`), the
-    ///   operational lengths degrade defensively to `Unknown` (`observed: None`)
-    ///   instead of emitting an inconsistent breakdown.
+    /// - `strict` ALWAYS carries `covering_upper_bound` (`U`), matching
+    ///   `cert_ref.certified_upper_bound`. It is marked `CertifiedExact` only
+    ///   when `U` itself satisfies a mathematically sound root lower bound
+    ///   (`U == 1 && root_is_attacker_not_mated` or `U == 0 && !root_is_attacker_not_mated`),
+    ///   and otherwise stays `CertifiedUpperBound`.
+    /// - When `refined_plies` is `Some(v)`, `strict_refined` records `v` as
+    ///   `RefinedNotIndependentlyCertified` (`certificate_ref: None`,
+    ///   `bounds: unknown`) — never promoting `v < U` to an independently
+    ///   certified bound without independent re-certification.
+    /// - If `cert_ref.certified_upper_bound != covering_upper_bound`,
+    ///   `cert_ref.proof_dag_nodes == 0`, or `(covering_upper_bound == 0 &&
+    ///   root_is_attacker_not_mated)`, the entire breakdown degrades
+    ///   defensively to [`LengthBreakdown::unknown`].
+    /// - If `mudaai_len > effective_strict_bound` (where `effective_strict_bound =
+    ///   min(U, V)`), the operational lengths degrade defensively to `Unknown`.
     pub(crate) fn from_derived(
-        proven_bound_strict: usize,
+        covering_upper_bound: usize,
+        refined_plies: Option<usize>,
         mudaai_len: usize,
         root_is_attacker_not_mated: bool,
         cert_ref: CertificateRef,
         ruleset: &ConventionRuleset,
     ) -> Self {
-        // Contradictory or empty-certificate inputs must never certify a bound
-        // (e.g., `upper_only(0)` on an unmated root would certify `<= 0`).
-        if (proven_bound_strict == 0 && root_is_attacker_not_mated) || cert_ref.proof_dag_nodes == 0
+        // Contradictory, empty-certificate, or mismatched-bound inputs must
+        // never certify a bound.
+        if (covering_upper_bound == 0 && root_is_attacker_not_mated)
+            || cert_ref.proof_dag_nodes == 0
+            || cert_ref.certified_upper_bound != covering_upper_bound
         {
             return Self::unknown(ruleset);
         }
-        let is_exact_strict = (proven_bound_strict == 1 && root_is_attacker_not_mated)
-            || (proven_bound_strict == 0 && !root_is_attacker_not_mated);
+        let is_exact_strict = (covering_upper_bound == 1 && root_is_attacker_not_mated)
+            || (covering_upper_bound == 0 && !root_is_attacker_not_mated);
         let (strict_bounds, strict_cert, strict_claim) = if is_exact_strict {
             (
-                LengthBounds::exact(proven_bound_strict),
+                LengthBounds::exact(covering_upper_bound),
                 CertificationStatus::CertifiedExact,
                 ClaimKind::StrictMateExact,
             )
         } else {
             (
-                LengthBounds::upper_only(proven_bound_strict),
+                LengthBounds::upper_only(covering_upper_bound),
                 CertificationStatus::CertifiedUpperBound,
                 ClaimKind::StrictMateUpperBound,
             )
         };
-        let (mudaai_excluded, composition_evaluated) = if mudaai_len <= proven_bound_strict {
+        let (strict_refined, effective_strict_bound) = match refined_plies {
+            None => (None, covering_upper_bound),
+            Some(v) if v <= covering_upper_bound && !(v == 0 && root_is_attacker_not_mated) => (
+                Some(LengthMeasurement {
+                    kind: LengthKind::StrictRefined,
+                    claim_kind: ClaimKind::StrictRefinedBound,
+                    applied_rule: STRICT_REFINEMENT_RULE.to_string(),
+                    observed: Some(v),
+                    bounds: LengthBounds::unknown(),
+                    certification: CertificationStatus::RefinedNotIndependentlyCertified,
+                    certificate_ref: None,
+                }),
+                covering_upper_bound.min(v),
+            ),
+            Some(_) => (
+                Some(LengthMeasurement {
+                    kind: LengthKind::StrictRefined,
+                    claim_kind: ClaimKind::Unknown,
+                    applied_rule: STRICT_REFINEMENT_RULE.to_string(),
+                    observed: None,
+                    bounds: LengthBounds::unknown(),
+                    certification: CertificationStatus::Unknown,
+                    certificate_ref: None,
+                }),
+                covering_upper_bound,
+            ),
+        };
+        let (mudaai_excluded, composition_evaluated) = if mudaai_len <= effective_strict_bound {
             (
                 LengthMeasurement {
                     kind: LengthKind::MudaaiExcluded,
@@ -750,11 +871,12 @@ impl LengthBreakdown {
                 kind: LengthKind::StrictRedundant,
                 claim_kind: strict_claim,
                 applied_rule: STRICT_SEMANTICS_RULE.to_string(),
-                observed: Some(proven_bound_strict),
+                observed: Some(covering_upper_bound),
                 bounds: strict_bounds,
                 certification: strict_cert,
                 certificate_ref: Some(cert_ref),
             },
+            strict_refined,
             mudaai_excluded,
             composition_evaluated,
         }
@@ -772,6 +894,7 @@ impl LengthBreakdown {
                 certification: CertificationStatus::Unknown,
                 certificate_ref: None,
             },
+            strict_refined: None,
             mudaai_excluded: LengthMeasurement {
                 kind: LengthKind::MudaaiExcluded,
                 claim_kind: ClaimKind::Unknown,
@@ -859,8 +982,8 @@ mod tests {
     #[test]
     fn length_breakdown_separates_strict_mudaai_and_composition_eval() {
         let r = ConventionRuleset::DEFAULT;
-        let cert = CertificateRef::covering_proof_dag(42);
-        let b = LengthBreakdown::from_derived(9, 3, true, cert, &r);
+        let cert = CertificateRef::covering_proof_dag(42, 9);
+        let b = LengthBreakdown::from_derived(9, None, 3, true, cert, &r);
 
         assert_eq!(b.strict.kind, LengthKind::StrictRedundant);
         assert_eq!(b.strict.claim_kind, ClaimKind::StrictMateUpperBound);
@@ -871,7 +994,11 @@ mod tests {
             CertificationStatus::CertifiedUpperBound
         );
         assert_eq!(b.strict.certificate_ref, Some(cert));
+        assert_eq!(cert.certified_upper_bound(), 9);
         assert_eq!(b.strict.applied_rule, STRICT_SEMANTICS_RULE);
+        assert_eq!(b.strict_refined, None);
+        assert!(!b.is_refinement_tightened());
+        assert!(b.certification_invariants_hold());
 
         assert_eq!(b.mudaai_excluded.kind, LengthKind::MudaaiExcluded);
         assert_eq!(
@@ -905,27 +1032,51 @@ mod tests {
     }
 
     #[test]
-    fn exactness_gate_requires_root_state_consistency() {
-        let cert = CertificateRef::covering_proof_dag(2);
+    fn exactness_and_refinement_separation_guards() {
+        let cert1 = CertificateRef::covering_proof_dag(2, 1);
         // 1-ply mate from an unmated attacker-to-move root -> CertifiedExact.
-        let b1 = LengthBreakdown::from_derived(1, 1, true, cert, &ConventionRuleset::DEFAULT);
+        let b1 =
+            LengthBreakdown::from_derived(1, None, 1, true, cert1, &ConventionRuleset::DEFAULT);
         assert_eq!(b1.strict.bounds, LengthBounds::exact(1));
         assert_eq!(b1.strict.certification, CertificationStatus::CertifiedExact);
         assert_eq!(b1.strict.claim_kind, ClaimKind::StrictMateExact);
+        assert!(b1.certification_invariants_hold());
 
         // If root_is_attacker_not_mated is false, bound=1 is NOT promoted to CertifiedExact.
         let b1_mated =
-            LengthBreakdown::from_derived(1, 1, false, cert, &ConventionRuleset::DEFAULT);
+            LengthBreakdown::from_derived(1, None, 1, false, cert1, &ConventionRuleset::DEFAULT);
         assert_eq!(b1_mated.strict.bounds, LengthBounds::upper_only(1));
         assert_eq!(
             b1_mated.strict.certification,
             CertificationStatus::CertifiedUpperBound
         );
 
+        // Tightening U=3 -> V=1 on an unmated root MUST NOT promote strict to CertifiedExact.
+        let cert3 = CertificateRef::covering_proof_dag(10, 3);
+        let b_tight1 =
+            LengthBreakdown::from_derived(3, Some(1), 1, true, cert3, &ConventionRuleset::DEFAULT);
+        assert_eq!(b_tight1.strict.bounds, LengthBounds::upper_only(3));
+        assert_eq!(
+            b_tight1.strict.certification,
+            CertificationStatus::CertifiedUpperBound
+        );
+        assert_eq!(b_tight1.strict.certificate_ref, Some(cert3));
+        let ref1 = b_tight1.strict_refined.as_ref().unwrap();
+        assert_eq!(ref1.observed, Some(1));
+        assert_eq!(
+            ref1.certification,
+            CertificationStatus::RefinedNotIndependentlyCertified
+        );
+        assert!(!ref1.certification.is_certified());
+        assert_eq!(ref1.certificate_ref, None);
+        assert!(b_tight1.is_refinement_tightened());
+        assert!(b_tight1.certification_invariants_hold());
+
         // Contradictory bound=0 on an unmated attacker root degrades to Unknown
         // (never certifies `<= 0`).
+        let cert0 = CertificateRef::covering_proof_dag(2, 0);
         let b0_unmated =
-            LengthBreakdown::from_derived(0, 0, true, cert, &ConventionRuleset::DEFAULT);
+            LengthBreakdown::from_derived(0, None, 0, true, cert0, &ConventionRuleset::DEFAULT);
         assert_eq!(b0_unmated.strict.observed, None);
         assert_eq!(b0_unmated.strict.bounds, LengthBounds::unknown());
         assert_eq!(
@@ -935,14 +1086,42 @@ mod tests {
         assert_eq!(b0_unmated.strict.certificate_ref, None);
 
         // Empty certificate (0 nodes) also degrades to Unknown.
-        let zero_cert = CertificateRef::covering_proof_dag(0);
+        let zero_cert = CertificateRef::covering_proof_dag(0, 1);
         let b_empty =
-            LengthBreakdown::from_derived(1, 1, true, zero_cert, &ConventionRuleset::DEFAULT);
+            LengthBreakdown::from_derived(1, None, 1, true, zero_cert, &ConventionRuleset::DEFAULT);
         assert_eq!(b_empty.strict.certification, CertificationStatus::Unknown);
         assert_eq!(b_empty.strict.certificate_ref, None);
 
-        // Inconsistent mudaai_len > proven_bound_strict degrades operational lengths to Unknown.
-        let bad = LengthBreakdown::from_derived(3, 5, true, cert, &ConventionRuleset::DEFAULT);
+        // Mismatched CertificateRef upper_bound vs covering_upper_bound degrades to Unknown.
+        let mismatched_cert = CertificateRef::covering_proof_dag(5, 9);
+        let b_mismatch = LengthBreakdown::from_derived(
+            5,
+            Some(5),
+            3,
+            true,
+            mismatched_cert,
+            &ConventionRuleset::DEFAULT,
+        );
+        assert_eq!(
+            b_mismatch.strict.certification,
+            CertificationStatus::Unknown
+        );
+        assert_eq!(b_mismatch.strict.certificate_ref, None);
+        assert_eq!(b_mismatch.strict_refined, None);
+        assert!(b_mismatch.certification_invariants_hold());
+
+        // Out-of-range refined_plies (V > U) degrades strict_refined defensively to Unknown.
+        let cert5 = CertificateRef::covering_proof_dag(8, 5);
+        let b_bad_ref =
+            LengthBreakdown::from_derived(5, Some(7), 3, true, cert5, &ConventionRuleset::DEFAULT);
+        let bad_ref = b_bad_ref.strict_refined.as_ref().unwrap();
+        assert_eq!(bad_ref.observed, None);
+        assert_eq!(bad_ref.certification, CertificationStatus::Unknown);
+        assert!(b_bad_ref.certification_invariants_hold());
+
+        // Inconsistent mudaai_len > effective_strict_bound degrades operational lengths to Unknown.
+        let bad =
+            LengthBreakdown::from_derived(5, Some(3), 4, true, cert5, &ConventionRuleset::DEFAULT);
         assert_eq!(bad.mudaai_excluded.observed, None);
         assert_eq!(
             bad.mudaai_excluded.certification,
@@ -953,6 +1132,7 @@ mod tests {
             bad.composition_evaluated.certification,
             CertificationStatus::Unknown
         );
+        assert!(bad.certification_invariants_hold());
     }
 
     #[test]

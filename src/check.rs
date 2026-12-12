@@ -16,6 +16,7 @@ use crate::convention::{
 use crate::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome};
 use crate::movegen::is_mated;
 use crate::sakui::DefenderUniqueness;
+use std::fmt::Write as _;
 
 /// Three-valued mate outcome preserved independently of completeness
 /// classification so proven `NoMate` is never conflated with `Unknown`
@@ -90,7 +91,10 @@ pub enum Defect {
 /// # Source Compatibility (Breaking API Change — Issue #233 Stage 1)
 ///
 /// Adding the public fields [`Solution::strict_line`] and
-/// [`Solution::candidate_status`] to this non-`#[non_exhaustive]` struct is a
+/// [`Solution::candidate_status`] to this non-`#[non_exhaustive]` struct (plus
+/// [`crate::derive::SakuiDerivation::covering_upper_bound`],
+/// [`CertificateRef::certified_upper_bound`], and
+/// [`LengthBreakdown::strict_refined`] in the breakdown types) is a
 /// **source-breaking public API change** for external callers that construct
 /// `Solution { ... }` via struct literals or destructure all fields
 /// exhaustively without `..`. Callers that only read pre-existing fields
@@ -107,11 +111,12 @@ pub struct Solution {
     ///
     /// This single representative line is **not** a standalone forced-mate proof
     /// (proving forced mate requires covering every legal defender reply); the
-    /// proven forced-mate upper bound is carried separately by
-    /// [`Solution::proven_bound_strict`] and [`LengthBreakdown::strict`] (see
-    /// [`Solution::proven_bound_strict`] for the case split between the
-    /// independently verified covering `ProofDag` bound and bounded `(n, r)`
-    /// refinement via `exact_memo`).
+    /// independently verified covering `ProofDag` upper bound `U` is carried by
+    /// [`LengthBreakdown::strict`] and [`CertificateRef::certified_upper_bound`]
+    /// (accessible via [`Solution::certified_upper_bound_strict`]), while the
+    /// tightened minimax value `min(U, V)` is carried by
+    /// [`Solution::proven_bound_strict`] (and `V`, when refined, by
+    /// [`LengthBreakdown::strict_refined`] / [`Solution::refined_bound_strict`]).
     ///
     /// Provenance depends on refinement: reconstructed from `exact_memo` when
     /// bounded basic-model `(n, r)` refinement completed
@@ -135,37 +140,54 @@ pub struct Solution {
     pub nominal_certified: bool,
     /// Proven forced-mate upper bound under strict (all-legal, mudaai-allowing)
     /// rules, mirroring [`crate::derive::SakuiDerivation::bound`]
-    /// (`vp.upper_bound.min(value.plies)`) and distinct from the single
+    /// (`covering_upper_bound.min(value.plies)`) and distinct from the single
     /// representative PV in [`Solution::strict_line`] (C2 name:
     /// `proven_bound_strict`).
     ///
-    /// Certification basis depends on [`crate::derive::SakuiDerivation::value_refined`]:
-    /// - **Fallback (`value_refined == false`) or unchanged refinement
-    ///   (`value_refined == true` with `value.plies == vp.upper_bound`)**:
-    ///   `proven_bound_strict` equals the upper bound `vp.upper_bound`
-    ///   certified directly by the independently verified covering `ProofDag`
-    ///   (`verify_proof_dag_covering`; when refined, also confirmed as the
-    ///   exact basic-model `(n, r)` optimum by `exact_memo`).
-    /// - **Tightened refinement (`value_refined == true` with
-    ///   `value.plies < vp.upper_bound`)**: the covering `ProofDag`
-    ///   independently certifies forced-mate existence and the looser upper
-    ///   bound `vp.upper_bound`, while the tighter reported value `value.plies`
-    ///   is established by completed bounded basic-model `(n, r)` minimax
-    ///   refinement (`exact_memo`), which exhaustively covers every legal
-    ///   defender reply within the ply cap.
+    /// Certification attribution is split mechanically in [`Solution::lengths`]:
+    /// - [`LengthBreakdown::strict`] (and [`CertificateRef::certified_upper_bound`])
+    ///   ALWAYS records the independently verified covering `ProofDag` upper
+    ///   bound `U = covering_upper_bound` (`verify_proof_dag_covering`).
+    /// - When bounded `(n, r)` minimax refinement completed
+    ///   (`value_refined == true`), [`LengthBreakdown::strict_refined`] records
+    ///   `V = value.plies` separately as
+    ///   [`crate::convention::CertificationStatus::RefinedNotIndependentlyCertified`]
+    ///   (`certificate_ref: None`). When `V < U`, `proven_bound_strict == V`
+    ///   while `lengths.strict` remains `U`, ensuring an uncertified refined
+    ///   value is never attributed to the covering `ProofDag` certificate.
     ///
-    /// In both cases the reported value is a proven forced-mate upper bound.
     /// May exceed `nominal_len` when futile interpositions lengthen the strict
     /// value (REQ-003: report both separately).
     pub proven_bound_strict: usize,
-    /// Separated strict, mudaai-excluded, and composition-evaluated lengths
-    /// with explicit claim kinds, bounds, certification status, applied rules,
-    /// and certificate references (REQ-003).
+    /// Separated strict (`U`), optional refined strict (`V`), mudaai-excluded,
+    /// and composition-evaluated lengths with explicit claim kinds, bounds,
+    /// certification status, applied rules, and certificate references
+    /// (REQ-003).
     pub lengths: LengthBreakdown,
     /// Whether composer intent (`作者の意図`) is asserted, derived directly
     /// from [`ConventionRuleset::author_intent`]. Always `false` for
     /// board-only derivation (REQ-003).
     pub author_intent_asserted: bool,
+}
+
+impl Solution {
+    /// Strict forced-mate upper bound `U` directly certified by the
+    /// independent proof certificate (`CertificateRef::certified_upper_bound`).
+    pub fn certified_upper_bound_strict(&self) -> Option<usize> {
+        self.lengths
+            .strict
+            .certificate_ref
+            .map(|cert| cert.certified_upper_bound)
+    }
+
+    /// Strict forced-mate bound `V` established by completed bounded `(n, r)`
+    /// minimax refinement (`exact_memo`), when refinement completed.
+    pub fn refined_bound_strict(&self) -> Option<usize> {
+        self.lengths
+            .strict_refined
+            .as_ref()
+            .and_then(|m| m.observed)
+    }
 }
 
 /// What the check could *not* verify, surfaced explicitly (REQ-005: unverified
@@ -205,13 +227,14 @@ pub struct Unverified {
 /// # Source Compatibility (Breaking API Change — Issue #233 Stage 1)
 ///
 /// Adding the public field [`CheckResult::candidate_status`] to this
-/// non-`#[non_exhaustive]` struct is a **source-breaking public API change**
-/// for external callers that construct `CheckResult { ... }` via struct
-/// literals or destructure all fields exhaustively without `..`. Callers that
-/// only read pre-existing fields (`mate_status`, `solution`, `completeness`,
-/// `defects`, `variations`, `non_limited_defence`, `final_move_yozume`,
-/// `unverified`, `ruleset`, `convention_notes`) or match with `..` remain
-/// source-compatible.
+/// non-`#[non_exhaustive]` struct (alongside [`Solution`] /
+/// [`crate::derive::SakuiDerivation`] / [`crate::convention`] Stage 1
+/// additions) is a **source-breaking public API change** for external callers
+/// that construct `CheckResult { ... }` via struct literals or destructure all
+/// fields exhaustively without `..`. Callers that only read pre-existing fields
+/// (`mate_status`, `solution`, `completeness`, `defects`, `variations`,
+/// `non_limited_defence`, `final_move_yozume`, `unverified`, `ruleset`,
+/// `convention_notes`) or match with `..` remain source-compatible.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckResult {
     /// Three-valued mate outcome (`ProvenMate` / `NoMate` / `Unknown`),
@@ -456,16 +479,17 @@ pub fn classify_check_outcome(
                 .map(|a| a.unknown_alternatives)
                 .sum();
             let root_is_attacker_not_mated = !is_mated(board);
-            // Record the independently verified covering `ProofDag` metadata
-            // (`d.proof_dag_nodes` nodes; not a ply bound), which independently
-            // certifies forced-mate existence and `vp.upper_bound`. When
-            // `d.value_refined` tightened `d.bound` below `vp.upper_bound`,
-            // the tightened bound additionally relies on `exact_memo`
-            // refinement; kept unchanged here so `LengthBreakdown::strict`
-            // certification semantics are not altered unilaterally.
-            let cert_ref = CertificateRef::covering_proof_dag(d.proof_dag_nodes);
+            // Attribute independent ProofDag certification strictly to
+            // `d.covering_upper_bound` (`U = vp.upper_bound`); when bounded
+            // `(n, r)` refinement completed (`d.value_refined`), `d.value.plies`
+            // (`V`) is carried separately in `lengths.strict_refined` as
+            // `RefinedNotIndependentlyCertified`.
+            let cert_ref =
+                CertificateRef::covering_proof_dag(d.proof_dag_nodes, d.covering_upper_bound);
+            let refined_plies = d.value_refined.then_some(d.value.plies);
             let lengths = LengthBreakdown::from_derived(
-                d.bound,
+                d.covering_upper_bound,
+                refined_plies,
                 nominal_len,
                 root_is_attacker_not_mated,
                 cert_ref,
@@ -505,6 +529,184 @@ pub fn classify_check_outcome(
             }
         }
     }
+}
+
+/// Format a [`CheckResult`] for CLI `--check` output, keeping the
+/// independently certified covering `ProofDag` bound (`lengths.strict`), any
+/// separately reported `(n, r)` refinement bound (`lengths.strict_refined`),
+/// the operational candidate (`[convention_candidate]`), candidate certification
+/// (`[candidate_certification]`), and completeness (`[completeness]`) strictly
+/// separated.
+pub fn format_check_report(r: &CheckResult) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "ruleset: {}", r.ruleset);
+    let _ = writeln!(out, "mate_status: {}", r.mate_status.as_str());
+    match &r.solution {
+        Some(sol) => {
+            let strict_usi: Vec<String> = sol.strict_line.iter().map(|m| m.to_usi()).collect();
+            let usi: Vec<String> = sol.line.iter().map(|m| m.to_usi()).collect();
+            let certified = if sol.nominal_certified {
+                "certified"
+            } else {
+                "uncertified"
+            };
+
+            let strict_cert_note = match &sol.lengths.strict.certificate_ref {
+                Some(cert_ref) => format!(
+                    "{}, cert={cert_ref}",
+                    sol.lengths.strict.certification.as_str()
+                ),
+                None => sol.lengths.strict.certification.as_str().to_string(),
+            };
+            let _ = writeln!(out, "[mate_proof]");
+            match sol.lengths.strict.bounds.upper {
+                Some(u) => {
+                    let _ = writeln!(out, "mate_bound_strict: <= {u} plies ({strict_cert_note})");
+                }
+                None => {
+                    let _ = writeln!(out, "mate_bound_strict: unknown ({strict_cert_note})");
+                }
+            }
+            if let Some(ref refined) = sol.lengths.strict_refined {
+                match refined.observed {
+                    Some(v) => {
+                        let _ = writeln!(
+                            out,
+                            "mate_bound_strict_refined: <= {v} plies ({}, rule={})",
+                            refined.certification.as_str(),
+                            refined.applied_rule
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "mate_bound_strict_refined: unknown ({}, rule={})",
+                            refined.certification.as_str(),
+                            refined.applied_rule
+                        );
+                    }
+                }
+            }
+            let _ = writeln!(
+                out,
+                "strict_representative_line: strict-model representative line ({} plies; not a standalone forced-mate proof): {}",
+                sol.strict_line.len(),
+                strict_usi.join(" ")
+            );
+            let _ = writeln!(out, "length.strict: {}", sol.lengths.strict);
+            if let Some(ref refined) = sol.lengths.strict_refined {
+                let _ = writeln!(out, "length.strict_refined: {refined}");
+            }
+
+            let _ = writeln!(out, "[convention_candidate]");
+            if sol.line.len() < sol.strict_line.len() {
+                let _ = writeln!(
+                    out,
+                    "candidate_line: operational shortened line (candidate, status={}): {} plies: {}",
+                    sol.candidate_status.kind_str(),
+                    sol.nominal_len,
+                    usi.join(" ")
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "candidate_line: operational candidate line (status={}): {} plies: {}",
+                    sol.candidate_status.kind_str(),
+                    sol.nominal_len,
+                    usi.join(" ")
+                );
+            }
+            let _ = writeln!(
+                out,
+                "solution: nominal mate in {}: {} (proven_bound_strict={}, nominal_certified={})",
+                sol.nominal_len,
+                usi.join(" "),
+                sol.proven_bound_strict,
+                certified
+            );
+            let _ = writeln!(
+                out,
+                "length.mudaai_excluded: {}",
+                sol.lengths.mudaai_excluded
+            );
+            let _ = writeln!(
+                out,
+                "length.composition_evaluated: {}",
+                sol.lengths.composition_evaluated
+            );
+            let _ = writeln!(
+                out,
+                "author_intent_asserted: {}",
+                sol.author_intent_asserted
+            );
+
+            let _ = writeln!(out, "[candidate_certification]");
+            let _ = writeln!(out, "candidate_status: {}", sol.candidate_status);
+        }
+        None => {
+            let unknown = LengthBreakdown::unknown(&r.ruleset);
+            let none_label = match r.mate_status {
+                MateStatus::NoMate => "none (no mate)",
+                MateStatus::Unknown | MateStatus::ProvenMate => "none (unknown)",
+            };
+
+            let _ = writeln!(out, "[mate_proof]");
+            let _ = writeln!(out, "mate_bound_strict: {none_label}");
+            let _ = writeln!(out, "strict_representative_line: {none_label}");
+            let _ = writeln!(out, "length.strict: {}", unknown.strict);
+
+            let _ = writeln!(out, "[convention_candidate]");
+            let _ = writeln!(out, "candidate_line: {none_label}");
+            let _ = writeln!(out, "solution: {none_label}");
+            let _ = writeln!(out, "length.mudaai_excluded: {}", unknown.mudaai_excluded);
+            let _ = writeln!(
+                out,
+                "length.composition_evaluated: {}",
+                unknown.composition_evaluated
+            );
+            let _ = writeln!(out, "author_intent_asserted: false");
+
+            let _ = writeln!(out, "[candidate_certification]");
+            match r.mate_status {
+                MateStatus::NoMate => {
+                    let _ = writeln!(out, "candidate_status: none (no mate)");
+                }
+                MateStatus::Unknown | MateStatus::ProvenMate => {
+                    let _ = writeln!(out, "candidate_status: undetermined (mate_unknown)");
+                }
+            }
+        }
+    }
+    let _ = writeln!(out, "[completeness]");
+    let _ = writeln!(out, "completeness: {:?}", r.completeness);
+    if r.defects.is_empty() {
+        let _ = writeln!(out, "defects: none");
+    } else {
+        let ds: Vec<String> = r.defects.iter().map(|d| format!("{d:?}")).collect();
+        let _ = writeln!(out, "defects: {}", ds.join(", "));
+    }
+    if r.convention_notes.is_empty() {
+        let _ = writeln!(out, "convention_notes: none");
+    } else {
+        let ns: Vec<&str> = r.convention_notes.iter().map(|n| n.as_str()).collect();
+        let _ = writeln!(out, "convention_notes: {}", ns.join(", "));
+    }
+    let _ = writeln!(out, "variations: {}", r.variations);
+    let holds = match r.unverified.report_holds {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "none",
+    };
+    let _ = writeln!(
+        out,
+        "unverified: report_holds={} unknown_alternatives={} defender_unique_undetermined={} convention_policy_undetermined={} surplus_undetermined={}",
+        holds,
+        r.unverified.unknown_alternatives,
+        r.unverified.defender_uniqueness_undetermined,
+        r.unverified.convention_policy_undetermined,
+        r.unverified.surplus_undetermined
+    );
+    out
 }
 
 #[cfg(test)]
