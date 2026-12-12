@@ -3,6 +3,7 @@ pub mod analysis_gen;
 pub mod board;
 pub mod causal;
 pub mod check;
+pub mod completeness;
 pub mod control;
 pub mod convention;
 pub mod counterfactual;
@@ -10,6 +11,7 @@ pub mod derive;
 pub mod dfpn;
 pub mod engine;
 pub mod explain;
+pub mod fast_solve;
 pub mod features;
 #[cfg(feature = "research-footprint")]
 pub mod footprint;

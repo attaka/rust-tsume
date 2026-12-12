@@ -199,9 +199,15 @@ impl<'a> Control<'a> {
     /// `self` and propagate external/memory stops (not a child's local
     /// `NodeBudget` cap unless `self`'s own budget is now exceeded).
     pub fn absorb_child(&mut self, child: &Control) {
-        self.nodes_used = self.nodes_used.saturating_add(child.nodes_used);
+        self.absorb_raw(child.nodes_used, child.stopped);
+    }
+
+    /// Raw equivalent of [`Self::absorb_child`] for scoped/worker threads that
+    /// return `(nodes_used, stop_reason)` across thread boundaries.
+    pub(crate) fn absorb_raw(&mut self, nodes_used: u64, stopped: Option<StopReason>) {
+        self.nodes_used = self.nodes_used.saturating_add(nodes_used);
         if let Some(r @ (StopReason::Cancelled | StopReason::Deadline | StopReason::MemoryBudget)) =
-            child.stopped
+            stopped
         {
             self.stopped = Some(r);
         }

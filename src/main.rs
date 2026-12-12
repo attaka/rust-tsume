@@ -3,6 +3,8 @@ use rust_tsume::solver::{verify_pv_excl, SolveResult, Solver};
 
 const USAGE: &str = "\
 usage: rust-tsume \"<SFEN>\" [--dfpn] [--proof-only] [--check] [--explain] [--analyze] [--analysis-json] [--work-id ID] [--cf OP] [--sakui \"<USI moves>\"] [--alt-budget N] [--alt-budget-ply PLY:N] [--decider-mode MODE] [--max-plies N] [--node-limit N]
+       rust-tsume \"<SFEN>\" --fast-solve [--node-limit N] [--time-limit-ms N]
+       rust-tsume \"<SFEN>\" --verify-completeness [--node-limit N] [--verify-node-limit N] [--alt-budget N] [--time-limit-ms N] [--ruleset default|strict-decided|surplus-allowed-decided]
        rust-tsume --kif-to-usi <KIF file>
        rust-tsume [usi|--usi]";
 
@@ -175,6 +177,12 @@ fn main() {
     let mut work_id: Option<String> = None;
     let mut cf_ops: Vec<rust_tsume::counterfactual::CfOp> = Vec::new();
     let mut check = false;
+    let mut fast_solve = false;
+    let mut verify_completeness_mode = false;
+    let mut verify_node_limit: u64 = 2_000_000;
+    let mut has_verify_node_limit = false;
+    let mut time_limit_ms: Option<u64> = None;
+    let mut ruleset_name: Option<String> = None;
     let mut sakui_line: Option<String> = None;
     let mut alt_budget: Option<u64> = None;
     let mut alt_budget_ply: Vec<(usize, u64)> = Vec::new();
@@ -220,6 +228,24 @@ fn main() {
             "--check" => {
                 check = true;
                 i += 1;
+            }
+            "--fast-solve" => {
+                fast_solve = true;
+                i += 1;
+            }
+            "--verify-completeness" => {
+                verify_completeness_mode = true;
+                i += 1;
+            }
+            "--verify-node-limit" => {
+                verify_node_limit = parse_value(&args, &mut i, "--verify-node-limit");
+                has_verify_node_limit = true;
+            }
+            "--time-limit-ms" => {
+                time_limit_ms = Some(parse_value(&args, &mut i, "--time-limit-ms"));
+            }
+            "--ruleset" => {
+                ruleset_name = Some(take_value(&args, &mut i, "--ruleset").to_string());
             }
             "--sakui" => {
                 sakui_line = Some(take_value(&args, &mut i, "--sakui").to_string());
@@ -267,6 +293,208 @@ fn main() {
         std::process::exit(2);
     });
     let analysis_mode = analysis_json || !cf_ops.is_empty();
+    if fast_solve {
+        if verify_completeness_mode
+            || check
+            || use_dfpn
+            || proof_only
+            || explain
+            || analyze
+            || analysis_mode
+            || sakui_line.is_some()
+            || work_id.is_some()
+            || alt_budget.is_some()
+            || !alt_budget_ply.is_empty()
+            || decider_mode.is_some()
+            || has_verify_node_limit
+            || ruleset_name.is_some()
+            || args.iter().any(|arg| arg == "--max-plies")
+        {
+            die("--fast-solve accepts only --node-limit and --time-limit-ms and cannot be combined with other modes");
+        }
+        use rust_tsume::fast_solve::{solve_fast_with_config, FastSolveConfig, FastSolveOutcome};
+        let mut cfg = FastSolveConfig::new(node_limit);
+        if let Some(ms) = time_limit_ms {
+            cfg = cfg.with_time_limit(std::time::Duration::from_millis(ms));
+        }
+        let result = solve_fast_with_config(&board, &cfg);
+        println!("mode: solve_assuming_complete");
+        println!("assumption: {} (unverified)", result.assumption.as_str());
+        println!("elapsed_us: {}", result.stats.elapsed_us);
+        match result.outcome {
+            FastSolveOutcome::Mate {
+                pv,
+                pv_minimal,
+                proven_bound_strict,
+                certificate_ref,
+                lengths,
+                author_intent_asserted,
+            } => {
+                let moves: Vec<String> = pv.iter().map(|m| m.to_usi()).collect();
+                println!("mate_status: proven_mate");
+                println!("pv_plies: {}", pv.len());
+                println!("pv: {}", moves.join(" "));
+                println!("pv_minimal: {pv_minimal}");
+                println!("proven_bound_strict: {proven_bound_strict}");
+                println!("certificate_ref: {certificate_ref}");
+                println!("length.strict: {}", lengths.strict);
+                println!("length.mudaai_excluded: {}", lengths.mudaai_excluded);
+                println!(
+                    "length.composition_evaluated: {}",
+                    lengths.composition_evaluated
+                );
+                println!("author_intent_asserted: {author_intent_asserted}");
+            }
+            FastSolveOutcome::NoMate => println!("mate_status: no_mate"),
+            FastSolveOutcome::Unknown(u) => {
+                println!("mate_status: {}", u.mate_status.as_str());
+                println!("stopped_stage: {}", u.stopped_stage.as_str());
+                println!("stop_reason: {:?}", u.stop_reason);
+                println!(
+                    "partial_proven_bound_strict: {:?}",
+                    u.partial_proven_bound_strict
+                );
+                if let Some(partial_pv) = u.partial_pv {
+                    let moves: Vec<String> = partial_pv.iter().map(|m| m.to_usi()).collect();
+                    println!("partial_pv: {}", moves.join(" "));
+                }
+            }
+        }
+        println!("proof_search_visits: {}", result.stats.proof_search_visits);
+        println!("proof_search_nodes: {}", result.stats.proof_search_nodes);
+        println!(
+            "shortest_search_visits: {:?}",
+            result.stats.shortest_search_visits
+        );
+        println!(
+            "shortest_search_nodes: {:?}",
+            result.stats.shortest_search_nodes
+        );
+        println!("proof_replay_nodes: {}", result.stats.proof_replay_nodes);
+        println!("verification_nodes: {}", result.stats.verification_nodes);
+        return;
+    }
+    if verify_completeness_mode {
+        if check
+            || use_dfpn
+            || proof_only
+            || explain
+            || analyze
+            || analysis_mode
+            || sakui_line.is_some()
+            || work_id.is_some()
+            || !alt_budget_ply.is_empty()
+            || decider_mode.is_some()
+            || args.iter().any(|arg| arg == "--max-plies")
+        {
+            die("--verify-completeness cannot be combined with --check, --dfpn, --proof-only, --explain, --analyze, --analysis-json, --cf, --sakui, --work-id, --alt-budget-ply, --decider-mode, or --max-plies");
+        }
+        use rust_tsume::completeness::{
+            verify_completeness_with_ruleset, CompletenessConfig, CompletenessVerdict,
+        };
+        use rust_tsume::convention::{
+            AuthorIntentPolicy, ConventionRuleset, SameLengthSurplusPolicy, VariableLengthPolicy,
+        };
+
+        let ruleset = match ruleset_name.as_deref().unwrap_or("default") {
+            "default" => ConventionRuleset::DEFAULT,
+            "strict-decided" => ConventionRuleset {
+                id: "tsume-convention-strict-decided",
+                version: "0.1.0",
+                same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
+                variable_length_defence: VariableLengthPolicy::Defect,
+                author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+            },
+            "surplus-allowed-decided" => ConventionRuleset {
+                id: "tsume-convention-surplus-allowed-decided",
+                version: "0.1.0",
+                same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
+                variable_length_defence: VariableLengthPolicy::AllowedNote,
+                author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+            },
+            other => die(&format!(
+                "invalid --ruleset: {other} (expected default|strict-decided|surplus-allowed-decided)"
+            )),
+        };
+
+        let mut cfg = CompletenessConfig::new(node_limit, verify_node_limit);
+        if let Some(ab) = alt_budget {
+            cfg = cfg.with_per_alt_node_limit(ab);
+        }
+        if let Some(ms) = time_limit_ms {
+            cfg = cfg.with_time_limit(std::time::Duration::from_millis(ms));
+        }
+
+        let result = verify_completeness_with_ruleset(&board, &cfg, &ruleset);
+        println!("mode: verify_completeness");
+        println!("ruleset: {ruleset}");
+        println!("verdict: {}", result.verdict.as_str());
+        println!("elapsed_us: {}", result.stats.elapsed_us);
+        match result.verdict {
+            CompletenessVerdict::Complete(proof) => {
+                let moves: Vec<String> = proof.line.iter().map(|m| m.to_usi()).collect();
+                println!("line_plies: {}", proof.length);
+                println!("line: {}", moves.join(" "));
+                println!(
+                    "value: ({}, {})",
+                    proof.value.plies,
+                    if proof.value.no_surplus { 1 } else { 0 }
+                );
+                println!("certificate_ref: {}", proof.certificate_ref);
+                println!("length.strict: {}", proof.lengths.strict);
+                println!("length.mudaai_excluded: {}", proof.lengths.mudaai_excluded);
+                println!(
+                    "length.composition_evaluated: {}",
+                    proof.lengths.composition_evaluated
+                );
+                println!("author_intent_asserted: {}", proof.author_intent_asserted);
+                println!("verified_checks: {:?}", proof.verified_checks);
+            }
+            CompletenessVerdict::Incomplete(refutation) => {
+                println!("mate_status: {}", refutation.mate_status.as_str());
+                println!("early_terminated: {}", refutation.early_terminated);
+                println!(
+                    "primary_counterexample: {:?}",
+                    refutation.primary_counterexample
+                );
+                if let Some(line) = refutation.candidate_line {
+                    let moves: Vec<String> = line.iter().map(|m| m.to_usi()).collect();
+                    println!("candidate_line: {}", moves.join(" "));
+                }
+            }
+            CompletenessVerdict::Unknown(unk) => {
+                println!("mate_status: {}", unk.mate_status.as_str());
+                println!("stop_reason: {:?}", unk.stop_reason);
+                if let Some(line) = unk.candidate_line {
+                    let moves: Vec<String> = line.iter().map(|m| m.to_usi()).collect();
+                    println!("candidate_line: {}", moves.join(" "));
+                }
+                println!("pending_checks_count: {}", unk.pending_checks.len());
+                for pending in &unk.pending_checks {
+                    println!("pending_check: {pending:?}");
+                }
+            }
+        }
+        println!("proof_search_visits: {}", result.stats.proof_search_visits);
+        println!("proof_search_nodes: {}", result.stats.proof_search_nodes);
+        println!(
+            "shortest_search_visits: {:?}",
+            result.stats.shortest_search_visits
+        );
+        println!(
+            "shortest_search_nodes: {:?}",
+            result.stats.shortest_search_nodes
+        );
+        println!("proof_replay_nodes: {}", result.stats.proof_replay_nodes);
+        println!("verification_nodes: {}", result.stats.verification_nodes);
+        return;
+    }
+    if has_verify_node_limit || ruleset_name.is_some() {
+        die("--verify-node-limit and --ruleset require --verify-completeness");
+    }
+    if time_limit_ms.is_some() {
+        die("--time-limit-ms requires --fast-solve or --verify-completeness");
+    }
     if analyze && sakui_line.is_none() {
         die("--analyze requires --sakui");
     }

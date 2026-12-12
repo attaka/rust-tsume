@@ -423,3 +423,116 @@ fn check_distinguishes_nomate_and_budget_unknown_in_cli() {
         "stdout: {unknown_out}"
     );
 }
+
+#[test]
+fn fast_solve_cli_reports_assumption_and_zero_verification_nodes() {
+    let out = run(&[
+        SFEN,
+        "--fast-solve",
+        "--node-limit",
+        "100000",
+        "--time-limit-ms",
+        "5000",
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("mode: solve_assuming_complete"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("assumption: completeness_assumed (unverified)"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("mate_status: proven_mate"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("pv_plies: 1"), "stdout: {stdout}");
+    assert!(stdout.contains("verification_nodes: 0"), "stdout: {stdout}");
+}
+
+#[test]
+fn verify_completeness_cli_supports_rulesets_and_verdicts() {
+    let default_out = run(&[SFEN, "--verify-completeness", "--node-limit", "100000"]);
+    assert_eq!(default_out.status.code(), Some(0));
+    let default_stdout = String::from_utf8_lossy(&default_out.stdout);
+    assert!(
+        default_stdout.contains("mode: verify_completeness"),
+        "stdout: {default_stdout}"
+    );
+    assert!(
+        default_stdout.contains("verdict: unknown"),
+        "stdout: {default_stdout}"
+    );
+    assert!(
+        default_stdout.contains("ConventionPolicyUndetermined"),
+        "stdout: {default_stdout}"
+    );
+
+    let decided_out = run(&[
+        SFEN,
+        "--verify-completeness",
+        "--node-limit",
+        "100000",
+        "--verify-node-limit",
+        "100000",
+        "--ruleset",
+        "strict-decided",
+    ]);
+    assert_eq!(decided_out.status.code(), Some(0));
+    let decided_stdout = String::from_utf8_lossy(&decided_out.stdout);
+    assert!(
+        decided_stdout.contains("verdict: complete"),
+        "stdout: {decided_stdout}"
+    );
+    assert!(
+        decided_stdout.contains("line_plies: 1"),
+        "stdout: {decided_stdout}"
+    );
+
+    let side_sol_out = run(&[
+        "8k/9/7PP/9/9/9/9/9/4K4 b G 1",
+        "--verify-completeness",
+        "--node-limit",
+        "100000",
+    ]);
+    assert_eq!(side_sol_out.status.code(), Some(0));
+    let side_sol_stdout = String::from_utf8_lossy(&side_sol_out.stdout);
+    assert!(
+        side_sol_stdout.contains("verdict: incomplete"),
+        "stdout: {side_sol_stdout}"
+    );
+    assert!(
+        side_sol_stdout.contains("SideSolution"),
+        "stdout: {side_sol_stdout}"
+    );
+}
+
+#[test]
+fn fast_solve_and_verify_completeness_reject_invalid_flag_combinations() {
+    assert_exit_2(
+        &run(&[SFEN, "--fast-solve", "--check"]),
+        "--fast-solve + --check",
+    );
+    assert_exit_2(
+        &run(&[SFEN, "--fast-solve", "--verify-completeness"]),
+        "--fast-solve + --verify-completeness",
+    );
+    assert_exit_2(
+        &run(&[SFEN, "--verify-completeness", "--check"]),
+        "--verify-completeness + --check",
+    );
+    assert_exit_2(
+        &run(&[SFEN, "--verify-completeness", "--ruleset", "bogus"]),
+        "--verify-completeness invalid ruleset",
+    );
+    assert_exit_2(
+        &run(&[SFEN, "--ruleset", "default"]),
+        "--ruleset without --verify-completeness",
+    );
+    assert_exit_2(
+        &run(&[SFEN, "--time-limit-ms", "100"]),
+        "--time-limit-ms without mode",
+    );
+}
