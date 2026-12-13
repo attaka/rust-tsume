@@ -27,7 +27,7 @@ use rust_tsume::sakui::{
     analyze_line_controlled, analyze_line_controlled_with_usage, classify_variations,
     classify_variations_controlled_with_usage, defender_uniqueness, verify_sakui_budgeted,
     AltBudgetPlan, CountingModel, DeciderCascadeConfig, DefenderBranchKind, DefenderUniqueness,
-    DiscrepancyKind, PlyBudget, SakuiOutcome, Verdict,
+    DiscrepancyKind, FutileStatus, PlyBudget, SakuiOutcome, Verdict,
 };
 use rust_tsume::solver::{SolveResult, Solver};
 use std::collections::BTreeMap;
@@ -556,19 +556,22 @@ fn cross_audit_borrowed_stop_propagates_to_analyze_line_controlled() {
     );
 }
 
-/// P1-2 regression (Issue #254 remand): a moving interposition (移動合,
-/// `mv.from.is_some()`) that already mates within the nominal remaining length
-/// must stay an ordinary variation (`futile_interposition == false`,
-/// `mate_in == Some(remaining)`), NOT collapse into a futile drop — and both
-/// fast-prover and decider paths must agree regardless of budget split, while
-/// genuine drop futile interpositions (`P*1c`) still collapse as `Futile`.
+/// P1-2 / Issue #258 (B改): a moving interposition (移動合, `mv.from.is_some()`)
+/// that already mates directly within the nominal remaining length (`2a2b` on
+/// `6Spk`) AND admits a checking capture (`6f2b+`) must NOT collapse into a
+/// futile drop (`Verdict::Yes`, `futile_interposition == false`), while its
+/// `U(x)` classification stays `FutileStatus::Undetermined` (`mate_in == None`,
+/// `defender_uniqueness == DefenderUniqueness::Undetermined`) across normal,
+/// controlled, and budget-split decider paths — and genuine drop futile
+/// interpositions (`P*1c`) still collapse as `Futile`.
 #[test]
 fn p1_2_moving_interposition_not_collapsed_when_mating_directly_and_budget_independent() {
     let board = Board::from_sfen("6Spk/9/9/7GP/4P4/3B5/9/9/9 b - 1").unwrap();
     let line = usi_line("5e5d 1a1b 2d1c");
 
-    // 1. Conventional vs controlled analyze_line agree and classify `2a2b` as
-    // an equal-length ordinary variation (`mate_in: Some(1)` -> `NotUnique`).
+    // 1. Conventional vs controlled analyze_line agree: direct mate (`Verdict::Yes`),
+    //    not collapsed (`!futile_interposition`), and `U(x)` stays `Undetermined`
+    //    propagating to `DefenderUniqueness::Undetermined`.
     let conv = analyze_line(&board, &line, 200_000);
     let ctrl = analyze_line_controlled(&board, &line, 200_000, Some(2_000_000), None, None);
     assert!(conv.line_valid && ctrl.line_valid);
@@ -584,19 +587,24 @@ fn p1_2_moving_interposition_not_collapsed_when_mating_directly_and_budget_indep
             !alt_2a2b.futile_interposition,
             "{label}: moving interposition 2a2b must not collapse as futile"
         );
-        assert!(!alt_2a2b.futile_undetermined, "{label}");
-        assert_eq!(alt_2a2b.mate_in, Some(1), "{label}");
+        assert!(alt_2a2b.futile_undetermined, "{label}");
+        assert_eq!(
+            alt_2a2b.futile_status(),
+            FutileStatus::Undetermined,
+            "{label}"
+        );
+        assert_eq!(alt_2a2b.mate_in, None, "{label}");
         assert_eq!(
             defender_uniqueness(analysis),
-            DefenderUniqueness::NotUnique,
+            DefenderUniqueness::Undetermined,
             "{label}"
         );
     }
 
     // 2. Budget-split independence: starving `fast_nodes: 1` so `2a2b` falls
     // through to `decide_defence_alternative` must produce the exact same
-    // ordinary-variation result via both `analyze_line_budgeted` and
-    // `analyze_line_budgeted_controlled_with_usage`.
+    // result via both `analyze_line_budgeted` and
+    // `analyze_line_budgeted_controlled_with_usage` (and match `conv`/`ctrl`).
     let decider_plan = AltBudgetPlan {
         default: PlyBudget {
             fast_nodes: 1,
@@ -612,6 +620,7 @@ fn p1_2_moving_interposition_not_collapsed_when_mating_directly_and_budget_indep
     assert!(budgeted.line_valid && budgeted_ctrl.line_valid);
     assert!(usage.total() <= 2_000_000);
     assert_eq!(verdict_map(&budgeted_ctrl), verdict_map(&budgeted));
+    assert_eq!(verdict_map(&budgeted), verdict_map(&conv));
     for (label, analysis) in [("budgeted", &budgeted), ("budgeted_ctrl", &budgeted_ctrl)] {
         let alt_2a2b = analysis.plies[1]
             .alternatives
@@ -620,11 +629,16 @@ fn p1_2_moving_interposition_not_collapsed_when_mating_directly_and_budget_indep
             .expect("2a2b must be a defender alternative at ply 2");
         assert_eq!(alt_2a2b.verdict, Verdict::Yes, "{label}");
         assert!(!alt_2a2b.futile_interposition, "{label}");
-        assert!(!alt_2a2b.futile_undetermined, "{label}");
-        assert_eq!(alt_2a2b.mate_in, Some(1), "{label}");
+        assert!(alt_2a2b.futile_undetermined, "{label}");
+        assert_eq!(
+            alt_2a2b.futile_status(),
+            FutileStatus::Undetermined,
+            "{label}"
+        );
+        assert_eq!(alt_2a2b.mate_in, None, "{label}");
         assert_eq!(
             defender_uniqueness(analysis),
-            DefenderUniqueness::NotUnique,
+            DefenderUniqueness::Undetermined,
             "{label}"
         );
     }

@@ -21,21 +21,26 @@
 
 use rust_tsume::board::{Board, Move};
 use rust_tsume::check::{
-    check_composition, check_composition_with_ruleset, classify_completeness_with_notes,
-    classify_defects_with_ruleset, extra_conditions_undetermined, Completeness, Defect, MateStatus,
+    check_composition, check_composition_with_control_and_usage, check_composition_with_ruleset,
+    classify_check_outcome, classify_completeness_with_notes, classify_defects_with_ruleset,
+    extra_conditions_undetermined, Completeness, Defect, MateStatus,
 };
 use rust_tsume::convention::{ConventionRuleset, NonLimitedDefencePolicy, SameLengthSurplusPolicy};
-use rust_tsume::derive::SakuiFlags;
+use rust_tsume::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome};
 use rust_tsume::movegen::checking_moves;
 use rust_tsume::sakui::{
     analyze_line, analyze_line_budgeted, analyze_line_controlled, classify_variations,
+    classify_variations_controlled_with_usage, classify_variations_with_options,
     composition_defender_uniqueness, composition_equal_length_variations, defender_uniqueness,
     equal_length_variations, interposition_kind, verify_sakui_budgeted, AltBudgetPlan,
-    AlternativeVerdict, BasicEqualLengthDetection, DeciderCascadeConfig, DefenderBranchKind,
-    DefenderUniqueness, FutileStatus, InterpositionKind, LineAnalysis, PlyAnalysis, PlyBudget,
-    SakuiOutcome, Verdict,
+    AlternativeVerdict, BasicEqualLengthDetection, CountingModel, DeciderCascadeConfig,
+    DefenderBranchClassification, DefenderBranchKind, DefenderUniqueness, FutileStatus,
+    GeneralHenbetsuStatus, InterpositionKind, LineAnalysis, PlyAnalysis, PlyBudget, SakuiOutcome,
+    VariationClassificationReport, Verdict,
 };
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn usi_line(s: &str) -> Vec<Move> {
     s.split_whitespace()
@@ -695,5 +700,356 @@ fn issue257_six_way_futile_status_propagation_matrix() {
         assert_eq!(alt_2a2b.verdict, Verdict::Unknown);
         assert_eq!(alt_2a2b.futile_status(), FutileStatus::Undetermined);
         assert!(alt_2a2b.futile_undetermined);
+    }
+}
+
+/// Issue #258 (P2-1 & Director Conditions #1/#2/#5/#6):
+/// 1. Once at least one equal-length defender branch (`Hendo` or
+///    `SameLengthSurplus`) is proven in the basic model (`BasicAllLegal`),
+///    `basic_equal_length_detection()` MUST stay `Detected` even when other
+///    branches are `Undetermined` and `inspection_completed == false`.
+/// 2. If NO equal-length branch was found and inspection is incomplete (or a
+///    branch stayed `Undetermined`), it MUST remain `Undetermined` (never
+///    `NotDetected`).
+/// 3. `Detected` + `!inspection_completed` coexists cleanly with `Completeness::Incomplete`
+///    (when another defect is proven) and `Completeness::Unknown` (when only
+///    `NonLimitedDefence` is requested and `U(x)` is `Undetermined`), and
+///    normal vs controlled paths agree semantically while honouring shared
+///    budget, `stop`, and `deadline`.
+#[test]
+fn issue258_p2_1_basic_detection_preserved_when_other_branch_incomplete() {
+    let make_branch = |reply: &str, kind: DefenderBranchKind| DefenderBranchClassification {
+        branch_ply: 1,
+        reply: Move::from_usi(reply).unwrap(),
+        composed_reply: Move::from_usi("1a1b").unwrap(),
+        composed_total_plies: 3,
+        eval: None,
+        kind,
+        witness_line: Vec::new(),
+        terminal_attacker_hand: None,
+    };
+
+    // 1. Synthetic matrix: Hendo / SameLengthSurplus + Undetermined with inspection_completed=false.
+    let hendo_partial = VariationClassificationReport {
+        counting_model: CountingModel::BasicAllLegal,
+        ruleset: ConventionRuleset::DEFAULT,
+        composed_total_plies: 3,
+        line_valid: true,
+        model_supported: true,
+        inspection_completed: false,
+        defender_branches: vec![
+            make_branch(
+                "2a2b",
+                DefenderBranchKind::Hendo {
+                    is_final_composed_reply: true,
+                    optimal_remaining_two: None,
+                },
+            ),
+            make_branch("P*5e", DefenderBranchKind::Undetermined),
+        ],
+        in_variation_alt_mates: Vec::new(),
+        one_step_henbetsu: Vec::new(),
+        general_henbetsu: GeneralHenbetsuStatus::Unknown,
+        undetermined_in_variation_attacker_checks: 0,
+    };
+    assert!(!hendo_partial.inspection_completed);
+    assert!(!hendo_partial.all_defender_branches_determined());
+    assert_eq!(
+        hendo_partial.basic_equal_length_detection(),
+        BasicEqualLengthDetection::Detected,
+        "proven Hendo branch must preserve Detected even when another branch is Undetermined"
+    );
+
+    let surplus_partial = VariationClassificationReport {
+        defender_branches: vec![
+            make_branch("2a2b", DefenderBranchKind::SameLengthSurplus),
+            make_branch("P*5e", DefenderBranchKind::Undetermined),
+        ],
+        ..hendo_partial.clone()
+    };
+    assert!(!surplus_partial.inspection_completed);
+    assert!(!surplus_partial.all_defender_branches_determined());
+    assert_eq!(
+        surplus_partial.basic_equal_length_detection(),
+        BasicEqualLengthDetection::Detected,
+        "proven SameLengthSurplus branch must preserve Detected even when another branch is Undetermined"
+    );
+
+    let no_eq_partial = VariationClassificationReport {
+        defender_branches: vec![
+            make_branch(
+                "2a1b",
+                DefenderBranchKind::ShortVariation { surplus: false },
+            ),
+            make_branch("P*5e", DefenderBranchKind::Undetermined),
+        ],
+        ..hendo_partial.clone()
+    };
+    assert_eq!(
+        no_eq_partial.basic_equal_length_detection(),
+        BasicEqualLengthDetection::Undetermined,
+        "absence must NOT be claimed when no equal-length branch was found and search is incomplete"
+    );
+
+    let invalid_line_report = VariationClassificationReport {
+        line_valid: false,
+        ..hendo_partial.clone()
+    };
+    assert_eq!(
+        invalid_line_report.basic_equal_length_detection(),
+        BasicEqualLengthDetection::Undetermined
+    );
+
+    let unsupported_model_report = VariationClassificationReport {
+        model_supported: false,
+        ..hendo_partial
+    };
+    assert_eq!(
+        unsupported_model_report.basic_equal_length_detection(),
+        BasicEqualLengthDetection::Undetermined
+    );
+
+    // 2. Real-board partial inspection (normal vs controlled + budget/stop/deadline):
+    //    `6Spk` with White pawn in hand (`b p 1`): `2a2b` is proven `SameLengthSurplus`
+    //    via fast 1-ply check `6f2b+` (0 df-pn nodes), while distant pawn drops
+    //    stay `Undetermined` under `node_limit = 1, nr_budget = 1`.
+    let partial_board = Board::from_sfen("6Spk/9/9/7GP/4P4/3B5/9/9/9 b p 1").unwrap();
+    let partial_line = usi_line("5e5d 1a1b 2d1c");
+
+    let vc_conv = classify_variations_with_options(
+        &partial_board,
+        &partial_line,
+        1,
+        1,
+        CountingModel::BasicAllLegal,
+        &ConventionRuleset::DEFAULT,
+    );
+    let (vc_ctrl, usage_partial) = classify_variations_controlled_with_usage(
+        &partial_board,
+        &partial_line,
+        1,
+        1,
+        CountingModel::BasicAllLegal,
+        &ConventionRuleset::DEFAULT,
+        Some(1),
+        None,
+        None,
+    );
+    assert!(usage_partial <= 1);
+    assert_eq!(vc_ctrl.defender_branches, vc_conv.defender_branches);
+    assert_eq!(vc_ctrl.inspection_completed, vc_conv.inspection_completed);
+    for (label, vc) in [("conv_partial", &vc_conv), ("ctrl_partial", &vc_ctrl)] {
+        assert!(vc.line_valid && vc.model_supported, "{label}");
+        assert!(!vc.inspection_completed, "{label}");
+        assert!(!vc.all_defender_branches_determined(), "{label}");
+        assert!(
+            !vc.undetermined_defender_branches().is_empty(),
+            "{label}: expected at least one Undetermined defender branch"
+        );
+        assert!(
+            !vc.equal_length_branches().is_empty(),
+            "{label}: expected 2a2b to be proven SameLengthSurplus"
+        );
+        assert_eq!(
+            vc.basic_equal_length_detection(),
+            BasicEqualLengthDetection::Detected,
+            "{label}: partial search with proven equal-length branch must report Detected"
+        );
+    }
+
+    // Full budget: normal vs controlled agree with inspection_completed == true.
+    let vc_full_conv = classify_variations_with_options(
+        &partial_board,
+        &partial_line,
+        100_000,
+        40_000,
+        CountingModel::BasicAllLegal,
+        &ConventionRuleset::DEFAULT,
+    );
+    let (vc_full_ctrl, usage_full) = classify_variations_controlled_with_usage(
+        &partial_board,
+        &partial_line,
+        100_000,
+        40_000,
+        CountingModel::BasicAllLegal,
+        &ConventionRuleset::DEFAULT,
+        Some(500_000),
+        None,
+        None,
+    );
+    assert!(usage_full <= 500_000);
+    assert!(vc_full_conv.inspection_completed && vc_full_ctrl.inspection_completed);
+    assert_eq!(
+        vc_full_conv.basic_equal_length_detection(),
+        BasicEqualLengthDetection::Detected
+    );
+    assert_eq!(
+        vc_full_ctrl.basic_equal_length_detection(),
+        vc_full_conv.basic_equal_length_detection()
+    );
+    assert_eq!(
+        vc_full_ctrl.defender_branches,
+        vc_full_conv.defender_branches
+    );
+
+    // Pre-cancelled stop and expired deadline must stop immediately with 0 nodes.
+    let stop = Arc::new(AtomicBool::new(true));
+    let (vc_stopped, usage_stopped) = classify_variations_controlled_with_usage(
+        &partial_board,
+        &partial_line,
+        100_000,
+        40_000,
+        CountingModel::BasicAllLegal,
+        &ConventionRuleset::DEFAULT,
+        Some(500_000),
+        Some(stop),
+        None,
+    );
+    assert_eq!(usage_stopped, 0);
+    assert!(!vc_stopped.inspection_completed);
+    assert_eq!(
+        vc_stopped.basic_equal_length_detection(),
+        BasicEqualLengthDetection::Undetermined
+    );
+
+    let past_deadline = Some(Instant::now() - Duration::from_secs(1));
+    let (vc_expired, usage_expired) = classify_variations_controlled_with_usage(
+        &partial_board,
+        &partial_line,
+        100_000,
+        40_000,
+        CountingModel::BasicAllLegal,
+        &ConventionRuleset::DEFAULT,
+        Some(500_000),
+        None,
+        past_deadline,
+    );
+    assert_eq!(usage_expired, 0);
+    assert!(!vc_expired.inspection_completed);
+    assert_eq!(
+        vc_expired.basic_equal_length_detection(),
+        BasicEqualLengthDetection::Undetermined
+    );
+
+    // 3. Predicate separation, `Detected` + `Incomplete` coexistence, `Unknown`
+    //    vs defect separation, and normal vs controlled `check_composition` parity.
+    let board_6spk = Board::from_sfen("6Spk/9/9/7GP/4P4/3B5/9/9/9 b - 1").unwrap();
+    let derived_6spk = match derive_sakui(&board_6spk, 100_000, 2_000_000) {
+        DeriveOutcome::Derived(mut d) => {
+            d.variation_classification = surplus_partial;
+            d
+        }
+        other => panic!("expected Derived on 6Spk, got {other:?}"),
+    };
+    let nlo = non_limited_only_ruleset();
+    for (label, ruleset) in [
+        ("non_limited_only", &nlo),
+        ("STRICT_DEFENDER", &ConventionRuleset::STRICT_DEFENDER),
+    ] {
+        let checked = classify_check_outcome(
+            &board_6spk,
+            DeriveOutcome::Derived(derived_6spk.clone()),
+            ruleset,
+        );
+        assert_eq!(
+            checked.basic_equal_length_variation,
+            BasicEqualLengthDetection::Detected,
+            "{label}"
+        );
+        assert!(
+            !checked
+                .variation_classification
+                .as_ref()
+                .unwrap()
+                .inspection_completed,
+            "{label}"
+        );
+        assert!(!checked.non_limited_defence, "{label}");
+        assert!(
+            checked.unverified.defender_uniqueness_undetermined,
+            "{label}"
+        );
+        assert!(checked.defects.is_empty(), "{label}");
+        assert_eq!(checked.completeness, Completeness::Unknown, "{label}");
+    }
+
+    // `Detected` + `!inspection_completed` coexisting with `Completeness::Incomplete`
+    // via an independent proven defect (`Defect::SideSolution` under `STRICT`).
+    let checked_strict = classify_check_outcome(
+        &board_6spk,
+        DeriveOutcome::Derived(derived_6spk),
+        &ConventionRuleset::STRICT,
+    );
+    assert_eq!(
+        checked_strict.basic_equal_length_variation,
+        BasicEqualLengthDetection::Detected
+    );
+    assert!(
+        !checked_strict
+            .variation_classification
+            .as_ref()
+            .unwrap()
+            .inspection_completed
+    );
+    assert!(!checked_strict.non_limited_defence);
+    assert_eq!(checked_strict.defects, vec![Defect::SideSolution]);
+    assert_eq!(checked_strict.completeness, Completeness::Incomplete);
+
+    // Normal vs controlled `check_composition` parity on both `Incomplete`
+    // (`NotFutile` 5c4c) and `Unknown` (`Undetermined` 6Spk) under `STRICT_DEFENDER`.
+    let proven_nf_board =
+        Board::from_sfen("9/2ppbpp2/2p1k1p2/2pp2p2/5P3/4SL3/3PRP3/9/9 b - 1").unwrap();
+    let r_nf_conv = check_composition_with_ruleset(
+        &proven_nf_board,
+        100_000,
+        2_000_000,
+        &ConventionRuleset::STRICT_DEFENDER,
+    );
+    let (r_nf_ctrl, usage_nf) = check_composition_with_control_and_usage(
+        &proven_nf_board,
+        100_000,
+        2_000_000,
+        &ConventionRuleset::STRICT_DEFENDER,
+        None,
+        None,
+    );
+    assert!(usage_nf.total() <= 2_000_000);
+    for (label, r) in [("nf_conv", &r_nf_conv), ("nf_ctrl", &r_nf_ctrl)] {
+        assert_eq!(
+            r.basic_equal_length_variation,
+            BasicEqualLengthDetection::Detected,
+            "{label}"
+        );
+        assert!(r.non_limited_defence, "{label}");
+        assert!(!r.unverified.defender_uniqueness_undetermined, "{label}");
+        assert_eq!(r.defects, vec![Defect::NonLimitedDefence], "{label}");
+        assert_eq!(r.completeness, Completeness::Incomplete, "{label}");
+    }
+
+    let r_6spk_conv = check_composition_with_ruleset(
+        &board_6spk,
+        100_000,
+        2_000_000,
+        &ConventionRuleset::STRICT_DEFENDER,
+    );
+    let (r_6spk_ctrl, usage_6spk) = check_composition_with_control_and_usage(
+        &board_6spk,
+        100_000,
+        2_000_000,
+        &ConventionRuleset::STRICT_DEFENDER,
+        None,
+        None,
+    );
+    assert!(usage_6spk.total() <= 2_000_000);
+    for (label, r) in [("6spk_conv", &r_6spk_conv), ("6spk_ctrl", &r_6spk_ctrl)] {
+        assert_eq!(
+            r.basic_equal_length_variation,
+            BasicEqualLengthDetection::Detected,
+            "{label}"
+        );
+        assert!(!r.non_limited_defence, "{label}");
+        assert!(r.unverified.defender_uniqueness_undetermined, "{label}");
+        assert!(r.defects.is_empty(), "{label}");
+        assert_eq!(r.completeness, Completeness::Unknown, "{label}");
     }
 }

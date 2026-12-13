@@ -27,7 +27,8 @@ use rust_tsume::derive::{derive_sakui, SakuiFlags, SakuiOutcome as DeriveOutcome
 use rust_tsume::dfpn::{DfpnResult, DfpnSolver};
 use rust_tsume::movegen::evasion_moves;
 use rust_tsume::sakui::{
-    evaluate_unbounded_check_candidate, DefenderUniqueness, ProofBound, Verdict,
+    evaluate_unbounded_check_candidate, BasicEqualLengthDetection, DefenderUniqueness, ProofBound,
+    Verdict,
 };
 
 fn mv(usi: &str) -> Move {
@@ -268,12 +269,14 @@ fn stage3_p1_1_fallback_line_alternatives_stay_provisional_not_defect() {
 
 #[test]
 fn stage3_p1_2_default_r0_treats_equal_length_defender_variation_as_fact_not_defect() {
-    // PR #229 P1-2 regression (#222 §5 `Extra_{R_0} == true`):
+    // PR #229 P1-2 / Issue #258 (B改, #222 §5 `Extra_{R_0} == true`):
     // Equal-length defender variation (`変同`) is a detection fact under `R_0`,
     // NOT a defect; opting into `ConventionRuleset::STRICT_DEFENDER` classifies
-    // it as `Defect::NonLimitedDefence`.
-    // Position: 3-ply mate (`5e5d`) where White has two 3-ply evasions (`1a1b`
-    // and `2a2b` interposition) and `1a1b` has final-move yozume (allowed under R_0).
+    // it as `Defect::NonLimitedDefence` ONLY when composition evaluation proves
+    // `FutileStatus::NotFutile`.
+    // 1. `6Spk`: moving interposition `2a2b` admits checking capture `6f2b+`.
+    //    Basic-model detection is `Detected`, while `U(x)` stays `Undetermined`,
+    //    so `non_limited_defence == false` and `STRICT_DEFENDER` stays `Unknown`.
     let board = Board::from_sfen("6Spk/9/9/7GP/4P4/3B5/9/9/9 b - 1").unwrap();
 
     let r_r0 = check_composition(&board, 100_000, 2_000_000);
@@ -282,14 +285,18 @@ fn stage3_p1_2_default_r0_treats_equal_length_defender_variation_as_fact_not_def
         r_r0.ruleset.non_limited_defence,
         NonLimitedDefencePolicy::AllowedNote
     );
-    assert!(
-        r_r0.non_limited_defence,
-        "equal-length defender variation must be reported as a detection fact"
+    assert_eq!(
+        r_r0.basic_equal_length_variation,
+        BasicEqualLengthDetection::Detected,
+        "basic-model equal-length defender variation must be reported as Detected"
     );
+    assert!(!r_r0.non_limited_defence);
+    assert!(r_r0.unverified.defender_uniqueness_undetermined);
     assert!(
         !r_r0.defects.contains(&Defect::NonLimitedDefence),
         "default R_0 (Extra_R0 == true) must not classify 変同 as a defect"
     );
+    assert!(r_r0.defects.is_empty());
     assert_eq!(r_r0.completeness, Completeness::CompleteWithNotes);
 
     let r_strict_def = check_composition_with_ruleset(
@@ -298,8 +305,53 @@ fn stage3_p1_2_default_r0_treats_equal_length_defender_variation_as_fact_not_def
         2_000_000,
         &ConventionRuleset::STRICT_DEFENDER,
     );
-    assert_eq!(r_strict_def.completeness, Completeness::Incomplete);
-    assert!(r_strict_def.defects.contains(&Defect::NonLimitedDefence));
+    assert_eq!(r_strict_def.mate_status, MateStatus::ProvenMate);
+    assert_eq!(
+        r_strict_def.basic_equal_length_variation,
+        BasicEqualLengthDetection::Detected
+    );
+    assert!(!r_strict_def.non_limited_defence);
+    assert!(r_strict_def.unverified.defender_uniqueness_undetermined);
+    assert!(!r_strict_def.defects.contains(&Defect::NonLimitedDefence));
+    assert!(r_strict_def.defects.is_empty());
+    assert_eq!(r_strict_def.completeness, Completeness::Unknown);
+
+    // 2. Proven `NotFutile` equal-length variation (king evasion `5c4c`):
+    //    `R_0` keeps it as a detection fact (`CompleteWithNotes`), while
+    //    `STRICT_DEFENDER` classifies it as `Defect::NonLimitedDefence` (`Incomplete`).
+    let proven_nf_board =
+        Board::from_sfen("9/2ppbpp2/2p1k1p2/2pp2p2/5P3/4SL3/3PRP3/9/9 b - 1").unwrap();
+    let r_nf_r0 = check_composition(&proven_nf_board, 100_000, 2_000_000);
+    assert_eq!(r_nf_r0.mate_status, MateStatus::ProvenMate);
+    assert_eq!(
+        r_nf_r0.basic_equal_length_variation,
+        BasicEqualLengthDetection::Detected
+    );
+    assert!(
+        r_nf_r0.non_limited_defence,
+        "proven NotFutile equal-length defender variation must be reported as a detection fact"
+    );
+    assert!(!r_nf_r0.unverified.defender_uniqueness_undetermined);
+    assert!(
+        !r_nf_r0.defects.contains(&Defect::NonLimitedDefence),
+        "default R_0 (Extra_R0 == true) must not classify 変同 as a defect"
+    );
+    assert!(r_nf_r0.defects.is_empty());
+    assert_eq!(r_nf_r0.completeness, Completeness::CompleteWithNotes);
+
+    let r_nf_strict_def = check_composition_with_ruleset(
+        &proven_nf_board,
+        100_000,
+        2_000_000,
+        &ConventionRuleset::STRICT_DEFENDER,
+    );
+    assert_eq!(
+        r_nf_strict_def.basic_equal_length_variation,
+        BasicEqualLengthDetection::Detected
+    );
+    assert!(r_nf_strict_def.non_limited_defence);
+    assert_eq!(r_nf_strict_def.completeness, Completeness::Incomplete);
+    assert!(r_nf_strict_def.defects.contains(&Defect::NonLimitedDefence));
 }
 
 #[test]
@@ -476,14 +528,47 @@ fn stage3_review2_p1_strict_defender_extra_conditions_gate_completeness() {
         "STRICT_DEFENDER must return Unknown while same_length_surplus_hand is unchecked"
     );
 
-    // 2. When a defect IS proven under STRICT_DEFENDER (equal-length defender
-    //    variation `変同`), it still classifies as Incomplete with Defect::NonLimitedDefence.
-    let eq_var_board = Board::from_sfen("6Spk/9/9/7GP/4P4/3B5/9/9/9 b - 1").unwrap();
-    let r_strict_def_defect = check_composition_with_ruleset(
-        &eq_var_board,
+    // 2. Under STRICT_DEFENDER:
+    //    - On `6Spk` (moving interposition `2a2b` with checking capture -> `U(x)`
+    //      is `Undetermined`), basic-model detection is `Detected`, yet no defect
+    //      is confirmed and completeness stays `Unknown`.
+    //    - On a proven `NotFutile` equal-length variation (`5c4c` king evasion),
+    //      proven `Defect::NonLimitedDefence` takes priority over unchecked
+    //      `same_length_surplus_hand` and yields `Incomplete`.
+    let undetermined_interpos_board = Board::from_sfen("6Spk/9/9/7GP/4P4/3B5/9/9/9 b - 1").unwrap();
+    let r_strict_def_und = check_composition_with_ruleset(
+        &undetermined_interpos_board,
         100_000,
         2_000_000,
         &ConventionRuleset::STRICT_DEFENDER,
+    );
+    assert_eq!(r_strict_def_und.mate_status, MateStatus::ProvenMate);
+    assert_eq!(
+        r_strict_def_und.basic_equal_length_variation,
+        BasicEqualLengthDetection::Detected
+    );
+    assert!(!r_strict_def_und.non_limited_defence);
+    assert!(r_strict_def_und.unverified.defender_uniqueness_undetermined);
+    assert!(r_strict_def_und.defects.is_empty());
+    assert_eq!(r_strict_def_und.completeness, Completeness::Unknown);
+
+    let proven_not_futile_board =
+        Board::from_sfen("9/2ppbpp2/2p1k1p2/2pp2p2/5P3/4SL3/3PRP3/9/9 b - 1").unwrap();
+    let r_strict_def_defect = check_composition_with_ruleset(
+        &proven_not_futile_board,
+        100_000,
+        2_000_000,
+        &ConventionRuleset::STRICT_DEFENDER,
+    );
+    assert_eq!(
+        r_strict_def_defect.basic_equal_length_variation,
+        BasicEqualLengthDetection::Detected
+    );
+    assert!(r_strict_def_defect.non_limited_defence);
+    assert!(
+        !r_strict_def_defect
+            .unverified
+            .defender_uniqueness_undetermined
     );
     assert_eq!(r_strict_def_defect.completeness, Completeness::Incomplete);
     assert!(r_strict_def_defect
@@ -493,9 +578,9 @@ fn stage3_review2_p1_strict_defender_extra_conditions_gate_completeness() {
     // 3. Individual ruleset requiring ONLY `non_limited_defence: Defect`
     //    (`same_length_surplus_hand: AllowedNote`):
     //    - When defender uniqueness is proven `Unique` -> CompleteWithNotes.
-    //    - When defender uniqueness is proven `NotUnique` -> Incomplete.
-    //    - When defender uniqueness is `Undetermined` -> Unknown (while R_0 / R_strict
-    //      still return CompleteWithNotes when core yozume & surplus are determined).
+    //    - When defender uniqueness is `Undetermined` (`6Spk`) -> Unknown (even
+    //      though `basic_equal_length_variation == Detected`).
+    //    - When defender uniqueness is proven `NotUnique` (`NotFutile`) -> Incomplete.
     let non_limited_only = ConventionRuleset {
         non_limited_defence: NonLimitedDefencePolicy::Defect,
         same_length_surplus_hand: SameLengthSurplusPolicy::AllowedNote,
@@ -511,8 +596,33 @@ fn stage3_review2_p1_strict_defender_extra_conditions_gate_completeness() {
         Completeness::CompleteWithNotes
     );
 
-    let r_proven_defect =
-        check_composition_with_ruleset(&eq_var_board, 100_000, 2_000_000, &non_limited_only);
+    let r_nlo_und = check_composition_with_ruleset(
+        &undetermined_interpos_board,
+        100_000,
+        2_000_000,
+        &non_limited_only,
+    );
+    assert_eq!(
+        r_nlo_und.basic_equal_length_variation,
+        BasicEqualLengthDetection::Detected
+    );
+    assert!(!r_nlo_und.non_limited_defence);
+    assert!(r_nlo_und.unverified.defender_uniqueness_undetermined);
+    assert!(r_nlo_und.defects.is_empty());
+    assert_eq!(r_nlo_und.completeness, Completeness::Unknown);
+
+    let r_proven_defect = check_composition_with_ruleset(
+        &proven_not_futile_board,
+        100_000,
+        2_000_000,
+        &non_limited_only,
+    );
+    assert_eq!(
+        r_proven_defect.basic_equal_length_variation,
+        BasicEqualLengthDetection::Detected
+    );
+    assert!(r_proven_defect.non_limited_defence);
+    assert!(!r_proven_defect.unverified.defender_uniqueness_undetermined);
     assert_eq!(r_proven_defect.completeness, Completeness::Incomplete);
     assert!(r_proven_defect.defects.contains(&Defect::NonLimitedDefence));
 

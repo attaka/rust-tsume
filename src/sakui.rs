@@ -3679,12 +3679,16 @@ pub enum BasicEqualLengthDetection {
     NotDetected,
     /// At least one legal defence provably mates in the same total ply count `N`
     /// in the basic model (`Hendo` or `SameLengthSurplus`), without futile
-    /// exclusion.
+    /// exclusion. Once proven, `Detected` is preserved even when other
+    /// defender branches remain `Undetermined` or `inspection_completed == false`
+    /// (exploration completion state is tracked separately via
+    /// [`VariationClassificationReport::inspection_completed`] /
+    /// [`VariationClassificationReport::all_defender_branches_determined`]).
     Detected,
     /// Basic-model detection could not be concluded (invalid line under
-    /// `BasicAllLegal`, unsupported counting model, incomplete inspection, or
-    /// at least one undecided defender branch with no equal-length branch
-    /// already detected).
+    /// `BasicAllLegal`, unsupported counting model, or no equal-length branch
+    /// found while `!inspection_completed` or at least one defender branch
+    /// stayed `Undetermined`).
     Undetermined,
 }
 
@@ -3769,24 +3773,30 @@ impl VariationClassificationReport {
             .collect()
     }
 
-    /// Predicate 1 (Issue #257 / #222 §2・§3): basic-model equal-length
+    /// Predicate 1 (Issue #257 / #258 / #222 §2・§3): basic-model equal-length
     /// defender variation detection (`CountingModel::BasicAllLegal`), with NO
     /// futile-interposition exclusion.
     ///
-    /// - Returns `Undetermined` if `!line_valid`, `!model_supported`, or
-    ///   `!inspection_completed`.
+    /// Separates existential proof (`Detected`), universal absence
+    /// (`NotDetected`), and exploration completion state
+    /// (`inspection_completed` / `all_defender_branches_determined`):
+    /// - Returns `Undetermined` if `!line_valid` or `!model_supported`.
     /// - Returns `Detected` if at least one `Hendo` or `SameLengthSurplus`
-    ///   branch was proven.
-    /// - Returns `Undetermined` if any defender branch stayed `Undetermined`.
+    ///   branch was proven — even if other defender branches remain
+    ///   `Undetermined` or `!inspection_completed` (an already-proven
+    ///   existential witness is never downgraded by incomplete search
+    ///   elsewhere).
+    /// - Returns `Undetermined` if no equal-length branch was found and
+    ///   (`!inspection_completed` or any defender branch stayed `Undetermined`).
     /// - Returns `NotDetected` otherwise.
     pub fn basic_equal_length_detection(&self) -> BasicEqualLengthDetection {
-        if !self.line_valid || !self.model_supported || !self.inspection_completed {
+        if !self.line_valid || !self.model_supported {
             return BasicEqualLengthDetection::Undetermined;
         }
         if !self.equal_length_branches().is_empty() {
             return BasicEqualLengthDetection::Detected;
         }
-        if !self.undetermined_defender_branches().is_empty() {
+        if !self.inspection_completed || !self.undetermined_defender_branches().is_empty() {
             return BasicEqualLengthDetection::Undetermined;
         }
         BasicEqualLengthDetection::NotDetected

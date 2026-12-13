@@ -151,18 +151,33 @@ impl UniquenessPolicy {
     }
 }
 
-/// Policy governing equal-length defender variations (`変同`,
-/// `DefenderUniqueness::NotUnique`) under an explicit convention (#222 §5).
+/// Policy governing composition-evaluation equal-length defender variations
+/// (`変同`, `DefenderUniqueness::NotUnique`) under an explicit convention
+/// (#222 §2–§5, Issue #257 / #258 B改).
 ///
-/// Under default convention `R_0` (`Extra_{R_0} == true`), equal-length
-/// defender variations are recorded as a detection fact (`AllowedNote`) and do
-/// not break completeness. An individual convention may opt into `Defect`.
+/// Under four-predicate separation:
+/// - Basic-model equal-length variation detection (`BasicEqualLengthDetection`,
+///   `BasicAllLegal`, without futile-interposition exclusion `U(x)`) is
+///   reported separately as a detection fact
+///   (`CheckResult::basic_equal_length_variation`) and never by itself
+///   confirms a defect.
+/// - Under default convention `R_0` (`Extra_{R_0} == true`), composition-
+///   evaluated equal-length defender variations are recorded as a detection
+///   fact (`AllowedNote`) and do not break completeness.
+/// - Under `Defect`, `Defect::NonLimitedDefence` is confirmed **only** when
+///   composition evaluation proves an equal-length alternative defence with
+///   `FutileStatus::NotFutile` (`DefenderUniqueness::NotUnique`). `Futile`
+///   interpositions are excluded; `FutileStatus::Undetermined` or incomplete
+///   inspection (`DefenderUniqueness::Undetermined`) does not confirm a defect
+///   and gates completeness to `Unknown` (#222 §4–§5) unless another
+///   independent defect is proven.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NonLimitedDefencePolicy {
     /// Record equal-length defender variations as a detection fact / note
     /// rather than a defect (`Extra_{R_0} == true`).
     AllowedNote,
-    /// Classify proven equal-length defender variations as
+    /// Classify composition-evaluation equal-length defender variations proven
+    /// `FutileStatus::NotFutile` (`DefenderUniqueness::NotUnique`) as
     /// `Defect::NonLimitedDefence`.
     Defect,
 }
@@ -229,9 +244,43 @@ impl ConventionRuleset {
         author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
     };
 
-    /// Individual ruleset (`Extra_R` opt-in) that additionally classifies
-    /// equal-length defender variations (`変同`) and same-length alternative
-    /// surplus hand (`同手数駒余り`) as defects.
+    /// Individual ruleset (`Extra_R` opt-in, `#222 §5`) keeping `UniquenessPolicy::R0`
+    /// for attacker uniqueness (`N >= 3` final-move yozume remains a detection
+    /// fact, not a defect) while tightening defender/surplus extra criteria:
+    ///
+    /// - **Basic-model detection fact vs composition-evaluation defect
+    ///   (`#222 §2–§5`)**: Basic-model equal-length detection
+    ///   (`BasicEqualLengthDetection::Detected` under `BasicAllLegal`, covering
+    ///   `Hendo` `E = (N, 1)` and `SameLengthSurplus` `E = (N, 0)` without
+    ///   `U(x)` exclusion) is surfaced separately in
+    ///   `CheckResult::basic_equal_length_variation` and NEVER by itself
+    ///   confirms `Defect::NonLimitedDefence`.
+    /// - **`non_limited_defence: Defect` condition**: `Defect::NonLimitedDefence`
+    ///   is confirmed ONLY when composition evaluation proves an equal-length
+    ///   alternative defence with `FutileStatus::NotFutile`
+    ///   (`DefenderUniqueness::NotUnique`). If any interposition's `U(x)`
+    ///   remains `FutileStatus::Undetermined` (e.g., a moving interposition
+    ///   admitting a checking capture) or search is incomplete
+    ///   (`DefenderUniqueness::Undetermined`), no `NonLimitedDefence` defect is
+    ///   confirmed and completeness stays `Completeness::Unknown` (`#222 §4`)
+    ///   unless another independent defect is proven (`Incomplete` priority).
+    /// - **Unchecked `Extra_R` conditions (`same_length_surplus_hand` /
+    ///   `variable_length_defence`)**: Although `same_length_surplus_hand` is
+    ///   configured as `SameLengthSurplusPolicy::Defect`, dedicated
+    ///   composition-evaluated defect checking for same-length alternative
+    ///   surplus hand (`同手数駒余り`, `E = (N, 0)`) is not yet applied in
+    ///   `classify_defects_with_ruleset` (surfaced via
+    ///   `ConventionNote::SameLengthSurplusNotChecked` /
+    ///   `ConventionNote::SameLengthSurplusDetectedPolicyNotApplied` and gated
+    ///   as unchecked by `extra_conditions_undetermined`). Under `#222 §5`,
+    ///   `STRICT_DEFENDER` therefore yields `Completeness::Incomplete` only when
+    ///   a defect is proven (e.g., `NotFutile`-proven
+    ///   `Defect::NonLimitedDefence`, `Defect::SideSolution`, or main-line
+    ///   `Defect::SurplusHand`) and `Completeness::Unknown` otherwise — it
+    ///   never claims `Complete` or `CompleteWithNotes` while
+    ///   `same_length_surplus_hand` remains unchecked.
+    ///   `variable_length_defence` stays `VariableLengthPolicy::Undetermined`
+    ///   (REQ-003).
     pub const STRICT_DEFENDER: Self = Self {
         id: "tsume-convention-strict-defender",
         version: "0.1.0-draft",
