@@ -15,7 +15,16 @@
 //!                                      (verified by replay)
 //!   `checkmate nomate`              -- no mate exists (df-pn proof)
 //!   `checkmate timeout`             -- not solved within the budget /
-//!                                      stopped; NOT a no-mate claim
+//!                                      stopped / no valid position loaded;
+//!                                      NOT a no-mate claim
+//!
+//! When no valid position is loaded (initially, after `usinewgame`,
+//! or after an invalid `position` command), `go mate` emits
+//! `info string go error: no valid position` followed by
+//! `checkmate timeout` (never returning a stale solution or
+//! `checkmate nomate`), and plain `go` emits
+//! `info string go error: no valid position` followed by
+//! `bestmove resign`.
 //!
 //! Search runs on a worker thread so `stop` / `quit` are read while
 //! searching. Cancellation is cooperative (stop flag + deadline) and
@@ -495,7 +504,7 @@ pub fn run() {
     let output = Output {
         inner: Arc::new(Mutex::new(std::io::stdout())),
     };
-    let mut board = Board::from_sfen(STARTPOS_SFEN).expect("startpos parses");
+    let mut board: Option<Board> = None;
     let mut options = UsiOptions::default();
     let mut stop_flag: Option<Arc<AtomicBool>> = None;
     let searching = Arc::new(AtomicBool::new(false));
@@ -551,16 +560,20 @@ pub fn run() {
             }
             "usinewgame" => {
                 stop_and_join(&mut stop_flag, &mut handle);
-                board = Board::from_sfen(STARTPOS_SFEN).expect("startpos parses");
+                board = None;
             }
-            "position" => match parse_position(&tokens) {
-                Ok(b) => {
-                    board = b;
+            "position" => {
+                stop_and_join(&mut stop_flag, &mut handle);
+                match parse_position(&tokens) {
+                    Ok(b) => {
+                        board = Some(b);
+                    }
+                    Err(e) => {
+                        board = None;
+                        output.emit(&format!("info string position error: {e}"));
+                    }
                 }
-                Err(e) => {
-                    output.emit(&format!("info string position error: {e}"));
-                }
-            },
+            }
             "go" => {
                 if searching.load(Ordering::Acquire) {
                     output.emit("info string already searching");
@@ -570,7 +583,15 @@ pub fn run() {
                     let _ = h.join();
                 }
                 let go = parse_go(&tokens);
-                let snapshot_board = board.clone();
+                let Some(snapshot_board) = board.clone() else {
+                    output.emit("info string go error: no valid position");
+                    if go.mate {
+                        output.emit(&format_mate_result(&UsiMateResult::Timeout));
+                    } else {
+                        output.emit(&format_bestmove_result(&UsiMateResult::Timeout));
+                    }
+                    continue;
+                };
                 let snapshot_options = options.clone();
                 let stop = Arc::new(AtomicBool::new(false));
                 stop_flag = Some(stop.clone());
@@ -605,9 +626,10 @@ pub fn run() {
             "gameover" => {
                 // Notification from the GUI; nothing to do.
             }
-            "d" | "sfen" => {
-                output.emit(&format!("info string {}", board.to_sfen()));
-            }
+            "d" | "sfen" => match &board {
+                Some(b) => output.emit(&format!("info string {}", b.to_sfen())),
+                None => output.emit("info string no valid position"),
+            },
             other => {
                 output.emit(&format!("info string unknown command: {other}"));
             }
