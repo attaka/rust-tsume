@@ -315,7 +315,7 @@ pub fn evaluate_unbounded_check_candidate_controlled(
 use crate::mudaai::is_mate_modulo_controlled;
 use crate::solver::{SolveResult, Solver};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -3647,11 +3647,20 @@ struct ClassifyControl {
     remaining: Option<u64>,
     /// Executed nodes charged against `remaining` so far.
     used: u64,
+    /// Live cumulative executed-node counter shared across the worker-thread
+    /// boundary so budget spent before a worker panic is never lost.
+    shared_used: Arc<AtomicU64>,
 }
 
 impl ClassifyControl {
     fn cancelled(&self) -> bool {
         is_cancelled_raw(self.stop.as_deref(), self.deadline)
+    }
+
+    /// Record executed nodes into the live cross-thread counter so budget
+    /// consumption remains visible if the worker thread panics mid-run.
+    fn note_live_used(&self, spent: u64) {
+        self.shared_used.fetch_add(spent, Ordering::AcqRel);
     }
 
     /// Reserve up to `cap` nodes from the shared budget for one phase.
@@ -3731,16 +3740,19 @@ fn evaluate_attacker_nr(
         crate::dfpn::DfpnResult::NoMate { .. } => {
             let used = executed_nodes_from_step_control(&probe_ctl, Some(probe_budget));
             *remaining_nodes = remaining_nodes.saturating_sub(used);
+            control.note_live_used(used);
             NrEvalOutcome::NoMate
         }
         crate::dfpn::DfpnResult::Unknown { .. } => {
             let used = executed_nodes_from_step_control(&probe_ctl, Some(probe_budget));
             *remaining_nodes = remaining_nodes.saturating_sub(used);
+            control.note_live_used(used);
             NrEvalOutcome::Unknown
         }
         crate::dfpn::DfpnResult::Mate { .. } => {
             let used = executed_nodes_from_step_control(&probe_ctl, Some(probe_budget));
             *remaining_nodes = remaining_nodes.saturating_sub(used);
+            control.note_live_used(used);
             if *remaining_nodes == 0 || control.cancelled() {
                 return NrEvalOutcome::Unknown;
             }
@@ -3773,8 +3785,9 @@ fn evaluate_attacker_nr(
                 &mut exact_memo,
                 &mut none_memo,
             );
-            *remaining_nodes = remaining_nodes
-                .saturating_sub(executed_nodes_from_step_control(&ctl, Some(nr_cap)));
+            let nr_used = executed_nodes_from_step_control(&ctl, Some(nr_cap));
+            *remaining_nodes = remaining_nodes.saturating_sub(nr_used);
+            control.note_live_used(nr_used);
             let Ok(Some(val)) = eval_res else {
                 return NrEvalOutcome::Unknown;
             };
@@ -3933,6 +3946,45 @@ pub fn classify_variations_with_options(
     .0
 }
 
+fn finish_classify_worker_join(
+    join_result: std::thread::Result<(VariationClassificationReport, u64)>,
+    shared_used: &AtomicU64,
+    counting_model: CountingModel,
+    ruleset: &crate::convention::ConventionRuleset,
+    composed_total_plies: usize,
+    total_budget: Option<u64>,
+) -> (VariationClassificationReport, u64) {
+    match join_result {
+        Ok(report) => report,
+        Err(_) => {
+            // Worker panicked after potentially consuming search nodes:
+            // never fall back to a fresh uncharged run on the caller thread
+            // (which would lose spent budget and could exceed `total_budget`).
+            // Return a conservative undetermined report and bill the full
+            // bounded cap (since in-flight nodes before panic cannot be
+            // recovered) or the live recorded usage when unbounded.
+            let recorded = shared_used.load(Ordering::Acquire);
+            let charged = total_budget.unwrap_or(recorded);
+            (
+                VariationClassificationReport {
+                    counting_model,
+                    ruleset: *ruleset,
+                    composed_total_plies,
+                    line_valid: false,
+                    model_supported: counting_model == CountingModel::BasicAllLegal,
+                    inspection_completed: false,
+                    defender_branches: Vec::new(),
+                    in_variation_alt_mates: Vec::new(),
+                    one_step_henbetsu: Vec::new(),
+                    general_henbetsu: GeneralHenbetsuStatus::Unknown,
+                    undetermined_in_variation_attacker_checks: 0,
+                },
+                charged,
+            )
+        }
+    }
+}
+
 /// Controlled form of [`classify_variations_with_options`]: the whole
 /// classification (both phases, every df-pn probe, proof-DAG verification,
 /// and `(n, r)` evaluation) draws from the shared cumulative executed-node
@@ -3959,6 +4011,7 @@ pub fn classify_variations_controlled_with_usage(
         deadline,
         remaining: total_budget,
         used: 0,
+        shared_used: Arc::new(AtomicU64::new(0)),
     };
     // Run active df-pn classification on a 16 MiB stack so callers on small
     // threads (e.g. Rust's default 2 MiB test threads in debug builds) never
@@ -3974,6 +4027,7 @@ pub fn classify_variations_controlled_with_usage(
         let board_owned = board.clone();
         let line_owned = line.to_vec();
         let ruleset_copy = *ruleset;
+        let shared_used = Arc::clone(&control.shared_used);
         let control_owned = control.clone();
         if let Ok(handle) = std::thread::Builder::new()
             .name("classify-variations".to_string())
@@ -3990,9 +4044,14 @@ pub fn classify_variations_controlled_with_usage(
                 )
             })
         {
-            if let Ok(report) = handle.join() {
-                return report;
-            }
+            return finish_classify_worker_join(
+                handle.join(),
+                &shared_used,
+                counting_model,
+                ruleset,
+                line.len(),
+                total_budget,
+            );
         }
     }
     classify_variations_inner(
@@ -4055,6 +4114,7 @@ fn classify_variations_inner(
         if let Some(rem) = control.remaining.as_mut() {
             *rem = rem.saturating_sub(used);
         }
+        control.note_live_used(used);
         ok
     };
     if !line_valid {
@@ -4769,5 +4829,65 @@ mod min_mate_unknown_depth_tests {
             Some(crate::control::StopReason::MemoryBudget)
         );
         assert_eq!(executed_nodes_from_step_control(&ctl_mem, Some(10)), 5);
+    }
+
+    #[test]
+    fn classify_worker_panic_does_not_rerun_or_lose_budget() {
+        let mut control = ClassifyControl {
+            stop: None,
+            deadline: None,
+            remaining: Some(500),
+            used: 0,
+            shared_used: Arc::new(AtomicU64::new(0)),
+        };
+        let granted = control.take_phase(400);
+        let worker_control = control.clone();
+        let shared_used = Arc::clone(&control.shared_used);
+        let handle = std::thread::spawn(move || -> (VariationClassificationReport, u64) {
+            worker_control.note_live_used(123);
+            panic!("injected classify worker panic");
+        });
+        let join_res = handle.join();
+
+        let (bounded_report, bounded_charged) = finish_classify_worker_join(
+            join_res,
+            &shared_used,
+            CountingModel::BasicAllLegal,
+            &crate::convention::ConventionRuleset::DEFAULT,
+            3,
+            Some(500),
+        );
+        assert_eq!(bounded_charged, 500);
+        assert!(!bounded_report.line_valid);
+        assert!(!bounded_report.inspection_completed);
+        assert!(!bounded_report.all_defender_branches_determined());
+        assert_eq!(
+            bounded_report.general_henbetsu,
+            GeneralHenbetsuStatus::Unknown
+        );
+
+        let handle_unbounded =
+            std::thread::spawn(move || -> (VariationClassificationReport, u64) {
+                panic!("injected classify worker panic (unbounded)");
+            });
+        let (unbounded_report, unbounded_charged) = finish_classify_worker_join(
+            handle_unbounded.join(),
+            &shared_used,
+            CountingModel::BasicAllLegal,
+            &crate::convention::ConventionRuleset::DEFAULT,
+            3,
+            None,
+        );
+        assert_eq!(unbounded_charged, 123);
+        assert!(!unbounded_report.line_valid);
+        assert!(!unbounded_report.inspection_completed);
+        assert_eq!(
+            unbounded_report.general_henbetsu,
+            GeneralHenbetsuStatus::Unknown
+        );
+
+        control.charge_phase(granted, granted - 123);
+        assert_eq!(control.used, 123);
+        assert_eq!(control.remaining, Some(377));
     }
 }
