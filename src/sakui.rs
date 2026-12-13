@@ -42,24 +42,18 @@
 //! compatibility and means exactly `outcome == Complete`.
 
 use crate::board::{Board, Move};
-use crate::control::{Control, StopReason};
+use crate::control::Control;
 use crate::movegen::{checking_moves, evasion_moves, is_mated};
 
 /// Extract the number of *executed* nodes from a `Control::step()`-driven
 /// [`Control`], excluding any single rejected over-budget probe attempt.
 ///
-/// `Control::step()` increments `nodes_used` before checking
-/// `nodes_used > node_budget`, so when `stop_reason() == Some(StopReason::NodeBudget)`
-/// the final increment represents a rejected probe that did not execute a node.
-/// Subtracting that rejected probe (and clamping to `limit`) guarantees that
-/// cumulative executed-node accounting satisfies `used <= limit` strictly.
+/// Delegates to [`Control::executed_nodes`] so the exclusion remains intact
+/// even if an external stop reason (`Cancelled`, `Deadline`, `MemoryBudget`)
+/// overwrote `stop_reason()`, and clamps to `limit` so cumulative accounting
+/// satisfies `used <= limit` strictly.
 pub(crate) fn executed_nodes_from_step_control(ctl: &Control, limit: Option<u64>) -> u64 {
-    let raw = ctl.nodes_used();
-    let executed = if ctl.stop_reason() == Some(StopReason::NodeBudget) {
-        raw.saturating_sub(1)
-    } else {
-        raw
-    };
+    let executed = ctl.executed_nodes();
     match limit {
         Some(cap) => executed.min(cap),
         None => executed,
@@ -463,6 +457,10 @@ impl FastVerdict {
             FastVerdict::StrictOnlyNo | FastVerdict::Unknown => Verdict::Unknown,
         }
     }
+
+    fn is_strict_no(self) -> bool {
+        matches!(self, FastVerdict::NominalNo | FastVerdict::StrictOnlyNo)
+    }
 }
 
 struct Ctx<'a> {
@@ -597,6 +595,7 @@ fn attacker_mates_fast(board: &Board, plies: usize, ctx: &mut Ctx) -> FastVerdic
 }
 
 /// Attacker to move: three-valued view of [`attacker_mates_fast`].
+#[cfg(test)]
 fn attacker_mates(board: &Board, plies: usize, ctx: &mut Ctx) -> Verdict {
     attacker_mates_fast(board, plies, ctx).into_verdict()
 }
@@ -812,42 +811,50 @@ impl CascadeStats {
     }
 }
 
-struct DeciderCascade {
+struct DeciderCascade<'a> {
     cfg: DeciderCascadeConfig,
     stage1: Option<crate::shortest::BoundedStrictProver>,
     stage3: Solver,
     stats: CascadeStats,
-    stop: Option<Arc<AtomicBool>>,
+    stop_arc: Option<Arc<AtomicBool>>,
+    stop_ref: Option<&'a AtomicBool>,
     deadline: Option<Instant>,
 }
 
-impl DeciderCascade {
+impl<'a> DeciderCascade<'a> {
     fn new(
         cfg: DeciderCascadeConfig,
         stop: Option<Arc<AtomicBool>>,
         deadline: Option<Instant>,
+    ) -> DeciderCascade<'static> {
+        DeciderCascade::new_with_stop(cfg, stop, None, deadline)
+    }
+
+    fn new_with_stop(
+        cfg: DeciderCascadeConfig,
+        stop_arc: Option<Arc<AtomicBool>>,
+        stop_ref: Option<&'a AtomicBool>,
+        deadline: Option<Instant>,
     ) -> Self {
-        let stage1 = if cfg.mode.uses_stage1() {
-            Some(crate::shortest::BoundedStrictProver::new(
-                cfg.stage1_tt_clusters,
-            ))
-        } else {
-            None
-        };
         let mut stage3 = Solver::new(0);
-        stage3.set_cancellation(stop.clone(), deadline);
+        stage3.set_cancellation(stop_arc.clone(), deadline);
         Self {
             cfg,
-            stage1,
+            stage1: None,
             stage3,
             stats: CascadeStats::default(),
-            stop,
+            stop_arc,
+            stop_ref,
             deadline,
         }
     }
 
+    fn stop_flag(&self) -> Option<&AtomicBool> {
+        self.stop_arc.as_deref().or(self.stop_ref)
+    }
+
     fn is_cancelled(&self) -> bool {
-        is_cancelled_raw(self.stop.as_deref(), self.deadline)
+        is_cancelled_raw(self.stop_flag(), self.deadline)
     }
 
     fn decide_mate_within_nominal(
@@ -868,39 +875,44 @@ impl DeciderCascade {
         if attacker_to_move
             && nominal_plies >= self.cfg.min_plies_for_cascade
             && *pool >= self.cfg.min_pool_for_cascade
+            && self.cfg.mode.uses_stage1()
         {
-            if let Some(ref mut prover) = self.stage1 {
-                let s1_budget = (*pool * self.cfg.stage1_pct / 100)
-                    .clamp(2_000, self.cfg.stage1_max_nodes)
-                    .min(*pool);
-                if s1_budget > 0 {
-                    self.stats.stage1_calls += 1;
-                    let mut ctl =
-                        Control::new(self.stop.as_deref(), self.deadline, Some(s1_budget));
-                    let (v, visits) =
-                        prover.prove_within(board, board.turn, nominal_plies, &mut ctl);
-                    // PR #229 fix4: `prove_within` bills both its search
-                    // and its DAG extraction / verification to the same
-                    // `ctl`, so the executed-node delta (excluding one
-                    // rejected over-budget probe) is the true cascade
-                    // consumption — not the self-reported raw `visits`.
-                    let charged = executed_nodes_from_step_control(&ctl, Some(s1_budget));
-                    *pool = pool.saturating_sub(charged);
-                    self.stats.stage1_nodes += visits;
-                    match v {
-                        crate::shortest::StrictBoundedVerdict::Proven { strict_plies }
-                            if strict_plies <= nominal_plies =>
-                        {
-                            self.stats.stage1_mate_hits += 1;
-                            return Verdict::Yes;
-                        }
-                        crate::shortest::StrictBoundedVerdict::DisprovenWithin => {
-                            // Soundness invariant: never convert bounded strict
-                            // disproof into nominal disproof.
-                            self.stats.stage1_disproven_fallthroughs += 1;
-                        }
-                        _ => {}
+            let s1_budget = (*pool * self.cfg.stage1_pct / 100)
+                .clamp(2_000, self.cfg.stage1_max_nodes)
+                .min(*pool);
+            if s1_budget > 0 {
+                let clusters = self.cfg.stage1_tt_clusters;
+                let prover = self
+                    .stage1
+                    .get_or_insert_with(|| crate::shortest::BoundedStrictProver::new(clusters));
+                self.stats.stage1_calls += 1;
+                let mut ctl = Control::new(
+                    self.stop_arc.as_deref().or(self.stop_ref),
+                    self.deadline,
+                    Some(s1_budget),
+                );
+                let (v, visits) = prover.prove_within(board, board.turn, nominal_plies, &mut ctl);
+                // PR #229 fix4: `prove_within` bills both its search
+                // and its DAG extraction / verification to the same
+                // `ctl`, so the executed-node delta (excluding one
+                // rejected over-budget probe) is the true cascade
+                // consumption — not the self-reported raw `visits`.
+                let charged = executed_nodes_from_step_control(&ctl, Some(s1_budget));
+                *pool = pool.saturating_sub(charged);
+                self.stats.stage1_nodes += visits;
+                match v {
+                    crate::shortest::StrictBoundedVerdict::Proven { strict_plies }
+                        if strict_plies <= nominal_plies =>
+                    {
+                        self.stats.stage1_mate_hits += 1;
+                        return Verdict::Yes;
                     }
+                    crate::shortest::StrictBoundedVerdict::DisprovenWithin => {
+                        // Soundness invariant: never convert bounded strict
+                        // disproof into nominal disproof.
+                        self.stats.stage1_disproven_fallthroughs += 1;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -914,9 +926,13 @@ impl DeciderCascade {
         // - Theorem 1: verified unbounded NoMate => NominalMate == No.
         // - Theorem 2: verified Mate with ProofDag `proven_bound <= nominal_plies` => Yes.
         // - Mate with `proven_bound > nominal_plies` or Unknown => fall through to Stage 3.
+        // Note: `EngineConfig::stop` requires `Arc<AtomicBool>`, so skip Stage 2
+        // when the caller only provided a borrowed `&AtomicBool` so cancellation
+        // is never dropped.
         if attacker_to_move
             && nominal_plies >= self.cfg.min_plies_for_cascade
             && *pool >= self.cfg.min_pool_for_cascade
+            && (self.stop_arc.is_some() || self.stop_ref.is_none())
         {
             if let Some(engine_kind) = self.cfg.mode.stage2_engine() {
                 let timeout_ms = self.deadline.map(|d| {
@@ -940,7 +956,7 @@ impl DeciderCascade {
                         search_level: 0,
                         proof_only: false,
                         verify_independently: true,
-                        stop: self.stop.clone(),
+                        stop: self.stop_arc.clone(),
                     };
                     let res = crate::engine::solve_with_engine(board, &ecfg);
                     let charged = res.nodes.min(s2_budget);
@@ -973,11 +989,13 @@ impl DeciderCascade {
 
         // Stage 3: Persistent nominal `Solver` (exact nominal predicate).
         self.stats.stage3_calls += 1;
+        let stop_flag = self.stop_arc.as_deref().or(self.stop_ref);
         let result = if attacker_to_move {
-            self.stage3.solve_persistent(board, nominal_plies, *pool)
+            self.stage3
+                .solve_persistent_with_stop(board, nominal_plies, *pool, stop_flag)
         } else {
             self.stage3
-                .solve_defender_persistent(board, nominal_plies, *pool)
+                .solve_defender_persistent_with_stop(board, nominal_plies, *pool, stop_flag)
         };
         let (verdict, used) = match result {
             SolveResult::Mate { nodes, .. } => {
@@ -1016,27 +1034,56 @@ enum FutileStatus {
 
 /// Decide whether a geometric interposition (already applied to produce
 /// `after_inter`, landing on `inter_to`) collapses to 0 plies under REQ-002.
+#[allow(clippy::too_many_arguments)]
 fn check_interposition_collapse(
-    cascade: &mut DeciderCascade,
+    cascade: &mut DeciderCascade<'_>,
     after_inter: &Board,
     inter_to: crate::board::Square,
     nominal_at_parent: usize,
     fast_budget: u64,
     pool: &mut u64,
+    remaining_total: &mut Option<u64>,
+    query_nodes: &mut u64,
 ) -> FutileStatus {
     let mut saw_unknown = false;
     for cap in checking_moves(after_inter) {
         if cap.from.is_none() || cap.to != inter_to {
             continue;
         }
+        if cascade.is_cancelled() || *remaining_total == Some(0) {
+            return FutileStatus::Undetermined;
+        }
         let cap_child = after_inter.apply(cap);
-        let mut ctx = Ctx::new(fast_budget);
-        match defender_fails_fast(&cap_child, nominal_at_parent, &mut ctx) {
+        let eff_fast = remaining_total.map_or(fast_budget, |r| fast_budget.min(r));
+        let mut ctx = Ctx::new_controlled(eff_fast, cascade.stop_flag(), cascade.deadline);
+        let fast_v = defender_fails_fast(&cap_child, nominal_at_parent, &mut ctx);
+        *query_nodes = query_nodes.saturating_add(ctx.nodes);
+        if let Some(rem) = remaining_total.as_mut() {
+            *rem = rem.saturating_sub(ctx.nodes);
+        }
+        match fast_v {
             FastVerdict::Yes => return FutileStatus::Futile,
             FastVerdict::NominalNo => continue,
             FastVerdict::StrictOnlyNo | FastVerdict::Unknown => {}
         }
-        match cascade.decide_mate_within_nominal(&cap_child, nominal_at_parent, false, pool) {
+        if cascade.is_cancelled() || *remaining_total == Some(0) {
+            return FutileStatus::Undetermined;
+        }
+        let sub_cap = remaining_total.map_or(*pool, |r| (*pool).min(r));
+        if sub_cap == 0 {
+            saw_unknown = true;
+            continue;
+        }
+        let mut sub_pool = sub_cap;
+        let v =
+            cascade.decide_mate_within_nominal(&cap_child, nominal_at_parent, false, &mut sub_pool);
+        let used = sub_cap.saturating_sub(sub_pool);
+        *pool = pool.saturating_sub(used);
+        *query_nodes = query_nodes.saturating_add(used);
+        if let Some(rem) = remaining_total.as_mut() {
+            *rem = rem.saturating_sub(used);
+        }
+        match v {
             Verdict::Yes => return FutileStatus::Futile,
             Verdict::No => {}
             Verdict::Unknown => saw_unknown = true,
@@ -1133,7 +1180,7 @@ fn decide_defence_alternative(
 /// check, each evasion's fast-prover probe, and each decider call) draws from
 /// and charges back into `pool`, keeping total work strictly bounded.
 fn decide_defender_node(
-    cascade: &mut DeciderCascade,
+    cascade: &mut DeciderCascade<'_>,
     board: &Board,
     nominal_at_parent: usize,
     fast_budget: u64,
@@ -1146,7 +1193,7 @@ fn decide_defender_node(
     if *pool == 0 || cascade.is_cancelled() {
         return Verdict::Unknown;
     }
-    let mut mod_ctl = Control::new(cascade.stop.as_deref(), cascade.deadline, Some(*pool));
+    let mut mod_ctl = Control::new(cascade.stop_flag(), cascade.deadline, Some(*pool));
     let mod_res = is_mate_modulo_controlled(board, &mut mod_ctl);
     let mod_used = executed_nodes_from_step_control(&mod_ctl, Some(*pool));
     *pool = pool.saturating_sub(mod_used);
@@ -1168,17 +1215,17 @@ fn decide_defender_node(
         let child = board.apply(d);
         let ev_fast = fast_budget.min(*pool);
         let fast_verdict = if ev_fast == 0 {
-            Verdict::Unknown
+            FastVerdict::Unknown
         } else {
-            let mut ctx = Ctx::new_controlled(ev_fast, cascade.stop.as_deref(), cascade.deadline);
-            let v = attacker_mates(&child, nominal_at_parent - 1, &mut ctx);
+            let mut ctx = Ctx::new_controlled(ev_fast, cascade.stop_flag(), cascade.deadline);
+            let v = attacker_mates_fast(&child, nominal_at_parent - 1, &mut ctx);
             let used = ctx.nodes.min(*pool);
             *pool = pool.saturating_sub(used);
             *fast_used = fast_used.saturating_add(used);
             v
         };
         let decided = match fast_verdict {
-            Verdict::Yes => Verdict::Yes,
+            FastVerdict::Yes => Verdict::Yes,
             _ => decide_defence_alternative(cascade, board, d, nominal_at_parent, pool).0,
         };
         match decided {
@@ -1715,10 +1762,10 @@ fn verify_sakui_impl(
                 // alternative the pair collapse is a property of
                 // the edge from here, invisible from the child.
                 let fast_verdict = if cascade.is_cancelled() {
-                    Verdict::Unknown
+                    FastVerdict::Unknown
                 } else {
                     let mut ctx = Ctx::new_controlled(eff_fast, stop.as_deref(), deadline);
-                    let v = attacker_mates(&child, remaining_after, &mut ctx);
+                    let v = attacker_mates_fast(&child, remaining_after, &mut ctx);
                     fast_used += ctx.nodes;
                     if let Some(rem) = remaining_total.as_mut() {
                         *rem = rem.saturating_sub(ctx.nodes);
@@ -1726,7 +1773,7 @@ fn verify_sakui_impl(
                     v
                 };
                 let decided = match fast_verdict {
-                    Verdict::Yes => Verdict::Yes,
+                    FastVerdict::Yes => Verdict::Yes,
                     _ => {
                         let pool_cap = remaining_total.map_or(ply_budget.decider_pool(), |rem| {
                             ply_budget.decider_pool().min(rem)
@@ -1748,11 +1795,12 @@ fn verify_sakui_impl(
                                 *rem = rem.saturating_sub(used);
                             }
                             // The pilot's discrepancy class: the fast
-                            // prover said this defence escapes, the
+                            // prover said this defence escapes (either
+                            // `NominalNo` or `StrictOnlyNo`), the
                             // decider proved it still mates. The
                             // decider's verdict is adopted; the
                             // disagreement is recorded (stage 2-1).
-                            if fast_verdict == Verdict::No && v == Verdict::Yes {
+                            if fast_verdict.is_strict_no() && v == Verdict::Yes {
                                 let kind = if futile_status == FutileStatus::Futile {
                                     DiscrepancyKind::FutileInterpositionFold
                                 } else {
@@ -1760,7 +1808,7 @@ fn verify_sakui_impl(
                                 };
                                 discrepancies.push(AltDiscrepancy {
                                     mv: *alt,
-                                    fast: fast_verdict,
+                                    fast: Verdict::No,
                                     decider: v,
                                     kind,
                                 });
@@ -1852,10 +1900,10 @@ fn verify_sakui_impl(
                 let child = pos.apply(*alt);
                 let eff_fast = remaining_total.map_or(budget, |rem| budget.min(rem));
                 let fast_verdict = if cascade.is_cancelled() {
-                    Verdict::Unknown
+                    FastVerdict::Unknown
                 } else {
                     let mut ctx = Ctx::new_controlled(eff_fast, stop.as_deref(), deadline);
-                    let v = defender_fails(&child, remaining_after, &mut ctx);
+                    let v = defender_fails_fast(&child, remaining_after, &mut ctx);
                     fast_used += ctx.nodes;
                     if let Some(rem) = remaining_total.as_mut() {
                         *rem = rem.saturating_sub(ctx.nodes);
@@ -1863,7 +1911,7 @@ fn verify_sakui_impl(
                     v
                 };
                 let decided = match fast_verdict {
-                    Verdict::Yes => Verdict::Yes,
+                    FastVerdict::Yes => Verdict::Yes,
                     _ => {
                         let pool_cap = remaining_total.map_or(ply_budget.decider_pool(), |rem| {
                             ply_budget.decider_pool().min(rem)
@@ -1889,13 +1937,14 @@ fn verify_sakui_impl(
                             }
                             // Same discrepancy class as at defender
                             // plies: the fast prover said this check
-                            // does not mate in time, the decider proved
+                            // does not mate in time (either `NominalNo`
+                            // or `StrictOnlyNo`), the decider proved
                             // it does (a mating alternative the fast
                             // prover alone would have missed).
-                            if fast_verdict == Verdict::No && v == Verdict::Yes {
+                            if fast_verdict.is_strict_no() && v == Verdict::Yes {
                                 discrepancies.push(AltDiscrepancy {
                                     mv: *alt,
-                                    fast: fast_verdict,
+                                    fast: Verdict::No,
                                     decider: v,
                                     kind: DiscrepancyKind::NominalOverturn,
                                 });
@@ -2125,18 +2174,29 @@ impl NominalLength {
 /// decider returns `Unknown` at any shorter nominal depth, returns
 /// `Undecided` rather than adopting an unproved strict length.
 fn nominal_min_mate_after_attacker(
-    cascade: &mut DeciderCascade,
+    cascade: &mut DeciderCascade<'_>,
     board: &Board,
     max_plies: usize,
     fast_budget: u64,
     pool: &mut u64,
+    remaining_total: &mut Option<u64>,
+    query_nodes: &mut u64,
 ) -> NominalLength {
     let mut strict_upper: Option<usize> = None;
     let mut proven_nominal_no_below: Option<usize> = None;
     let mut sk = 0;
     while sk <= max_plies {
-        let mut ctx = Ctx::new(fast_budget);
-        match defender_fails_fast(board, sk, &mut ctx) {
+        if cascade.is_cancelled() || *remaining_total == Some(0) {
+            return NominalLength::Undecided;
+        }
+        let eff_fast = remaining_total.map_or(fast_budget, |r| fast_budget.min(r));
+        let mut ctx = Ctx::new_controlled(eff_fast, cascade.stop_flag(), cascade.deadline);
+        let fv = defender_fails_fast(board, sk, &mut ctx);
+        *query_nodes = query_nodes.saturating_add(ctx.nodes);
+        if let Some(rem) = remaining_total.as_mut() {
+            *rem = rem.saturating_sub(ctx.nodes);
+        }
+        match fv {
             FastVerdict::Yes => {
                 strict_upper = Some(sk);
                 break;
@@ -2147,6 +2207,9 @@ fn nominal_min_mate_after_attacker(
                 proven_nominal_no_below = Some(sk);
             }
             FastVerdict::StrictOnlyNo | FastVerdict::Unknown => {}
+        }
+        if ctx.aborted || *remaining_total == Some(0) {
+            break;
         }
         sk += 2;
     }
@@ -2166,19 +2229,42 @@ fn nominal_min_mate_after_attacker(
         None => 0,
     };
     while k <= search_limit {
-        if *pool == 0 {
+        if cascade.is_cancelled() || *remaining_total == Some(0) {
             return NominalLength::Undecided;
         }
-        match cascade.stage3.solve_defender_persistent(board, k, *pool) {
+        let sub_cap = remaining_total.map_or(*pool, |r| (*pool).min(r));
+        if sub_cap == 0 {
+            return NominalLength::Undecided;
+        }
+        let stop_flag = cascade.stop_arc.as_deref().or(cascade.stop_ref);
+        match cascade
+            .stage3
+            .solve_defender_persistent_with_stop(board, k, sub_cap, stop_flag)
+        {
             SolveResult::Mate { plies, nodes, .. } => {
-                *pool = pool.saturating_sub(nodes);
+                let used = nodes.min(sub_cap);
+                *pool = pool.saturating_sub(used);
+                *query_nodes = query_nodes.saturating_add(used);
+                if let Some(rem) = remaining_total.as_mut() {
+                    *rem = rem.saturating_sub(used);
+                }
                 return NominalLength::Mate(plies);
             }
             SolveResult::NoMateWithinDepth { nodes } => {
-                *pool = pool.saturating_sub(nodes);
+                let used = nodes.min(sub_cap);
+                *pool = pool.saturating_sub(used);
+                *query_nodes = query_nodes.saturating_add(used);
+                if let Some(rem) = remaining_total.as_mut() {
+                    *rem = rem.saturating_sub(used);
+                }
             }
             SolveResult::Unknown { nodes } => {
-                *pool = pool.saturating_sub(nodes);
+                let used = nodes.min(sub_cap);
+                *pool = pool.saturating_sub(used);
+                *query_nodes = query_nodes.saturating_add(used);
+                if let Some(rem) = remaining_total.as_mut() {
+                    *rem = rem.saturating_sub(used);
+                }
                 return NominalLength::Undecided;
             }
         }
@@ -2202,11 +2288,13 @@ fn nominal_min_mate_after_attacker(
 /// `Unknown`, returns `Undecided` rather than adopting an unproved strict
 /// length.
 fn nominal_min_mate_after_defender(
-    cascade: &mut DeciderCascade,
+    cascade: &mut DeciderCascade<'_>,
     board: &Board,
     max_plies: usize,
     fast_budget: u64,
     pool: &mut u64,
+    remaining_total: &mut Option<u64>,
+    query_nodes: &mut u64,
 ) -> NominalLength {
     if max_plies == 0 {
         return NominalLength::NoMateWithinBound;
@@ -2215,8 +2303,17 @@ fn nominal_min_mate_after_defender(
     let mut proven_nominal_no_below: Option<usize> = None;
     let mut sk = 1;
     while sk <= max_plies {
-        let mut ctx = Ctx::new(fast_budget);
-        match attacker_mates_fast(board, sk, &mut ctx) {
+        if cascade.is_cancelled() || *remaining_total == Some(0) {
+            return NominalLength::Undecided;
+        }
+        let eff_fast = remaining_total.map_or(fast_budget, |r| fast_budget.min(r));
+        let mut ctx = Ctx::new_controlled(eff_fast, cascade.stop_flag(), cascade.deadline);
+        let fv = attacker_mates_fast(board, sk, &mut ctx);
+        *query_nodes = query_nodes.saturating_add(ctx.nodes);
+        if let Some(rem) = remaining_total.as_mut() {
+            *rem = rem.saturating_sub(ctx.nodes);
+        }
+        match fv {
             FastVerdict::Yes => {
                 strict_upper = Some(sk);
                 break;
@@ -2227,6 +2324,9 @@ fn nominal_min_mate_after_defender(
                 proven_nominal_no_below = Some(sk);
             }
             FastVerdict::StrictOnlyNo | FastVerdict::Unknown => {}
+        }
+        if ctx.aborted || *remaining_total == Some(0) {
+            break;
         }
         sk += 2;
     }
@@ -2247,35 +2347,61 @@ fn nominal_min_mate_after_defender(
             None => NominalLength::NoMateWithinBound,
         };
     }
-    if *pool == 0 {
+    if cascade.is_cancelled() || *remaining_total == Some(0) {
         return NominalLength::Undecided;
     }
-    match cascade.stage3.solve_persistent(board, search_limit, *pool) {
+    let sub_cap = remaining_total.map_or(*pool, |r| (*pool).min(r));
+    if sub_cap == 0 {
+        return NominalLength::Undecided;
+    }
+    let stop_flag = cascade.stop_arc.as_deref().or(cascade.stop_ref);
+    match cascade
+        .stage3
+        .solve_persistent_with_stop(board, search_limit, sub_cap, stop_flag)
+    {
         SolveResult::Mate { plies, nodes, .. } => {
-            *pool = pool.saturating_sub(nodes);
+            let used = nodes.min(sub_cap);
+            *pool = pool.saturating_sub(used);
+            *query_nodes = query_nodes.saturating_add(used);
+            if let Some(rem) = remaining_total.as_mut() {
+                *rem = rem.saturating_sub(used);
+            }
             NominalLength::Mate(plies)
         }
         SolveResult::NoMateWithinDepth { nodes } => {
-            *pool = pool.saturating_sub(nodes);
+            let used = nodes.min(sub_cap);
+            *pool = pool.saturating_sub(used);
+            *query_nodes = query_nodes.saturating_add(used);
+            if let Some(rem) = remaining_total.as_mut() {
+                *rem = rem.saturating_sub(used);
+            }
             match strict_upper {
                 Some(u) => NominalLength::Mate(u),
                 None => NominalLength::NoMateWithinBound,
             }
         }
         SolveResult::Unknown { nodes } => {
-            *pool = pool.saturating_sub(nodes);
+            let used = nodes.min(sub_cap);
+            *pool = pool.saturating_sub(used);
+            *query_nodes = query_nodes.saturating_add(used);
+            if let Some(rem) = remaining_total.as_mut() {
+                *rem = rem.saturating_sub(used);
+            }
             NominalLength::Undecided
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn nominal_min_mate_after_futile_interposition(
-    cascade: &mut DeciderCascade,
+    cascade: &mut DeciderCascade<'_>,
     after_inter: &Board,
     inter_to: crate::board::Square,
     nominal_at_parent: usize,
     fast_budget: u64,
     pool: &mut u64,
+    remaining_total: &mut Option<u64>,
+    query_nodes: &mut u64,
 ) -> Option<usize> {
     let mut best: Option<usize> = None;
     let mut saw_undecided = false;
@@ -2286,6 +2412,10 @@ fn nominal_min_mate_after_futile_interposition(
         // Once a 0-ply mate after capture is proven, no other capture can be
         // shorter, even if an earlier capture was undecided.
         if best == Some(0) {
+            break;
+        }
+        if cascade.is_cancelled() || *remaining_total == Some(0) {
+            saw_undecided = true;
             break;
         }
         // When `best = Some(b)` with `b >= 2`, we only need to check whether
@@ -2300,6 +2430,8 @@ fn nominal_min_mate_after_futile_interposition(
             limit,
             fast_budget,
             pool,
+            remaining_total,
+            query_nodes,
         ) {
             NominalLength::Mate(len) => {
                 best = Some(best.map_or(len, |cur| cur.min(len)));
@@ -2342,169 +2474,20 @@ pub fn analyze_line(board: &Board, line: &[Move], budget: u64) -> LineAnalysis {
 /// nominal depth before adopting `Yes`); budget exhaustion leaves `mate_in`
 /// as `None` (so downstream [`defender_uniqueness`] stays `Undetermined`).
 pub fn analyze_line_budgeted(board: &Board, line: &[Move], plan: &AltBudgetPlan) -> LineAnalysis {
-    let mut ctl = Control::unlimited();
-    match verify_line_modulo_controlled(board, line, board.turn, &mut ctl) {
-        Ok(true) => {}
-        Ok(false) | Err(_) => {
-            return LineAnalysis {
-                line_valid: false,
-                plies: Vec::new(),
-            };
-        }
-    }
-    let mut cascade = DeciderCascade::new(plan.cascade, None, None);
-    let mut positions = vec![board.clone()];
-    for mv in line {
-        let next = positions.last().expect("root board").apply(*mv);
-        positions.push(next);
-    }
-    let mut plies = Vec::with_capacity(line.len());
-    for i in 0..line.len() {
-        let pos = &positions[i];
-        let attacker = i.is_multiple_of(2);
-        let remaining = nominal_remaining(&positions, line, i);
-        let ply_budget = plan.budget_for(i + 1);
-        let budget = ply_budget.fast_nodes;
-        let chosen_child = pos.apply(line[i]);
-        let chosen_mate_in = {
-            let mut pool = ply_budget.decider_pool();
-            if attacker {
-                nominal_min_mate_after_attacker(
-                    &mut cascade,
-                    &chosen_child,
-                    remaining,
-                    budget,
-                    &mut pool,
-                )
-                .into_mate()
-            } else {
-                nominal_min_mate_after_defender(
-                    &mut cascade,
-                    &chosen_child,
-                    remaining,
-                    budget,
-                    &mut pool,
-                )
-                .into_mate()
-            }
-        };
-        let mut alternatives = Vec::new();
-        if attacker {
-            let checks = checking_moves(pos);
-            for &mv in &checks {
-                if same_solution_r0_among_checks(pos, &checks, line[i], mv) {
-                    continue;
-                }
-                let child = pos.apply(mv);
-                let mut ctx = Ctx::new(budget);
-                let fast_verdict = defender_fails(&child, remaining, &mut ctx);
-                let mut fast_used = ctx.nodes;
-                let mut pool = ply_budget.decider_pool();
-                let verdict = match fast_verdict {
-                    Verdict::Yes => Verdict::Yes,
-                    _ => decide_defender_node(
-                        &mut cascade,
-                        &child,
-                        remaining,
-                        budget,
-                        &mut pool,
-                        &mut fast_used,
-                    ),
-                };
-                let mate_in = if verdict == Verdict::Yes {
-                    nominal_min_mate_after_attacker(
-                        &mut cascade,
-                        &child,
-                        remaining,
-                        budget,
-                        &mut pool,
-                    )
-                    .into_mate()
-                } else {
-                    None
-                };
-                alternatives.push(AlternativeVerdict {
-                    mv,
-                    verdict,
-                    mate_in,
-                    futile_interposition: false,
-                    futile_undetermined: false,
-                });
-            }
-        } else {
-            for mv in all_evasions(pos) {
-                if mv == line[i] {
-                    continue;
-                }
-                let child = pos.apply(mv);
-                let mut ctx = Ctx::new(budget);
-                let fast_verdict = attacker_mates(&child, remaining, &mut ctx);
-                let mut pool = ply_budget.decider_pool();
-                let (verdict, futile_status) = match fast_verdict {
-                    Verdict::Yes => {
-                        let status = if crate::mudaai::is_interposition(pos, mv) {
-                            check_interposition_collapse(
-                                &mut cascade,
-                                &child,
-                                mv.to,
-                                remaining + 1,
-                                budget,
-                                &mut pool,
-                            )
-                        } else {
-                            FutileStatus::NotFutile
-                        };
-                        (Verdict::Yes, status)
-                    }
-                    _ => {
-                        decide_defence_alternative(&mut cascade, pos, mv, remaining + 1, &mut pool)
-                    }
-                };
-                let futile_interposition = futile_status == FutileStatus::Futile;
-                let mate_in = if verdict == Verdict::Yes {
-                    match futile_status {
-                        FutileStatus::Futile => nominal_min_mate_after_futile_interposition(
-                            &mut cascade,
-                            &child,
-                            mv.to,
-                            remaining + 1,
-                            budget,
-                            &mut pool,
-                        ),
-                        FutileStatus::NotFutile => nominal_min_mate_after_defender(
-                            &mut cascade,
-                            &child,
-                            remaining,
-                            budget,
-                            &mut pool,
-                        )
-                        .into_mate(),
-                        FutileStatus::Undetermined => None,
-                    }
-                } else {
-                    None
-                };
-                alternatives.push(AlternativeVerdict {
-                    mv,
-                    verdict,
-                    mate_in,
-                    futile_interposition,
-                    futile_undetermined: futile_status == FutileStatus::Undetermined,
-                });
-            }
-        }
-        plies.push(PlyAnalysis {
-            ply: i + 1,
-            attacker,
-            chosen: line[i],
-            chosen_mate_in,
-            alternatives,
-        });
-    }
-    LineAnalysis {
-        line_valid: true,
-        plies,
-    }
+    analyze_line_impl(board, line, plan, None, None, None, None).0
+}
+
+/// Controlled form of [`analyze_line_budgeted`] that honours `plan.total_node_budget`,
+/// `stop`, and `deadline` while running the full two-stage decider cascade
+/// (including Stage 1/Stage 2/Stage 3 and REQ-002 futile-interposition collapse).
+pub fn analyze_line_budgeted_controlled_with_usage(
+    board: &Board,
+    line: &[Move],
+    plan: &AltBudgetPlan,
+    stop: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+) -> (LineAnalysis, LineAnalysisUsage) {
+    analyze_line_impl(board, line, plan, None, stop, None, deadline)
 }
 
 fn is_cancelled_raw(stop: Option<&AtomicBool>, deadline: Option<Instant>) -> bool {
@@ -2539,80 +2522,6 @@ impl LineAnalysisUsage {
     }
 }
 
-fn min_mate_after_attacker_controlled(
-    board: &Board,
-    max_plies: usize,
-    per_query_budget: u64,
-    remaining_total: &mut Option<u64>,
-    query_nodes: &mut u64,
-    stop: Option<&AtomicBool>,
-    deadline: Option<Instant>,
-) -> Option<usize> {
-    for k in 0..=max_plies {
-        if is_cancelled_raw(stop, deadline) {
-            return None;
-        }
-        let eff = remaining_total.map_or(per_query_budget, |r| per_query_budget.min(r));
-        if eff == 0 {
-            return None;
-        }
-        let mut ctx = Ctx::new_controlled(eff, stop, deadline);
-        let verdict = defender_fails(board, k, &mut ctx);
-        *query_nodes = query_nodes.saturating_add(ctx.nodes);
-        if let Some(rem) = remaining_total.as_mut() {
-            *rem = rem.saturating_sub(ctx.nodes);
-        }
-        match verdict {
-            Verdict::Yes => return Some(k),
-            Verdict::No => {}
-            // If a smaller depth `k` is undecided (`Unknown`), a mate found at
-            // a larger depth cannot be certified as the minimum mate length.
-            Verdict::Unknown => return None,
-        }
-        if ctx.aborted || remaining_total.is_some_and(|r| r == 0) {
-            return None;
-        }
-    }
-    None
-}
-
-fn min_mate_after_defender_controlled(
-    board: &Board,
-    max_plies: usize,
-    per_query_budget: u64,
-    remaining_total: &mut Option<u64>,
-    query_nodes: &mut u64,
-    stop: Option<&AtomicBool>,
-    deadline: Option<Instant>,
-) -> Option<usize> {
-    for k in 1..=max_plies {
-        if is_cancelled_raw(stop, deadline) {
-            return None;
-        }
-        let eff = remaining_total.map_or(per_query_budget, |r| per_query_budget.min(r));
-        if eff == 0 {
-            return None;
-        }
-        let mut ctx = Ctx::new_controlled(eff, stop, deadline);
-        let verdict = attacker_mates(board, k, &mut ctx);
-        *query_nodes = query_nodes.saturating_add(ctx.nodes);
-        if let Some(rem) = remaining_total.as_mut() {
-            *rem = rem.saturating_sub(ctx.nodes);
-        }
-        match verdict {
-            Verdict::Yes => return Some(k),
-            Verdict::No => {}
-            // If a smaller depth `k` is undecided (`Unknown`), a mate found at
-            // a larger depth cannot be certified as the minimum mate length.
-            Verdict::Unknown => return None,
-        }
-        if ctx.aborted || remaining_total.is_some_and(|r| r == 0) {
-            return None;
-        }
-    }
-    None
-}
-
 /// Controlled form of [`analyze_line`] that shares an optional total node
 /// budget (`total_budget`), stop flag, and deadline across the initial line
 /// check, all nominal-remaining computations, all chosen-continuation length
@@ -2641,6 +2550,35 @@ pub fn analyze_line_controlled_with_usage(
     stop: Option<&AtomicBool>,
     deadline: Option<Instant>,
 ) -> (LineAnalysis, LineAnalysisUsage) {
+    let plan = AltBudgetPlan {
+        default: PlyBudget {
+            fast_nodes: per_query_budget,
+            decider_multiplier: 1,
+        },
+        per_ply: Vec::new(),
+        cascade: DeciderCascadeConfig::default(),
+        total_node_budget: total_budget,
+    };
+    analyze_line_impl(
+        board,
+        line,
+        &plan,
+        Some(per_query_budget),
+        None,
+        stop,
+        deadline,
+    )
+}
+
+fn analyze_line_impl(
+    board: &Board,
+    line: &[Move],
+    plan: &AltBudgetPlan,
+    per_query_combined_cap: Option<u64>,
+    stop_arc: Option<Arc<AtomicBool>>,
+    stop_ref: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> (LineAnalysis, LineAnalysisUsage) {
     let mut usage = LineAnalysisUsage::default();
     if line.is_empty() {
         return (
@@ -2651,15 +2589,16 @@ pub fn analyze_line_controlled_with_usage(
             usage,
         );
     }
-    // Honour `total_budget` strictly (including `Some(0)`) without inflating
-    // small budgets above the caller's cap, and charge line verification
-    // against the shared remaining budget.
-    let mut line_ctl = Control::new(stop, deadline, total_budget);
+    let stop_flag = stop_arc.as_deref().or(stop_ref);
+    // Honour `plan.total_node_budget` strictly (including `Some(0)`) without
+    // inflating small budgets above the caller's cap, and charge line
+    // verification against the shared remaining budget.
+    let mut line_ctl = Control::new(stop_flag, deadline, plan.total_node_budget);
     let line_ok = matches!(
         verify_line_modulo_controlled(board, line, board.turn, &mut line_ctl),
         Ok(true)
     );
-    usage.line_verify_nodes = executed_nodes_from_step_control(&line_ctl, total_budget);
+    usage.line_verify_nodes = executed_nodes_from_step_control(&line_ctl, plan.total_node_budget);
     if !line_ok {
         return (
             LineAnalysis {
@@ -2669,7 +2608,11 @@ pub fn analyze_line_controlled_with_usage(
             usage,
         );
     }
-    let mut remaining_total = total_budget.map(|b| b.saturating_sub(usage.line_verify_nodes));
+    let mut remaining_total = plan
+        .total_node_budget
+        .map(|b| b.saturating_sub(usage.line_verify_nodes));
+    let mut cascade =
+        DeciderCascade::new_with_stop(plan.cascade, stop_arc.clone(), stop_ref, deadline);
     let mut positions = vec![board.clone()];
     for mv in line {
         let next = positions.last().expect("root board").apply(*mv);
@@ -2679,8 +2622,14 @@ pub fn analyze_line_controlled_with_usage(
     for i in 0..line.len() {
         let pos = &positions[i];
         let attacker = i.is_multiple_of(2);
-        let (remaining_res, nom_used) =
-            nominal_remaining_controlled(&positions, line, i, &mut remaining_total, stop, deadline);
+        let (remaining_res, nom_used) = nominal_remaining_controlled(
+            &positions,
+            line,
+            i,
+            &mut remaining_total,
+            stop_arc.as_deref().or(stop_ref),
+            deadline,
+        );
         usage.nominal_remaining_nodes = usage.nominal_remaining_nodes.saturating_add(nom_used);
         let Ok(remaining) = remaining_res else {
             let alternatives = if attacker {
@@ -2719,27 +2668,55 @@ pub fn analyze_line_controlled_with_usage(
             });
             continue;
         };
+        let ply_budget = plan.budget_for(i + 1);
         let chosen_child = pos.apply(line[i]);
-        let chosen_mate_in = if attacker {
-            min_mate_after_attacker_controlled(
-                &chosen_child,
-                remaining,
-                per_query_budget,
-                &mut remaining_total,
-                &mut usage.query_nodes,
-                stop,
-                deadline,
-            )
-        } else {
-            min_mate_after_defender_controlled(
-                &chosen_child,
-                remaining,
-                per_query_budget,
-                &mut remaining_total,
-                &mut usage.query_nodes,
-                stop,
-                deadline,
-            )
+        let chosen_mate_in = {
+            let (q_fast, mut q_pool, mut query_rem) = match per_query_combined_cap {
+                Some(qcap) => {
+                    let cap = remaining_total.map_or(qcap, |r| qcap.min(r));
+                    (cap, cap, Some(cap))
+                }
+                None => (
+                    ply_budget.fast_nodes,
+                    ply_budget.decider_pool(),
+                    remaining_total,
+                ),
+            };
+            let before_rem = query_rem;
+            let res = if attacker {
+                nominal_min_mate_after_attacker(
+                    &mut cascade,
+                    &chosen_child,
+                    remaining,
+                    q_fast,
+                    &mut q_pool,
+                    &mut query_rem,
+                    &mut usage.query_nodes,
+                )
+                .into_mate()
+            } else {
+                nominal_min_mate_after_defender(
+                    &mut cascade,
+                    &chosen_child,
+                    remaining,
+                    q_fast,
+                    &mut q_pool,
+                    &mut query_rem,
+                    &mut usage.query_nodes,
+                )
+                .into_mate()
+            };
+            if let (Some(_), Some(before), Some(after)) =
+                (per_query_combined_cap, before_rem, query_rem)
+            {
+                let spent = before.saturating_sub(after);
+                if let Some(rem) = remaining_total.as_mut() {
+                    *rem = rem.saturating_sub(spent);
+                }
+            } else {
+                remaining_total = query_rem;
+            }
+            res
         };
         let mut alternatives = Vec::new();
         if attacker {
@@ -2749,31 +2726,83 @@ pub fn analyze_line_controlled_with_usage(
                     continue;
                 }
                 let child = pos.apply(mv);
-                let eff = remaining_total.map_or(per_query_budget, |r| per_query_budget.min(r));
-                let verdict = if eff == 0 || is_cancelled_raw(stop, deadline) {
-                    Verdict::Unknown
+                let (q_fast, mut q_pool, mut query_rem) = match per_query_combined_cap {
+                    Some(qcap) => {
+                        let cap = remaining_total.map_or(qcap, |r| qcap.min(r));
+                        (cap, cap, Some(cap))
+                    }
+                    None => (
+                        ply_budget.fast_nodes,
+                        ply_budget.decider_pool(),
+                        remaining_total,
+                    ),
+                };
+                let before_rem = query_rem;
+                let fast_verdict = if cascade.is_cancelled() || query_rem == Some(0) {
+                    FastVerdict::Unknown
                 } else {
-                    let mut ctx = Ctx::new_controlled(eff, stop, deadline);
-                    let v = defender_fails(&child, remaining, &mut ctx);
+                    let eff_fast = query_rem.map_or(q_fast, |r| q_fast.min(r));
+                    let mut ctx =
+                        Ctx::new_controlled(eff_fast, cascade.stop_flag(), cascade.deadline);
+                    let v = defender_fails_fast(&child, remaining, &mut ctx);
                     usage.query_nodes = usage.query_nodes.saturating_add(ctx.nodes);
-                    if let Some(rem) = remaining_total.as_mut() {
+                    if let Some(rem) = query_rem.as_mut() {
                         *rem = rem.saturating_sub(ctx.nodes);
                     }
                     v
                 };
+                let verdict = match fast_verdict {
+                    FastVerdict::Yes => Verdict::Yes,
+                    FastVerdict::NominalNo => Verdict::No,
+                    FastVerdict::StrictOnlyNo | FastVerdict::Unknown => {
+                        let sub_cap = query_rem.map_or(q_pool, |r| q_pool.min(r));
+                        if sub_cap == 0 || cascade.is_cancelled() {
+                            Verdict::Unknown
+                        } else {
+                            let mut sub_pool = sub_cap;
+                            let mut dummy_fast = 0u64;
+                            let v = decide_defender_node(
+                                &mut cascade,
+                                &child,
+                                remaining,
+                                q_fast,
+                                &mut sub_pool,
+                                &mut dummy_fast,
+                            );
+                            let used = sub_cap.saturating_sub(sub_pool);
+                            q_pool = q_pool.saturating_sub(used);
+                            usage.query_nodes = usage.query_nodes.saturating_add(used);
+                            if let Some(rem) = query_rem.as_mut() {
+                                *rem = rem.saturating_sub(used);
+                            }
+                            v
+                        }
+                    }
+                };
                 let mate_in = if verdict == Verdict::Yes {
-                    min_mate_after_attacker_controlled(
+                    nominal_min_mate_after_attacker(
+                        &mut cascade,
                         &child,
                         remaining,
-                        per_query_budget,
-                        &mut remaining_total,
+                        q_fast,
+                        &mut q_pool,
+                        &mut query_rem,
                         &mut usage.query_nodes,
-                        stop,
-                        deadline,
                     )
+                    .into_mate()
                 } else {
                     None
                 };
+                if let (Some(_), Some(before), Some(after)) =
+                    (per_query_combined_cap, before_rem, query_rem)
+                {
+                    let spent = before.saturating_sub(after);
+                    if let Some(rem) = remaining_total.as_mut() {
+                        *rem = rem.saturating_sub(spent);
+                    }
+                } else {
+                    remaining_total = query_rem;
+                }
                 alternatives.push(AlternativeVerdict {
                     mv,
                     verdict,
@@ -2788,45 +2817,119 @@ pub fn analyze_line_controlled_with_usage(
                     continue;
                 }
                 let child = pos.apply(mv);
-                let eff = remaining_total.map_or(per_query_budget, |r| per_query_budget.min(r));
-                let verdict = if eff == 0 || is_cancelled_raw(stop, deadline) {
-                    Verdict::Unknown
+                let (q_fast, mut q_pool, mut query_rem) = match per_query_combined_cap {
+                    Some(qcap) => {
+                        let cap = remaining_total.map_or(qcap, |r| qcap.min(r));
+                        (cap, cap, Some(cap))
+                    }
+                    None => (
+                        ply_budget.fast_nodes,
+                        ply_budget.decider_pool(),
+                        remaining_total,
+                    ),
+                };
+                let before_rem = query_rem;
+                let fast_verdict = if cascade.is_cancelled() || query_rem == Some(0) {
+                    FastVerdict::Unknown
                 } else {
-                    let mut ctx = Ctx::new_controlled(eff, stop, deadline);
-                    let v = attacker_mates(&child, remaining, &mut ctx);
+                    let eff_fast = query_rem.map_or(q_fast, |r| q_fast.min(r));
+                    let mut ctx =
+                        Ctx::new_controlled(eff_fast, cascade.stop_flag(), cascade.deadline);
+                    let v = attacker_mates_fast(&child, remaining, &mut ctx);
                     usage.query_nodes = usage.query_nodes.saturating_add(ctx.nodes);
-                    if let Some(rem) = remaining_total.as_mut() {
+                    if let Some(rem) = query_rem.as_mut() {
                         *rem = rem.saturating_sub(ctx.nodes);
                     }
                     v
                 };
-                // The controlled analysis has no nominal decider, so a
-                // geometric interposition that mates cannot be classified
-                // as futile or ordinary here. Mark the collapse
-                // undetermined (and leave `mate_in` unmeasured, mirroring
-                // the public path's `FutileStatus::Undetermined`) instead
-                // of silently treating it as an ordinary variation.
-                let futile_undetermined =
-                    verdict == Verdict::Yes && crate::mudaai::is_interposition(pos, mv);
-                let mate_in = if verdict == Verdict::Yes && !futile_undetermined {
-                    min_mate_after_defender_controlled(
-                        &child,
-                        remaining,
-                        per_query_budget,
-                        &mut remaining_total,
-                        &mut usage.query_nodes,
-                        stop,
-                        deadline,
-                    )
+                let (verdict, futile_status) = match fast_verdict {
+                    FastVerdict::Yes => {
+                        let status = if crate::mudaai::is_interposition(pos, mv) {
+                            check_interposition_collapse(
+                                &mut cascade,
+                                &child,
+                                mv.to,
+                                remaining + 1,
+                                q_fast,
+                                &mut q_pool,
+                                &mut query_rem,
+                                &mut usage.query_nodes,
+                            )
+                        } else {
+                            FutileStatus::NotFutile
+                        };
+                        (Verdict::Yes, status)
+                    }
+                    FastVerdict::NominalNo if !crate::mudaai::is_interposition(pos, mv) => {
+                        (Verdict::No, FutileStatus::NotFutile)
+                    }
+                    _ => {
+                        let sub_cap = query_rem.map_or(q_pool, |r| q_pool.min(r));
+                        if sub_cap == 0 || cascade.is_cancelled() {
+                            (Verdict::Unknown, FutileStatus::Undetermined)
+                        } else {
+                            let mut sub_pool = sub_cap;
+                            let res = decide_defence_alternative(
+                                &mut cascade,
+                                pos,
+                                mv,
+                                remaining + 1,
+                                &mut sub_pool,
+                            );
+                            let used = sub_cap.saturating_sub(sub_pool);
+                            q_pool = q_pool.saturating_sub(used);
+                            usage.query_nodes = usage.query_nodes.saturating_add(used);
+                            if let Some(rem) = query_rem.as_mut() {
+                                *rem = rem.saturating_sub(used);
+                            }
+                            res
+                        }
+                    }
+                };
+                let futile_interposition = futile_status == FutileStatus::Futile;
+                let mate_in = if verdict == Verdict::Yes {
+                    match futile_status {
+                        FutileStatus::Futile => nominal_min_mate_after_futile_interposition(
+                            &mut cascade,
+                            &child,
+                            mv.to,
+                            remaining + 1,
+                            q_fast,
+                            &mut q_pool,
+                            &mut query_rem,
+                            &mut usage.query_nodes,
+                        ),
+                        FutileStatus::NotFutile => nominal_min_mate_after_defender(
+                            &mut cascade,
+                            &child,
+                            remaining,
+                            q_fast,
+                            &mut q_pool,
+                            &mut query_rem,
+                            &mut usage.query_nodes,
+                        )
+                        .into_mate(),
+                        FutileStatus::Undetermined => None,
+                    }
                 } else {
                     None
                 };
+                if let (Some(_), Some(before), Some(after)) =
+                    (per_query_combined_cap, before_rem, query_rem)
+                {
+                    let spent = before.saturating_sub(after);
+                    if let Some(rem) = remaining_total.as_mut() {
+                        *rem = rem.saturating_sub(spent);
+                    }
+                } else {
+                    remaining_total = query_rem;
+                }
                 alternatives.push(AlternativeVerdict {
                     mv,
                     verdict,
                     mate_in,
-                    futile_interposition: false,
-                    futile_undetermined,
+                    futile_interposition,
+                    futile_undetermined: futile_status == FutileStatus::Undetermined,
                 });
             }
         }
@@ -2930,6 +3033,8 @@ mod evasion_equivalence_tests {
         // With plenty of budget, all captures are decided and the minimum is Some(4).
         let mut cascade = DeciderCascade::new(DeciderCascadeConfig::default(), None, None);
         let mut full_pool = 100_000u64;
+        let mut full_rem = None;
+        let mut full_nodes = 0u64;
         assert_eq!(
             nominal_min_mate_after_futile_interposition(
                 &mut cascade,
@@ -2938,6 +3043,8 @@ mod evasion_equivalence_tests {
                 4,
                 100_000,
                 &mut full_pool,
+                &mut full_rem,
+                &mut full_nodes,
             ),
             Some(4)
         );
@@ -2948,12 +3055,16 @@ mod evasion_equivalence_tests {
         // function must return None rather than an unproved Some(4).
         let mut probe_cascade = DeciderCascade::new(DeciderCascadeConfig::default(), None, None);
         let mut probe_pool = 100_000u64;
+        let mut probe_rem = None;
+        let mut probe_nodes = 0u64;
         let first_res = nominal_min_mate_after_attacker(
             &mut probe_cascade,
             &after_inter.apply(caps[0]),
             4,
             0,
             &mut probe_pool,
+            &mut probe_rem,
+            &mut probe_nodes,
         );
         assert_eq!(first_res, NominalLength::Mate(4));
         let first_spent = 100_000 - probe_pool;
@@ -2961,6 +3072,8 @@ mod evasion_equivalence_tests {
 
         let mut starved_cascade = DeciderCascade::new(DeciderCascadeConfig::default(), None, None);
         let mut starved_pool = first_spent;
+        let mut starved_rem = None;
+        let mut starved_nodes = 0u64;
         assert_eq!(
             nominal_min_mate_after_futile_interposition(
                 &mut starved_cascade,
@@ -2969,6 +3082,8 @@ mod evasion_equivalence_tests {
                 4,
                 0,
                 &mut starved_pool,
+                &mut starved_rem,
+                &mut starved_nodes,
             ),
             None,
             "undecided sibling capture must prevent returning unproved Some(4)"
@@ -3469,6 +3584,7 @@ impl ClassifyControl {
 
 /// Evaluate an attacker-to-move position under #222 §2 (`BasicAllLegal`) to get
 /// its exact `(n, r)` value, mutually optimal witness PV, and terminal hand.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_attacker_nr(
     board: &Board,
     attacker: crate::piece::Color,
@@ -3511,39 +3627,37 @@ fn evaluate_attacker_nr(
         cache.insert(key, out.clone());
         return out;
     }
-    if *remaining_nodes == 0 {
+    if *remaining_nodes == 0 || control.cancelled() {
         return NrEvalOutcome::Unknown;
     }
     let probe_budget = (*remaining_nodes).min(per_probe_limit);
     solver.set_visit_budget(probe_budget);
-    let outcome = match solver.solve(board) {
-        crate::dfpn::DfpnResult::NoMate { visits, .. } => {
-            *remaining_nodes = remaining_nodes.saturating_sub(visits.max(1));
+    let mut probe_ctl = Control::new(
+        control.stop.as_deref(),
+        control.deadline,
+        Some(probe_budget),
+    );
+    let outcome = match solver.solve_controlled(board, &mut probe_ctl) {
+        crate::dfpn::DfpnResult::NoMate { .. } => {
+            let used = executed_nodes_from_step_control(&probe_ctl, Some(probe_budget));
+            *remaining_nodes = remaining_nodes.saturating_sub(used);
             NrEvalOutcome::NoMate
         }
-        crate::dfpn::DfpnResult::Unknown { visits, .. } => {
-            *remaining_nodes = remaining_nodes.saturating_sub(visits.max(1));
+        crate::dfpn::DfpnResult::Unknown { .. } => {
+            let used = executed_nodes_from_step_control(&probe_ctl, Some(probe_budget));
+            *remaining_nodes = remaining_nodes.saturating_sub(used);
             NrEvalOutcome::Unknown
         }
-        crate::dfpn::DfpnResult::Mate { visits, .. } => {
-            *remaining_nodes = remaining_nodes.saturating_sub(visits.max(1));
-            let Some(dag) = solver.last_covering_proof_dag() else {
+        crate::dfpn::DfpnResult::Mate { .. } => {
+            let used = executed_nodes_from_step_control(&probe_ctl, Some(probe_budget));
+            *remaining_nodes = remaining_nodes.saturating_sub(used);
+            if *remaining_nodes == 0 || control.cancelled() {
+                return NrEvalOutcome::Unknown;
+            }
+            let Some(proven_plies) = solver.last_proven_upper_bound() else {
                 return NrEvalOutcome::Unknown;
             };
-            let mut verify_ctl = Control::new(
-                control.stop.as_deref(),
-                control.deadline,
-                Some(*remaining_nodes),
-            );
-            let verify_res =
-                crate::proof::verify_proof_dag_covering(board, dag, attacker, &mut verify_ctl);
-            *remaining_nodes = remaining_nodes.saturating_sub(
-                executed_nodes_from_step_control(&verify_ctl, Some(*remaining_nodes)),
-            );
-            let Ok(Some(vp)) = verify_res else {
-                return NrEvalOutcome::Unknown;
-            };
-            if vp.value.plies > MAX_NR_EVAL_PLIES {
+            if proven_plies > MAX_NR_EVAL_PLIES {
                 return NrEvalOutcome::Unknown;
             }
             // The `(n, r)` evaluation draws from the same shared pool:
@@ -3551,6 +3665,9 @@ fn evaluate_attacker_nr(
             // and what the phase pool has left, and its executed nodes
             // are charged back to the pool.
             let nr_cap = nr_budget.min(*remaining_nodes);
+            if nr_cap == 0 || control.cancelled() {
+                return NrEvalOutcome::Unknown;
+            }
             let mut ctl = Control::new(control.stop.as_deref(), control.deadline, Some(nr_cap));
             let mut exact_memo: HashMap<
                 crate::proof::ExactBoardKey,
@@ -3561,7 +3678,7 @@ fn evaluate_attacker_nr(
             let eval_res = crate::derive::eval_nr_rec(
                 &mut work,
                 attacker,
-                vp.value.plies,
+                proven_plies,
                 &mut ctl,
                 &mut exact_memo,
                 &mut none_memo,
@@ -3588,6 +3705,7 @@ fn evaluate_attacker_nr(
 }
 
 /// Evaluate a defender-to-move (in-check) position under #222 §2 (`BasicAllLegal`).
+#[allow(clippy::too_many_arguments)]
 fn evaluate_defender_nr(
     board: &Board,
     attacker: crate::piece::Color,
@@ -3598,6 +3716,9 @@ fn evaluate_defender_nr(
     cache: &mut HashMap<crate::proof::ExactBoardKey, NrEvalOutcome>,
     control: &ClassifyControl,
 ) -> NrEvalOutcome {
+    if control.cancelled() {
+        return NrEvalOutcome::Unknown;
+    }
     if is_mated(board) {
         return NrEvalOutcome::Exact {
             value: crate::proof::MateValue::terminal(board, attacker),
@@ -3619,10 +3740,30 @@ fn evaluate_defender_nr(
             terminal_hand: *board.hand(attacker),
         };
     }
-    let mut best: Option<(crate::proof::MateValue, Vec<Move>, [u8; 7])> = None;
-    let mut saw_unknown = false;
+    // 0-node fast-refute pre-pass: if any defender evasion leaves the
+    // attacker with no checking move (or already cached as `NoMate`), return
+    // `NoMate` before spending DFPN budget on earlier evasions.
+    let mut pending: Vec<(Move, Board)> = Vec::with_capacity(evasions.len());
     for d in evasions {
+        if control.cancelled() {
+            return NrEvalOutcome::Unknown;
+        }
         let child = board.apply(d);
+        let key = crate::proof::ExactBoardKey::from_board(&child);
+        if let Some(NrEvalOutcome::NoMate) = cache.get(&key) {
+            return NrEvalOutcome::NoMate;
+        }
+        if checking_moves(&child).is_empty() {
+            cache.insert(key, NrEvalOutcome::NoMate);
+            return NrEvalOutcome::NoMate;
+        }
+        pending.push((d, child));
+    }
+    let mut best: Option<(crate::proof::MateValue, Vec<Move>, [u8; 7])> = None;
+    for (d, child) in pending {
+        if control.cancelled() {
+            return NrEvalOutcome::Unknown;
+        }
         match evaluate_attacker_nr(
             &child,
             attacker,
@@ -3634,7 +3775,7 @@ fn evaluate_defender_nr(
             control,
         ) {
             NrEvalOutcome::NoMate => return NrEvalOutcome::NoMate,
-            NrEvalOutcome::Unknown => saw_unknown = true,
+            NrEvalOutcome::Unknown => return NrEvalOutcome::Unknown,
             NrEvalOutcome::Exact {
                 value,
                 pv,
@@ -3649,9 +3790,6 @@ fn evaluate_defender_nr(
                 }
             }
         }
-    }
-    if saw_unknown {
-        return NrEvalOutcome::Unknown;
     }
     match best {
         Some((value, pv, terminal_hand)) => NrEvalOutcome::Exact {
@@ -3737,7 +3875,12 @@ pub fn classify_variations_controlled_with_usage(
     // hit stack overflow on deep corridor variations. The shared control
     // (budget, stop flag, deadline) moves into the worker thread so
     // cancellation and the budget cap apply there too.
-    if node_limit > 0 && nr_budget > 0 && counting_model == CountingModel::BasicAllLegal {
+    if node_limit > 0
+        && nr_budget > 0
+        && counting_model == CountingModel::BasicAllLegal
+        && total_budget != Some(0)
+        && !control.cancelled()
+    {
         let board_owned = board.clone();
         let line_owned = line.to_vec();
         let ruleset_copy = *ruleset;
@@ -3762,7 +3905,15 @@ pub fn classify_variations_controlled_with_usage(
             }
         }
     }
-    classify_variations_inner(board, line, node_limit, nr_budget, counting_model, ruleset, control)
+    classify_variations_inner(
+        board,
+        line,
+        node_limit,
+        nr_budget,
+        counting_model,
+        ruleset,
+        control,
+    )
 }
 
 /// Strict all-legal line verification for [`CountingModel::BasicAllLegal`] (#222 §2):
@@ -3804,26 +3955,35 @@ fn classify_variations_inner(
     let line_valid = if model_supported {
         verify_line_strict(board, line, attacker)
     } else {
-        let mut ctl = Control::unlimited();
-        matches!(
+        let mut ctl = Control::new(control.stop.as_deref(), control.deadline, control.remaining);
+        let ok = matches!(
             verify_line_modulo_controlled(board, line, attacker, &mut ctl),
             Ok(true)
-        )
+        );
+        let used = executed_nodes_from_step_control(&ctl, control.remaining);
+        control.used = control.used.saturating_add(used);
+        if let Some(rem) = control.remaining.as_mut() {
+            *rem = rem.saturating_sub(used);
+        }
+        ok
     };
     if !line_valid {
-        return (VariationClassificationReport {
-            counting_model,
-            ruleset: *ruleset,
-            composed_total_plies,
-            line_valid: false,
-            model_supported,
-            inspection_completed: false,
-            defender_branches: Vec::new(),
-            in_variation_alt_mates: Vec::new(),
-            one_step_henbetsu: Vec::new(),
-            general_henbetsu: GeneralHenbetsuStatus::Unknown,
-            undetermined_in_variation_attacker_checks: 0,
-        }, control.used);
+        return (
+            VariationClassificationReport {
+                counting_model,
+                ruleset: *ruleset,
+                composed_total_plies,
+                line_valid: false,
+                model_supported,
+                inspection_completed: false,
+                defender_branches: Vec::new(),
+                in_variation_alt_mates: Vec::new(),
+                one_step_henbetsu: Vec::new(),
+                general_henbetsu: GeneralHenbetsuStatus::Unknown,
+                undetermined_in_variation_attacker_checks: 0,
+            },
+            control.used,
+        );
     }
 
     let mut positions = Vec::with_capacity(line.len() + 1);
@@ -3850,12 +4010,12 @@ fn classify_variations_inner(
     let mut solver = Box::new(crate::dfpn::DfpnSolver::new(node_limit));
     solver.set_cancellation(control.stop.clone(), control.deadline);
     solver.set_tt_mb(2);
-    solver.set_solve_mode(crate::dfpn::SolveMode::ProofDagOnly);
+    solver.set_solve_mode(crate::dfpn::SolveMode::ProofOnly);
 
     // Shared visit pools: Phase 1 (defender branch 5-way classification) runs
     // first with its own pool so Phase 2 (variation-internal alternative-mate
     // and 1-step henbetsu checks) can never starve defender-branch verdicts.
-    let phase1_granted = control.take_phase(node_limit.saturating_mul(16));
+    let phase1_granted = control.take_phase(node_limit.saturating_mul(32));
     let mut phase1_remaining = phase1_granted;
     let mut short_var_targets: Vec<(usize, Move, Board, crate::proof::MateValue, Vec<Move>)> =
         Vec::new();
@@ -3869,13 +4029,14 @@ fn classify_variations_inner(
         && nr_budget > 0
         && phase1_granted > 0
         && !control.cancelled();
+    let mut any_chosen_unknown = false;
 
     for p in (1..line.len()).step_by(2) {
         let y = &positions[p];
         let composed_reply = line[p];
         let evasions = crate::derive::defend_moves_sorted(y);
 
-        if !can_inspect {
+        if !can_inspect || control.cancelled() {
             for mv in evasions {
                 if mv == composed_reply {
                     continue;
@@ -3912,6 +4073,9 @@ fn classify_variations_inner(
             NrEvalOutcome::Unknown => None,
         };
         let mut any_reply_unknown_at_y = matches!(chosen_eval, NrEvalOutcome::Unknown);
+        if any_reply_unknown_at_y {
+            any_chosen_unknown = true;
+        }
 
         struct PendingBranchEntry {
             reply: Move,
@@ -4025,18 +4189,44 @@ fn classify_variations_inner(
         }
     }
 
+    let phase1_cancelled = control.cancelled();
     control.charge_phase(phase1_granted, phase1_remaining);
-    let phase2_granted = control.take_phase(node_limit.saturating_mul(8));
+    let phase2_granted = control.take_phase(node_limit.saturating_mul(16));
     let mut phase2_remaining = phase2_granted;
+
+    let mut remaining_phase2_cands: usize = 0;
+    for (_, _, x1, _, pv_x1) in &short_var_targets {
+        let mut cur = x1.clone();
+        for &opt_mv in pv_x1 {
+            if cur.turn == attacker {
+                let checks = checking_moves(&cur);
+                remaining_phase2_cands += checks
+                    .iter()
+                    .filter(|&&cand_mv| {
+                        !same_solution_r0_among_checks(&cur, &checks, opt_mv, cand_mv)
+                    })
+                    .count();
+            }
+            cur = cur.apply(opt_mv);
+        }
+    }
 
     // Phase 2 (Requirement 2, #222 §3): for each defender branch with
     // `E < (N, 1)` (ShortVariation or SameLengthSurplus), walk mutually
     // optimal play from `x1` and inspect attacker states `x` for `変化内別詰`
     // and `1回逸脱変別`.
-    for (p, mv, x1, v_x1, pv_x1) in short_var_targets {
+    'phase2: for (p, mv, x1, v_x1, pv_x1) in short_var_targets {
+        if control.cancelled() {
+            undetermined_in_variation_attacker_checks += 1;
+            break;
+        }
         let mut cur = x1;
         let mut step = 0usize;
         while step < pv_x1.len() {
+            if control.cancelled() {
+                undetermined_in_variation_attacker_checks += 1;
+                break 'phase2;
+            }
             if cur.turn == attacker {
                 let delta = step + 1; // Δ >= 1 from defender state `y`
                 let optimal_move = pv_x1[step];
@@ -4050,23 +4240,40 @@ fn classify_variations_inner(
                     if same_solution_r0_among_checks(&cur, &checks, optimal_move, cand_mv) {
                         continue;
                     }
+                    let cands_left = remaining_phase2_cands.max(1);
+                    remaining_phase2_cands = remaining_phase2_cands.saturating_sub(1);
                     if seen_alt_moves
                         .iter()
                         .any(|&prev| same_solution_r0_among_checks(&cur, &checks, prev, cand_mv))
                     {
                         continue;
                     }
+                    if control.cancelled() {
+                        undetermined_in_variation_attacker_checks += 1;
+                        break 'phase2;
+                    }
+                    let cand_budget = if phase2_remaining == 0 {
+                        0
+                    } else {
+                        (phase2_remaining / cands_left as u64)
+                            .saturating_mul(4)
+                            .clamp(1, phase2_remaining)
+                    };
+                    let mut cand_remaining = cand_budget;
                     let after_cand = cur.apply(cand_mv);
-                    match evaluate_defender_nr(
+                    let eval_outcome = evaluate_defender_nr(
                         &after_cand,
                         attacker,
                         node_limit,
-                        &mut phase2_remaining,
+                        &mut cand_remaining,
                         nr_budget,
                         &mut solver,
                         &mut eval_cache,
                         &control,
-                    ) {
+                    );
+                    let cand_spent = cand_budget.saturating_sub(cand_remaining);
+                    phase2_remaining = phase2_remaining.saturating_sub(cand_spent);
+                    match eval_outcome {
                         NrEvalOutcome::NoMate => {}
                         NrEvalOutcome::Unknown => {
                             undetermined_in_variation_attacker_checks += 1;
@@ -4140,25 +4347,28 @@ fn classify_variations_inner(
     };
     control.charge_phase(phase2_granted, phase2_remaining);
     let inspection_completed = can_inspect
-        && !control.cancelled()
-        && undetermined_in_variation_attacker_checks == 0
+        && !phase1_cancelled
+        && !any_chosen_unknown
         && !defender_branches
             .iter()
             .any(|b| matches!(b.kind, DefenderBranchKind::Undetermined));
 
-    (VariationClassificationReport {
-        counting_model,
-        ruleset: *ruleset,
-        composed_total_plies,
-        line_valid: true,
-        model_supported,
-        inspection_completed,
-        defender_branches,
-        in_variation_alt_mates,
-        one_step_henbetsu,
-        general_henbetsu,
-        undetermined_in_variation_attacker_checks,
-    }, control.used)
+    (
+        VariationClassificationReport {
+            counting_model,
+            ruleset: *ruleset,
+            composed_total_plies,
+            line_valid: true,
+            model_supported,
+            inspection_completed,
+            defender_branches,
+            in_variation_alt_mates,
+            one_step_henbetsu,
+            general_henbetsu,
+            undetermined_in_variation_attacker_checks,
+        },
+        control.used,
+    )
 }
 
 fn format_hand_summary(hand: &[u8; 7]) -> String {
@@ -4348,13 +4558,23 @@ mod min_mate_unknown_depth_tests {
             );
         });
 
+        let mut cascade = DeciderCascade::new(DeciderCascadeConfig::default(), None, None);
+        let mut pool = 1u64;
         let mut rem = Some(10_000u64);
         let mut qnodes = 0u64;
-        let res =
-            min_mate_after_defender_controlled(&board, 3, b, &mut rem, &mut qnodes, None, None);
+        let res = nominal_min_mate_after_defender(
+            &mut cascade,
+            &board,
+            3,
+            b,
+            &mut pool,
+            &mut rem,
+            &mut qnodes,
+        );
         assert_eq!(
-            res, None,
-            "min_mate_after_defender_controlled must not skip k=1 Unknown to return Some(3) at budget={b}"
+            res,
+            NominalLength::Undecided,
+            "nominal_min_mate_after_defender must not skip k=1 Unknown to return Some(3) at budget={b}"
         );
         assert!(
             rem.unwrap() > 0,
@@ -4364,10 +4584,10 @@ mod min_mate_unknown_depth_tests {
 
     #[test]
     fn min_mate_after_attacker_never_skips_unknown_smaller_depth() {
-        // Same invariant for `min_mate_after_attacker_controlled`: if `k = 0`
-        // (modulo check) returns `Verdict::Unknown` under `per_query_budget`
-        // while `remaining_total > 0`, it must return `None` immediately instead
-        // of advancing to larger `k`.
+        // Same invariant for `nominal_min_mate_after_attacker`: if `k = 0`
+        // (modulo check) returns `Verdict::Unknown` under `fast_budget=1`
+        // while `remaining_total > 0`, it must return `Undecided` immediately
+        // instead of advancing to larger `k`.
         let board = Board::from_sfen("3R5/9/9/9/3p1p3/3pkp3/3NpN3/4G4/4K4 b s 1").unwrap();
         let child = board.apply(Move::from_usi("6a5a").unwrap());
 
@@ -4378,14 +4598,86 @@ mod min_mate_unknown_depth_tests {
             "k=0 modulo check must be Unknown at per_query_budget=1"
         );
 
+        let mut cascade = DeciderCascade::new(DeciderCascadeConfig::default(), None, None);
+        let mut pool = 1u64;
         let mut rem = Some(10_000u64);
         let mut qnodes = 0u64;
-        let res =
-            min_mate_after_attacker_controlled(&child, 4, 1, &mut rem, &mut qnodes, None, None);
+        let res = nominal_min_mate_after_attacker(
+            &mut cascade,
+            &child,
+            4,
+            1,
+            &mut pool,
+            &mut rem,
+            &mut qnodes,
+        );
         assert_eq!(
-            res, None,
-            "min_mate_after_attacker_controlled must return None immediately on k=0 Unknown"
+            res,
+            NominalLength::Undecided,
+            "nominal_min_mate_after_attacker must return Undecided immediately on k=0 Unknown"
         );
         assert!(rem.unwrap() > 0);
+    }
+
+    #[test]
+    fn executed_nodes_from_step_control_preserves_rejected_probe_across_external_stops() {
+        let mut ctl_cancel = Control::new(None, None, Some(5));
+        for _ in 0..5 {
+            assert_eq!(ctl_cancel.step(), Ok(()));
+        }
+        assert_eq!(
+            ctl_cancel.step(),
+            Err(crate::control::StopReason::NodeBudget)
+        );
+        let stop = AtomicBool::new(true);
+        let mut child_cancel = Control::new(Some(&stop), None, Some(5));
+        assert_eq!(
+            child_cancel.check_now(),
+            Err(crate::control::StopReason::Cancelled)
+        );
+        ctl_cancel.absorb_child(&child_cancel);
+        assert_eq!(
+            ctl_cancel.stop_reason(),
+            Some(crate::control::StopReason::Cancelled)
+        );
+        assert_eq!(executed_nodes_from_step_control(&ctl_cancel, Some(10)), 5);
+
+        let mut ctl_deadline = Control::new(None, None, Some(5));
+        for _ in 0..5 {
+            assert_eq!(ctl_deadline.step(), Ok(()));
+        }
+        assert_eq!(
+            ctl_deadline.step(),
+            Err(crate::control::StopReason::NodeBudget)
+        );
+        let past = Instant::now() - std::time::Duration::from_millis(1);
+        let mut child_deadline = Control::new(None, Some(past), Some(5));
+        assert_eq!(
+            child_deadline.check_now(),
+            Err(crate::control::StopReason::Deadline)
+        );
+        ctl_deadline.absorb_child(&child_deadline);
+        assert_eq!(
+            ctl_deadline.stop_reason(),
+            Some(crate::control::StopReason::Deadline)
+        );
+        assert_eq!(executed_nodes_from_step_control(&ctl_deadline, Some(10)), 5);
+
+        let mut ctl_mem = Control::new(None, None, Some(5));
+        for _ in 0..5 {
+            assert_eq!(ctl_mem.step(), Ok(()));
+        }
+        assert_eq!(ctl_mem.step(), Err(crate::control::StopReason::NodeBudget));
+        let mut child_mem = Control::new(None, None, Some(5)).with_memory_budget(100);
+        assert_eq!(
+            child_mem.check_memory(200),
+            Err(crate::control::StopReason::MemoryBudget)
+        );
+        ctl_mem.absorb_child(&child_mem);
+        assert_eq!(
+            ctl_mem.stop_reason(),
+            Some(crate::control::StopReason::MemoryBudget)
+        );
+        assert_eq!(executed_nodes_from_step_control(&ctl_mem, Some(10)), 5);
     }
 }

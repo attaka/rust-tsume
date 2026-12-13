@@ -352,11 +352,14 @@ impl Solver {
     /// shared budget or deadline ran out, or the modulo tree exceeded
     /// the check's depth cap): callers must treat the node as
     /// undecided, never as "not mate modulo".
-    fn mate_modulo_verdict(&mut self, board: &Board) -> Option<bool> {
+    fn mate_modulo_verdict(&mut self, board: &Board, stop: Option<&AtomicBool>) -> Option<bool> {
         let remaining = self.node_limit.saturating_sub(self.nodes);
-        let mut ctl = Control::new(self.stop.as_deref(), self.deadline, Some(remaining));
+        let mut ctl = Control::new(stop, self.deadline, Some(remaining));
         let verdict = crate::mudaai::is_mate_modulo_funded(board, &mut ctl).ok();
-        self.nodes = self.nodes.saturating_add(ctl.nodes_used());
+        self.nodes = self.nodes.saturating_add(ctl.executed_nodes());
+        if ctl.is_aborted_externally() {
+            self.aborted = true;
+        }
         verdict
     }
 
@@ -457,10 +460,22 @@ impl Solver {
         max_plies: usize,
         node_limit: u64,
     ) -> SolveResult {
+        let stop = self.stop.clone();
+        self.solve_persistent_with_stop(board, max_plies, node_limit, stop.as_deref())
+    }
+
+    /// Crate-internal persistent-cache solve driven by an explicit borrowed
+    /// stop flag (mirroring [`Solver::solve_with_stop`]).
+    pub(crate) fn solve_persistent_with_stop(
+        &mut self,
+        board: &Board,
+        max_plies: usize,
+        node_limit: u64,
+        stop: Option<&AtomicBool>,
+    ) -> SolveResult {
         self.node_limit = node_limit;
         self.cache_stats.persistent_calls += 1;
-        let stop = self.stop.clone();
-        self.solve_with_cache_policy(board, max_plies, false, stop.as_deref())
+        self.solve_with_cache_policy(board, max_plies, false, stop)
     }
 
     fn solve_with_cache_policy(
@@ -621,10 +636,22 @@ impl Solver {
         max_plies: usize,
         node_limit: u64,
     ) -> SolveResult {
+        let stop = self.stop.clone();
+        self.solve_defender_persistent_with_stop(board, max_plies, node_limit, stop.as_deref())
+    }
+
+    /// Crate-internal persistent-cache defender solve driven by an explicit
+    /// borrowed stop flag.
+    pub(crate) fn solve_defender_persistent_with_stop(
+        &mut self,
+        board: &Board,
+        max_plies: usize,
+        node_limit: u64,
+        stop: Option<&AtomicBool>,
+    ) -> SolveResult {
         self.node_limit = node_limit;
         self.cache_stats.persistent_calls += 1;
-        let stop = self.stop.clone();
-        self.solve_defender_with_cache_policy(board, max_plies, false, stop.as_deref())
+        self.solve_defender_with_cache_policy(board, max_plies, false, stop)
     }
 
     fn solve_defender_with_cache_policy(
@@ -646,28 +673,51 @@ impl Solver {
         // Safety net, mirroring `solve`: a returned PV is verified
         // independently; if a transposition-table defect ever
         // produced a bad line, redo the search once with the table
-        // disabled (preserving `use_tt`), and never present an
-        // unverified line as mate.
+        // disabled (preserving `use_tt`), capped to the remaining
+        // budget and billing the sum of both passes.
         if let SolveResult::Mate { pv, nodes, .. } = &result {
-            if !verify_def(pv) {
+            let ok = !self.force_safety_net_retry && verify_def(pv);
+            if !ok {
                 if !self.use_tt {
                     return SolveResult::Unknown { nodes: *nodes };
                 }
+                let first_nodes = *nodes;
+                let retry_limit = self.node_limit.saturating_sub(first_nodes);
+                self.retry_telemetry.retries += 1;
+                self.retry_telemetry.first_pass_nodes = first_nodes;
+                let prev_limit = self.node_limit;
                 let prev_use_tt = self.use_tt;
+                self.node_limit = retry_limit;
                 self.use_tt = false;
                 let retry = self.run_defender(board, max_plies, true, stop);
+                self.node_limit = prev_limit;
                 self.use_tt = prev_use_tt;
-                if let SolveResult::Mate {
-                    pv: pv2,
-                    nodes: nodes2,
-                    ..
-                } = &retry
-                {
+                let retry_nodes = match &retry {
+                    SolveResult::Mate { nodes, .. } => *nodes,
+                    SolveResult::NoMateWithinDepth { nodes } => *nodes,
+                    SolveResult::Unknown { nodes } => *nodes,
+                };
+                self.retry_telemetry.retry_pass_nodes = retry_nodes;
+                if let SolveResult::Mate { pv: pv2, nodes, .. } = &retry {
                     if !verify_def(pv2) {
-                        return SolveResult::Unknown { nodes: *nodes2 };
+                        return SolveResult::Unknown {
+                            nodes: first_nodes + *nodes,
+                        };
                     }
                 }
-                return retry;
+                return match retry {
+                    SolveResult::Mate { plies, pv, nodes } => SolveResult::Mate {
+                        plies,
+                        pv,
+                        nodes: first_nodes + nodes,
+                    },
+                    SolveResult::NoMateWithinDepth { nodes } => SolveResult::NoMateWithinDepth {
+                        nodes: first_nodes + nodes,
+                    },
+                    SolveResult::Unknown { nodes } => SolveResult::Unknown {
+                        nodes: first_nodes + nodes,
+                    },
+                };
             }
         }
         result
@@ -857,7 +907,7 @@ impl Solver {
         // Unknown only if its verdict would rest on such a node.
         let mut modulo_undecided = false;
         if real.is_empty() {
-            match self.mate_modulo_verdict(board) {
+            match self.mate_modulo_verdict(board, stop) {
                 Some(true) => {
                     // Mate modulo mudaai costs 0 plies by definition, so it
                     // holds even with no plies left; check it before the
@@ -946,7 +996,7 @@ impl Solver {
             // the funded verdict: if the modulo check stayed
             // undecided, the node is undecided -- never record or
             // return a definite fail for it.
-            return match self.mate_modulo_verdict(board) {
+            return match self.mate_modulo_verdict(board, stop) {
                 Some(true) => {
                     self.note_mate(key0, &[]);
                     Some(Vec::new())

@@ -17,12 +17,11 @@ use crate::mudaai;
 use crate::piece::Color;
 use crate::proof::{verify_proof_dag_covering, ExactBoardKey, MateValue};
 use crate::sakui::{
-    analyze_line_controlled_with_usage, classify_variations_controlled_with_usage,
-    defender_uniqueness,
-    evaluate_unbounded_check_candidate_controlled, executed_nodes_from_step_control,
-    same_solution_r0_among_checks, verify_sakui_controlled_with_usage, AltBudgetPlan,
-    DeciderCascadeConfig, DefenderUniqueness, LineAnalysis, PlyBudget, ProofBound, SakuiReport,
-    VariationClassificationReport, Verdict,
+    analyze_line_budgeted_controlled_with_usage, classify_variations_controlled_with_usage,
+    defender_uniqueness, evaluate_unbounded_check_candidate_controlled,
+    executed_nodes_from_step_control, same_solution_r0_among_checks,
+    verify_sakui_controlled_with_usage, AltBudgetPlan, DeciderCascadeConfig, DefenderUniqueness,
+    LineAnalysis, PlyBudget, ProofBound, SakuiReport, VariationClassificationReport, Verdict,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicBool;
@@ -905,19 +904,28 @@ fn derive_sakui_impl(
                 // Stage 6: `analyze_line` receives the entire remaining shared
                 // budget (at least 50% of `alt_budget` even if Stages 5 and 7
                 // both saturate their caps, and up to ~100% when they finish
-                // cheaply).
+                // cheaply), using the full two-stage nominal decider cascade
+                // and REQ-002 futile-interposition collapse classification.
                 let stage6_cap = remaining_alt;
-                let analyze_per_query = if stage6_cap == 0 {
+                let analyze_fast_nodes = if stage6_cap == 0 {
                     0
                 } else {
-                    (stage6_cap / 4).clamp(1, 500_000)
+                    (stage6_cap / 8).clamp(1, 250_000)
                 };
-                let (analysis, stage6_usage) = analyze_line_controlled_with_usage(
+                let analyze_plan = AltBudgetPlan {
+                    default: PlyBudget {
+                        fast_nodes: analyze_fast_nodes,
+                        decider_multiplier: 4,
+                    },
+                    per_ply: Vec::new(),
+                    cascade: DeciderCascadeConfig::default(),
+                    total_node_budget: Some(stage6_cap),
+                };
+                let (analysis, stage6_usage) = analyze_line_budgeted_controlled_with_usage(
                     board,
                     &line,
-                    analyze_per_query,
-                    Some(stage6_cap),
-                    stop.as_deref(),
+                    &analyze_plan,
+                    stop.clone(),
                     deadline,
                 );
                 stage_usage.stage6_analyze_line_nodes = stage6_usage.total();
