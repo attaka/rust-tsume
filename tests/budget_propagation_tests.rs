@@ -1903,6 +1903,122 @@ fn sub_budget_child_does_not_inherit_rejected_step_probe() {
     );
 }
 
+/// Shared assertion for PR #229 fix10 (P2): overwriting a parent's
+/// `StopReason::NodeBudget` with a child's external/memory stop in
+/// `absorb_child` must neither over-count (by resurrecting the parent's
+/// rejected step probe) nor under-count (when the parent had no probe).
+fn assert_absorb_external_stop_accounting<'a>(
+    expected: StopReason,
+    make_child: impl Fn(u64) -> Control<'a>,
+) {
+    let budget = 5u64;
+
+    // (a) Over-counting guard: parent executes 5 steps, rejects the 6th probe,
+    // then absorbs a 2-node child stopped externally -> real work is 7, not 8
+    // (and not 6). Upstream grandparent must also observe 7 and the stop reason.
+    let mut parent = Control::new(None, None, Some(budget));
+    for _ in 0..budget {
+        assert_eq!(parent.step(), Ok(()));
+    }
+    assert_eq!(parent.step(), Err(StopReason::NodeBudget));
+    assert_eq!(parent.nodes_used(), 6);
+    assert_eq!(parent.executed_nodes(), 5);
+
+    let child = make_child(2);
+    assert_eq!(child.executed_nodes(), 2);
+    assert_eq!(child.stop_reason(), Some(expected));
+
+    parent.absorb_child(&child);
+    assert_eq!(parent.stop_reason(), Some(expected));
+    assert_eq!(parent.nodes_used(), 8);
+    assert_eq!(
+        parent.executed_nodes(),
+        7,
+        "overwriting stop_reason with {expected:?} must keep the rejected probe excluded"
+    );
+
+    let mut grandparent = Control::new(None, None, Some(100));
+    grandparent.absorb_child(&parent);
+    assert_eq!(grandparent.stop_reason(), Some(expected));
+    assert_eq!(grandparent.nodes_used(), 7);
+    assert_eq!(grandparent.executed_nodes(), 7);
+
+    // (b) Over-counting guard with zero-node child: probe still excluded (5, not 6).
+    let mut parent_zero = Control::new(None, None, Some(budget));
+    for _ in 0..budget {
+        assert_eq!(parent_zero.step(), Ok(()));
+    }
+    assert_eq!(parent_zero.step(), Err(StopReason::NodeBudget));
+    let child_zero = make_child(0);
+    assert_eq!(child_zero.executed_nodes(), 0);
+    parent_zero.absorb_child(&child_zero);
+    assert_eq!(parent_zero.stop_reason(), Some(expected));
+    assert_eq!(parent_zero.nodes_used(), 6);
+    assert_eq!(parent_zero.executed_nodes(), 5);
+
+    // (c) Under-counting guard (real overage, no probe): parent billed 6 real
+    // nodes via charge_nodes, then absorbs a 2-node externally-stopped child ->
+    // real work is 8, must not drop a node to 7.
+    let mut parent_real = Control::new(None, None, Some(budget));
+    parent_real.charge_nodes(6);
+    assert_eq!(parent_real.stop_reason(), Some(StopReason::NodeBudget));
+    assert_eq!(parent_real.executed_nodes(), 6);
+    let child_real = make_child(2);
+    parent_real.absorb_child(&child_real);
+    assert_eq!(parent_real.stop_reason(), Some(expected));
+    assert_eq!(parent_real.nodes_used(), 8);
+    assert_eq!(
+        parent_real.executed_nodes(),
+        8,
+        "without a rejected probe, real overage + child work must be billed in full ({expected:?})"
+    );
+
+    // (d) Under-counting guard (at-budget parent without probe, pushed over
+    // budget by absorbing child): 5 real steps + 2 child nodes -> 7, not 6.
+    let mut parent_exact = Control::new(None, None, Some(budget));
+    for _ in 0..budget {
+        assert_eq!(parent_exact.step(), Ok(()));
+    }
+    assert_eq!(parent_exact.stop_reason(), None);
+    let child_exact = make_child(2);
+    parent_exact.absorb_child(&child_exact);
+    assert_eq!(parent_exact.stop_reason(), Some(expected));
+    assert_eq!(parent_exact.nodes_used(), 7);
+    assert_eq!(parent_exact.executed_nodes(), 7);
+}
+
+#[test]
+fn absorb_child_cancelled_preserves_rejected_probe_without_over_or_under_count() {
+    let stop = AtomicBool::new(true);
+    assert_absorb_external_stop_accounting(StopReason::Cancelled, |nodes| {
+        let mut child = Control::new(Some(&stop), None, Some(10));
+        child.charge_nodes(nodes);
+        assert_eq!(child.check_now(), Err(StopReason::Cancelled));
+        child
+    });
+}
+
+#[test]
+fn absorb_child_deadline_preserves_rejected_probe_without_over_or_under_count() {
+    let past = Instant::now() - Duration::from_millis(1);
+    assert_absorb_external_stop_accounting(StopReason::Deadline, |nodes| {
+        let mut child = Control::new(None, Some(past), Some(10));
+        child.charge_nodes(nodes);
+        assert_eq!(child.check_now(), Err(StopReason::Deadline));
+        child
+    });
+}
+
+#[test]
+fn absorb_child_memory_budget_preserves_rejected_probe_without_over_or_under_count() {
+    assert_absorb_external_stop_accounting(StopReason::MemoryBudget, |nodes| {
+        let mut child = Control::new(None, None, Some(10)).with_memory_budget(1_000);
+        child.charge_nodes(nodes);
+        assert_eq!(child.check_memory(2_000), Err(StopReason::MemoryBudget));
+        child
+    });
+}
+
 // PR #229 fix9 item 1 (P1): the PV-verification safety net re-search runs
 // within the *remaining* node budget and the caller-facing node count is
 // the *sum* of the first pass and the re-search.
