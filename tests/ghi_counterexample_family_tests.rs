@@ -220,16 +220,19 @@ fn legacy_stopgap_blocks_dn0_history_and_unsafe_reuses_it() {
     );
     assert_eq!(safe.hd_disproof_reused(), 0);
 
-    let mut unsafe_sharing = legacy_solver();
-    unsafe_sharing.set_ghi_unsafe_for_testing(true);
-    assert!(
-        matches!(unsafe_sharing.solve(&board), DfpnResult::NoMate { .. }),
-        "pre-stopgap sharing must reproduce the shared, history-dependent disproof"
-    );
-    assert!(
-        unsafe_sharing.hd_disproof_reused() > 0,
-        "unsafe sharing must reuse dn == 0 history-dependent nodes"
-    );
+    #[cfg(feature = "fault-injection")]
+    {
+        let mut unsafe_sharing = legacy_solver();
+        unsafe_sharing.set_ghi_unsafe_for_testing(true);
+        assert!(
+            matches!(unsafe_sharing.solve(&board), DfpnResult::NoMate { .. }),
+            "pre-stopgap sharing must reproduce the shared, history-dependent disproof"
+        );
+        assert!(
+            unsafe_sharing.hd_disproof_reused() > 0,
+            "unsafe sharing must reuse dn == 0 history-dependent nodes"
+        );
+    }
 }
 
 #[test]
@@ -250,12 +253,15 @@ fn legacy_ghi_stopgap_downgrades_cyclic_disproof() {
         "the GHI stopgap must downgrade the history-dependent disproof"
     );
 
-    let mut unsafe_sharing = legacy_solver();
-    unsafe_sharing.set_ghi_unsafe_for_testing(true);
-    assert!(
-        matches!(unsafe_sharing.solve(&board), DfpnResult::NoMate { .. }),
-        "pre-stopgap sharing must reproduce the shared, history-dependent disproof"
-    );
+    #[cfg(feature = "fault-injection")]
+    {
+        let mut unsafe_sharing = legacy_solver();
+        unsafe_sharing.set_ghi_unsafe_for_testing(true);
+        assert!(
+            matches!(unsafe_sharing.solve(&board), DfpnResult::NoMate { .. }),
+            "pre-stopgap sharing must reproduce the shared, history-dependent disproof"
+        );
+    }
 }
 
 #[test]

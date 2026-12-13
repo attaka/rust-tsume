@@ -16,7 +16,7 @@ use crate::derive::{
     derive_sakui_controlled, SakuiFlags, SakuiOutcome as DeriveOutcome, Stage4To7Usage,
 };
 use crate::movegen::is_mated;
-use crate::sakui::DefenderUniqueness;
+use crate::sakui::{DefenderUniqueness, VariationClassificationReport};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
@@ -46,27 +46,45 @@ impl MateStatus {
 
 /// Completeness status of a position treated as a composed mate problem.
 ///
-/// Soundness contract (REQ-005):
-/// - [`Completeness::Complete`] requires *full-domain* verification to have
-///   finished with no defect. The current engine checks alternatives under a
-///   budget, so this variant is not produced until an unbounded checker
-///   exists.
+/// Soundness contract (REQ-005; supervisor decision 2026-12-13): "no defect
+/// was detected" and "absence of defects was proven" are distinct claims and
+/// must never be conflated. Classification follows this priority order
+/// (`Incomplete` > `Unknown` > `CompleteWithNotes` / `Complete`):
+///
+/// | proven defect | required item undetermined | allowed notes | result |
+/// |---|---|---|---|
+/// | yes | any | any | [`Completeness::Incomplete`] |
+/// | no | yes | any | [`Completeness::Unknown`] |
+/// | no | no | yes | [`Completeness::CompleteWithNotes`] |
+/// | no | no | no | [`Completeness::Complete`] |
+///
 /// - [`Completeness::Incomplete`] requires at least one *proven* defect; it
-///   may be reported even when other parts remain unverified.
-/// - [`Completeness::Unknown`] means no solution was proven, so completeness
-///   cannot be assessed (it is never a claim of defect-freeness).
+///   is reported even when other required items remain undetermined.
+/// - [`Completeness::Unknown`] means no defect was proven but at least one
+///   required verification item is undetermined (or no solution was proven
+///   at all). It is never a claim of defect-freeness. Determined results,
+///   variations, notes, and the undetermined items themselves are preserved
+///   in [`CheckResult`] alongside it.
+/// - [`Completeness::CompleteWithNotes`] means completeness itself is
+///   *proven* (every required item determined, no defect) and only allowed
+///   notes remain (e.g. 変別 or other convention notes). It is not a verdict
+///   that tolerates uncertainty.
+/// - [`Completeness::Complete`] means every required item is determined, no
+///   defect was proven, and no allowed notes remain. The current check path
+///   always records convention notes, so this variant is produced only when
+///   a caller establishes the no-notes case explicitly (see
+///   [`classify_completeness_with_notes`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Completeness {
-    /// Full-domain verification finished with no defect.
+    /// Every required item determined, no defect, no allowed notes.
     Complete,
-    /// The solution holds and no defect was proven, but full-domain
-    /// completeness is not established (alternative checking is bounded and
-    /// convention criteria such as variable-length defences remain
-    /// undetermined/unchecked).
+    /// Completeness proven (every required item determined, no defect) with
+    /// only allowed notes (e.g. 変別) remaining.
     CompleteWithNotes,
     /// At least one defect was proven.
     Incomplete,
-    /// No solution was proven (mate not established).
+    /// No defect proven, but a required item is undetermined (or no solution
+    /// was proven).
     Unknown,
 }
 
@@ -199,25 +217,46 @@ pub struct CheckResult {
     /// convention criteria, unchecked convention domains, and the board-only
     /// author-intent disclaimer).
     pub convention_notes: Vec<ConventionNote>,
+    /// Evidence-backed variation classification (`変長`・`変同`・`同手数駒余り`・`変別`,
+    /// Issue #220 / #222 §3), populated when a mate solution was derived.
+    pub variation_classification: Option<VariationClassificationReport>,
 }
 
 fn ruleset_notes(ruleset: &ConventionRuleset) -> Vec<ConventionNote> {
+    ruleset_notes_with_classification(ruleset, None)
+}
+
+fn ruleset_notes_with_classification(
+    ruleset: &ConventionRuleset,
+    vc: Option<&VariationClassificationReport>,
+) -> Vec<ConventionNote> {
+    let determined_vc = vc.filter(|r| r.all_defender_branches_determined());
     let mut notes = Vec::new();
     match ruleset.same_length_surplus_hand {
         SameLengthSurplusPolicy::Undetermined => {
             notes.push(ConventionNote::SameLengthSurplusPolicyUndetermined);
         }
         SameLengthSurplusPolicy::Defect | SameLengthSurplusPolicy::AllowedNote => {
-            notes.push(ConventionNote::SameLengthSurplusNotChecked);
+            match determined_vc {
+                None => notes.push(ConventionNote::SameLengthSurplusNotChecked),
+                Some(r) if !r.same_length_surplus_branches().is_empty() => {
+                    notes.push(ConventionNote::SameLengthSurplusDetectedPolicyNotApplied);
+                }
+                Some(_) => {}
+            }
         }
     }
     match ruleset.variable_length_defence {
         VariableLengthPolicy::Undetermined => {
             notes.push(ConventionNote::VariableLengthPolicyUndetermined);
         }
-        VariableLengthPolicy::Defect | VariableLengthPolicy::AllowedNote => {
-            notes.push(ConventionNote::VariableLengthNotChecked);
-        }
+        VariableLengthPolicy::Defect | VariableLengthPolicy::AllowedNote => match determined_vc {
+            None => notes.push(ConventionNote::VariableLengthNotChecked),
+            Some(r) if !r.hencho_branches().is_empty() => {
+                notes.push(ConventionNote::VariableLengthDetectedPolicyNotApplied);
+            }
+            Some(_) => {}
+        },
     }
     notes.push(ConventionNote::AuthorIntentNotAssertedFromBoard);
     notes
@@ -298,18 +337,53 @@ pub fn classify_completeness(
 /// `#222 §5` undetermined flags (`yozume_undetermined`, `surplus_undetermined`),
 /// and ruleset-required extra-condition undetermined/unchecked state
 /// (`extra_undetermined`, e.g., `ConventionRuleset::STRICT_DEFENDER`).
+///
+/// This entry point does not receive note information and therefore assumes
+/// allowed notes are present: a fully determined, defect-free input yields
+/// [`Completeness::CompleteWithNotes`], never [`Completeness::Complete`].
+/// Callers that can establish the no-notes case must use
+/// [`classify_completeness_with_notes`] instead.
 pub fn classify_completeness_with_extra(
     defects: &[Defect],
     yozume_undetermined: bool,
     surplus_undetermined: bool,
     extra_undetermined: bool,
 ) -> Completeness {
+    classify_completeness_with_notes(
+        defects,
+        yozume_undetermined,
+        surplus_undetermined,
+        extra_undetermined,
+        true,
+    )
+}
+
+/// Compute [`Completeness`] under the full priority contract documented on
+/// [`Completeness`] (supervisor decision 2026-12-13):
+/// `Incomplete` (proven defect, regardless of undetermined items) >
+/// `Unknown` (no proven defect, but a required item undetermined) >
+/// `CompleteWithNotes` (all determined, no defect, allowed notes present) >
+/// `Complete` (all determined, no defect, no notes).
+///
+/// `notes_present` records allowed notes only (e.g. 変別, permitted
+/// variations, convention notes). Undetermined or unchecked criteria are
+/// not notes; they must be passed through the `*_undetermined` flags so
+/// they yield `Unknown`, never `CompleteWithNotes`.
+pub fn classify_completeness_with_notes(
+    defects: &[Defect],
+    yozume_undetermined: bool,
+    surplus_undetermined: bool,
+    extra_undetermined: bool,
+    notes_present: bool,
+) -> Completeness {
     if !defects.is_empty() {
         Completeness::Incomplete
     } else if yozume_undetermined || surplus_undetermined || extra_undetermined {
         Completeness::Unknown
-    } else {
+    } else if notes_present {
         Completeness::CompleteWithNotes
+    } else {
+        Completeness::Complete
     }
 }
 
@@ -411,6 +485,7 @@ pub fn classify_check_outcome(
             },
             ruleset: *ruleset,
             convention_notes: ruleset_notes(ruleset),
+            variation_classification: None,
         },
         DeriveOutcome::Unknown => CheckResult {
             mate_status: MateStatus::Unknown,
@@ -426,20 +501,32 @@ pub fn classify_check_outcome(
             },
             ruleset: *ruleset,
             convention_notes: ruleset_notes(ruleset),
+            variation_classification: None,
         },
         DeriveOutcome::Derived(d) => {
             let nominal_len = (!d.filter_aborted).then_some(d.line.len());
-            let (defects, convention_notes) = classify_defects_with_ruleset(&d.flags, ruleset);
+            let (defects, _) = classify_defects_with_ruleset(&d.flags, ruleset);
+            let mut variation_classification = d.variation_classification;
+            variation_classification.ruleset = *ruleset;
+            let convention_notes =
+                ruleset_notes_with_classification(ruleset, Some(&variation_classification));
             let yozume_undetermined = d.filter_aborted
                 || d.yozume
                     .is_undetermined_under(d.line.len(), ruleset.uniqueness);
             let extra_undetermined =
                 extra_conditions_undetermined(ruleset, d.flags.defender_uniqueness);
-            let completeness = classify_completeness_with_extra(
+            // Allowed notes (convention notes, permitted variations,
+            // final-move 余詰 under R0) distinguish CompleteWithNotes from
+            // Complete; undetermined required items yield Unknown above
+            // either way (2026-12-13 completeness contract).
+            let notes_present =
+                !convention_notes.is_empty() || d.flags.variations || d.flags.final_move_yozume;
+            let completeness = classify_completeness_with_notes(
                 &defects,
                 yozume_undetermined,
                 d.flags.surplus_undetermined || d.filter_aborted,
                 extra_undetermined,
+                notes_present,
             );
             let unknown_alternatives: usize = d
                 .report
@@ -487,6 +574,7 @@ pub fn classify_check_outcome(
                 },
                 ruleset: *ruleset,
                 convention_notes,
+                variation_classification: Some(variation_classification),
             }
         }
     }
@@ -575,5 +663,109 @@ mod tests {
         let (defects_und, notes_und) = classify_defects_with_ruleset(&f, &undetermined_ruleset);
         assert_eq!(defects_und, vec![Defect::SurplusHand]);
         assert!(notes_und.contains(&ConventionNote::SameLengthSurplusPolicyUndetermined));
+    }
+
+    #[test]
+    fn ruleset_notes_keep_signal_when_detected_or_not_inspected() {
+        use crate::board::{Board, Move};
+        use crate::convention::AuthorIntentPolicy;
+        use crate::sakui::{classify_variations_with_options, CountingModel};
+
+        let ruleset = ConventionRuleset {
+            id: "tsume-convention-test",
+            version: "0.1.0-test",
+            same_length_surplus_hand: SameLengthSurplusPolicy::Defect,
+            variable_length_defence: VariableLengthPolicy::Defect,
+            author_intent: AuthorIntentPolicy::BoardOnlyNeverAssertsIntent,
+            ..ConventionRuleset::DEFAULT
+        };
+
+        // 1-ply mate (zero alternative defender replies): non-basic model and
+        // zero budget must NOT clear NotChecked notes (P1-3).
+        let mate1 = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b G 1").unwrap();
+        let line1 = vec![Move::from_usi("G*5b").unwrap()];
+
+        let vc_non_basic = classify_variations_with_options(
+            &mate1,
+            &line1,
+            50_000,
+            50_000,
+            CountingModel::MudaaiBranchExclusion,
+            &ruleset,
+        );
+        assert!(vc_non_basic.defender_branches.is_empty());
+        assert!(!vc_non_basic.all_defender_branches_determined());
+        let notes_non_basic = ruleset_notes_with_classification(&ruleset, Some(&vc_non_basic));
+        assert!(notes_non_basic.contains(&ConventionNote::SameLengthSurplusNotChecked));
+        assert!(notes_non_basic.contains(&ConventionNote::VariableLengthNotChecked));
+
+        let vc_zero_budget = classify_variations_with_options(
+            &mate1,
+            &line1,
+            0,
+            0,
+            CountingModel::BasicAllLegal,
+            &ruleset,
+        );
+        assert!(vc_zero_budget.defender_branches.is_empty());
+        assert!(!vc_zero_budget.all_defender_branches_determined());
+        let notes_zero = ruleset_notes_with_classification(&ruleset, Some(&vc_zero_budget));
+        assert!(notes_zero.contains(&ConventionNote::SameLengthSurplusNotChecked));
+        assert!(notes_zero.contains(&ConventionNote::VariableLengthNotChecked));
+
+        // 3-ply position with SameLengthSurplus branch detected: must emit
+        // SameLengthSurplusDetectedPolicyNotApplied rather than silently
+        // dropping the signal (P1-2).
+        let surplus_board =
+            Board::from_sfen("2n1k1n2/2p6/1B1pPpP2/2R1P4/9/9/9/9/9 b SG 1").unwrap();
+        let line3: Vec<Move> = "S*5b 5a4b G*3b"
+            .split_whitespace()
+            .map(|s| Move::from_usi(s).unwrap())
+            .collect();
+        let vc_surplus = classify_variations_with_options(
+            &surplus_board,
+            &line3,
+            50_000,
+            50_000,
+            CountingModel::BasicAllLegal,
+            &ruleset,
+        );
+        assert!(vc_surplus.all_defender_branches_determined());
+        assert!(!vc_surplus.same_length_surplus_branches().is_empty());
+        assert!(vc_surplus.hencho_branches().is_empty());
+        let notes_surplus = ruleset_notes_with_classification(&ruleset, Some(&vc_surplus));
+        assert!(!notes_surplus.contains(&ConventionNote::SameLengthSurplusNotChecked));
+        assert!(notes_surplus.contains(&ConventionNote::SameLengthSurplusDetectedPolicyNotApplied));
+        assert!(!notes_surplus.contains(&ConventionNote::VariableLengthNotChecked));
+        assert!(!notes_surplus.contains(&ConventionNote::VariableLengthDetectedPolicyNotApplied));
+
+        // Position with Hencho branch detected: must emit
+        // VariableLengthDetectedPolicyNotApplied rather than silently dropping
+        // the signal (P1-2).
+        let z010_root =
+            Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
+                .unwrap();
+        let prefix12: Vec<Move> = "3h4g 4f4g 6i5h 4g4f 5g6e S*5g 6h5g 5f5g+ S*4g 5g4g 5h5e 4f5e"
+            .split_whitespace()
+            .map(|s| Move::from_usi(s).unwrap())
+            .collect();
+        let pos13 = prefix12.iter().fold(z010_root, |b, &mv| b.apply(mv));
+        let short_line: Vec<Move> = "5i7g 5e6e 7e6f"
+            .split_whitespace()
+            .map(|s| Move::from_usi(s).unwrap())
+            .collect();
+        let vc_hencho = classify_variations_with_options(
+            &pos13,
+            &short_line,
+            200_000,
+            100_000,
+            CountingModel::BasicAllLegal,
+            &ruleset,
+        );
+        assert!(vc_hencho.all_defender_branches_determined());
+        assert!(!vc_hencho.hencho_branches().is_empty());
+        let notes_hencho = ruleset_notes_with_classification(&ruleset, Some(&vc_hencho));
+        assert!(!notes_hencho.contains(&ConventionNote::VariableLengthNotChecked));
+        assert!(notes_hencho.contains(&ConventionNote::VariableLengthDetectedPolicyNotApplied));
     }
 }

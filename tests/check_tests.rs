@@ -212,3 +212,53 @@ fn req001_eleven_ply_solution_and_longer_side_solution_reported_separately() {
         "alternative first move 9b8a+ must force a 19-ply side solution"
     );
 }
+
+// Completeness classification priority (supervisor decision 2026-12-13):
+// Incomplete (proven defect) > Unknown (required item undetermined) >
+// CompleteWithNotes (all determined, allowed notes) / Complete (all
+// determined, no notes). "No defect detected" must never be reported as
+// proven defect-freeness.
+#[test]
+fn completeness_classification_priority_table() {
+    use rust_tsume::check::classify_completeness_with_notes;
+
+    let defect = [Defect::SideSolution];
+    // 欠陥あり + 未確定あり -> Incomplete (defect wins over undetermined),
+    // with or without notes.
+    for notes in [false, true] {
+        assert_eq!(
+            classify_completeness_with_notes(&defect, true, true, true, notes),
+            Completeness::Incomplete
+        );
+        assert_eq!(
+            classify_completeness_with_notes(&defect, false, false, false, notes),
+            Completeness::Incomplete
+        );
+    }
+    // 欠陥なし + 未確定あり -> Unknown, whichever required item is
+    // undetermined and whether or not allowed notes are present.
+    for (yozume, surplus, extra) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        for notes in [false, true] {
+            assert_eq!(
+                classify_completeness_with_notes(&[], yozume, surplus, extra, notes),
+                Completeness::Unknown,
+                "undetermined ({yozume}, {surplus}, {extra}) notes={notes} must be Unknown"
+            );
+        }
+    }
+    // 欠陥なし + 未確定なし + 注記あり -> CompleteWithNotes.
+    assert_eq!(
+        classify_completeness_with_notes(&[], false, false, false, true),
+        Completeness::CompleteWithNotes
+    );
+    // 欠陥なし + 未確定なし + 注記なし -> Complete.
+    assert_eq!(
+        classify_completeness_with_notes(&[], false, false, false, false),
+        Completeness::Complete
+    );
+}

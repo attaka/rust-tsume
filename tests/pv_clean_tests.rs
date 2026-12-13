@@ -39,13 +39,17 @@ use std::time::{Duration, Instant};
 #[allow(dead_code)]
 struct Work {
     id: &'static str,
-    /// PV length returned by the stock engine (audit, PR #146 bench).
+    /// Shortest observed PV length returned by the stock engine (audit, PR #146 bench).
+    /// When `pv_len < bound` (e.g. z045: 19 vs 23), Phase S HashMap iteration order can
+    /// legitimately yield any odd witness length in `pv_len..=bound` while preserving
+    /// `bound` and `minimal`; when `pv_len == bound` (e.g. z019, z144), the range pins
+    /// the exact length.
     pv_len: usize,
     /// Proven forced-mate upper bound (`last_proven_upper_bound`).
     bound: usize,
     /// `pv_minimal` reported by the stock engine.
     minimal: bool,
-    /// True when a clean (empty-hand) PV of `pv_len` must be
+    /// True when a clean (empty-hand) PV within `pv_len..=bound` must be
     /// presented; false only for z063 (unconfirmed -- the stock PV
     /// must come back unchanged).
     clean: bool,
@@ -292,12 +296,20 @@ fn check_work(work: &Work, sfen: &str) -> Result<(), String> {
         DfpnResult::Mate { pv, pv_minimal, .. } => (pv.clone(), *pv_minimal),
         other => return Err(format!("{}: expected Mate, got {other:?}", work.id)),
     };
-    if pv.len() != work.pv_len {
+    // Phase S (`minimize_strict_mate_with_bounds`) iterates HashMaps with
+    // process-randomized `RandomState`, so works whose representative witness
+    // can be shorter than `work.bound` (notably z045: `pv_len = 19`,
+    // `bound = 23`) may legitimately return either a shorter witness (19) or
+    // a full-bound witness (23) while keeping `proven_bound_strict == bound`
+    // and `pv_minimal == minimal`. Works with `pv_len == bound` (z019, z144)
+    // still require the exact length.
+    if pv.len() % 2 != 1 || pv.len() < work.pv_len || pv.len() > work.bound {
         return Err(format!(
-            "{}: PV length {} != expected {}",
+            "{}: PV length {} outside expected odd range {}..={}",
             work.id,
             pv.len(),
-            work.pv_len
+            work.pv_len,
+            work.bound
         ));
     }
     if minimal != work.minimal {
@@ -412,30 +424,49 @@ fn pv_clean_opt_out_restores_stock_pv() {
     let sfen = "8k/9/7G1/9/9/9/9/9/K7R b G 1";
     let board = Board::from_sfen(sfen).unwrap();
 
-    let (off_result, _) = solve(sfen, 10, false);
-    let DfpnResult::Mate { pv: off_pv, .. } = &off_result else {
+    let (off_result, off_solver) = solve(sfen, 10, false);
+    let DfpnResult::Mate {
+        pv: off_pv,
+        pv_minimal: off_minimal,
+        ..
+    } = &off_result
+    else {
         panic!("expected Mate with cleaning off, got {off_result:?}");
     };
     assert_eq!(off_pv.len(), 1);
+    assert!(verify_pv(&board, off_pv));
     let mut fin = board.clone();
     for mv in off_pv {
         fin = fin.apply(*mv);
     }
+    assert!(is_mated(&fin));
     let off_hand = fin.hand(board.turn);
     assert!(
         off_hand.iter().any(|&n| n != 0),
         "stock PV must keep the surplus piece when pv_clean is disabled, got {off_hand:?}"
     );
 
-    let (on_result, _) = solve(sfen, 10, true);
-    let DfpnResult::Mate { pv: on_pv, .. } = &on_result else {
+    let (on_result, on_solver) = solve(sfen, 10, true);
+    let DfpnResult::Mate {
+        pv: on_pv,
+        pv_minimal: on_minimal,
+        ..
+    } = &on_result
+    else {
         panic!("expected Mate with cleaning on, got {on_result:?}");
     };
-    assert_eq!(on_pv.len(), 1);
+    assert_eq!(on_pv.len(), off_pv.len());
+    assert_eq!(on_minimal, off_minimal);
+    assert_eq!(
+        on_solver.last_proven_upper_bound(),
+        off_solver.last_proven_upper_bound()
+    );
+    assert!(verify_pv(&board, on_pv));
     let mut fin = board.clone();
     for mv in on_pv {
         fin = fin.apply(*mv);
     }
+    assert!(is_mated(&fin));
     assert!(
         fin.hand(board.turn).iter().all(|&n| n == 0),
         "cleaned PV must end with an empty hand"

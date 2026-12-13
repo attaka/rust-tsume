@@ -17,11 +17,12 @@ use crate::mudaai;
 use crate::piece::Color;
 use crate::proof::{verify_proof_dag_covering, ExactBoardKey, MateValue};
 use crate::sakui::{
-    analyze_line_controlled_with_usage, defender_uniqueness,
+    analyze_line_controlled_with_usage, classify_variations_controlled_with_usage,
+    defender_uniqueness,
     evaluate_unbounded_check_candidate_controlled, executed_nodes_from_step_control,
     same_solution_r0_among_checks, verify_sakui_controlled_with_usage, AltBudgetPlan,
     DeciderCascadeConfig, DefenderUniqueness, LineAnalysis, PlyBudget, ProofBound, SakuiReport,
-    Verdict,
+    VariationClassificationReport, Verdict,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicBool;
@@ -152,6 +153,9 @@ pub struct Stage4To7Usage {
     pub stage6_analyze_line_nodes: u64,
     /// Executed nodes in Stage 7 (`check_yozume_on_p_star`).
     pub stage7_yozume_nodes: u64,
+    /// Executed nodes in the variation classification that runs after
+    /// Stage 6, charged against the same shared `alt_budget` remainder.
+    pub variation_classification_nodes: u64,
 }
 
 impl Stage4To7Usage {
@@ -161,6 +165,7 @@ impl Stage4To7Usage {
             .saturating_add(self.stage5_verify_sakui_nodes)
             .saturating_add(self.stage6_analyze_line_nodes)
             .saturating_add(self.stage7_yozume_nodes)
+            .saturating_add(self.variation_classification_nodes)
     }
 }
 
@@ -197,6 +202,9 @@ pub struct SakuiDerivation {
     pub yozume: YozumeReport,
     pub report: SakuiReport,
     pub analysis: LineAnalysis,
+    /// Evidence-backed variation classification (`変長`・`変同`・`同手数駒余り`・`変別`,
+    /// Issue #220 / #222 §3).
+    pub variation_classification: VariationClassificationReport,
     /// Cumulative executed-node consumption across Stages 4–7 under the shared
     /// `alt_budget` cap.
     pub stage4_to_7_usage: Stage4To7Usage,
@@ -224,7 +232,7 @@ const YOZUME_PER_EVASION_CAP: u64 = 200_000;
 /// Cap on total candidate evaluations across `P_star^A` in one `derive_sakui`.
 const YOZUME_MAX_SOLVER_CANDIDATES: usize = 64;
 
-fn defend_moves_sorted(board: &Board) -> Vec<Move> {
+pub(crate) fn defend_moves_sorted(board: &Board) -> Vec<Move> {
     if in_check(board, board.turn) {
         let (mut real, inter) = evasion_moves(board);
         real.extend(inter);
@@ -250,9 +258,12 @@ fn defend_moves_sorted(board: &Board) -> Vec<Move> {
 /// - Attacker minimizes `(plies, no_surplus)` (shortest; on tie prefers `r = 0` surplus).
 /// - Defender maximizes `(plies, no_surplus)` (longest; on tie prefers `r = 1` no surplus).
 ///
+/// Returns `Ok(Some(val))` iff a forced mate exists within `plies_left` plies,
+/// in which case `val` is the exact `(n, r)` value of `board` and `best_move`
+/// records the optimal move at every visited mating state.
 /// Records ALL optimal moves `O(x)` achieving `V(x)` in `exact_memo` so
 /// `P_star^A` can be enumerated across optimal defender/attacker branches.
-fn eval_nr_rec(
+pub(crate) fn eval_nr_rec(
     board: &mut Board,
     attacker: Color,
     plies_left: usize,
@@ -755,7 +766,7 @@ fn derive_sakui_impl(
     deadline: Option<Instant>,
 ) -> SakuiOutcome {
     let attacker = board.turn;
-    let mut solver = DfpnSolver::new(node_limit);
+    let mut solver = Box::new(DfpnSolver::new(node_limit));
     // Stage 1 only consumes `last_covering_proof_dag()` and discards the
     // presentation `pv`, so skip presentation-only PV selection / cleaning.
     solver.set_pv_select(false);
@@ -967,6 +978,35 @@ fn derive_sakui_impl(
                 surplus,
                 surplus_undetermined,
             };
+            // Variation classification runs inside the same shared
+            // `alt_budget` contract as Stages 4-7: it may only spend what
+            // Stages 4-7 left unspent, and honours stop/deadline.
+            // Exhaustion/cancellation leaves branches `Undetermined`
+            // instead of running outside the budget.
+            let remaining_after_stages = alt_budget.saturating_sub(stage_usage.total());
+            let var_node_limit = if remaining_after_stages == 0 {
+                0
+            } else {
+                node_limit.min(25_000)
+            };
+            let var_nr_budget = if remaining_after_stages == 0 {
+                0
+            } else {
+                alt_budget.min(40_000)
+            };
+            let (variation_classification, variation_nodes) =
+                classify_variations_controlled_with_usage(
+                    board,
+                    &line,
+                    var_node_limit,
+                    var_nr_budget,
+                    crate::sakui::CountingModel::BasicAllLegal,
+                    &crate::convention::ConventionRuleset::DEFAULT,
+                    Some(remaining_after_stages),
+                    stop.clone(),
+                    deadline,
+                );
+            stage_usage.variation_classification_nodes = variation_nodes;
             SakuiOutcome::Derived(SakuiDerivation {
                 line,
                 raw_line: raw_pv,
@@ -980,6 +1020,7 @@ fn derive_sakui_impl(
                 yozume,
                 report,
                 analysis,
+                variation_classification,
                 stage4_to_7_usage: stage_usage,
             })
         }

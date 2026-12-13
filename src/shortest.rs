@@ -2954,7 +2954,15 @@ pub fn minimize_strict_mate_with_bounds(
             if use_guidance {
                 if let Ok(Some(hints)) = index_proof_dag_controlled(board, &dag, attacker, ctl) {
                     let use_dom = bounds.use_dominance();
-                    for (k, h) in hints {
+                    // TT seeding order affects which equal-bound witness is explored first.
+                    let mut hints: Vec<_> = hints
+                        .into_iter()
+                        .map(|(k, h)| ((k.board_hashes(), *k.hand_black(), *k.hand_white()), k, h))
+                        .collect();
+                    hints.sort_unstable_by(|a, b| {
+                        a.0.cmp(&b.0).then_with(|| a.1.position_cmp(&b.1))
+                    });
+                    for (_, k, h) in hints {
                         bounds.record_proven(
                             k,
                             MateLen::from_plies(h.exact_plies),

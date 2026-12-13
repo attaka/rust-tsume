@@ -745,6 +745,20 @@ pub(crate) struct ExactBoardKey {
 }
 
 impl ExactBoardKey {
+    /// Break ties between equal board hashes using the complete position.
+    pub(crate) fn position_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.squares
+            .iter()
+            .map(|p| p.map(|p| (p.kind as u8, p.color as u8)))
+            .cmp(
+                other
+                    .squares
+                    .iter()
+                    .map(|p| p.map(|p| (p.kind as u8, p.color as u8))),
+            )
+            .then_with(|| (self.turn as u8).cmp(&(other.turn as u8)))
+    }
+
     pub(crate) fn from_board(b: &Board) -> Self {
         Self {
             // Containment (Codex Rust audit follow-up, REQ-002): the
