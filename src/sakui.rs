@@ -1032,6 +1032,18 @@ enum FutileStatus {
     Undetermined,
 }
 
+/// True if `mv` is a drop interposition (打合) — a geometric interposition
+/// dropped from the defender's hand (`mv.from.is_none()`).
+///
+/// Moving interpositions (移動合, `mv.from.is_some()`) move a board piece off
+/// its original square: when they already mate within the nominal remaining
+/// length without collapsing `(mv, cap)` to 0 plies, they are ordinary
+/// defensive variations (`FutileStatus::NotFutile`) rather than futile drops.
+#[inline]
+fn is_drop_interposition(board: &Board, mv: Move) -> bool {
+    mv.from.is_none() && crate::mudaai::is_interposition(board, mv)
+}
+
 /// Decide whether a geometric interposition (already applied to produce
 /// `after_inter`, landing on `inter_to`) collapses to 0 plies under REQ-002.
 #[allow(clippy::too_many_arguments)]
@@ -1101,11 +1113,75 @@ fn check_interposition_collapse(
 /// remaining counted *from that node* (the chosen defence's
 /// remaining plus the one ply the defence itself occupies).
 ///
-/// Returns `(verdict, futile_status)`: `FutileStatus::Futile` iff `alt` is a
-/// geometric interposition whose capture collapsed to 0 plies under REQ-002
-/// (leaving a defender node proven to mate within `nominal_at_parent`),
-/// `FutileStatus::Undetermined` if a capture check stayed undecided, and
-/// `FutileStatus::NotFutile` otherwise.
+/// Returns `(verdict, futile_status)`:
+/// - `FutileStatus::Futile` iff `alt` is a drop interposition whose capture
+///   collapsed to 0 plies under REQ-002, OR a moving interposition that has
+///   no non-collapsed mate within `nominal_at_parent` and collapses to 0 plies
+///   via a checking capture;
+/// - `FutileStatus::Undetermined` if a capture/non-collapse check stayed
+///   undecided and could change the outcome or futility classification;
+/// - `FutileStatus::NotFutile` otherwise.
+fn try_interposition_collapse_checks(
+    cascade: &mut DeciderCascade,
+    child: &Board,
+    alt_to: crate::board::Square,
+    nominal_at_parent: usize,
+    pool: &mut u64,
+) -> Verdict {
+    let mut saw_unknown = false;
+    for cap in checking_moves(child) {
+        if cap.from.is_none() || cap.to != alt_to {
+            continue;
+        }
+        if *pool == 0 || cascade.is_cancelled() {
+            return Verdict::Unknown;
+        }
+        match cascade.decide_mate_within_nominal(&child.apply(cap), nominal_at_parent, false, pool)
+        {
+            Verdict::Yes => return Verdict::Yes,
+            Verdict::No => {}
+            Verdict::Unknown => saw_unknown = true,
+        }
+    }
+    if saw_unknown {
+        Verdict::Unknown
+    } else {
+        Verdict::No
+    }
+}
+
+fn try_interposition_non_collapse_checks(
+    cascade: &mut DeciderCascade,
+    child: &Board,
+    nominal_at_parent: usize,
+    pool: &mut u64,
+) -> Verdict {
+    if nominal_at_parent < 2 {
+        return Verdict::No;
+    }
+    let mut saw_unknown = false;
+    for mv in checking_moves(child) {
+        if *pool == 0 || cascade.is_cancelled() {
+            return Verdict::Unknown;
+        }
+        match cascade.decide_mate_within_nominal(
+            &child.apply(mv),
+            nominal_at_parent - 2,
+            false,
+            pool,
+        ) {
+            Verdict::Yes => return Verdict::Yes,
+            Verdict::No => {}
+            Verdict::Unknown => saw_unknown = true,
+        }
+    }
+    if saw_unknown {
+        Verdict::Unknown
+    } else {
+        Verdict::No
+    }
+}
+
 fn decide_defence_alternative(
     cascade: &mut DeciderCascade,
     parent: &Board,
@@ -1123,50 +1199,64 @@ fn decide_defence_alternative(
             FutileStatus::NotFutile,
         );
     }
-    let mut collapse_unknown = false;
-    for cap in checking_moves(&child) {
-        if cap.from.is_none() || cap.to != alt.to {
-            continue;
-        }
-        if *pool == 0 || cascade.is_cancelled() {
-            return (Verdict::Unknown, FutileStatus::Undetermined);
-        }
-        match cascade.decide_mate_within_nominal(&child.apply(cap), nominal_at_parent, false, pool)
-        {
+    if alt.from.is_none() {
+        let collapse_unknown = match try_interposition_collapse_checks(
+            cascade,
+            &child,
+            alt.to,
+            nominal_at_parent,
+            pool,
+        ) {
             Verdict::Yes => return (Verdict::Yes, FutileStatus::Futile),
-            Verdict::No => {}
-            Verdict::Unknown => collapse_unknown = true,
-        }
-    }
-    let mut non_collapse_unknown = false;
-    if nominal_at_parent >= 2 {
-        for mv in checking_moves(&child) {
-            if *pool == 0 || cascade.is_cancelled() {
-                return (Verdict::Unknown, FutileStatus::Undetermined);
-            }
-            match cascade.decide_mate_within_nominal(
-                &child.apply(mv),
-                nominal_at_parent - 2,
-                false,
-                pool,
-            ) {
-                Verdict::Yes => {
-                    let status = if collapse_unknown {
-                        FutileStatus::Undetermined
-                    } else {
-                        FutileStatus::NotFutile
-                    };
-                    return (Verdict::Yes, status);
+            Verdict::No => false,
+            Verdict::Unknown => {
+                if *pool == 0 || cascade.is_cancelled() {
+                    return (Verdict::Unknown, FutileStatus::Undetermined);
                 }
-                Verdict::No => {}
-                Verdict::Unknown => non_collapse_unknown = true,
+                true
             }
+        };
+        match try_interposition_non_collapse_checks(cascade, &child, nominal_at_parent, pool) {
+            Verdict::Yes => {
+                let status = if collapse_unknown {
+                    FutileStatus::Undetermined
+                } else {
+                    FutileStatus::NotFutile
+                };
+                (Verdict::Yes, status)
+            }
+            Verdict::No if collapse_unknown => (Verdict::Unknown, FutileStatus::Undetermined),
+            Verdict::No => (Verdict::No, FutileStatus::NotFutile),
+            Verdict::Unknown => (Verdict::Unknown, FutileStatus::Undetermined),
         }
-    }
-    if collapse_unknown || non_collapse_unknown {
-        (Verdict::Unknown, FutileStatus::Undetermined)
     } else {
-        (Verdict::No, FutileStatus::NotFutile)
+        // Moving interposition (移動合): check ordinary non-collapsed mate
+        // first so a moving interposition that already mates within
+        // `nominal_at_parent` stays an ordinary variation (`NotFutile`).
+        let non_collapse_unknown =
+            match try_interposition_non_collapse_checks(cascade, &child, nominal_at_parent, pool) {
+                Verdict::Yes => return (Verdict::Yes, FutileStatus::NotFutile),
+                Verdict::No => false,
+                Verdict::Unknown => {
+                    if *pool == 0 || cascade.is_cancelled() {
+                        return (Verdict::Unknown, FutileStatus::Undetermined);
+                    }
+                    true
+                }
+            };
+        match try_interposition_collapse_checks(cascade, &child, alt.to, nominal_at_parent, pool) {
+            Verdict::Yes => {
+                let status = if non_collapse_unknown {
+                    FutileStatus::Undetermined
+                } else {
+                    FutileStatus::Futile
+                };
+                (Verdict::Yes, status)
+            }
+            Verdict::No if non_collapse_unknown => (Verdict::Unknown, FutileStatus::Undetermined),
+            Verdict::No => (Verdict::No, FutileStatus::NotFutile),
+            Verdict::Unknown => (Verdict::Unknown, FutileStatus::Undetermined),
+        }
     }
 }
 
@@ -2844,7 +2934,7 @@ fn analyze_line_impl(
                 };
                 let (verdict, futile_status) = match fast_verdict {
                     FastVerdict::Yes => {
-                        let status = if crate::mudaai::is_interposition(pos, mv) {
+                        let status = if is_drop_interposition(pos, mv) {
                             check_interposition_collapse(
                                 &mut cascade,
                                 &child,
