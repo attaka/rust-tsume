@@ -6,6 +6,29 @@
 //! "is this a complete, defect-free work?". The two are deliberately kept
 //! in separate types so a bounded or incomplete completeness assessment can
 //! never be confused with the (already certified) solve result.
+//!
+//! # Four-Predicate Separation (Issue #257, B改)
+//!
+//! 1. **Basic-model equal-length variation detection**
+//!    ([`CheckResult::basic_equal_length_variation`],
+//!    [`BasicEqualLengthDetection`]): all-legal basic model (`BasicAllLegal`,
+//!    `#222 §2・§3`), NO futile-interposition exclusion.
+//! 2. **Composition-evaluation futile-interposition classification `U(x)`**
+//!    ([`crate::sakui::FutileStatus`] on `AlternativeVerdict`): `Futile` /
+//!    `NotFutile` / `Undetermined` (`#222 §4`; moving interpositions with a
+//!    checking capture remain `Undetermined` and never silently default to
+//!    `NotFutile`).
+//! 3. **REQ-002 baseline-value-preserving pair** (`crate::priced_graph`,
+//!    `SEMANTICS.md §4.2`): defined over all `I(P)` including moving
+//!    interpositions, separate from `U(x)`.
+//! 4. **Convention-based completeness and defect evaluation** (this module):
+//!    [`CheckResult::non_limited_defence`], [`Defect::NonLimitedDefence`], and
+//!    [`Completeness`] follow [`DefenderUniqueness`] (computed from Predicate 2)
+//!    and [`ConventionRuleset`]. When an interposition stays `Undetermined`,
+//!    `basic_equal_length_variation == Detected` alone NEVER confirms
+//!    [`Defect::NonLimitedDefence`] — under `NonLimitedDefencePolicy::Defect`
+//!    (`STRICT_DEFENDER`) completeness stays [`Completeness::Unknown`] unless
+//!    another independent defect is proven.
 
 use crate::board::{Board, Move};
 use crate::convention::{
@@ -16,7 +39,7 @@ use crate::derive::{
     derive_sakui_controlled, SakuiFlags, SakuiOutcome as DeriveOutcome, Stage4To7Usage,
 };
 use crate::movegen::is_mated;
-use crate::sakui::{DefenderUniqueness, VariationClassificationReport};
+use crate::sakui::{BasicEqualLengthDetection, DefenderUniqueness, VariationClassificationReport};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
@@ -161,9 +184,12 @@ pub struct Unverified {
     /// budget, deadline, or cancellation, leaving the nominal line and
     /// nominal length undetermined.
     pub nominal_filter_undetermined: bool,
-    /// True when the equal-length variation check did not finish within
-    /// `alt_budget` (`SakuiFlags::defender_uniqueness == Undetermined`). In
-    /// that case the absence of [`Defect::NonLimitedDefence`] is not proven.
+    /// True when the composition-evaluation equal-length variation check did
+    /// not resolve (`SakuiFlags::defender_uniqueness == Undetermined`), either
+    /// due to budget/cancellation or because a defender interposition's
+    /// futility classification `U(x)` stayed `FutileStatus::Undetermined` (e.g.,
+    /// a moving interposition with a checking capture). In that case neither
+    /// [`Defect::NonLimitedDefence`] nor its absence is established.
     pub defender_uniqueness_undetermined: bool,
     /// True when bounded `(n, r)` refinement did not complete within budget
     /// (`SakuiFlags::surplus_undetermined`). In that case neither the presence
@@ -198,11 +224,19 @@ pub struct CheckResult {
     /// nominal remaining length (of any length). This is a *detection fact*,
     /// reported separately from defect evaluation (REQ-005 / #222 §5).
     pub variations: bool,
-    /// Equal-length defender variation (`変同`, `DefenderUniqueness::NotUnique`):
-    /// a *detection fact* separated from defect evaluation (#222 §5). Allowed
-    /// under `R_0` (`Extra_{R_0} == true`), and classified as
-    /// [`Defect::NonLimitedDefence`] only when the applied ruleset sets
-    /// `NonLimitedDefencePolicy::Defect` (e.g., `ConventionRuleset::STRICT_DEFENDER`).
+    /// Predicate 1 (Issue #257 / #222 §2・§3): basic-model equal-length defender
+    /// variation detection (`CountingModel::BasicAllLegal`, NO futile-interposition
+    /// exclusion). Kept strictly separate from composition-evaluation
+    /// [`CheckResult::non_limited_defence`] and defect confirmation
+    /// (`Defect::NonLimitedDefence`): `Detected` here never confirms a defect by itself.
+    pub basic_equal_length_variation: BasicEqualLengthDetection,
+    /// Composition-evaluation (mudaai-excluded) equal-length defender variation
+    /// (`変同`, `SakuiFlags::defender_uniqueness == DefenderUniqueness::NotUnique`):
+    /// true only when an alternative defence is proven `FutileStatus::NotFutile`
+    /// and mates in the chosen continuation length. Allowed under `R_0`
+    /// (`Extra_{R_0} == true`), and classified as [`Defect::NonLimitedDefence`]
+    /// only when the applied ruleset sets `NonLimitedDefencePolicy::Defect`
+    /// (e.g., `ConventionRuleset::STRICT_DEFENDER`).
     pub non_limited_defence: bool,
     /// Final-move yozume (`d(x) == 1` with `|C(x)/~_x| >= 2`): a *detection
     /// fact* separated from defect evaluation (#222 §3・§5). Allowed under
@@ -265,9 +299,12 @@ fn ruleset_notes_with_classification(
 /// Classify proven derivation flags into defects and convention notes under an
 /// explicit, versioned [`ConventionRuleset`] (REQ-003 / REQ-005).
 ///
-/// - `NonLimitedDefence` is decided by [`SakuiFlags::defender_uniqueness`],
-///   not by [`SakuiFlags::variations`]: `variations` also counts *shorter*
-///   defender alternatives, which are normal composition variations.
+/// - `NonLimitedDefence` (Predicate 4) is decided ONLY by composition-evaluation
+///   [`SakuiFlags::defender_uniqueness`] (`DefenderUniqueness::NotUnique`, i.e.,
+///   an alternative defence proven `FutileStatus::NotFutile` and mating in the
+///   chosen continuation length), never by [`SakuiFlags::variations`] and never
+///   by basic-model detection (`BasicEqualLengthDetection::Detected`) alone when
+///   an interposition's futility `U(x)` is `Undetermined` or `Futile`.
 /// - `flags.surplus` is main-line surplus hand (`本手順駒余り`), which is
 ///   always [`Defect::SurplusHand`]. Same-length alternative surplus hand
 ///   (`同手数駒余り`, governed by `ruleset.same_length_surplus_hand`) is
@@ -477,6 +514,7 @@ pub fn classify_check_outcome(
             completeness: Completeness::Unknown,
             defects: Vec::new(),
             variations: false,
+            basic_equal_length_variation: BasicEqualLengthDetection::Undetermined,
             non_limited_defence: false,
             final_move_yozume: false,
             unverified: Unverified {
@@ -493,6 +531,7 @@ pub fn classify_check_outcome(
             completeness: Completeness::Unknown,
             defects: Vec::new(),
             variations: false,
+            basic_equal_length_variation: BasicEqualLengthDetection::Undetermined,
             non_limited_defence: false,
             final_move_yozume: false,
             unverified: Unverified {
@@ -508,6 +547,8 @@ pub fn classify_check_outcome(
             let (defects, _) = classify_defects_with_ruleset(&d.flags, ruleset);
             let mut variation_classification = d.variation_classification;
             variation_classification.ruleset = *ruleset;
+            let basic_equal_length_variation =
+                variation_classification.basic_equal_length_detection();
             let convention_notes =
                 ruleset_notes_with_classification(ruleset, Some(&variation_classification));
             let yozume_undetermined = d.filter_aborted
@@ -560,6 +601,7 @@ pub fn classify_check_outcome(
                 completeness,
                 defects,
                 variations: d.flags.variations,
+                basic_equal_length_variation,
                 non_limited_defence: d.flags.defender_uniqueness == DefenderUniqueness::NotUnique,
                 final_move_yozume: d.flags.final_move_yozume,
                 unverified: Unverified {

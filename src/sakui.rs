@@ -1017,31 +1017,109 @@ impl<'a> DeciderCascade<'a> {
     }
 }
 
-/// Three-valued status of whether a defender-ply geometric interposition
-/// collapses to 0 plies via checking capture under REQ-002.
+/// Predicate 2 (Issue #257 / #222 §4): three-valued composition-evaluation
+/// classification of whether a defender-ply geometric interposition belongs
+/// to the futile-interposition set `U(x) ⊆ I(x)`.
+///
+/// # Four-Predicate Separation (Issue #257, B改)
+///
+/// This crate separates four mathematically distinct predicates:
+/// 1. **Basic-model equal-length variation detection** (`BasicEqualLengthDetection`,
+///    [`VariationClassificationReport::basic_equal_length_detection`]): existence of
+///    a legal defence mating in the same total ply count `N` under the basic
+///    all-legal model (`CountingModel::BasicAllLegal`, #222 §2・§3). No
+///    futile-interposition exclusion is applied here.
+/// 2. **Composition-evaluation futile-interposition classification `U(x)`**
+///    ([`FutileStatus`], computed on `AlternativeVerdict::futile_status()`):
+///    - `Futile`: proven to belong to `U(x)` (currently proven for drop
+///      interpositions whose checking capture collapses to 0 plies within the
+///      nominal remaining budget).
+///    - `NotFutile`: proven NOT to belong to `U(x)` (either not a geometric
+///      interposition `InterpositionKind::None`, a moving interposition with no
+///      legal checking capture on `mv.to`, or a drop interposition where every
+///      checking capture is proven not to mate within `nominal_at_parent`).
+///    - `Undetermined`: membership in `U(x)` could neither be proven nor refuted
+///      (e.g., any moving interposition that admits a checking capture, because
+///      general necessary/sufficient conditions for `U(x)` are undetermined per
+///      #222 §4; or a drop interposition whose collapse check stayed undecided
+///      within budget). `Undetermined` is never silently converted to `NotFutile`.
+/// 3. **REQ-002 baseline-value-preserving pair** (`crate::priced_graph` /
+///    `SEMANTICS.md §4.2`): defined over all `I(P)` including moving
+///    interpositions; kept distinct from conventional futility `U(x)`.
+/// 4. **Convention-based completeness and defect evaluation** (`crate::check`):
+///    determines [`crate::check::Defect::NonLimitedDefence`] and
+///    [`crate::check::Completeness`] from composition-evaluation uniqueness
+///    ([`defender_uniqueness`]) and the applied [`crate::convention::ConventionRuleset`].
+///    Basic-model detection alone never confirms a defect when Predicate 2 is
+///    `Undetermined` or `Futile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FutileStatus {
-    /// Proven to collapse via a checking capture that mates within
-    /// `nominal_at_parent` nominal plies.
+pub enum FutileStatus {
+    /// Proven to belong to `U(x)` (collapses via a checking capture that mates
+    /// within `nominal_at_parent` nominal plies).
     Futile,
-    /// Proven not to collapse (either not a geometric interposition, or every
-    /// checking capture was proven not to mate within `nominal_at_parent`).
+    /// Proven NOT to belong to `U(x)` (either not an interposition, a moving
+    /// interposition with zero checking captures on `mv.to`, or a drop
+    /// interposition whose every checking capture was proven not to mate within
+    /// `nominal_at_parent`).
     NotFutile,
-    /// At least one checking capture stayed undecided within budget, so
-    /// collapse could neither be proven nor refuted.
+    /// Membership in `U(x)` could neither be proven nor refuted (budget
+    /// exhaustion/cancellation, or a moving interposition with at least one
+    /// legal checking capture on `mv.to`).
     Undetermined,
+}
+
+impl FutileStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Futile => "futile",
+            Self::NotFutile => "not_futile",
+            Self::Undetermined => "undetermined",
+        }
+    }
+}
+
+/// Geometric classification of a defender move `mv` on `board` (in check)
+/// per `#222 §4` (`I(x) = I_drop(x) ⊔ I_move(x)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterpositionKind {
+    /// Not a geometric interposition (`mv ∉ I(x)`): king move or capture of
+    /// the checking piece.
+    None,
+    /// Drop interposition (`mv ∈ I_drop(x)`, `mv.from.is_none()`).
+    Drop,
+    /// Moving interposition (`mv ∈ I_move(x)`, `mv.from.is_some()`).
+    Move,
+}
+
+/// Classify a legal defender move `mv` on `board` into `InterpositionKind`.
+#[inline]
+pub fn interposition_kind(board: &Board, mv: Move) -> InterpositionKind {
+    if !crate::mudaai::is_interposition(board, mv) {
+        InterpositionKind::None
+    } else if mv.from.is_none() {
+        InterpositionKind::Drop
+    } else {
+        InterpositionKind::Move
+    }
+}
+
+/// True if `after_inter` (attacker to move immediately after a defender
+/// interposition landing on `inter_to`) has at least one legal checking
+/// capture of `inter_to`.
+#[inline]
+fn has_checking_capture_on(after_inter: &Board, inter_to: crate::board::Square) -> bool {
+    checking_moves(after_inter)
+        .into_iter()
+        .any(|cap| cap.from.is_some() && cap.to == inter_to)
 }
 
 /// True if `mv` is a drop interposition (打合) — a geometric interposition
 /// dropped from the defender's hand (`mv.from.is_none()`).
-///
-/// Moving interpositions (移動合, `mv.from.is_some()`) move a board piece off
-/// its original square: when they already mate within the nominal remaining
-/// length without collapsing `(mv, cap)` to 0 plies, they are ordinary
-/// defensive variations (`FutileStatus::NotFutile`) rather than futile drops.
+#[cfg(test)]
 #[inline]
+#[allow(dead_code)]
 fn is_drop_interposition(board: &Board, mv: Move) -> bool {
-    mv.from.is_none() && crate::mudaai::is_interposition(board, mv)
+    interposition_kind(board, mv) == InterpositionKind::Drop
 }
 
 /// Decide whether a geometric interposition (already applied to produce
@@ -1113,14 +1191,29 @@ fn check_interposition_collapse(
 /// remaining counted *from that node* (the chosen defence's
 /// remaining plus the one ply the defence itself occupies).
 ///
-/// Returns `(verdict, futile_status)`:
-/// - `FutileStatus::Futile` iff `alt` is a drop interposition whose capture
-///   collapsed to 0 plies under REQ-002, OR a moving interposition that has
-///   no non-collapsed mate within `nominal_at_parent` and collapses to 0 plies
-///   via a checking capture;
-/// - `FutileStatus::Undetermined` if a capture/non-collapse check stayed
-///   undecided and could change the outcome or futility classification;
-/// - `FutileStatus::NotFutile` otherwise.
+/// Returns `(verdict, futile_status)` separating mate existence within nominal
+/// remaining plies from composition-evaluation futility `U(x)` (Issue #257 / #222 §4):
+/// - `InterpositionKind::None`: ordinary non-interposition defence; `FutileStatus::NotFutile`.
+/// - `InterpositionKind::Drop`: collapse (`try_interposition_collapse_checks`) is checked
+///   first; proven collapse gives `(Verdict::Yes, FutileStatus::Futile)`. Otherwise
+///   non-collapse checks are evaluated (carrying forward `collapse_unknown` as
+///   `FutileStatus::Undetermined`).
+/// - `InterpositionKind::Move`:
+///   - If `after_inter` has NO legal checking capture on `alt.to`, no `(alt, cap)` pair
+///     exists so `alt ∉ U(x)` is provably `FutileStatus::NotFutile`, and non-collapse
+///     mate decides `Verdict`.
+///   - If `after_inter` HAS at least one legal checking capture on `alt.to`, membership
+///     in `U(x)` is always `FutileStatus::Undetermined` (per #222 §4 / Issue #257 B改,
+///     moving-interposition futility is never silently downgraded to `NotFutile`):
+///     - non-collapse `Verdict::Yes` -> `(Verdict::Yes, FutileStatus::Undetermined)`
+///       (mates in both worlds `alt ∈ U(x)` and `alt ∉ U(x)`, while `U(x)` stays
+///       `Undetermined` so `mate_in` / defect confirmation stay undetermined);
+///     - non-collapse `Verdict::No` + collapse `Verdict::Yes | Verdict::Unknown` ->
+///       `(Verdict::Unknown, FutileStatus::Undetermined)` (collapse-only case: verdict
+///       depends on unresolved `U(x)`, so neither `Yes` nor `No` is asserted);
+///     - non-collapse `Verdict::No` + collapse `Verdict::No` ->
+///       `(Verdict::No, FutileStatus::Undetermined)` (neither collapsed nor
+///       non-collapsed mate holds within nominal remaining plies).
 fn try_interposition_collapse_checks(
     cascade: &mut DeciderCascade,
     child: &Board,
@@ -1189,53 +1282,29 @@ fn decide_defence_alternative(
     nominal_at_parent: usize,
     pool: &mut u64,
 ) -> (Verdict, FutileStatus) {
+    let kind = interposition_kind(parent, alt);
     if *pool == 0 || cascade.is_cancelled() {
-        return (Verdict::Unknown, FutileStatus::Undetermined);
+        let status = match kind {
+            InterpositionKind::None => FutileStatus::NotFutile,
+            InterpositionKind::Drop | InterpositionKind::Move => FutileStatus::Undetermined,
+        };
+        return (Verdict::Unknown, status);
     }
     let child = parent.apply(alt);
-    if !crate::mudaai::is_interposition(parent, alt) {
-        return (
+    match kind {
+        InterpositionKind::None => (
             cascade.decide_mate_within_nominal(&child, nominal_at_parent - 1, true, pool),
             FutileStatus::NotFutile,
-        );
-    }
-    if alt.from.is_none() {
-        let collapse_unknown = match try_interposition_collapse_checks(
-            cascade,
-            &child,
-            alt.to,
-            nominal_at_parent,
-            pool,
-        ) {
-            Verdict::Yes => return (Verdict::Yes, FutileStatus::Futile),
-            Verdict::No => false,
-            Verdict::Unknown => {
-                if *pool == 0 || cascade.is_cancelled() {
-                    return (Verdict::Unknown, FutileStatus::Undetermined);
-                }
-                true
-            }
-        };
-        match try_interposition_non_collapse_checks(cascade, &child, nominal_at_parent, pool) {
-            Verdict::Yes => {
-                let status = if collapse_unknown {
-                    FutileStatus::Undetermined
-                } else {
-                    FutileStatus::NotFutile
-                };
-                (Verdict::Yes, status)
-            }
-            Verdict::No if collapse_unknown => (Verdict::Unknown, FutileStatus::Undetermined),
-            Verdict::No => (Verdict::No, FutileStatus::NotFutile),
-            Verdict::Unknown => (Verdict::Unknown, FutileStatus::Undetermined),
-        }
-    } else {
-        // Moving interposition (移動合): check ordinary non-collapsed mate
-        // first so a moving interposition that already mates within
-        // `nominal_at_parent` stays an ordinary variation (`NotFutile`).
-        let non_collapse_unknown =
-            match try_interposition_non_collapse_checks(cascade, &child, nominal_at_parent, pool) {
-                Verdict::Yes => return (Verdict::Yes, FutileStatus::NotFutile),
+        ),
+        InterpositionKind::Drop => {
+            let collapse_unknown = match try_interposition_collapse_checks(
+                cascade,
+                &child,
+                alt.to,
+                nominal_at_parent,
+                pool,
+            ) {
+                Verdict::Yes => return (Verdict::Yes, FutileStatus::Futile),
                 Verdict::No => false,
                 Verdict::Unknown => {
                     if *pool == 0 || cascade.is_cancelled() {
@@ -1244,18 +1313,49 @@ fn decide_defence_alternative(
                     true
                 }
             };
-        match try_interposition_collapse_checks(cascade, &child, alt.to, nominal_at_parent, pool) {
-            Verdict::Yes => {
-                let status = if non_collapse_unknown {
-                    FutileStatus::Undetermined
-                } else {
-                    FutileStatus::Futile
-                };
-                (Verdict::Yes, status)
+            match try_interposition_non_collapse_checks(cascade, &child, nominal_at_parent, pool) {
+                Verdict::Yes => {
+                    let status = if collapse_unknown {
+                        FutileStatus::Undetermined
+                    } else {
+                        FutileStatus::NotFutile
+                    };
+                    (Verdict::Yes, status)
+                }
+                Verdict::No if collapse_unknown => (Verdict::Unknown, FutileStatus::Undetermined),
+                Verdict::No => (Verdict::No, FutileStatus::NotFutile),
+                Verdict::Unknown => (Verdict::Unknown, FutileStatus::Undetermined),
             }
-            Verdict::No if non_collapse_unknown => (Verdict::Unknown, FutileStatus::Undetermined),
-            Verdict::No => (Verdict::No, FutileStatus::NotFutile),
-            Verdict::Unknown => (Verdict::Unknown, FutileStatus::Undetermined),
+        }
+        InterpositionKind::Move => {
+            // Moving interposition (移動合): if no checking capture exists on `alt.to`,
+            // no pair (alt, cap) can collapse, so `U(x)` is provably `NotFutile`.
+            if !has_checking_capture_on(&child, alt.to) {
+                let v =
+                    try_interposition_non_collapse_checks(cascade, &child, nominal_at_parent, pool);
+                return (v, FutileStatus::NotFutile);
+            }
+            // Checking capture exists: under Issue #257 B改 (#222 §4), moving-interposition
+            // membership in `U(x)` is Undetermined and must never silently become NotFutile.
+            match try_interposition_non_collapse_checks(cascade, &child, nominal_at_parent, pool) {
+                Verdict::Yes => (Verdict::Yes, FutileStatus::Undetermined),
+                Verdict::No => {
+                    match try_interposition_collapse_checks(
+                        cascade,
+                        &child,
+                        alt.to,
+                        nominal_at_parent,
+                        pool,
+                    ) {
+                        // Whether `alt` mates within nominal plies depends on unresolved `U(x)`.
+                        Verdict::Yes | Verdict::Unknown => {
+                            (Verdict::Unknown, FutileStatus::Undetermined)
+                        }
+                        Verdict::No => (Verdict::No, FutileStatus::Undetermined),
+                    }
+                }
+                Verdict::Unknown => (Verdict::Unknown, FutileStatus::Undetermined),
+            }
         }
     }
 }
@@ -2217,6 +2317,22 @@ pub struct AlternativeVerdict {
     pub futile_undetermined: bool,
 }
 
+impl AlternativeVerdict {
+    /// Return the three-valued Predicate 2 classification (`FutileStatus`:
+    /// `U(x) ⊆ I(x)`) for this alternative, checking `futile_undetermined`
+    /// before `futile_interposition` so an undecided status is never silently
+    /// collapsed into `Futile` or `NotFutile`.
+    pub const fn futile_status(&self) -> FutileStatus {
+        if self.futile_undetermined {
+            FutileStatus::Undetermined
+        } else if self.futile_interposition {
+            FutileStatus::Futile
+        } else {
+            FutileStatus::NotFutile
+        }
+    }
+}
+
 /// Per-ply explanation of a composed line: the chosen move and the bounded
 /// verdict of every alternative (other checks for the attacker, other legal
 /// defences for the defender).
@@ -2740,12 +2856,15 @@ fn analyze_line_impl(
                 all_evasions(pos)
                     .into_iter()
                     .filter(|&mv| mv != line[i])
-                    .map(|mv| AlternativeVerdict {
-                        mv,
-                        verdict: Verdict::Unknown,
-                        mate_in: None,
-                        futile_interposition: false,
-                        futile_undetermined: false,
+                    .map(|mv| {
+                        let is_inter = interposition_kind(pos, mv) != InterpositionKind::None;
+                        AlternativeVerdict {
+                            mv,
+                            verdict: Verdict::Unknown,
+                            mate_in: None,
+                            futile_interposition: false,
+                            futile_undetermined: is_inter,
+                        }
                     })
                     .collect()
             };
@@ -2932,10 +3051,12 @@ fn analyze_line_impl(
                     }
                     v
                 };
+                let inter_kind = interposition_kind(pos, mv);
                 let (verdict, futile_status) = match fast_verdict {
                     FastVerdict::Yes => {
-                        let status = if is_drop_interposition(pos, mv) {
-                            check_interposition_collapse(
+                        let status = match inter_kind {
+                            InterpositionKind::None => FutileStatus::NotFutile,
+                            InterpositionKind::Drop => check_interposition_collapse(
                                 &mut cascade,
                                 &child,
                                 mv.to,
@@ -2944,19 +3065,34 @@ fn analyze_line_impl(
                                 &mut q_pool,
                                 &mut query_rem,
                                 &mut usage.query_nodes,
-                            )
-                        } else {
-                            FutileStatus::NotFutile
+                            ),
+                            InterpositionKind::Move => {
+                                if has_checking_capture_on(&child, mv.to) {
+                                    FutileStatus::Undetermined
+                                } else {
+                                    FutileStatus::NotFutile
+                                }
+                            }
                         };
                         (Verdict::Yes, status)
                     }
-                    FastVerdict::NominalNo if !crate::mudaai::is_interposition(pos, mv) => {
+                    FastVerdict::NominalNo
+                        if inter_kind == InterpositionKind::None
+                            || (inter_kind == InterpositionKind::Move
+                                && !has_checking_capture_on(&child, mv.to)) =>
+                    {
                         (Verdict::No, FutileStatus::NotFutile)
                     }
                     _ => {
                         let sub_cap = query_rem.map_or(q_pool, |r| q_pool.min(r));
                         if sub_cap == 0 || cascade.is_cancelled() {
-                            (Verdict::Unknown, FutileStatus::Undetermined)
+                            let status = match inter_kind {
+                                InterpositionKind::None => FutileStatus::NotFutile,
+                                InterpositionKind::Drop | InterpositionKind::Move => {
+                                    FutileStatus::Undetermined
+                                }
+                            };
+                            (Verdict::Unknown, status)
                         } else {
                             let mut sub_pool = sub_cap;
                             let res = decide_defence_alternative(
@@ -3040,10 +3176,15 @@ fn analyze_line_impl(
     )
 }
 
-/// Equal-length defender variations: alternative defences whose continuation
-/// mate length equals the chosen defence's continuation. `(ply, move)`.
+/// Composition-evaluation (mudaai-excluded) equal-length defender variations:
+/// alternative defences proven `NotFutile` (`mv ∉ U(x)`) whose continuation
+/// mate length equals the chosen defence's continuation `(ply, move)`.
 ///
-/// Futile interpositions (`futile_interposition == true`) are excluded.
+/// This predicate depends on Predicate 2 ([`FutileStatus`]) and excludes both
+/// [`FutileStatus::Futile`] and [`FutileStatus::Undetermined`]. It is kept
+/// distinct from Predicate 1 (basic-model equal-length variation detection,
+/// [`VariationClassificationReport::basic_equal_length_detection`]).
+///
 /// This lists only *proven* equal-length variations. An empty list does
 /// **not** by itself prove defender uniqueness: a defender ply whose
 /// chosen continuation length is `None` was never measured, so no
@@ -3059,7 +3200,7 @@ pub fn equal_length_variations(analysis: &LineAnalysis) -> Vec<(usize, Move)> {
             continue;
         };
         for a in &p.alternatives {
-            if a.futile_interposition || a.futile_undetermined {
+            if a.futile_status() != FutileStatus::NotFutile {
                 continue;
             }
             if a.verdict == Verdict::Yes && a.mate_in == Some(chosen_len) {
@@ -3068,6 +3209,13 @@ pub fn equal_length_variations(analysis: &LineAnalysis) -> Vec<(usize, Move)> {
         }
     }
     out
+}
+
+/// Explicit alias for [`equal_length_variations`] emphasizing that this is the
+/// composition-evaluation (mudaai-excluded) equal-length variation list rather
+/// than basic-model detection ([`VariationClassificationReport::equal_length_branches`]).
+pub fn composition_equal_length_variations(analysis: &LineAnalysis) -> Vec<(usize, Move)> {
+    equal_length_variations(analysis)
 }
 
 #[cfg(test)]
@@ -3208,13 +3356,21 @@ pub enum DefenderUniqueness {
     Undetermined,
 }
 
-/// Classify the defender uniqueness of `analysis`.
+/// Classify the composition-evaluation (mudaai-excluded) defender uniqueness
+/// of `analysis` (Predicate 2 -> Predicate 4 input).
 ///
-/// A proven equal-length variation refutes uniqueness outright. Any
-/// undetermined defender ply leaves the question open. `Unique` is
-/// returned only when every defender ply was fully determined and no
-/// equal-length variation exists. An invalid line proves nothing, so
-/// it is `Undetermined`.
+/// Unlike Predicate 1 ([`VariationClassificationReport::basic_equal_length_detection`],
+/// which detects equal-length defences in the all-legal basic model without
+/// futile-interposition exclusion), this function evaluates uniqueness in the
+/// composition model using Predicate 2 ([`FutileStatus`]):
+/// - `FutileStatus::Futile` alternatives are excluded from refuting uniqueness.
+/// - `FutileStatus::Undetermined` alternatives keep uniqueness `Undetermined`
+///   (unless another proven `NotFutile` equal-length variation already
+///   established `NotUnique`).
+/// - `Unique` is returned only when every defender ply was fully determined
+///   (including `FutileStatus` and continuation length) and no `NotFutile`
+///   equal-length variation exists.
+/// - An invalid line proves nothing, so it returns `Undetermined`.
 pub fn defender_uniqueness(analysis: &LineAnalysis) -> DefenderUniqueness {
     if !analysis.line_valid {
         return DefenderUniqueness::Undetermined;
@@ -3230,24 +3386,22 @@ pub fn defender_uniqueness(analysis: &LineAnalysis) -> DefenderUniqueness {
         };
         for a in &p.alternatives {
             match a.verdict {
-                Verdict::Yes => {
-                    if a.futile_interposition {
-                        continue;
-                    }
-                    if a.futile_undetermined {
-                        // Collapse classification unresolved: this may be a
+                Verdict::Yes => match a.futile_status() {
+                    FutileStatus::Futile => continue,
+                    FutileStatus::Undetermined => {
+                        // Classification in U(x) is unresolved: this may be a
                         // futile interposition (excluded) or an ordinary
                         // equal-length variation (refuting uniqueness), so
-                        // uniqueness stays undetermined either way.
+                        // composition defender uniqueness stays undetermined.
                         saw_undetermined = true;
                         continue;
                     }
-                    match a.mate_in {
+                    FutileStatus::NotFutile => match a.mate_in {
                         Some(n) if n == chosen_len => return DefenderUniqueness::NotUnique,
                         Some(_) => {}
                         None => saw_undetermined = true,
-                    }
-                }
+                    },
+                },
                 Verdict::No => {}
                 Verdict::Unknown => saw_undetermined = true,
             }
@@ -3258,6 +3412,13 @@ pub fn defender_uniqueness(analysis: &LineAnalysis) -> DefenderUniqueness {
     } else {
         DefenderUniqueness::Unique
     }
+}
+
+/// Explicit alias for [`defender_uniqueness`] emphasizing that it evaluates
+/// composition-evaluation (mudaai-excluded) uniqueness, distinct from Predicate 1
+/// ([`VariationClassificationReport::basic_equal_length_detection`]).
+pub fn composition_defender_uniqueness(analysis: &LineAnalysis) -> DefenderUniqueness {
+    defender_uniqueness(analysis)
 }
 
 /// Natural-language rendering of a line analysis (goal 5). Measurements and
@@ -3276,23 +3437,27 @@ pub fn render_analysis(analysis: &LineAnalysis) -> String {
         };
         let _ = writeln!(out, "ply {} ({side}): {chosen}", p.ply);
         for a in &p.alternatives {
-            let desc = match (a.verdict, a.mate_in) {
-                (Verdict::Yes, Some(n)) if p.attacker => {
+            let desc = match (a.verdict, a.mate_in, a.futile_status()) {
+                (Verdict::Yes, Some(n), _) if p.attacker => {
                     format!("also mates in {n} plies -- non-unique (余詰)")
                 }
-                (Verdict::Yes, Some(n)) if a.futile_interposition => {
+                (Verdict::Yes, Some(n), FutileStatus::Futile) => {
                     format!("futile interposition (mates in {n} plies after capture)")
                 }
-                (Verdict::Yes, None) if a.futile_interposition => {
+                (Verdict::Yes, None, FutileStatus::Futile) => {
                     "futile interposition (collapsed to 0 plies)".to_string()
                 }
-                (Verdict::Yes, _) if a.futile_undetermined => {
+                (Verdict::Yes, _, FutileStatus::Undetermined) => {
                     "interposition also mates -- futile collapse undetermined".to_string()
                 }
-                (Verdict::Yes, Some(n)) => format!("also mates in {n} plies -- variation (変化)"),
-                (Verdict::Yes, None) => "also mates -- non-unique/variation".to_string(),
-                (Verdict::No, _) => "rejected: no mate within the nominal length".to_string(),
-                (Verdict::Unknown, _) => "unknown (budget exhausted)".to_string(),
+                (Verdict::Yes, Some(n), FutileStatus::NotFutile) => {
+                    format!("also mates in {n} plies -- variation (変化)")
+                }
+                (Verdict::Yes, None, FutileStatus::NotFutile) => {
+                    "also mates -- non-unique/variation".to_string()
+                }
+                (Verdict::No, _, _) => "rejected: no mate within the nominal length".to_string(),
+                (Verdict::Unknown, _, _) => "unknown (budget exhausted)".to_string(),
             };
             let _ = writeln!(out, "  alt {}: {desc}", a.mv.to_usi());
         }
@@ -3494,6 +3659,45 @@ impl GeneralHenbetsuStatus {
     }
 }
 
+/// Predicate 1 (Issue #257 / #222 §2・§3): basic-model equal-length defender
+/// variation detection (`CountingModel::BasicAllLegal`).
+///
+/// Detects whether any legal defence mates in the same total ply count `N` as
+/// the presented composed line (`Hendo` `E = (N, 1)` or `SameLengthSurplus`
+/// `E = (N, 0)`) in the all-legal basic model, with **no futile-interposition
+/// exclusion** (`U(x)`).
+///
+/// This is strictly a detection fact in the basic model and is kept separate
+/// from Predicate 2 ([`FutileStatus`]) and Predicate 4
+/// (`crate::check::Defect::NonLimitedDefence` / `Completeness`). In
+/// particular, `Detected` here MUST NOT by itself confirm a composition defect
+/// when futile-interposition status is `Undetermined` or `Futile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasicEqualLengthDetection {
+    /// Proven absence of any equal-length defence in the basic model
+    /// (`BasicAllLegal`).
+    NotDetected,
+    /// At least one legal defence provably mates in the same total ply count `N`
+    /// in the basic model (`Hendo` or `SameLengthSurplus`), without futile
+    /// exclusion.
+    Detected,
+    /// Basic-model detection could not be concluded (invalid line under
+    /// `BasicAllLegal`, unsupported counting model, incomplete inspection, or
+    /// at least one undecided defender branch with no equal-length branch
+    /// already detected).
+    Undetermined,
+}
+
+impl BasicEqualLengthDetection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotDetected => "not_detected",
+            Self::Detected => "detected",
+            Self::Undetermined => "undetermined",
+        }
+    }
+}
+
 /// Complete variation-classification report for a composed line (#220 / #222 §3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VariationClassificationReport {
@@ -3548,6 +3752,44 @@ impl VariationClassificationReport {
             .iter()
             .filter(|b| matches!(b.kind, DefenderBranchKind::Hendo { .. }))
             .collect()
+    }
+
+    /// Predicate 1 helper: all equal-length defender branches in the basic
+    /// model (`Hendo` `E = (N, 1)` or `SameLengthSurplus` `E = (N, 0)`),
+    /// without futile-interposition exclusion.
+    pub fn equal_length_branches(&self) -> Vec<&DefenderBranchClassification> {
+        self.defender_branches
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.kind,
+                    DefenderBranchKind::Hendo { .. } | DefenderBranchKind::SameLengthSurplus
+                )
+            })
+            .collect()
+    }
+
+    /// Predicate 1 (Issue #257 / #222 §2・§3): basic-model equal-length
+    /// defender variation detection (`CountingModel::BasicAllLegal`), with NO
+    /// futile-interposition exclusion.
+    ///
+    /// - Returns `Undetermined` if `!line_valid`, `!model_supported`, or
+    ///   `!inspection_completed`.
+    /// - Returns `Detected` if at least one `Hendo` or `SameLengthSurplus`
+    ///   branch was proven.
+    /// - Returns `Undetermined` if any defender branch stayed `Undetermined`.
+    /// - Returns `NotDetected` otherwise.
+    pub fn basic_equal_length_detection(&self) -> BasicEqualLengthDetection {
+        if !self.line_valid || !self.model_supported || !self.inspection_completed {
+            return BasicEqualLengthDetection::Undetermined;
+        }
+        if !self.equal_length_branches().is_empty() {
+            return BasicEqualLengthDetection::Detected;
+        }
+        if !self.undetermined_defender_branches().is_empty() {
+            return BasicEqualLengthDetection::Undetermined;
+        }
+        BasicEqualLengthDetection::NotDetected
     }
 
     pub fn same_length_surplus_branches(&self) -> Vec<&DefenderBranchClassification> {

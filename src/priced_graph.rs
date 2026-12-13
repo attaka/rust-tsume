@@ -1,5 +1,14 @@
-//! Opt-in, per-candidate strict interposition pricing. This module neither
-//! produces proof certificates nor participates in their validation.
+//! Opt-in, per-candidate strict interposition pricing (Predicate 3: REQ-002
+//! baseline-value-preserving pair per `SEMANTICS.md §4.2`).
+//!
+//! This module neither produces proof certificates nor participates in their
+//! validation. Per `SEMANTICS.md §4` and Issue #257, the mathematical definition
+//! of REQ-002 covers all interpositions `I(P)` (including moving interpositions
+//! `I_move(P)`), and is kept distinct from composition-evaluation conventional
+//! futility `U(x)` (`crate::sakui::FutileStatus`). Currently
+//! [`candidates`] restricts certified enumeration to drop interpositions
+//! (`drop.from.is_none()`) as a certification-scope limitation only, not as a
+//! narrowing of the REQ-002 definition.
 
 use crate::board::{Board, Move};
 use crate::control::{Control, StopReason};
@@ -105,6 +114,11 @@ fn strict_moves(board: &Board, attacker: Color) -> Vec<Move> {
 /// Lists labeled candidate pairs from one complete defender state. Each
 /// source must permit a move. A capture leading to a repeated position
 /// is still a legal candidate, with a losing after-capture query.
+///
+/// Note on scope (Issue #257 / `SEMANTICS.md §4`): `SEMANTICS.md §4` defines
+/// `I(P)` to include moving interpositions, whereas this function enumerates
+/// drop interpositions (`drop.from.is_none()`) as a certification-scope
+/// restriction only (it does not narrow the REQ-002 definition).
 pub fn candidates(query: &StrictQuery<'_>) -> Vec<Candidate> {
     let prior: HashSet<_> = query.prior.iter().map(canonical_key).collect();
     let parent = canonical_key(query.board);
