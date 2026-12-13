@@ -286,3 +286,221 @@ fn usi_protocol_end_to_end() {
         "got:\n{seen}"
     );
 }
+
+struct UsiSession {
+    child: std::process::Child,
+    rx: std::sync::mpsc::Receiver<String>,
+}
+
+impl UsiSession {
+    fn spawn() -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::sync::mpsc;
+
+        let exe = env!("CARGO_BIN_EXE_rust-tsume");
+        let mut child = Command::new(exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn engine");
+        let (tx, rx) = mpsc::channel::<String>();
+        let stdout = child.stdout.take().expect("piped stdout");
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { child, rx }
+    }
+
+    fn send(&mut self, cmd: &str) {
+        let stdin = self.child.stdin.as_mut().expect("piped stdin");
+        writeln!(stdin, "{cmd}").expect("write stdin");
+        stdin.flush().expect("flush stdin");
+    }
+
+    fn read_until_prefix(&self, prefix: &str) -> Vec<String> {
+        use std::time::{Duration, Instant};
+
+        let mut lines = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "timed out waiting for prefix {prefix:?}, got:\n{}",
+                        lines.join("\n")
+                    )
+                });
+            match self.rx.recv_timeout(remaining.min(Duration::from_secs(5))) {
+                Ok(line) => {
+                    let matched = line.starts_with(prefix);
+                    lines.push(line);
+                    if matched {
+                        return lines;
+                    }
+                }
+                Err(e) => panic!(
+                    "engine output ended early while waiting for {prefix:?} ({e}), got:\n{}",
+                    lines.join("\n")
+                ),
+            }
+        }
+    }
+
+    fn quit(mut self) {
+        self.send("quit");
+        let status = self.child.wait().expect("wait for engine");
+        assert!(status.success(), "engine exited with {status}");
+    }
+}
+
+#[test]
+fn usi_invalid_position_invalidates_previous_board_and_recovers() {
+    let mut usi = UsiSession::spawn();
+    usi.send("usi");
+    usi.send("isready");
+    let init = usi.read_until_prefix("readyok");
+    assert!(init.iter().any(|l| l == "usiok"), "init: {init:?}");
+
+    // 1. Valid position -> mate solved.
+    usi.send("position sfen 8k/9/8P/9/9/9/9/9/7R1 b G 1");
+    usi.send("go mate 10000");
+    let first = usi.read_until_prefix("checkmate ");
+    let first_reply = first.last().expect("checkmate line");
+    assert!(
+        first_reply == "checkmate G*1b" || first_reply == "checkmate G*2a",
+        "unexpected first mate: {first:?}"
+    );
+
+    // 2. Invalid position -> clears previous board; go mate must not return old solution or nomate.
+    usi.send("position startpos moves 5i5h+");
+    usi.send("d");
+    usi.send("go mate 10000");
+    let after_invalid = usi.read_until_prefix("checkmate ");
+    assert!(
+        after_invalid
+            .iter()
+            .any(|l| l == "info string position error: illegal move 5i5h+"),
+        "missing position error: {after_invalid:?}"
+    );
+    assert!(
+        after_invalid
+            .iter()
+            .any(|l| l == "info string no valid position"),
+        "expected no valid position on `d`: {after_invalid:?}"
+    );
+    assert!(
+        !after_invalid
+            .iter()
+            .any(|l| l.contains("8k/9/8P/9/9/9/9/9/7R1 b G 1")),
+        "stale SFEN leaked after invalid position: {after_invalid:?}"
+    );
+    assert!(
+        after_invalid
+            .iter()
+            .any(|l| l == "info string go error: no valid position"),
+        "missing go error: {after_invalid:?}"
+    );
+    let invalid_reply = after_invalid.last().expect("checkmate line");
+    assert_eq!(invalid_reply, "checkmate timeout", "got: {after_invalid:?}");
+    assert_ne!(invalid_reply, "checkmate nomate");
+    assert!(!invalid_reply.contains("G*1b") && !invalid_reply.contains("G*2a"));
+
+    // 3. Plain `go` without a valid position must report error + resign.
+    usi.send("go");
+    let plain_go = usi.read_until_prefix("bestmove ");
+    assert!(
+        plain_go
+            .iter()
+            .any(|l| l == "info string go error: no valid position"),
+        "missing go error for plain go: {plain_go:?}"
+    );
+    assert_eq!(plain_go.last().unwrap(), "bestmove resign");
+
+    // 4. `usinewgame` also leaves no valid position until `position` is sent.
+    usi.send("usinewgame");
+    usi.send("go mate 10000");
+    let after_newgame = usi.read_until_prefix("checkmate ");
+    assert!(
+        after_newgame
+            .iter()
+            .any(|l| l == "info string go error: no valid position"),
+        "missing go error after usinewgame: {after_newgame:?}"
+    );
+    assert_eq!(after_newgame.last().unwrap(), "checkmate timeout");
+
+    // 5. Re-entering a valid position recovers and solves correctly.
+    usi.send("position sfen 8k/9/8P/9/9/9/9/9/7R1 b G 1");
+    usi.send("go mate 10000");
+    let recovered = usi.read_until_prefix("checkmate ");
+    let recovered_reply = recovered.last().expect("checkmate line");
+    assert!(
+        recovered_reply == "checkmate G*1b" || recovered_reply == "checkmate G*2a",
+        "unexpected recovered mate: {recovered:?}"
+    );
+
+    usi.quit();
+}
+
+#[test]
+fn usi_startup_and_malformed_sfen_require_valid_position() {
+    let mut usi = UsiSession::spawn();
+    usi.send("usi");
+    usi.send("isready");
+    let _ = usi.read_until_prefix("readyok");
+
+    // Before any `position` command, `go mate` must not search an implicit board.
+    usi.send("go mate 200");
+    let initial = usi.read_until_prefix("checkmate ");
+    assert!(
+        initial
+            .iter()
+            .any(|l| l == "info string go error: no valid position"),
+        "expected go error on startup: {initial:?}"
+    );
+    assert_eq!(initial.last().unwrap(), "checkmate timeout");
+
+    // Load a valid unique-mate position (G*5b).
+    usi.send("position sfen 4k4/9/4P4/9/9/9/9/9/4K4 b G 1");
+    usi.send("go mate 10000");
+    let solved = usi.read_until_prefix("checkmate ");
+    assert_eq!(solved.last().unwrap(), "checkmate G*5b");
+
+    // Malformed SFEN invalidates the prior position.
+    usi.send("position sfen not-a-valid-sfen");
+    usi.send("go mate 10000");
+    let malformed = usi.read_until_prefix("checkmate ");
+    assert!(
+        malformed
+            .iter()
+            .any(|l| l.starts_with("info string position error:")),
+        "missing position error: {malformed:?}"
+    );
+    assert!(
+        malformed
+            .iter()
+            .any(|l| l == "info string go error: no valid position"),
+        "missing go error: {malformed:?}"
+    );
+    let malformed_reply = malformed.last().expect("checkmate line");
+    assert_eq!(malformed_reply, "checkmate timeout");
+    assert_ne!(malformed_reply, "checkmate G*5b");
+    assert_ne!(malformed_reply, "checkmate nomate");
+
+    // Re-entering a valid position recovers and solves G*5b again.
+    usi.send("position sfen 4k4/9/4P4/9/9/9/9/9/4K4 b G 1");
+    usi.send("go mate 10000");
+    let recovered = usi.read_until_prefix("checkmate ");
+    assert_eq!(recovered.last().unwrap(), "checkmate G*5b");
+
+    usi.quit();
+}
